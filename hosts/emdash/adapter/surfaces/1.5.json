@@ -1,7 +1,7 @@
 {
 	"graft": 1,
 	"host": "emdash",
-	"hostVersion": "1.4.0",
+	"hostVersion": "1.5.0",
 	"slots": {
 		"admin.page": {
 			"kind": "owned",
