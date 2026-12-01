@@ -14,10 +14,10 @@
   "dependencies": {
     "@astrojs/node": "^11.1.14",
     "@astrojs/react": "^7.1.9",
-    "@emdash-cms/sandbox-workerd": "0.9.7",
+    "@emdash-cms/sandbox-workerd": "0.9.8",
     "@graft/emdash": "workspace:*",
     "astro": "^7.4.13",
-    "emdash": "1.5.0",
+    "emdash": "1.6.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   }
