@@ -19,12 +19,12 @@
   "devDependencies": {
     "@a2ui/web_core": "0.14.0",
     "@swissspidy/a2ui-wp": "0.2.0",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.1",
     "@types/react-dom": "^19.3.0",
     "@wordpress/element": "^10.2.0",
     "@wordpress/i18n": "^7.2.0",
     "@wordpress/icons": "^21.0.0",
-    "@wp-playground/client": "3.1.65",
+    "@wp-playground/client": "3.1.66",
     "esbuild": "^0.28.2",
     "react": "19.3.1",
     "react-dom": "19.3.1"
