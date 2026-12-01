@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",
-    "@types/chrome": "0.3.7",
+    "@types/chrome": "0.3.8",
     "esbuild": "^0.28.2"
   }
 }
