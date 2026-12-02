@@ -270,6 +270,11 @@ check( 'invalid events are refused', is_wp_error( Graft\apply_event( 'review-que
 // Experiments: a customization for a share of its audience (ADR 0016).
 // ---------------------------------------------------------------------------
 
+// People are counted per UTC day. Pin the day so a run that crosses midnight
+// counts the same as one that doesn't.
+$experiment_day = static fn() => '2026-06-01';
+add_filter( 'graft_experiment_day', $experiment_day );
+
 check( 'experiment buckets match the lab: the same hash, the user id as the visitor', 'variant' === Graft\experiment_bucket( 'exp-0042', 7, 0.3 ) && 'baseline' === Graft\experiment_bucket( 'exp-0042', 8, 0.3 ) );
 
 $pba = $examples['pending-by-author'];
@@ -354,6 +359,7 @@ $state   = Graft\version_record( Graft\get_version_post( 'pending-by-author', 1 
 check( 'a clear loser is archived', 'archived' === $state && null === Graft\experiment_of( 'pending-by-author' ), array( $state, $decided ) );
 $whats = array_map( static fn( $entry ) => $entry['what'], array_filter( Graft\change_log(), static fn( $entry ) => 'pending-by-author' === $entry['spec'] ) );
 check( 'the change log has every start and end', array( 'experiment_started', 'experiment_kept', 'experiment_started', 'experiment_reverted' ) === array_values( array_filter( $whats, static fn( $what ) => 0 === strpos( $what, 'experiment_' ) ) ), array_values( $whats ) );
+remove_filter( 'graft_experiment_day', $experiment_day );
 
 // ---------------------------------------------------------------------------
 // Host changes and upgrades prepared ahead of them (milestone 6).
