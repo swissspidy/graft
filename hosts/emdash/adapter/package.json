@@ -21,8 +21,8 @@
     "emdash": "^1.0.1"
   },
   "devDependencies": {
-    "@emdash-cms/auth": "1.6.0",
-    "emdash": "1.6.0",
+    "@emdash-cms/auth": "1.7.0",
+    "emdash": "1.7.0",
     "esbuild": "^0.28.2"
   }
 }
