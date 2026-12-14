@@ -160,7 +160,7 @@ pass unchanged.
 
 ## Reproduce it
 
-Set `ANTHROPIC_API_KEY`, then:
+Set `ANTHROPIC_API_KEY` (or `GEMINI_API_KEY` with `--model gemini-...`), then:
 
 ```sh
 pnpm install
@@ -170,6 +170,8 @@ for spec in examples/specs/*.md; do
 done
 ```
 
-`--model` picks another Claude model and `--attempts` changes the retry
+Note that `examples/specs/` now includes two newer specs (`kanban-board.md`
+and `waiting-too-long.md`) beyond the seven from the October 2026 tree run
+above. `--model` picks another model and `--attempts` changes the retry
 budget (3 by default). A passing compile also writes
 `<name>.build.verification.json` with the result of every check.

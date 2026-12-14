@@ -5,12 +5,17 @@ import { checkFiles, formatCheck } from './check.ts';
 import { bundleFiles } from './bundle.ts';
 import { canaryCommand } from './canary.ts';
 import { compileFile } from './compile.ts';
+import { geminiModel } from './gemini.ts';
 import { emdashSiteInstall, emdashSitePull, emdashSiteVerify } from './site-emdash.ts';
 import { sitePull, siteVerify, type Site } from './site.ts';
-import { formatCanaryReport } from '@swissspidy/graft-core';
+import { formatCanaryReport, type ModelClient } from '@swissspidy/graft-core';
 import { formatBuildDiagnostic } from './format.ts';
 import { formatVerification, verifyFiles } from './verify.ts';
 import { formatResults, loadSurface, validateFiles } from './validate.ts';
+
+function modelClient(model: string): ModelClient {
+	return model.startsWith('gemini-') ? geminiModel({ model }) : anthropicModel({ model });
+}
 
 const USAGE = `Usage: graft <command> [options]
 
@@ -41,21 +46,21 @@ Commands:
     --spec <file>      The spec the builds implement (required)
     --surface <file>   A surface a build targets (required; repeatable)
     --out <file>       Where to write the bundle (required)
-  compile <spec>       Compile a spec into a verified build with Claude
+  compile <spec>       Compile a spec into a verified build with Claude or Gemini
     --surface <file>   Surface to build for (required)
     --out <file>       Where to write the build (default: <spec id>.build.json)
-    --model <id>       Model (default: ${DEFAULT_MODEL})
+    --model <id>       Model (default: ${DEFAULT_MODEL}; gemini-* uses GEMINI_API_KEY)
     --attempts <n>     Attempts per phase (default: 3)
     --previous <file>  Earlier build of the same spec version: reuse its checks, regenerate the UI
     --no-verify        Only validate candidates, do not run their checks
-                       Needs ANTHROPIC_API_KEY (or an \`ant auth login\` profile).
+                       Needs ANTHROPIC_API_KEY (or GEMINI_API_KEY for gemini-* models).
   canary               Upgrade every tenant's customizations ahead of a host change
     --corpus <dir>     One directory per tenant with <spec>.md and its <spec>.json build
     --from <file>      Surface the builds were made for (required)
     --to <file>        Surface of the next host version, or:
     --scenario <name>  A synthetic host change (hosts/wordpress/adapter/src/canary.ts,
                        hosts/emdash/adapter/src/node/canary.ts)
-    --regenerate       Let Claude regenerate builds nothing else can save (needs a key)
+    --regenerate       Let a model regenerate builds nothing else can save (needs a key)
     --out <dir>        Write upgraded builds and report.json
     --json             Print the report as JSON
   site verify          Verify a site's unverified builds (e.g. built in wp-admin) and send the results
@@ -210,7 +215,7 @@ export async function main(argv: string[]): Promise<number> {
 		}
 		let model;
 		try {
-			model = anthropicModel({ model: values.model });
+			model = modelClient(values.model);
 		} catch (error) {
 			console.error(`graft compile: ${error instanceof Error ? error.message : String(error)}`);
 			return 2;
@@ -254,7 +259,7 @@ export async function main(argv: string[]): Promise<number> {
 			from: values.from,
 			...(values.to ? { to: values.to } : {}),
 			...(values.scenario ? { scenario: values.scenario } : {}),
-			...(values.regenerate ? { model: anthropicModel({ model: values.model }) } : {}),
+			...(values.regenerate ? { model: modelClient(values.model) } : {}),
 			...(values.out ? { out: values.out } : {}),
 			log: (line) => console.error(line),
 		});

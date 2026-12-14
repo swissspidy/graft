@@ -2,15 +2,16 @@
 
 Durable, spec-driven customizations for multi-tenant apps.
 
-AI lets people who don't write code customize software, but what they get
-is generated code, which breaks when the host app updates and which nobody
-around can maintain. In Graft, a customization's source of truth is a short
-**spec**: what it should do, how we know it does it, and what it may touch.
-Graft compiles the spec into a declarative UI **build** for one version of
-the host, **verifies** the build against the spec's acceptance criteria, and
-when the host changes, **migrates, re-anchors or regenerates** the build and
-verifies it again. The spec is the contract, the criteria are the guarantee,
-and the platform can change underneath.
+AI makes generating per-tenant customizations cheap, but what it produces is
+usually raw code that breaks when the host app updates and that nobody wants
+to maintain. In Graft, a customization's source of truth is a short
+**spec**: a structured Markdown intermediate representation (IR) of what it
+should do, how we verify it, and what it may touch. Graft compiles the spec
+into a declarative [A2UI](https://a2ui.org/) **build** for one version of the
+host, **verifies** the build against the spec's acceptance criteria in a
+sandbox, and when the host changes, **migrates, re-anchors or regenerates**
+the build and verifies it again. The spec is the contract, the criteria are
+the guarantee, and the platform can change underneath.
 
 ## Try it
 
@@ -36,14 +37,25 @@ excerpt there, watch the checklist follow as you type, save, and publish.
 The demo is rebuilt from `main` on every push
 (`pnpm demo:build`, `pnpm test:demo`).
 
-The example customizations in the demo are A2UI surfaces Claude compiled
-from the specs, checked in so the tests run without a model (the board
-and "Waiting too long", newer, were written by hand;
-[ADR 0012](docs/adr/0012-drag-and-drop.md), [ADR 0010](docs/adr/0010-scheduled-actions.md)). [Compiling with Claude](docs/compiling-with-claude.md)
-shows a real run: Claude compiles the seven example specs that existed then into builds that
-pass their checks, and regenerates five customizations after a host change.
+The seven original WordPress example customizations in the demo are A2UI
+surfaces Claude compiled from the specs, checked in so the tests run without
+a model. The two newer examples—the Kanban board and "Waiting too long"—were
+written by hand to explore catalog limits
+([ADR 0012](docs/adr/0012-drag-and-drop.md), [ADR 0010](docs/adr/0010-scheduled-actions.md)).
+The [December 2026 A2UI benchmark](docs/benchmarks/2026-12-a2ui-gemini.md)
+(with committed raw JSONL logs) runs 28 end-to-end A2UI compiles across all
+WordPress and EmDash specs with Gemini models (19/28 verified, including
+`waiting-too-long` from scratch; `kanban-board` 0/2).
+[Compiling with Claude](docs/compiling-with-claude.md) records an earlier
+pre-A2UI run against the tree format.
 
 ## A customization
+
+The Markdown file with YAML frontmatter and `{#criterion-id}` anchors is
+Graft's spec IR—the contract the compiler, verifier and upgrade ladder read.
+It is not meant to be the end-user authoring UI (a form or chat interface can
+emit it); keeping it plain text makes specs diffable, hashable and portable
+across tools.
 
 ```markdown
 ---
@@ -80,9 +92,7 @@ editorial board whose cards move between statuses, and a widget whose
 triggers tag posts left in review for over a week. The same ideas for
 EmDash are in [`examples/emdash`](examples/emdash): a publish queue, a
 panel in the entry editor, dashboard widgets, and a status board that
-switches between drafts and published posts. For a web app with no plugin
-API, [`examples/chrome-extension`](examples/chrome-extension) has a panel
-a browser extension draws into the app's own pages.
+switches between drafts and published posts.
 
 ## How it works
 
@@ -145,7 +155,8 @@ installed.
 ## Authoring in wp-admin
 
 1. An administrator opens **Tools → Customizations → New customization**,
-   writes a spec (validated against the site as they type) and clicks
+   writes or pastes a spec IR (the prototype screen edits the Markdown spec
+   directly, validated against the site as they type) and clicks
    **Build it**. The compiler runs in the browser and builds an A2UI
    surface ([ADR 0009](docs/adr/0009-a2ui.md)); model requests go through
    the site's WordPress AI client, so provider keys never reach the browser.
@@ -271,14 +282,14 @@ Later decisions each have their own record:
 | [0008](docs/adr/0008-agency-sites.md) | Sites an agency builds: their own content model, policy and managed customizations |
 | [0009](docs/adr/0009-a2ui.md) | A2UI surfaces as a build's UI, replacing trees |
 | [0010](docs/adr/0010-scheduled-actions.md) | Triggers: customizations that act on a schedule or an event, as an automation user with its own grant (proposed; WordPress) |
-| [0011](docs/adr/0011-browser-extension-host.md) | A browser extension as the host for web apps without a plugin API (proposed; a [prototype](hosts/chrome-extension/README.md)) |
+| [0011](docs/adr/0011-browser-extension-host.md) | A browser extension as the host for web apps without a plugin API (exploratory prototype against a local fixture app; [README](hosts/chrome-extension/README.md)) |
 | [0012](docs/adr/0012-drag-and-drop.md) | Dragging a card as another way to press its button (WordPress) |
 | [0013](docs/adr/0013-operating-and-recovering.md) | Safe mode, a change log, why a customization is not showing, locked areas, customizations for one person |
 | [0014](docs/adr/0014-customizations-of-ones-own.md) | People who are not administrators writing customizations for themselves (WordPress) |
 | [0015](docs/adr/0015-website-host.md) | A website as a host, for experiments that change a site's source (implemented in [the lab](https://github.com/swissspidy/lab)) |
-| [0016](docs/adr/0016-experiments.md) | Experiments: a customization for a share of its audience, kept or archived by a host event (WordPress) |
-| [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | The browser extension's activity log and undo, triggers on `chrome.alarms`, and the browser itself (tabs, the side panel) as a surface (proposed) |
-| [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (proposed) |
+| [0016](docs/adr/0016-experiments.md) | Experiments: a customization for a share of its audience, kept or archived by a host event (exploratory prototype; WordPress) |
+| [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | The browser extension's activity log and undo, triggers on `chrome.alarms`, and the browser itself as a surface (exploratory prototype) |
+| [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (exploratory prototype) |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) lists what a full read of the
 code found, what was fixed and what is still open, and compares Graft with
@@ -305,8 +316,8 @@ Known limits:
 | `packages/cli` | The `graft` command |
 | `hosts/wordpress` | The WordPress adapter: plugin, A2UI client, surface generator, sandbox, tests ([README](hosts/wordpress/README.md)) |
 | `hosts/emdash` | The EmDash adapter: a native plugin that serves builds as Block Kit, surface, sandbox, test site, tests ([README](hosts/emdash/README.md)) |
-| `hosts/chrome-extension` | A prototype host for third-party web apps: an MV3 extension with a gateway in its service worker, app surfaces from DOM anchors and API bindings, drift detection, a fixture app ([README](hosts/chrome-extension/README.md)) |
-| `examples/` | Example specs and their builds, A2UI surfaces (WordPress; EmDash in `examples/emdash`; an agency-built client site in `examples/agency`; a web app through a browser extension in `examples/chrome-extension`) |
+| `hosts/chrome-extension` | Exploratory prototype host for web apps without a plugin API, tested against a local fixture app ([README](hosts/chrome-extension/README.md)) |
+| `examples/` | Example specs and their A2UI builds (WordPress; EmDash in `examples/emdash`; an agency-built client site in `examples/agency`; exploratory extension prototypes in `examples/chrome-extension` and `examples/browser`) |
 | `fixtures/canary` | A multi-tenant corpus for the canary |
 
 ## Packages on npm

@@ -3,7 +3,7 @@ import { removeRow } from '../build/rows.ts';
 import { buildHash } from '../build/hash.ts';
 import type { Build, Check, CheckStep } from '../build/types.ts';
 import type { Spec } from '../spec/types.ts';
-import { canonicalJson } from '../surface/hash.ts';
+import { canonicalJson, hashSurface } from '../surface/hash.ts';
 import type { Surface } from '../surface/types.ts';
 import { triggerLimit, type TriggerRun } from '../build/triggers.ts';
 import { FixtureError, SandboxCallError, type Sandbox } from './sandbox.ts';
@@ -85,11 +85,12 @@ export async function verifyBuild(options: VerifyOptions): Promise<Verification>
 	}
 	const checked = new Set(build.checks.map((c) => c.criterion));
 	const unchecked = spec.criteria.map((c) => c.id).filter((id) => !checked.has(id));
+	const surfaceHash = await hashSurface(options.surface);
 	return {
 		passed: results.every((r) => r.passed) && unchecked.length === 0,
 		build: await buildHash(build),
-		spec: { id: build.spec.id, hash: build.spec.hash },
-		surface: { host: options.surface.host, hostVersion: options.surface.hostVersion, hash: build.surface.hash },
+		spec: { id: spec.manifest.id, hash: build.spec.hash },
+		surface: { host: options.surface.host, hostVersion: options.surface.hostVersion, hash: surfaceHash },
 		results,
 		unchecked,
 		verifiedAt: new Date().toISOString(),
@@ -162,9 +163,10 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			}
 		}
 		// Actions outside tables apply to the slot instance (e.g. the row's post).
-		snapshot.actions = snapshot.actions.map((action) => (action.row === undefined ? { ...action, row: instance.slot } : action));
+		const subject = slotRecord(instance.slot);
+		snapshot.actions = snapshot.actions.map((action) => (action.row === undefined ? { ...action, row: subject } : action));
 		if (snapshot.inputs) {
-			snapshot.inputs = snapshot.inputs.map((input) => ({ ...input, row: instance.slot }));
+			snapshot.inputs = snapshot.inputs.map((input) => ({ ...input, row: subject }));
 		}
 		return { ...instance, snapshot };
 	};
@@ -481,18 +483,28 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 }
 
 /**
+ * Unwraps a single-subject slot instance (e.g. `{ post: { title } }` → `{ title }`)
+ * so row matchers target the slot's subject directly without falling back to
+ * arbitrary nested objects like `author`.
+ */
+function slotRecord(slot: Record<string, unknown>): Record<string, unknown> {
+	const values = Object.values(slot);
+	if (values.length === 1 && typeof values[0] === 'object' && values[0] !== null && !Array.isArray(values[0])) {
+		return values[0] as Record<string, unknown>;
+	}
+	return slot;
+}
+
+/**
  * Whether a record matches a matcher: every matcher key equals the
- * record's, directly or on one of the record's object values (so
- * `{ title }` matches a slot instance `{ post: { title } }`).
+ * record's own property of that name.
  */
 export function matchesRecord(matcher: Record<string, unknown>, record: unknown): boolean {
-	if (typeof record !== 'object' || record === null) {
+	if (typeof record !== 'object' || record === null || Array.isArray(record)) {
 		return false;
 	}
-	const direct = Object.entries(matcher).every(
-		([key, value]) => canonicalJson((record as Record<string, unknown>)[key] ?? null) === canonicalJson(value),
-	);
-	return direct || Object.values(record).some((value) => typeof value === 'object' && value !== null && !Array.isArray(value) && matchesRecord(matcher, value));
+	const obj = record as Record<string, unknown>;
+	return Object.entries(matcher).every(([key, value]) => canonicalJson(Object.hasOwn(obj, key) ? (obj[key] ?? null) : null) === canonicalJson(value));
 }
 
 function sameSet(a: string[], b: string[]): boolean {
