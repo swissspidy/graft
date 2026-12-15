@@ -29,14 +29,14 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Table",
 				"rows": {
-					"path": "/events/items"
+					"@path": "/events/items"
 				},
 				"fields": [
 					{
@@ -55,30 +55,30 @@
 						"label": "Venue",
 						"type": "string",
 						"value": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "required",
+									"@call": "required",
 									"args": {
 										"value": {
-											"path": "meta/venue"
+											"@path": "meta/venue"
 										}
 									}
 								},
 								"then": {
-									"path": "meta/venue"
+									"@path": "meta/venue"
 								},
 								"else": "Venue missing"
 							}
 						},
 						"tone": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "required",
+									"@call": "required",
 									"args": {
 										"value": {
-											"path": "meta/venue"
+											"@path": "meta/venue"
 										}
 									}
 								},
@@ -99,23 +99,23 @@
 						"label": "Mark sold out",
 						"variant": "default",
 						"visible": {
-							"call": "and",
+							"@call": "and",
 							"args": {
 								"values": [
 									{
-										"call": "can",
+										"@call": "can",
 										"args": {
 											"scope": "posts.meta:write"
 										}
 									},
 									{
-										"call": "not",
+										"@call": "not",
 										"args": {
 											"value": {
-												"call": "equals",
+												"@call": "equals",
 												"args": {
 													"a": {
-														"path": "meta/sold_out"
+														"@path": "meta/sold_out"
 													},
 													"b": true
 												}
@@ -130,7 +130,7 @@
 								"name": "mark-sold-out",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

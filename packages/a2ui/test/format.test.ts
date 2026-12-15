@@ -23,7 +23,7 @@ describe('A2UI builds', () => {
 			slot: 'page',
 			capabilities: ['items.close', 'items.list'],
 			scopes: ['items:read', 'items:write'],
-			catalog: { Column: ['children'], Table: ['empty', 'fields', 'rowActions', 'rows'], Text: ['text', 'variant'] },
+			catalog: { Column: ['children'], Table: ['empty', 'fields', 'rowActions', 'rows'], Text: ['text'] },
 		});
 	});
 
@@ -44,11 +44,11 @@ describe('A2UI builds', () => {
 		const build = await a2uiBuild((b) => {
 			b.data.open = { call: 'items.list', input: {} };
 			b.ui.initial = { form: { status: 'open' } };
-			b.ui.computed = { shown: { call: 'filter', args: { items: { path: '/open/items' }, by: 'status', equals: { path: '/form/status' } } } };
+			b.ui.computed = { shown: { '@call': 'filter', args: { items: { '@path': '/open/items' }, by: 'status', equals: { '@path': '/form/status' } } } };
 			(b.ui.components[0]!.children as string[]).push('done');
-			b.ui.components.push({ id: 'done', component: 'Button', child: 'done-label', action: { functionCall: { call: 'set', args: { target: '/form/status', value: 'done' } } } });
-			b.ui.components.push({ id: 'done-label', component: 'Text', text: 'Show done' });
-			b.ui.components[2]!.rows = { path: '/shown' };
+			b.ui.components.push({ id: 'done', component: 'Button', child: 'done_label', action: { functionCall: { '@call': 'set', args: { target: '/form/status', value: 'done' } } } });
+			b.ui.components.push({ id: 'done_label', component: 'Text', text: 'Show done' });
+			b.ui.components[2]!.rows = { '@path': '/shown' };
 		});
 		build.checks = [
 			{ criterion: 'open-only', fixtures, view_as: 'm', expect: [{ rows: ['Open A'] }, { text: 'Show done' }] },
@@ -66,11 +66,11 @@ describe('A2UI builds', () => {
 		const build = await a2uiBuild((b) => {
 			b.ui.components.push({ id: 'x', component: 'Marquee' });
 			(b.ui.components[0]!.children as string[]).push('x');
-			b.ui.components[1]!.text = { call: 'shout', args: {} };
+			b.ui.components[1]!.text = { '@call': 'shout', args: {} };
 			b.ui.components[1]!.variant = 'huge';
 			const action = (b.ui.components[2]!.rowActions as Array<Record<string, unknown>>)[0]!;
-			action.visible = { call: 'can', args: { scope: 7 } };
-			action.action = { event: { name: 'finish', context: { id: { path: 'item.id' } } } };
+			action.visible = { '@call': 'can', args: { scope: 7 } };
+			action.action = { event: { name: 'finish', context: { id: { '@path': 'item.id' } } } };
 		});
 		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
@@ -90,22 +90,22 @@ describe('A2UI builds', () => {
 		const build = await a2uiBuild((b) => {
 			const action = (b.ui.components[2]!.rowActions as Array<Record<string, unknown>>)[0]!;
 			// A scope or a pattern read from data, and calls hidden in a template.
-			action.visible = { call: 'can', args: { scope: { path: 'title' } } };
-			b.ui.components[1]!.text = { call: 'formatString', args: { value: 'Hi ${can(scope: "items:write")} ${/slot/user/name}' } };
+			action.visible = { '@call': 'can', args: { scope: { '@path': 'title' } } };
+			b.ui.components[1]!.text = { '@call': 'formatString', args: { value: 'Hi ${can(scope: "items:write")} ${/slot/user/name}' } };
 			b.ui.computed = {
-				slow: { call: 'replace', args: { value: { path: '/items/items/0/title' }, pattern: '(a+)+$', with: 'x' } },
-				broken: { call: 'replace', args: { value: 'a', pattern: '(', with: 'x' } },
-				fromData: { call: 'replace', args: { value: 'a', pattern: { path: '/items/items/0/title' }, with: 'x' } },
+				slow: { '@call': 'replace', args: { value: { '@path': '/items/items/0/title' }, pattern: '(a+)+$', with: 'x' } },
+				broken: { '@call': 'replace', args: { value: 'a', pattern: '(', with: 'x' } },
+				fromData: { '@call': 'replace', args: { value: 'a', pattern: { '@path': '/items/items/0/title' }, with: 'x' } },
 			};
 			// Names every object has are not bound events, capabilities or scopes.
-			b.ui.components.push({ id: 'go', component: 'Button', child: 'go-label', action: { event: { name: 'toString' } } });
-			b.ui.components.push({ id: 'go-label', component: 'Text', text: 'Go' });
+			b.ui.components.push({ id: 'go', component: 'Button', child: 'go_label', action: { event: { name: 'toString' } } });
+			b.ui.components.push({ id: 'go_label', component: 'Text', text: 'Go' });
 			// Writing over what the host loaded, a child listed twice, two columns with one label.
-			b.ui.components.push({ id: 'over', component: 'Button', child: 'go-label', action: { functionCall: { call: 'set', args: { target: '/open/items', value: [] } } } });
-			b.ui.components.push({ id: 'all', component: 'Button', child: 'go-label', action: { functionCall: { call: 'set', args: { target: '/', value: {} } } } });
-			b.ui.components.push({ id: 'twice', component: 'Button', child: 'go-label', action: { functionCall: { call: 'set', args: { target: '//slot/user', value: {} } } } });
+			b.ui.components.push({ id: 'over', component: 'Button', child: 'go_label', action: { functionCall: { '@call': 'set', args: { target: '/open/items', value: [] } } } });
+			b.ui.components.push({ id: 'all', component: 'Button', child: 'go_label', action: { functionCall: { '@call': 'set', args: { target: '/', value: {} } } } });
+			b.ui.components.push({ id: 'twice', component: 'Button', child: 'go_label', action: { functionCall: { '@call': 'set', args: { target: '//slot/user', value: {} } } } });
 			b.events.close!.then = ['remove-row:open:extra'];
-			b.ui.components.push({ id: 'field', component: 'TextField', label: 'Name', value: { path: '/slot/user/name' }, validationRegexp: '(a+)+$' });
+			b.ui.components.push({ id: 'field', component: 'TextField', label: 'Name', value: { '@path': '/slot/user/name' }, '@checks': [{ condition: { '@call': 'regex', args: { value: { '@path': '/slot/user/name' }, pattern: '(a+)+$' } }, message: 'Letters only.' }] });
 			(b.ui.components[0]!.children as string[]).push('go', 'over', 'all', 'twice', 'field', 'field');
 			const fields = b.ui.components[2]!.fields as Array<Record<string, unknown>>;
 			fields.push({ ...fields[0]! });
@@ -124,7 +124,7 @@ describe('A2UI builds', () => {
 				'a2ui-model-key /ui/components/7/action/functionCall/args/target',
 				'build-unknown-data /events/close/then/0',
 				'a2ui-input-binding /ui/components/8/value',
-				'a2ui-unsafe-pattern /ui/components/8/validationRegexp',
+				'a2ui-unsafe-pattern /ui/components/8/@checks/0/condition/args/pattern',
 				'a2ui-duplicate-reference /ui/components/0/children',
 				`a2ui-duplicate-label /ui/components/2/fields/${(components(build)[2]!.fields as unknown[]).length - 1}/label`,
 			]),
@@ -143,8 +143,8 @@ describe('A2UI builds', () => {
 
 	it('take from state kept outside the host only what their own actions set', async () => {
 		const build = (await a2uiBuild((b) => {
-			b.ui.components.push({ id: 'done', component: 'Button', child: 'done-label', action: { functionCall: { call: 'set', args: { target: '/form/status', value: 'done' } } } });
-			b.ui.components.push({ id: 'done-label', component: 'Text', text: 'Show done' });
+			b.ui.components.push({ id: 'done', component: 'Button', child: 'done_label', action: { functionCall: { '@call': 'set', args: { target: '/form/status', value: 'done' } } } });
+			b.ui.components.push({ id: 'done_label', component: 'Text', text: 'Show done' });
 			(b.ui.components[0]!.children as string[]).push('done');
 		})) as unknown as A2UIBuild;
 		expect(localState(build, { '/form/status': 'done', '/form/confirmed': true, '/open/items': [] })).toEqual({ '/form/status': 'done' });
@@ -155,7 +155,7 @@ describe('A2UI builds', () => {
 			a2uiBuild((b) => {
 				b.ui.initial = { form: { chosen: initial } };
 				const action = (b.ui.components[2]!.rowActions as Array<Record<string, unknown>>)[0]!;
-				action.action = { functionCall: { call: 'set', args: { target: '/form/chosen', value: { path: 'id' } } } };
+				action.action = { functionCall: { '@call': 'set', args: { target: '/form/chosen', value: { '@path': 'id' } } } };
 				b.events = {};
 			});
 		const codes = async (initial: unknown) => (await validateBuild(await choose(initial), surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
@@ -188,7 +188,7 @@ describe('A2UI builds', () => {
 		]) as unknown as A2UIBuild;
 		expect(migrated.events.close!.call).toBe('items.finish');
 		expect(migrated.data.open!.call).toBe('items.query');
-		expect((components(migrated as unknown as Build)[2]!.rowActions as Array<{ visible: unknown }>)[0]!.visible).toEqual({ call: 'can', args: { scope: 'items:manage' } });
+		expect((components(migrated as unknown as Build)[2]!.rowActions as Array<{ visible: unknown }>)[0]!.visible).toEqual({ '@call': 'can', args: { scope: 'items:manage' } });
 		// Removing what the build uses cannot be migrated.
 		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }])).toBeUndefined();
 	});
@@ -199,7 +199,7 @@ describe('compiling to A2UI', () => {
 		const target = (await a2uiBuild()) as unknown as A2UIBuild;
 		// The target's UI as model output, its table bound to `pointer`.
 		const answer = (pointer: string) =>
-			answerA2UI({ ...target, ui: { ...target.ui, components: target.ui.components.map((c) => (c.component === 'Table' ? { ...c, rows: { path: pointer } } : c)) } });
+			answerA2UI({ ...target, ui: { ...target.ui, components: target.ui.components.map((c) => (c.component === 'Table' ? { ...c, rows: { '@path': pointer } } : c)) } });
 		const prompts: string[] = [];
 		const outputs = [answer('/open.items'), answer('/open/items')];
 		const model = {
@@ -266,7 +266,7 @@ describe('model answers for an A2UI build', () => {
 	it('assemble back into the same UI, data and events', async () => {
 		const build = (await a2uiBuild((b) => {
 			b.ui.initial = { form: { status: 'open' } };
-			b.ui.computed = { count: { call: 'count', args: { items: { path: '/open/items' } } } };
+			b.ui.computed = { count: { '@call': 'count', args: { items: { '@path': '/open/items' } } } };
 		})) as unknown as A2UIBuild;
 		expect(assembleA2UI(answerA2UI(build), 'graft:acme')).toEqual({ value: { ui: build.ui, data: build.data, events: build.events }, problems: [] });
 	});

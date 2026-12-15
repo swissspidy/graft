@@ -65,16 +65,16 @@ function build(tone: unknown, checks: Build['checks']): Build {
 		mount: { slot: 'page' },
 		data: { items: { call: 'items.list', input: {} } },
 		ui: {
-			protocol: 'a2ui/v0.9',
+			protocol: 'a2ui/v1.0',
 			catalogId: 'graft:acme',
 			components: [
 				{
 					id: 'root',
 					component: 'Table',
-					rows: { path: '/items' },
+					rows: { '@path': '/items' },
 					fields: [
 						{ id: 'title', label: 'Title', primary: true },
-						{ id: 'age', label: 'Age', type: 'integer', value: { call: 'daysSince', args: { value: { path: 'modified' } } }, tone },
+						{ id: 'age', label: 'Age', type: 'integer', value: { '@call': 'daysSince', args: { value: { '@path': 'modified' } } }, tone },
 					],
 					empty: 'No items.',
 				},
@@ -115,7 +115,7 @@ function sandbox(): Sandbox {
 	};
 }
 
-const tone = { call: 'if', args: { condition: { call: 'greaterThan', args: { a: { call: 'daysSince', args: { value: { path: 'modified' } } }, b: 29 } }, then: 'error', else: 'success' } };
+const tone = { '@call': 'if', args: { condition: { '@call': 'greaterThan', args: { a: { '@call': 'daysSince', args: { value: { '@path': 'modified' } } }, b: 29 } }, then: 'error', else: 'success' } };
 
 describe('computed values in builds', () => {
 	it('validate', async () => {

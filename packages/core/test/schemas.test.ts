@@ -22,15 +22,15 @@ describe('schemas', () => {
 			mount: { slot: 'admin.page' },
 			data: { queue: { call: 'posts.list', input: { status: 'pending' } } },
 			ui: {
-				protocol: 'a2ui/v0.9',
+				protocol: 'a2ui/v1.0',
 				catalogId: 'graft:wordpress',
 				components: [
 					{
 						id: 'root',
 						component: 'Table',
-						rows: { path: '/queue/items' },
+						rows: { '@path': '/queue/items' },
 						fields: [{ id: 'title', label: 'Title', primary: true }],
-						rowActions: [{ id: 'approve', label: 'Approve', action: { event: { name: 'approve', context: { id: { path: 'id' } } } } }],
+						rowActions: [{ id: 'approve', label: 'Approve', action: { event: { name: 'approve', context: { id: { '@path': 'id' } } } } }],
 						empty: 'Nothing to review',
 					},
 				],

@@ -24,7 +24,7 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:emdash",
 		"components": [
 			{
@@ -39,8 +39,7 @@
 			{
 				"id": "title",
 				"component": "Text",
-				"text": "Publish queue",
-				"variant": "h1"
+				"text": "# Publish queue"
 			},
 			{
 				"id": "subtitle",
@@ -52,7 +51,7 @@
 				"id": "queue_table",
 				"component": "Table",
 				"rows": {
-					"path": "/queue/items"
+					"@path": "/queue/items"
 				},
 				"fields": [
 					{
@@ -76,7 +75,7 @@
 						"label": "Publish",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "content.status:write"
 							}
@@ -86,7 +85,7 @@
 								"name": "publish",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

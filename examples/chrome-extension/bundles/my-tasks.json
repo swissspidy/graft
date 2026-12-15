@@ -49,7 +49,7 @@
 					}
 				},
 				"ui": {
-					"protocol": "a2ui/v0.9",
+					"protocol": "a2ui/v1.0",
 					"catalogId": "graft:browser",
 					"components": [
 						{
@@ -63,7 +63,7 @@
 							"id": "tasks",
 							"component": "Table",
 							"rows": {
-								"path": "/mine/tasks"
+								"@path": "/mine/tasks"
 							},
 							"fields": [
 								{
@@ -75,34 +75,34 @@
 									"id": "due",
 									"label": "Due",
 									"value": {
-										"call": "if",
+										"@call": "if",
 										"args": {
 											"condition": {
-												"call": "equals",
+												"@call": "equals",
 												"args": {
 													"a": {
-														"path": "due"
+														"@path": "due"
 													},
 													"b": null
 												}
 											},
 											"then": "—",
 											"else": {
-												"path": "due"
+												"@path": "due"
 											}
 										}
 									},
 									"tone": {
-										"call": "if",
+										"@call": "if",
 										"args": {
 											"condition": {
-												"call": "greaterThan",
+												"@call": "greaterThan",
 												"args": {
 													"a": {
-														"call": "daysSince",
+														"@call": "daysSince",
 														"args": {
 															"value": {
-																"path": "due"
+																"@path": "due"
 															}
 														}
 													},
@@ -121,7 +121,7 @@
 									"label": "Done",
 									"variant": "primary",
 									"visible": {
-										"call": "can",
+										"@call": "can",
 										"args": {
 											"scope": "tasks.status:write"
 										}
@@ -131,7 +131,7 @@
 											"name": "complete",
 											"context": {
 												"id": {
-													"path": "id"
+													"@path": "id"
 												}
 											}
 										}
@@ -426,7 +426,7 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:964fb31a1219fab336af05378f36b024425f5f2b9d8f7ca2efd0392c95b497e8",
+				"build": "sha256:75725b4c808db106befb555f6d1686f9a4a1097a7ba61960751bc5cd17c4415f",
 				"spec": {
 					"id": "my-tasks",
 					"hash": "sha256:a99a811f6868d9da3c37cbba3ccfee336d04b2bbfcd08ca28bff550aabff03b5"
@@ -481,7 +481,7 @@
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2026-11-21T00:31:15.333Z"
+				"verifiedAt": "2026-12-15T20:47:23.483Z"
 			}
 		}
 	]

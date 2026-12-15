@@ -14,15 +14,15 @@
 		"title": "Publish checklist"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"initial": {
 			"form": {
 				"title": {
-					"path": "/slot/post/title"
+					"@path": "/slot/post/title"
 				},
 				"excerpt": {
-					"path": "/slot/post/excerpt"
+					"@path": "/slot/post/excerpt"
 				},
 				"facts": false
 			}
@@ -50,7 +50,7 @@
 				"component": "TextField",
 				"label": "Headline",
 				"value": {
-					"path": "/form/title"
+					"@path": "/form/title"
 				},
 				"variant": "shortText"
 			},
@@ -59,7 +59,7 @@
 				"component": "TextField",
 				"label": "Excerpt",
 				"value": {
-					"path": "/form/excerpt"
+					"@path": "/form/excerpt"
 				},
 				"variant": "longText"
 			},
@@ -68,7 +68,7 @@
 				"component": "CheckBox",
 				"label": "Facts and names checked",
 				"value": {
-					"path": "/form/facts"
+					"@path": "/form/facts"
 				}
 			},
 			{
@@ -80,13 +80,13 @@
 				"component": "Text",
 				"variant": "body",
 				"text": {
-					"call": "if",
+					"@call": "if",
 					"args": {
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/title"
+									"@path": "/form/title"
 								},
 								"min": 20,
 								"max": 70
@@ -94,7 +94,7 @@
 						},
 						"then": "✓ Headline is 20 to 70 characters",
 						"else": {
-							"call": "formatString",
+							"@call": "formatString",
 							"args": {
 								"value": "✗ Headline is 20 to 70 characters (${count(value: ${/form/title})} now)"
 							}
@@ -107,16 +107,16 @@
 				"component": "Text",
 				"variant": "body",
 				"text": {
-					"call": "if",
+					"@call": "if",
 					"args": {
 						"condition": {
-							"call": "not",
+							"@call": "not",
 							"args": {
 								"value": {
-									"call": "regex",
+									"@call": "regex",
 									"args": {
 										"value": {
-											"path": "/form/title"
+											"@path": "/form/title"
 										},
 										"pattern": "^[^a-zA-Z]*[A-Z][^a-z]*$"
 									}
@@ -133,20 +133,20 @@
 				"component": "Text",
 				"variant": "body",
 				"text": {
-					"call": "if",
+					"@call": "if",
 					"args": {
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/excerpt"
+									"@path": "/form/excerpt"
 								},
 								"min": 50
 							}
 						},
 						"then": "✓ Excerpt of at least 50 characters",
 						"else": {
-							"call": "formatString",
+							"@call": "formatString",
 							"args": {
 								"value": "✗ Excerpt of at least 50 characters (${count(value: ${/form/excerpt})} now)"
 							}
@@ -159,10 +159,10 @@
 				"component": "Text",
 				"variant": "body",
 				"text": {
-					"call": "if",
+					"@call": "if",
 					"args": {
 						"condition": {
-							"path": "/form/facts"
+							"@path": "/form/facts"
 						},
 						"then": "✓ Facts and names checked",
 						"else": "✗ Facts and names checked"
@@ -184,24 +184,24 @@
 						"name": "save",
 						"context": {
 							"id": {
-								"path": "/slot/post/id"
+								"@path": "/slot/post/id"
 							},
 							"title": {
-								"path": "/form/title"
+								"@path": "/form/title"
 							},
 							"excerpt": {
-								"path": "/form/excerpt"
+								"@path": "/form/excerpt"
 							}
 						}
 					}
 				},
-				"checks": [
+				"@checks": [
 					{
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/title"
+									"@path": "/form/title"
 								},
 								"min": 1,
 								"max": 200
@@ -211,10 +211,10 @@
 					},
 					{
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/excerpt"
+									"@path": "/form/excerpt"
 								},
 								"max": 1000
 							}
@@ -234,26 +234,26 @@
 				"child": "publish_label",
 				"variant": "primary",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.status:write",
 									"on": {
-										"path": "/slot/post"
+										"@path": "/slot/post"
 									}
 								}
 							},
 							{
-								"path": "/slot/post/can/publish"
+								"@path": "/slot/post/can/publish"
 							},
 							{
-								"call": "notEquals",
+								"@call": "notEquals",
 								"args": {
 									"a": {
-										"path": "/slot/post/status"
+										"@path": "/slot/post/status"
 									},
 									"b": "publish"
 								}
@@ -266,18 +266,18 @@
 						"name": "publish",
 						"context": {
 							"id": {
-								"path": "/slot/post/id"
+								"@path": "/slot/post/id"
 							}
 						}
 					}
 				},
-				"checks": [
+				"@checks": [
 					{
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/title"
+									"@path": "/form/title"
 								},
 								"min": 20,
 								"max": 70
@@ -287,13 +287,13 @@
 					},
 					{
 						"condition": {
-							"call": "not",
+							"@call": "not",
 							"args": {
 								"value": {
-									"call": "regex",
+									"@call": "regex",
 									"args": {
 										"value": {
-											"path": "/form/title"
+											"@path": "/form/title"
 										},
 										"pattern": "^[^a-zA-Z]*[A-Z][^a-z]*$"
 									}
@@ -304,10 +304,10 @@
 					},
 					{
 						"condition": {
-							"call": "length",
+							"@call": "length",
 							"args": {
 								"value": {
-									"path": "/form/excerpt"
+									"@path": "/form/excerpt"
 								},
 								"min": 50
 							}
@@ -316,34 +316,34 @@
 					},
 					{
 						"condition": {
-							"path": "/form/facts"
+							"@path": "/form/facts"
 						},
 						"message": "Check facts and names first."
 					},
 					{
 						"condition": {
-							"call": "and",
+							"@call": "and",
 							"args": {
 								"values": [
 									{
-										"call": "equals",
+										"@call": "equals",
 										"args": {
 											"a": {
-												"path": "/form/title"
+												"@path": "/form/title"
 											},
 											"b": {
-												"path": "/slot/post/title"
+												"@path": "/slot/post/title"
 											}
 										}
 									},
 									{
-										"call": "equals",
+										"@call": "equals",
 										"args": {
 											"a": {
-												"path": "/form/excerpt"
+												"@path": "/form/excerpt"
 											},
 											"b": {
-												"path": "/slot/post/excerpt"
+												"@path": "/slot/post/excerpt"
 											}
 										}
 									}
@@ -360,53 +360,53 @@
 				"variant": "caption",
 				"text": "Save your changes before publishing.",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.status:write",
 									"on": {
-										"path": "/slot/post"
+										"@path": "/slot/post"
 									}
 								}
 							},
 							{
-								"path": "/slot/post/can/publish"
+								"@path": "/slot/post/can/publish"
 							},
 							{
-								"call": "notEquals",
+								"@call": "notEquals",
 								"args": {
 									"a": {
-										"path": "/slot/post/status"
+										"@path": "/slot/post/status"
 									},
 									"b": "publish"
 								}
 							},
 							{
-								"call": "or",
+								"@call": "or",
 								"args": {
 									"values": [
 										{
-											"call": "notEquals",
+											"@call": "notEquals",
 											"args": {
 												"a": {
-													"path": "/form/title"
+													"@path": "/form/title"
 												},
 												"b": {
-													"path": "/slot/post/title"
+													"@path": "/slot/post/title"
 												}
 											}
 										},
 										{
-											"call": "notEquals",
+											"@call": "notEquals",
 											"args": {
 												"a": {
-													"path": "/form/excerpt"
+													"@path": "/form/excerpt"
 												},
 												"b": {
-													"path": "/slot/post/excerpt"
+													"@path": "/slot/post/excerpt"
 												}
 											}
 										}
@@ -953,8 +953,8 @@
 		],
 		"catalog": {
 			"Button": [
+				"@checks",
 				"action",
-				"checks",
 				"child",
 				"variant",
 				"visible"

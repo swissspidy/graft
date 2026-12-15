@@ -10,13 +10,13 @@ async function patternBuild(pattern: string): Promise<Build> {
 	const build = (await pageBuild({})) as unknown as A2UIBuild;
 	build.data = { items: { call: 'items.list', input: {} } };
 	build.ui = {
-		protocol: 'a2ui/v0.9',
+		protocol: 'a2ui/v1.0',
 		catalogId: 'graft:acme',
 		components: [
 			{
 				id: 'root',
 				component: 'Text',
-				text: { call: 'if', args: { condition: { call: 'regex', args: { value: { path: '/items/items/0/title' }, pattern } }, then: 'Matches', else: 'No match' } },
+				text: { '@call': 'if', args: { condition: { '@call': 'regex', args: { value: { '@path': '/items/items/0/title' }, pattern } }, then: 'Matches', else: 'No match' } },
 			},
 		],
 	};
@@ -31,12 +31,17 @@ const unsafe = (diagnostics: Array<{ code: string }>) => diagnostics.filter((d) 
 
 describe('regex patterns', () => {
 	it('refuses a pattern the renderer would refuse to run', async () => {
-		const diagnostics = unsafe(validateA2UI(await patternBuild('\\S+\\s+\\S+\\s+\\S+'), surface, host));
+		// Two quantified parts that can match the same text next to each other.
+		const diagnostics = unsafe(validateA2UI(await patternBuild('\\w+\\s*\\w+$'), surface, host));
 		expect(diagnostics).toHaveLength(1);
 		expect(diagnostics[0]).toMatchObject({ severity: 'error', path: '/ui/components/0/text/args/condition/args/pattern' });
 	});
 
-	it('accepts the anchored equivalent', async () => {
+	it('refuses a pattern outside A2UI\'s portable regex subset', async () => {
+		expect(unsafe(validateA2UI(await patternBuild('(\\w)\\1'), surface, host))).toHaveLength(1);
+	});
+
+	it('accepts an anchored pattern', async () => {
 		expect(unsafe(validateA2UI(await patternBuild('^\\s*\\S+\\s+\\S+\\s+\\S'), surface, host))).toEqual([]);
 	});
 });

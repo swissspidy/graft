@@ -48,15 +48,15 @@ async function linkBuild(): Promise<Build> {
 			{
 				id: 'root',
 				component: 'Button',
-				child: 'close-label',
+				child: 'close_label',
 				actionId: 'close',
-				action: { event: { name: 'close', context: { id: { path: '/slot/item/id' } } } },
-				checks: [
-					{ condition: { call: 'equals', args: { a: { path: '/slot/item/status' }, b: 'open' } }, message: 'Only open items close.' },
-					{ condition: { call: 'can', args: { scope: 'items:write' } }, message: 'Only managers close items.' },
+				action: { event: { name: 'close', context: { id: { '@path': '/slot/item/id' } } } },
+				'@checks': [
+					{ condition: { '@call': 'equals', args: { a: { '@path': '/slot/item/status' }, b: 'open' } }, message: 'Only open items close.' },
+					{ condition: { '@call': 'can', args: { scope: 'items:write' } }, message: 'Only managers close items.' },
 				],
 			},
-			{ id: 'close-label', component: 'Text', text: 'Close' },
+			{ id: 'close_label', component: 'Text', text: 'Close' },
 		],
 	};
 	build.events = { close: { call: 'items.close', input: { id: { $context: 'id' } }, then: ['reload:page'] } };

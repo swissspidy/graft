@@ -13,37 +13,37 @@
 		"slot": "posts.list.row-actions"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Button",
-				"child": "approve-label",
+				"child": "approve_label",
 				"variant": "primary",
 				"actionId": "approve",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "/slot/post/status"
+										"@path": "/slot/post/status"
 									},
 									"b": "pending"
 								}
 							},
 							{
-								"path": "/slot/post/can/publish"
+								"@path": "/slot/post/can/publish"
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.status:write",
 									"on": {
-										"path": "/slot/post"
+										"@path": "/slot/post"
 									}
 								}
 							}
@@ -55,14 +55,14 @@
 						"name": "approve",
 						"context": {
 							"id": {
-								"path": "/slot/post/id"
+								"@path": "/slot/post/id"
 							}
 						}
 					}
 				}
 			},
 			{
-				"id": "approve-label",
+				"id": "approve_label",
 				"component": "Text",
 				"text": "Approve"
 			}

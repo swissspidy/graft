@@ -4,6 +4,7 @@ import { CATALOG_GUIDE } from './guide.ts';
 import { snapshotA2UI } from './snapshot.ts';
 import type { A2UIHost } from './walk.ts';
 import { isA2UIBuild, type A2UIBuild, type A2UIComponent, type EventBinding } from './types.ts';
+import { upgradeA2UI } from './upgrade.ts';
 import { collectScopes, validateA2UI } from './validate.ts';
 
 export interface A2UIFormatHost extends A2UIHost {
@@ -21,12 +22,14 @@ export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 	return {
 		name: 'A2UI',
 		host: host.host,
+		// Every A2UI version, so an earlier one gets a diagnostic and an upgrade rather than no format at all.
 		handles: (build) => isA2UIBuild(build) && typeof build.ui.protocol === 'string' && build.ui.protocol.startsWith('a2ui/') && build.ui.catalogId === host.catalogId,
 		validate: (build, surface) => validateA2UI(build, surface, host),
 		refs: (build) => a2uiRefs(build as unknown as A2UIBuild),
 		snapshot: (build, ctx, entered) => snapshotA2UI(build as unknown as A2UIBuild, ctx, entered, host),
 		migrate: (build, migration) => migrateA2UI(build as unknown as A2UIBuild, migration) as unknown as Build | undefined,
 		slotPropsUsed: (build) => slotPropsUsedA2UI(build as unknown as A2UIBuild),
+		upgrade: (build) => upgradeA2UI(build as unknown as A2UIBuild) as { build?: Build; problems: string[] },
 		compiler: {
 			system: (spec, surface, notes) => a2uiSystem(spec, surface, host, notes),
 			prompt: (spec, checks, previous, feedback) => a2uiPrompt(spec, checks, previous as unknown as A2UIBuild | undefined, feedback),
@@ -65,7 +68,7 @@ function mapCan(value: unknown, rename: (scope: string) => string): unknown {
 	}
 	if (isObject(value)) {
 		const object = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, mapCan(inner, rename)]));
-		if (object.call === 'can' && isObject(object.args) && typeof object.args.scope === 'string') {
+		if (object['@call'] === 'can' && isObject(object.args) && typeof object.args.scope === 'string') {
 			object.args = { ...object.args, scope: rename(object.args.scope) };
 		}
 		return object;
@@ -103,11 +106,12 @@ export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 		if (Array.isArray(value)) {
 			value.forEach(walk);
 		} else if (isObject(value)) {
-			if (typeof value.path === 'string' && value.path.startsWith('/slot/')) {
-				used.add(value.path.split('/')[2]!);
+			const pointer = value['@path'];
+			if (typeof pointer === 'string' && pointer.startsWith('/slot/')) {
+				used.add(pointer.split('/')[2]!);
 			}
 			// A formatString template reads pointers as ${/slot/...}.
-			if (value.call === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
+			if (value['@call'] === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
 				for (const match of value.args.value.matchAll(/\$\{\s*\/slot\/([^/}\s]+)/g)) {
 					used.add(match[1]!);
 				}

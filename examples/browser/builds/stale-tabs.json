@@ -23,7 +23,7 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:browser",
 		"components": [
 			{
@@ -37,7 +37,7 @@
 				"id": "tabs",
 				"component": "Table",
 				"rows": {
-					"path": "/stale/tabs"
+					"@path": "/stale/tabs"
 				},
 				"fields": [
 					{
@@ -49,7 +49,7 @@
 						"id": "used",
 						"label": "Last used",
 						"value": {
-							"call": "formatString",
+							"@call": "formatString",
 							"args": {
 								"value": "${daysSince(value: ${lastUsed})} days ago"
 							}
@@ -61,7 +61,7 @@
 						"id": "close",
 						"label": "Close",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "tabs:write"
 							}
@@ -71,7 +71,7 @@
 								"name": "close",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

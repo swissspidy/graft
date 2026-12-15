@@ -1,4 +1,4 @@
-import { BASIC_FUNCTIONS, Catalog, createFunctionImplementation, type ComponentApi, type DataContext, type FunctionImplementation } from '@a2ui/web_core/v0_9';
+import { BASIC_FUNCTIONS, Catalog, ChildListSchema, ChildSchema, createFunctionImplementation, type ComponentApi, type DataContext, type FunctionImplementation } from '@a2ui/web_core/v1_0';
 import { z } from 'zod';
 import { pureFunctions } from './functions.ts';
 
@@ -21,7 +21,11 @@ export { readPointer } from './functions.ts';
  * wrong argument or prop is caught before anything runs.
  */
 
-export const PROTOCOL = 'a2ui/v0.9';
+/** The protocol a build's UI names: A2UI v1.0. */
+export const PROTOCOL = 'a2ui/v1.0';
+
+/** The A2UI protocol version of the catalog, as web_core names it. */
+export const PROTOCOL_VERSION = '1.0';
 
 /** What functions need from the host and the moment they are drawn in. */
 export interface CatalogContext {
@@ -30,24 +34,24 @@ export interface CatalogContext {
 	now: Date;
 }
 
-// Dynamic values: a literal, a binding or a function call.
-const binding = z.object({ path: z.string() }).strict();
-const call = z.object({ call: z.string(), args: z.record(z.any()).optional(), returnType: z.string().optional() }).strict();
-const dynamic = <T extends z.ZodTypeAny>(literal: T) => z.union([literal, binding, call]);
-export const dynamicString = dynamic(z.string());
-export const dynamicBoolean = dynamic(z.boolean());
+// Dynamic values: a literal, a binding or a function call. The `REF:`
+// descriptions are how web_core and its binders know a property is dynamic
+// (and a DynamicBoolean takes a check's validation result as its `valid`).
+export const binding = z.object({ '@path': z.string() }).strict().describe('REF:#/$defs/DataBinding');
+const call = z.object({ '@call': z.string(), args: z.record(z.any()).optional(), returnType: z.string().optional() }).strict().describe('REF:#/$defs/FunctionCall');
+export const dynamicString = z.union([z.string(), binding, call]).describe('REF:#/$defs/DynamicString');
+export const dynamicBoolean = z.union([z.boolean(), binding, call]).describe('REF:#/$defs/DynamicBoolean');
 const dynamicAny = z.any();
 
 const eventAction = z.object({ event: z.object({ name: z.string(), context: z.record(dynamicAny).optional() }).strict() }).strict();
 const setAction = z
-	.object({ functionCall: z.object({ call: z.literal('set'), args: z.object({ target: z.string().startsWith('/'), value: dynamicAny }).strict() }).strict() })
+	.object({ functionCall: z.object({ '@call': z.literal('set'), args: z.object({ target: z.string().startsWith('/'), value: dynamicAny }).strict() }).strict() })
 	.strict();
-export const action = z.union([eventAction, setAction]);
-const childList = z.union([z.array(z.string()), z.object({ componentId: z.string(), path: z.string() }).strict()]);
-const checks = z.array(z.object({ condition: dynamicBoolean, message: z.string() }).strict());
+export const action = z.union([eventAction, setAction]).describe('REF:#/$defs/Action');
+const checks = z.array(z.object({ condition: z.union([binding, call]), message: z.string() }).strict().describe('REF:#/$defs/CheckRule'));
 
-/** Properties every component takes, besides its envelope (`id`, `component`), which web_core strips before checking a schema. */
-const common = { visible: dynamicBoolean.optional(), accessibility: z.record(dynamicAny).optional() };
+/** Properties every component takes, besides its envelope (`id`, `component`, `@accessibility`), which web_core takes apart before checking a schema. */
+const common = { visible: dynamicBoolean.optional() };
 const component = (name: string, props: z.ZodRawShape): ComponentApi => ({ name, schema: z.object({ ...common, ...props }).strict() });
 
 export const tableField = z
@@ -66,16 +70,18 @@ export const rowAction = z
 
 /** A container a dragged Card can be dropped on, named for the Buttons it presses. */
 const dropTarget = z.string().min(1);
+const childList = ChildListSchema;
+const child = ChildSchema;
 
 export const BASE_COMPONENTS: ComponentApi[] = [
 	component('Column', { children: childList, align: z.string().optional(), justify: z.string().optional(), dropTarget: dropTarget.optional() }),
 	component('Row', { children: childList, align: z.string().optional(), justify: z.string().optional(), dropTarget: dropTarget.optional() }),
-	component('Card', { child: z.string(), draggable: dynamicBoolean.optional(), dropTarget: dropTarget.optional() }),
+	component('Card', { child, draggable: dynamicBoolean.optional(), dropTarget: dropTarget.optional() }),
 	component('Divider', { axis: z.enum(['horizontal', 'vertical']).optional() }),
-	component('Text', { text: dynamicString, variant: z.enum(['h1', 'h2', 'h3', 'h4', 'h5', 'body', 'caption']).optional() }),
-	component('Button', { child: z.string(), action, variant: z.enum(['primary', 'default', 'secondary', 'borderless']).optional(), checks: checks.optional(), actionId: dynamicString.optional(), dropTarget: dropTarget.optional() }),
-	component('TextField', { label: dynamicString, value: binding, variant: z.enum(['shortText', 'longText', 'number', 'obscured']).optional(), validationRegexp: z.string().optional(), checks: checks.optional() }),
-	component('CheckBox', { label: dynamicString, value: binding, checks: checks.optional() }),
+	component('Text', { text: dynamicString, variant: z.enum(['body', 'caption']).optional() }),
+	component('Button', { child, action, variant: z.enum(['primary', 'default', 'secondary', 'borderless']).optional(), '@checks': checks.optional(), actionId: dynamicString.optional(), dropTarget: dropTarget.optional() }),
+	component('TextField', { label: dynamicString, value: binding, placeholder: dynamicString.optional(), variant: z.enum(['shortText', 'longText', 'number', 'obscured']).optional(), '@checks': checks.optional() }),
+	component('CheckBox', { label: dynamicString, value: binding, '@checks': checks.optional() }),
 	component('Table', { rows: binding, fields: z.array(tableField), rowActions: z.array(rowAction).optional(), empty: dynamicString.optional() }),
 ];
 
@@ -95,7 +101,8 @@ const ARGS: Record<string, z.ZodRawShape> = {
 	subtract: ab,
 	multiply: ab,
 	divide: ab,
-	if: { condition: dynamicAny, then: dynamicAny, else: dynamicAny },
+	// A DynamicBoolean, so a check function's validation result counts as its `valid`.
+	if: { condition: dynamicBoolean, then: dynamicAny, else: dynamicAny },
 	contains: { string: dynamicAny, substring: dynamicAny },
 	startsWith: { string: dynamicAny, prefix: dynamicAny },
 	endsWith: { string: dynamicAny, suffix: dynamicAny },
@@ -107,7 +114,7 @@ const ARGS: Record<string, z.ZodRawShape> = {
 	filter: { ...items, equals: dynamicAny },
 	map: items,
 	distinct: items,
-	sort: { ...items, descending: dynamicAny.optional() },
+	sort: { ...items, descending: dynamicBoolean.optional() },
 	slice: { items: dynamicAny, start: dynamicAny.optional(), end: dynamicAny.optional() },
 	daysSince: { value: dynamicAny },
 };
@@ -133,22 +140,29 @@ export function graftFunctions({ can, now }: CatalogContext): FunctionImplementa
 	];
 }
 
-export interface CatalogOptions extends CatalogContext {
+export interface CatalogOptions<T extends ComponentApi = ComponentApi> extends CatalogContext {
 	/** The catalog id builds name, e.g. `graft:wordpress`. */
 	id: string;
 	/** Host components beyond the base ones (they may replace one by name). */
 	components?: ComponentApi[];
 	/** Base components the host cannot draw. */
 	without?: string[];
+	/**
+	 * Turns the catalog's component APIs into a renderer's implementations,
+	 * e.g. a2ui-wp's React views. Without it, the catalog holds the APIs
+	 * (enough to validate and resolve, not to draw).
+	 */
+	implement?: (apis: ComponentApi[]) => T[];
 }
 
 /** The Graft catalog for one host, viewer and moment. */
-export function createGraftCatalog({ id, components = [], without = [], ...context }: CatalogOptions): Catalog<ComponentApi> {
+export function createGraftCatalog<T extends ComponentApi = ComponentApi>({ id, components = [], without = [], implement, ...context }: CatalogOptions<T>): Catalog<T> {
 	const byName = new Map(BASE_COMPONENTS.filter((c) => !without.includes(c.name)).map((c) => [c.name, c]));
 	for (const extra of components) {
 		byName.set(extra.name, extra);
 	}
+	const apis = [...byName.values()];
 	const ours = graftFunctions(context);
 	const names = new Set(ours.map((f) => f.name));
-	return new Catalog(id, '0.9', [...byName.values()], [...BASIC_FUNCTIONS.filter((f) => !names.has(f.name)), ...ours]);
+	return new Catalog<T>(id, PROTOCOL_VERSION, implement ? implement(apis) : (apis as T[]), [...BASIC_FUNCTIONS.filter((f) => !names.has(f.name)), ...ours]);
 }

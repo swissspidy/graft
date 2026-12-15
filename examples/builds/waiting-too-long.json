@@ -14,14 +14,14 @@
 		"title": "Waiting too long"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Table",
 				"rows": {
-					"path": "/waiting/items"
+					"@path": "/waiting/items"
 				},
 				"fields": [
 					{
@@ -40,10 +40,10 @@
 						"label": "Waiting (days)",
 						"type": "integer",
 						"value": {
-							"call": "daysSince",
+							"@call": "daysSince",
 							"args": {
 								"value": {
-									"path": "modified"
+									"@path": "modified"
 								}
 							}
 						}

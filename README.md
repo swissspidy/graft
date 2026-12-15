@@ -208,7 +208,7 @@ centre's own **Family friendly** row action for **Events**.
 # Specs and builds
 pnpm graft validate --surface hosts/wordpress/plugin/surfaces/7.1.json examples/specs
 pnpm graft build examples/builds/review-queue.json \
-  --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs/review-queue.md [--fix-refs]
+  --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs/review-queue.md [--fix-refs] [--upgrade]   # --upgrade: an A2UI v0.9 build to v1.0
 pnpm graft check examples/specs examples/builds --surface hosts/wordpress/plugin/surfaces/7.1.json   # fast: every build still matches its spec and surface
 pnpm check:builds   # the same for every example and canary build, on every host
 pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/*.json

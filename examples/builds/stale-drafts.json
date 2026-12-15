@@ -14,14 +14,14 @@
 		"title": "Stale drafts"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Table",
 				"rows": {
-					"path": "/drafts/items"
+					"@path": "/drafts/items"
 				},
 				"fields": [
 					{
@@ -40,24 +40,24 @@
 						"label": "Days since update",
 						"type": "integer",
 						"value": {
-							"call": "daysSince",
+							"@call": "daysSince",
 							"args": {
 								"value": {
-									"path": "modified"
+									"@path": "modified"
 								}
 							}
 						},
 						"tone": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "greaterThan",
+									"@call": "greaterThan",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "modified"
+													"@path": "modified"
 												}
 											}
 										},
@@ -66,16 +66,16 @@
 								},
 								"then": "error",
 								"else": {
-									"call": "if",
+									"@call": "if",
 									"args": {
 										"condition": {
-											"call": "greaterThan",
+											"@call": "greaterThan",
 											"args": {
 												"a": {
-													"call": "daysSince",
+													"@call": "daysSince",
 													"args": {
 														"value": {
-															"path": "modified"
+															"@path": "modified"
 														}
 													}
 												},

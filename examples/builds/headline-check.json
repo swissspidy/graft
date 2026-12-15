@@ -14,14 +14,14 @@
 		"title": "Headline check"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Table",
 				"rows": {
-					"path": "/pending/items"
+					"@path": "/pending/items"
 				},
 				"fields": [
 					{
@@ -35,23 +35,23 @@
 						"label": "Headline",
 						"type": "string",
 						"value": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "equals",
+									"@call": "equals",
 									"args": {
 										"a": {
-											"call": "join",
+											"@call": "join",
 											"args": {
 												"values": [
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "regex",
+																"@call": "regex",
 																"args": {
 																	"value": {
-																		"path": "title"
+																		"@path": "title"
 																	},
 																	"pattern": "^[\\s\\S]{71,}$"
 																}
@@ -61,13 +61,13 @@
 														}
 													},
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "regex",
+																"@call": "regex",
 																"args": {
 																	"value": {
-																		"path": "title"
+																		"@path": "title"
 																	},
 																	"pattern": "^[^a-zA-Z]*[A-Z][^a-z]*$"
 																}
@@ -77,16 +77,16 @@
 														}
 													},
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "not",
+																"@call": "not",
 																"args": {
 																	"value": {
-																		"call": "regex",
+																		"@call": "regex",
 																		"args": {
 																			"value": {
-																				"path": "title"
+																				"@path": "title"
 																			},
 																			"pattern": "^\\s*\\S+\\s+\\S+\\s+\\S"
 																		}
@@ -106,17 +106,17 @@
 								},
 								"then": "Looks good",
 								"else": {
-									"call": "join",
+									"@call": "join",
 									"args": {
 										"values": [
 											{
-												"call": "if",
+												"@call": "if",
 												"args": {
 													"condition": {
-														"call": "regex",
+														"@call": "regex",
 														"args": {
 															"value": {
-																"path": "title"
+																"@path": "title"
 															},
 															"pattern": "^[\\s\\S]{71,}$"
 														}
@@ -126,13 +126,13 @@
 												}
 											},
 											{
-												"call": "if",
+												"@call": "if",
 												"args": {
 													"condition": {
-														"call": "regex",
+														"@call": "regex",
 														"args": {
 															"value": {
-																"path": "title"
+																"@path": "title"
 															},
 															"pattern": "^[^a-zA-Z]*[A-Z][^a-z]*$"
 														}
@@ -142,16 +142,16 @@
 												}
 											},
 											{
-												"call": "if",
+												"@call": "if",
 												"args": {
 													"condition": {
-														"call": "not",
+														"@call": "not",
 														"args": {
 															"value": {
-																"call": "regex",
+																"@call": "regex",
 																"args": {
 																	"value": {
-																		"path": "title"
+																		"@path": "title"
 																	},
 																	"pattern": "^\\s*\\S+\\s+\\S+\\s+\\S"
 																}
@@ -169,23 +169,23 @@
 							}
 						},
 						"tone": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "equals",
+									"@call": "equals",
 									"args": {
 										"a": {
-											"call": "join",
+											"@call": "join",
 											"args": {
 												"values": [
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "regex",
+																"@call": "regex",
 																"args": {
 																	"value": {
-																		"path": "title"
+																		"@path": "title"
 																	},
 																	"pattern": "^[\\s\\S]{71,}$"
 																}
@@ -195,13 +195,13 @@
 														}
 													},
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "regex",
+																"@call": "regex",
 																"args": {
 																	"value": {
-																		"path": "title"
+																		"@path": "title"
 																	},
 																	"pattern": "^[^a-zA-Z]*[A-Z][^a-z]*$"
 																}
@@ -211,16 +211,16 @@
 														}
 													},
 													{
-														"call": "if",
+														"@call": "if",
 														"args": {
 															"condition": {
-																"call": "not",
+																"@call": "not",
 																"args": {
 																	"value": {
-																		"call": "regex",
+																		"@call": "regex",
 																		"args": {
 																			"value": {
-																				"path": "title"
+																				"@path": "title"
 																			},
 																			"pattern": "^\\s*\\S+\\s+\\S+\\s+\\S"
 																		}

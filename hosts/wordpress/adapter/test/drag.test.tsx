@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { A2UIBuild } from '@swissspidy/graft-a2ui/client';
 import { A2UIRenderer, type ActionMessage } from '@swissspidy/a2ui-wp';
-import { catalog, createProcessor, surfaceId } from '../src/client/a2ui.tsx';
+import { createProcessor, surfaceId } from '../src/client/a2ui.tsx';
 import { DragProvider } from '../src/client/drag.tsx';
 import { createCan } from '../src/client/mount.tsx';
 
@@ -44,14 +44,14 @@ function draw(usable: Record<string, boolean>, publishable: boolean): ActionMess
 	const post = (id: number, title: string, status: string) => ({ id, title, status, author: { id: 2, name: 'Ada' }, date: now, modified: now, can: { edit: true, publish: publishable } });
 	const processor = createProcessor(build, {}, createCan(usable));
 	processor.processMessage({
-		version: 'v0.9',
+		version: '1.0',
 		updateDataModel: { surfaceId, path: '/posts', value: { items: [post(1, 'Outline', 'draft'), post(2, 'Interview', 'pending')] } },
 	});
 	const actions: ActionMessage[] = [];
 	act(() =>
 		root.render(
 			<DragProvider>
-				<A2UIRenderer processor={processor} catalog={catalog} onAction={(message) => void actions.push(message)} />
+				<A2UIRenderer processor={processor} onAction={(message) => void actions.push(message)} />
 			</DragProvider>,
 		),
 	);

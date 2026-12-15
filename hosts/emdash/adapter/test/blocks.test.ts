@@ -7,7 +7,7 @@ import { nextA2UIState, renderA2UI } from '../src/host/a2ui.ts';
 
 const entry = (id: string, title: string, publish: boolean) => ({ id, collection: 'posts', title, status: 'draft', author: { id: 'u1', name: 'Ada' }, can: { publish } });
 
-const publish = { id: 'publish', label: 'Publish', variant: 'primary', visible: { call: 'can', args: { scope: 'content.status:write' } }, action: { event: { name: 'publish', context: { id: { path: 'id' } } } } };
+const publish = { id: 'publish', label: 'Publish', variant: 'primary', visible: { '@call': 'can', args: { scope: 'content.status:write' } }, action: { event: { name: 'publish', context: { id: { '@path': 'id' } } } } };
 
 /** A queue with a publish button per row, and buttons that pick which author's entries to show. */
 const build = {
@@ -17,20 +17,20 @@ const build = {
 	mount: { slot: 'admin.page', title: 'Queue' },
 	data: { q: { call: 'content.list', input: { collection: 'posts' } } },
 	ui: {
-		protocol: 'a2ui/v0.9',
+		protocol: 'a2ui/v1.0',
 		catalogId: 'graft:emdash',
 		components: [
 			{ id: 'root', component: 'Column', children: ['title', 'pick', 'table'] },
-			{ id: 'title', component: 'Text', text: 'Queue', variant: 'h1' },
+			{ id: 'title', component: 'Text', text: '# Queue' },
 			{ id: 'pick', component: 'Row', children: ['ada', 'everyone'] },
-			{ id: 'ada', component: 'Button', child: 'ada-label', action: { functionCall: { call: 'set', args: { target: '/form/author', value: 'Ada' } } } },
-			{ id: 'ada-label', component: 'Text', text: 'Ada' },
-			{ id: 'everyone', component: 'Button', child: 'everyone-label', action: { functionCall: { call: 'set', args: { target: '/form/author', value: '' } } } },
-			{ id: 'everyone-label', component: 'Text', text: 'Everyone' },
+			{ id: 'ada', component: 'Button', child: 'ada_label', action: { functionCall: { '@call': 'set', args: { target: '/form/author', value: 'Ada' } } } },
+			{ id: 'ada_label', component: 'Text', text: 'Ada' },
+			{ id: 'everyone', component: 'Button', child: 'everyone_label', action: { functionCall: { '@call': 'set', args: { target: '/form/author', value: '' } } } },
+			{ id: 'everyone_label', component: 'Text', text: 'Everyone' },
 			{
 				id: 'table',
 				component: 'Table',
-				rows: { path: '/q/items' },
+				rows: { '@path': '/q/items' },
 				fields: [
 					{ id: 'title', label: 'Title', primary: true },
 					{ id: 'author/name', label: 'Author' },

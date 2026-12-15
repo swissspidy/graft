@@ -1,6 +1,6 @@
-import { DataContext, DataModel, SurfaceModel, type ComponentApi } from '@a2ui/web_core/v0_9';
+import { DataContext, DataModel, SurfaceModel, type ComponentApi } from '@a2ui/web_core/v1_0';
 import type { Action, EvalContext } from '@swissspidy/graft-core';
-import { createGraftCatalog } from './catalog.ts';
+import { createGraftCatalog, PROTOCOL_VERSION } from './catalog.ts';
 import { withContext } from './events.ts';
 import { tableField } from './table.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
@@ -51,7 +51,7 @@ const defaultCell: CellFormatter = (field, _record, evaluate) => {
 /** A surface for one viewer: the catalog with their `can`, over a data model. */
 export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel): SurfaceModel<ComponentApi> {
 	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()) });
-	return new SurfaceModel('graft', catalog, null, undefined, false, dataModel);
+	return new SurfaceModel('graft', catalog, undefined, undefined, false, dataModel, undefined, undefined, PROTOCOL_VERSION);
 }
 
 /**
@@ -145,11 +145,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
 	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
 	for (const [id, value] of Object.entries(entered[INPUT_GROUP] ?? {})) {
-		const bound = id.startsWith('/') ? { path: id } : (components.get(id)?.value as { path?: unknown } | undefined);
-		if (typeof bound?.path === 'string' && bound.path.startsWith('/') && writesLoaded(bound.path, loaded)) {
-			drawer.problem(`"${bound.path}" is loaded by the host, so nothing entered or set can write to it.`);
-		} else if (typeof bound?.path === 'string' && bound.path.startsWith('/')) {
-			dataModel.set(bound.path, value ?? null);
+		const pointer = id.startsWith('/') ? id : pathOf(components.get(id)?.value);
+		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
+			drawer.problem(`"${pointer}" is loaded by the host, so nothing entered or set can write to it.`);
+		} else if (pointer?.startsWith('/')) {
+			dataModel.set(pointer, value ?? null);
 		} else {
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}
@@ -169,11 +169,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 
 	/** A button or row action: a local `set`, or an event's capability call. */
 	const press = (source: string, action: unknown, at: DataContext, row: unknown, base: Omit<DrawnButton, 'available'>, usable: boolean): DrawnButton => {
-		const local = (action as { functionCall?: { call: string; args?: Record<string, unknown> } } | undefined)?.functionCall;
+		const local = (action as { functionCall?: { '@call': string; args?: Record<string, unknown> } } | undefined)?.functionCall;
 		if (local) {
-			const target = local.call === 'set' && typeof local.args?.target === 'string' && local.args.target.startsWith('/') ? local.args.target : undefined;
+			const target = local['@call'] === 'set' && typeof local.args?.target === 'string' && local.args.target.startsWith('/') ? local.args.target : undefined;
 			if (!target) {
-				drawer.problem(`The action of "${source}" must be an event or {"functionCall": {"call": "set", "args": {"target": "/<pointer>", "value": ...}}}.`);
+				drawer.problem(`The action of "${source}" must be an event or {"functionCall": {"@call": "set", "args": {"target": "/<pointer>", "value": ...}}}.`);
 			}
 			return { ...base, available: usable && target !== undefined, ...(target ? { set: { target, value: at.resolveDynamicValue(local.args!.value) ?? null } } : {}) };
 		}
@@ -199,7 +199,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			return;
 		}
 		seen.add(key);
-		if (component.visible !== undefined && !at.resolveDynamicValue(component.visible)) {
+		if (component.visible !== undefined && !truthy(at.resolveDynamicValue(component.visible))) {
 			// A hidden button is there but not available, as a hidden row action is: a direct call can still name it.
 			if (component.component === 'Button') {
 				drawer.button(buttonOf(component, at, row, false));
@@ -280,8 +280,8 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 
 	/** A Button as drawn: usable when it is shown and its checks pass. */
 	const buttonOf = (component: A2UIComponent, at: DataContext, row: unknown, shown: boolean): DrawnButton => {
-		const checks = (component.checks as Array<{ condition: unknown }> | undefined) ?? [];
-		const passes = shown && checks.every((check) => Boolean(at.resolveDynamicValue(check.condition)));
+		const checks = (component['@checks'] as Array<{ condition: unknown }> | undefined) ?? [];
+		const passes = shown && checks.every((check) => truthy(at.resolveDynamicValue(check.condition)));
 		const base = {
 			id: component.actionId === undefined ? component.id : text(at.resolveDynamicValue(component.actionId)),
 			label: label(component.child, at),
@@ -305,9 +305,13 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			case 'Divider':
 				drawer.text('', 'divider');
 				return;
-			case 'Text':
-				drawer.text(text(at.resolveDynamicValue(component.text)), typeof component.variant === 'string' ? component.variant : undefined, id);
+			case 'Text': {
+				// A heading is Markdown ("## Title"): drawn as its text, with the level as the variant ("h2").
+				const value = text(at.resolveDynamicValue(component.text));
+				const heading = headingOf(value);
+				drawer.text(heading ? heading.text : value, heading ? `h${heading.level}` : typeof component.variant === 'string' ? component.variant : undefined, id);
 				return;
+			}
 			case 'Button':
 				drawer.button(buttonOf(component, at, row, true));
 				return;
@@ -318,7 +322,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 				return;
 			}
 			case 'Table': {
-				const scope = at.nested(String((component.rows as { path?: string } | undefined)?.path ?? ''));
+				const scope = at.nested(pathOf(component.rows) ?? '');
 				const rows = dataModel.get(scope.path);
 				const records = Array.isArray(rows) ? (rows as unknown[]) : [];
 				const fields = ((component.fields as TableField[] | undefined) ?? []).map(tableField);
@@ -336,7 +340,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 							record,
 							cells: Object.fromEntries(fields.map((field) => [field.label, cellOf(field, record, (value) => rowScope.resolveDynamicValue(value))])),
 							actions: rowActions.map((rowAction): DrawnButton => {
-								const visible = rowAction.visible === undefined || Boolean(rowScope.resolveDynamicValue(rowAction.visible));
+								const visible = rowAction.visible === undefined || truthy(rowScope.resolveDynamicValue(rowAction.visible));
 								const base = { id: rowAction.id, label: rowAction.label, ...(rowAction.variant ? { variant: rowAction.variant } : {}), row: record };
 								return press(`${id}/${rowAction.id}`, rowAction.action, rowScope, record, base, visible);
 							}),
@@ -356,6 +360,29 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		safely('Drawing the surface', () => visit('root', root, undefined));
 	}
 	surface.dispose();
+}
+
+/** The pointer of a binding (`{"@path": ...}`), if it is one. */
+export function pathOf(value: unknown): string | undefined {
+	const pointer = value && typeof value === 'object' ? (value as Record<string, unknown>)['@path'] : undefined;
+	return typeof pointer === 'string' ? pointer : undefined;
+}
+
+/**
+ * A boolean as A2UI v1.0 reads one: a check function's validation result
+ * (`{"valid": false, ...}`) counts as its `valid`.
+ */
+export function truthy(value: unknown): boolean {
+	if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { valid?: unknown }).valid === 'boolean') {
+		return (value as { valid: boolean }).valid;
+	}
+	return Boolean(value);
+}
+
+/** A Text that is one Markdown heading ("## Title"): its level and text. */
+export function headingOf(value: string): { level: number; text: string } | undefined {
+	const match = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(value);
+	return match && !value.includes('\n') ? { level: match[1]!.length, text: match[2]! } : undefined;
 }
 
 function text(value: unknown): string {

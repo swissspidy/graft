@@ -1,14 +1,26 @@
-import { isSafeRegex, type Catalog, type ComponentApi } from '@a2ui/web_core/v0_9';
+import { AccessibilityAttributesSchema, isValidUax31Identifier, type Catalog, type ComponentApi } from '@a2ui/web_core/v1_0';
 import { compileSchema, type Build, type Diagnostic, type Surface } from '@swissspidy/graft-core';
 import type { z } from 'zod';
-import { createGraftCatalog, INPUT_COMPONENTS } from './catalog.ts';
+import { createGraftCatalog, INPUT_COMPONENTS, PROTOCOL } from './catalog.ts';
+import { safePattern } from './functions.ts';
 import { writesLoaded, type A2UIHost } from './walk.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isBinding = (value: unknown): value is { path: string } => isObject(value) && typeof value.path === 'string' && Object.keys(value).length === 1;
-const isCall = (value: unknown): value is { call: string; args?: Record<string, unknown> } => isObject(value) && typeof value.call === 'string' && Object.keys(value).every((k) => ['call', 'args', 'returnType'].includes(k));
+const isBinding = (value: unknown): value is { '@path': string } => isObject(value) && typeof value['@path'] === 'string' && Object.keys(value).length === 1;
+const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } =>
+	isObject(value) && typeof value['@call'] === 'string' && Object.keys(value).every((k) => ['@call', 'args', 'returnType'].includes(k));
 const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
+/** A v0.9 binding or call (`{"path": ...}`, `{"call": ...}`), which v1.0 reads as a plain object. A template's `{"componentId", "path"}` is not one. */
+const legacyKey = (value: Record<string, unknown>): 'path' | 'call' | undefined =>
+	typeof value.path === 'string' && Object.keys(value).length === 1
+		? 'path'
+		: typeof value.call === 'string' && Object.keys(value).every((k) => ['call', 'args', 'returnType'].includes(k))
+			? 'call'
+			: undefined;
+
+/** Envelope keys of a v1.0 component that are not its own properties (`@checks` is one, on the components that take checks). */
+const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
 
 const compiles = (pattern: string): boolean => {
 	try {
@@ -94,8 +106,15 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		error('a2ui-shape', '/ui', 'The UI must have a "components" list.');
 		return diagnostics;
 	}
-	if (!build.ui.protocol.startsWith('a2ui/v0.9')) {
-		error('a2ui-protocol', '/ui/protocol', `Only A2UI v0.9 surfaces are supported, not "${build.ui.protocol}".`);
+	if (build.ui.protocol !== PROTOCOL) {
+		error(
+			'a2ui-protocol',
+			'/ui/protocol',
+			build.ui.protocol === 'a2ui/v0.9'
+				? 'This is an A2UI v0.9 surface; only A2UI v1.0 surfaces are supported. Upgrade it with `graft build <build> --surface <surface> --upgrade`, or compile it again.'
+				: `Only A2UI v1.0 surfaces ("${PROTOCOL}") are supported, not "${build.ui.protocol}".`,
+		);
+		return diagnostics;
 	}
 	if (build.ui.catalogId !== host.catalogId) {
 		error('a2ui-catalog', '/ui/catalogId', `${surface.host} draws the "${host.catalogId}" catalog, not "${build.ui.catalogId}".`);
@@ -106,6 +125,10 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	// Components: unique ids, a root, references that exist and reach everything.
 	const ids = new Map<string, number>();
 	build.ui.components.forEach((component, i) => {
+		if (typeof component.id !== 'string' || !isValidUax31Identifier(component.id)) {
+			const suggestion = typeof component.id === 'string' ? component.id.replace(/[^\p{ID_Continue}]+/gu, '_') : 'a_name';
+			error('a2ui-component-id', `/ui/components/${i}/id`, `Component id ${JSON.stringify(component.id)} is not an identifier: use letters, digits and "_", starting with a letter, e.g. "${suggestion}".`);
+		}
 		if (ids.has(component.id)) {
 			error('a2ui-duplicate-id', `/ui/components/${i}/id`, `Component id "${component.id}" is used twice.`);
 		}
@@ -158,43 +181,48 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		if (!isObject(item)) {
 			return;
 		}
+		const legacy = legacyKey(item);
+		if (legacy) {
+			error('a2ui-legacy-syntax', path, `{"${legacy}": ...} is A2UI v0.9: in v1.0 a ${legacy === 'path' ? 'binding' : 'function call'} is {"@${legacy}": ...}.`);
+		}
 		if (isCall(item)) {
-			const fn = catalog.functions.get(item.call);
+			const name = item['@call'];
+			const fn = catalog.functions.get(name);
 			if (!fn) {
-				error('a2ui-unknown-function', path, `"${item.call}" is not a function of the ${host.catalogId} catalog.`);
+				error('a2ui-unknown-function', path, `"${name}" is not a function of the ${host.catalogId} catalog.`);
 			} else {
 				for (const problem of schemaProblems(fn.schema, item.args ?? {})) {
-					error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${item.call}: ${problem.message}.`);
+					error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
 				}
-				// web_core refuses to run a pattern that can backtrack catastrophically; the call would have no value.
+				// web_core refuses to run a pattern outside A2UI's regex subset or that can backtrack catastrophically; the call would have no value.
 				const pattern = item.args?.pattern;
-				if ((item.call === 'regex' || item.call === 'replace') && isDynamic(pattern)) {
-					error('a2ui-function-args', `${path}/args/pattern`, `${item.call}: "pattern" must be written out as a string, not read from data.`);
-				} else if (item.call === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
+				if ((name === 'regex' || name === 'replace') && isDynamic(pattern)) {
+					error('a2ui-function-args', `${path}/args/pattern`, `${name}: "pattern" must be written out as a string, not read from data.`);
+				} else if (name === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
 					error('a2ui-function-args', `${path}/args/pattern`, `replace: "${pattern}" is not a regular expression.`);
-				} else if ((item.call === 'regex' || item.call === 'replace') && typeof pattern === 'string' && !isSafeRegex(pattern)) {
+				} else if ((name === 'regex' || name === 'replace') && typeof pattern === 'string' && !safePattern(pattern)) {
 					error(
 						'a2ui-unsafe-pattern',
 						`${path}/args/pattern`,
-						`${item.call}: "${pattern}" can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Anchor it at the start (e.g. "^\\s*\\S+\\s+\\S" rather than "\\S+\\s+\\S") and avoid quantified parts that can match the same text.`,
+						`${name}: "${pattern}" is outside A2UI's portable regex subset or can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Use plain classes, anchors and quantifiers (no backreferences or lookbehind), anchor it at the start, and avoid quantified parts that can match the same text.`,
 					);
 				}
-				if (item.call === 'can' && isDynamic(item.args?.scope)) {
+				if (name === 'can' && isDynamic(item.args?.scope)) {
 					error('a2ui-function-args', `${path}/args/scope`, 'can: "scope" must be written out as a string, not read from data.');
 				}
 				// A template's calls are not objects, so nothing here can check them: keep the ones that need checking out.
-				const template = item.call === 'formatString' ? item.args?.value : undefined;
+				const template = name === 'formatString' ? item.args?.value : undefined;
 				const hidden = typeof template === 'string' ? /\$\{\s*(can|regex|replace|set)\s*\(/.exec(template) : null;
 				if (hidden) {
-					error('a2ui-template-call', `${path}/args/value`, `formatString: "${hidden[1]}" cannot be called inside a template. Call it as {"call": "${hidden[1]}", ...} and put the result in the data model ("computed"), then interpolate its path.`);
+					error('a2ui-template-call', `${path}/args/value`, `formatString: "${hidden[1]}" cannot be called inside a template. Call it as {"@call": "${hidden[1]}", ...} and put the result in the data model ("computed"), then interpolate its path.`);
 				}
-				if (item.call === 'set' && typeof item.args?.target === 'string' && item.args.target.startsWith('/') && writesLoaded(item.args.target, loaded)) {
+				if (name === 'set' && typeof item.args?.target === 'string' && item.args.target.startsWith('/') && writesLoaded(item.args.target, loaded)) {
 					error('a2ui-model-key', `${path}/args/target`, `"${item.args.target}" is loaded by the host (a data source or the slot), so "set" cannot write to it. Use a key of its own, e.g. "/form/...".`);
 				}
 			}
 		}
-		if (isBinding(item) && dotted(item.path)) {
-			error('a2ui-dotted-pointer', path, `"${item.path}" is not a JSON Pointer: keys are separated with "/", e.g. "${item.path.replace(/\./g, '/')}".`);
+		if (isBinding(item) && dotted(item['@path'])) {
+			error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
 		}
 		const event = (item as Record<string, unknown>).event;
 		if (isObject(event) && typeof event.name === 'string') {
@@ -211,19 +239,24 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		if (!api) {
 			error('a2ui-unknown-component', `${path}/component`, `"${component.component}" is not in the ${host.catalogId} catalog (${[...catalog.components.keys()].join(', ')}).`);
 		} else {
-			const { id: _id, component: _type, catalogId: _catalog, ...props } = component as A2UIComponent & { catalogId?: unknown };
+			const props = Object.fromEntries(Object.entries(component).filter(([key]) => !ENVELOPE.includes(key)));
 			for (const problem of schemaProblems(api.schema, props)) {
 				error('a2ui-props', `${path}${problem.path ? `/${problem.path}` : ''}`, `${component.component} "${component.id}": ${problem.message}.`);
 			}
+			if (component['@accessibility'] !== undefined) {
+				for (const problem of schemaProblems(AccessibilityAttributesSchema, component['@accessibility'] as Record<string, unknown>)) {
+					error('a2ui-props', `${path}/@accessibility${problem.path ? `/${problem.path}` : ''}`, `${component.component} "${component.id}": ${problem.message}.`);
+				}
+			}
 		}
-		if (INPUT_COMPONENTS.has(component.component) && !(isBinding(component.value) && component.value.path.startsWith('/'))) {
-			error('a2ui-input-binding', `${path}/value`, `The input "${component.id}" must bind "value" to an absolute pointer, e.g. {"path": "/form/${component.id}"}.`);
-		} else if (INPUT_COMPONENTS.has(component.component) && writesLoaded((component.value as { path: string }).path, loaded)) {
-			error('a2ui-input-binding', `${path}/value`, `The input "${component.id}" writes to "${(component.value as { path: string }).path}", which the host loads (a data source or the slot). Bind it to a key of its own, e.g. {"path": "/form/${component.id}"}, and start it from the loaded value in "initial".`);
-		}
-		const validation = component.validationRegexp;
-		if (component.component === 'TextField' && typeof validation === 'string' && !isSafeRegex(validation)) {
-			error('a2ui-unsafe-pattern', `${path}/validationRegexp`, `"${validation}" can backtrack catastrophically (ReDoS), so the renderer refuses to run it and the field would never be valid.`);
+		if (INPUT_COMPONENTS.has(component.component) && !(isBinding(component.value) && component.value['@path'].startsWith('/'))) {
+			error('a2ui-input-binding', `${path}/value`, `The input "${component.id}" must bind "value" to an absolute pointer, e.g. {"@path": "/form/${component.id}"}.`);
+		} else if (INPUT_COMPONENTS.has(component.component) && writesLoaded((component.value as { '@path': string })['@path'], loaded)) {
+			error(
+				'a2ui-input-binding',
+				`${path}/value`,
+				`The input "${component.id}" writes to "${(component.value as { '@path': string })['@path']}", which the host loads (a data source or the slot). Bind it to a key of its own, e.g. {"@path": "/form/${component.id}"}, and start it from the loaded value in "initial".`,
+			);
 		}
 		if (component.component === 'Table') {
 			const labels = new Set<unknown>();
@@ -314,7 +347,7 @@ export function collectScopes(value: unknown, into: Set<string>): Set<string> {
 	if (Array.isArray(value)) {
 		value.forEach((item) => collectScopes(item, into));
 	} else if (isObject(value)) {
-		if (value.call === 'can' && isObject(value.args) && typeof value.args.scope === 'string') {
+		if (value['@call'] === 'can' && isObject(value.args) && typeof value.args.scope === 'string') {
 			into.add(value.args.scope);
 		}
 		Object.values(value).forEach((item) => collectScopes(item, into));
@@ -333,7 +366,7 @@ export function localState(build: A2UIBuild, state: Record<string, unknown>): Re
 		if (Array.isArray(value)) {
 			value.forEach(collect);
 		} else if (isObject(value)) {
-			if (value.call === 'set' && isObject(value.args) && typeof value.args.target === 'string') {
+			if (value['@call'] === 'set' && isObject(value.args) && typeof value.args.target === 'string') {
 				targets.add(value.args.target);
 			}
 			Object.values(value).forEach(collect);
@@ -343,13 +376,13 @@ export function localState(build: A2UIBuild, state: Record<string, unknown>): Re
 	return Object.fromEntries(Object.entries(state).filter(([pointer]) => targets.has(pointer)));
 }
 
-/** Pointers a local `set` writes from a row's own field ({"path": "id"} in a row's scope). */
+/** Pointers a local `set` writes from a row's own field ({"@path": "id"} in a row's scope). */
 function rowWrittenTargets(value: unknown, into = new Set<string>()): Set<string> {
 	if (Array.isArray(value)) {
 		value.forEach((item) => rowWrittenTargets(item, into));
 	} else if (isObject(value)) {
-		const args = value.call === 'set' && isObject(value.args) ? value.args : undefined;
-		if (args && typeof args.target === 'string' && isBinding(args.value) && !args.value.path.startsWith('/')) {
+		const args = value['@call'] === 'set' && isObject(value.args) ? value.args : undefined;
+		if (args && typeof args.target === 'string' && isBinding(args.value) && !args.value['@path'].startsWith('/')) {
 			into.add(args.target);
 		}
 		Object.values(value).forEach((item) => rowWrittenTargets(item, into));

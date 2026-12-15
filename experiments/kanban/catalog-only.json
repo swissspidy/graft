@@ -17,34 +17,34 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"computed": {
 			"draft": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "draft"
 				}
 			},
 			"pending": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "pending"
 				}
 			},
 			"publish": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "publish"
@@ -56,30 +56,29 @@
 				"id": "root",
 				"component": "Row",
 				"children": [
-					"column-draft",
-					"column-pending",
-					"column-publish"
+					"column_draft",
+					"column_pending",
+					"column_publish"
 				]
 			},
 			{
-				"id": "column-draft",
+				"id": "column_draft",
 				"component": "Column",
 				"children": [
-					"heading-draft",
-					"table-draft"
+					"heading_draft",
+					"table_draft"
 				]
 			},
 			{
-				"id": "heading-draft",
+				"id": "heading_draft",
 				"component": "Text",
-				"text": "Draft",
-				"variant": "h3"
+				"text": "### Draft"
 			},
 			{
-				"id": "table-draft",
+				"id": "table_draft",
 				"component": "Table",
 				"rows": {
-					"path": "/draft"
+					"@path": "/draft"
 				},
 				"fields": [
 					{
@@ -98,16 +97,16 @@
 						"label": "Updated",
 						"type": "string",
 						"value": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "lessThan",
+									"@call": "lessThan",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "modified"
+													"@path": "modified"
 												}
 											}
 										},
@@ -116,16 +115,16 @@
 								},
 								"then": "today",
 								"else": {
-									"call": "if",
+									"@call": "if",
 									"args": {
 										"condition": {
-											"call": "equals",
+											"@call": "equals",
 											"args": {
 												"a": {
-													"call": "daysSince",
+													"@call": "daysSince",
 													"args": {
 														"value": {
-															"path": "modified"
+															"@path": "modified"
 														}
 													}
 												},
@@ -134,7 +133,7 @@
 										},
 										"then": "1 day ago",
 										"else": {
-											"call": "formatString",
+											"@call": "formatString",
 											"args": {
 												"value": "${daysSince(value: ${modified})} days ago"
 											}
@@ -151,7 +150,7 @@
 						"label": "Pending review →",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.review:write"
 							}
@@ -161,7 +160,7 @@
 								"name": "send-for-review",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}
@@ -171,24 +170,23 @@
 				"empty": "No drafts."
 			},
 			{
-				"id": "column-pending",
+				"id": "column_pending",
 				"component": "Column",
 				"children": [
-					"heading-pending",
-					"table-pending"
+					"heading_pending",
+					"table_pending"
 				]
 			},
 			{
-				"id": "heading-pending",
+				"id": "heading_pending",
 				"component": "Text",
-				"text": "Pending review",
-				"variant": "h3"
+				"text": "### Pending review"
 			},
 			{
-				"id": "table-pending",
+				"id": "table_pending",
 				"component": "Table",
 				"rows": {
-					"path": "/pending"
+					"@path": "/pending"
 				},
 				"fields": [
 					{
@@ -207,16 +205,16 @@
 						"label": "Updated",
 						"type": "string",
 						"value": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "lessThan",
+									"@call": "lessThan",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "modified"
+													"@path": "modified"
 												}
 											}
 										},
@@ -225,16 +223,16 @@
 								},
 								"then": "today",
 								"else": {
-									"call": "if",
+									"@call": "if",
 									"args": {
 										"condition": {
-											"call": "equals",
+											"@call": "equals",
 											"args": {
 												"a": {
-													"call": "daysSince",
+													"@call": "daysSince",
 													"args": {
 														"value": {
-															"path": "modified"
+															"@path": "modified"
 														}
 													}
 												},
@@ -243,7 +241,7 @@
 										},
 										"then": "1 day ago",
 										"else": {
-											"call": "formatString",
+											"@call": "formatString",
 											"args": {
 												"value": "${daysSince(value: ${modified})} days ago"
 											}
@@ -259,7 +257,7 @@
 						"id": "to-draft",
 						"label": "← Draft",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.review:write"
 							}
@@ -269,7 +267,7 @@
 								"name": "back-to-draft",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}
@@ -280,7 +278,7 @@
 						"label": "Published →",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.status:write"
 							}
@@ -290,7 +288,7 @@
 								"name": "publish",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}
@@ -300,24 +298,23 @@
 				"empty": "Nothing is waiting for review."
 			},
 			{
-				"id": "column-publish",
+				"id": "column_publish",
 				"component": "Column",
 				"children": [
-					"heading-publish",
-					"table-publish"
+					"heading_publish",
+					"table_publish"
 				]
 			},
 			{
-				"id": "heading-publish",
+				"id": "heading_publish",
 				"component": "Text",
-				"text": "Published",
-				"variant": "h3"
+				"text": "### Published"
 			},
 			{
-				"id": "table-publish",
+				"id": "table_publish",
 				"component": "Table",
 				"rows": {
-					"path": "/publish"
+					"@path": "/publish"
 				},
 				"fields": [
 					{
@@ -336,16 +333,16 @@
 						"label": "Updated",
 						"type": "string",
 						"value": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "lessThan",
+									"@call": "lessThan",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "modified"
+													"@path": "modified"
 												}
 											}
 										},
@@ -354,16 +351,16 @@
 								},
 								"then": "today",
 								"else": {
-									"call": "if",
+									"@call": "if",
 									"args": {
 										"condition": {
-											"call": "equals",
+											"@call": "equals",
 											"args": {
 												"a": {
-													"call": "daysSince",
+													"@call": "daysSince",
 													"args": {
 														"value": {
-															"path": "modified"
+															"@path": "modified"
 														}
 													}
 												},
@@ -372,7 +369,7 @@
 										},
 										"then": "1 day ago",
 										"else": {
-											"call": "formatString",
+											"@call": "formatString",
 											"args": {
 												"value": "${daysSince(value: ${modified})} days ago"
 											}
@@ -388,7 +385,7 @@
 						"id": "unpublish",
 						"label": "← Pending review",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.status:write"
 							}
@@ -398,7 +395,7 @@
 								"name": "unpublish",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}
@@ -1116,8 +1113,7 @@
 				"rows"
 			],
 			"Text": [
-				"text",
-				"variant"
+				"text"
 			]
 		}
 	},
