@@ -252,6 +252,7 @@ async function main() {
 		await writeFile(outFile, '');
 	}
 	const writeMutex = createMutex();
+	let writeError: { reason: unknown } | undefined;
 
 	for (const hostName of hostNames) {
 		const target = HOST_TARGETS[hostName]!;
@@ -413,8 +414,16 @@ async function main() {
 			}
 
 			await writeMutex(async () => {
+				if (writeError) {
+					throw writeError.reason;
+				}
+				try {
+					await appendFile(outFile, JSON.stringify(record) + '\n');
+				} catch (error) {
+					writeError = { reason: error };
+					throw error;
+				}
 				completed++;
-				await appendFile(outFile, JSON.stringify(record) + '\n');
 				const ref = record.referenceCheck ? ` ref=${record.referenceCheck.passedCount}/${record.referenceCheck.totalCount}` : '';
 				const extra = record.error ? ` err=${record.error.slice(0, 120)}` : '';
 				console.error(
@@ -427,7 +436,7 @@ async function main() {
 
 		try {
 			const workers = Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
-				while (nextIndex < jobs.length) {
+				while (nextIndex < jobs.length && !writeError) {
 					const job = jobs[nextIndex++]!;
 					await runJob(job);
 				}
