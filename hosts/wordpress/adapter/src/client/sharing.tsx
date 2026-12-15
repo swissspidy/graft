@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
 import {
@@ -121,6 +121,7 @@ export function ImportPanel({
 	const [log, setLog] = useState<string[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	const [fallbackSource, setFallbackSource] = useState<string | null>(null);
+	const inputVersion = useRef(0);
 
 	const personal = personalOnly || chosePersonal;
 	const parsed = useMemo(() => (text.trim() ? parseImportText(text) : null), [text]);
@@ -145,9 +146,19 @@ export function ImportPanel({
 		if (!file) {
 			return;
 		}
+		const token = ++inputVersion.current;
 		setError(null);
 		setFallbackSource(null);
-		setText(await file.text());
+		try {
+			const contents = await file.text();
+			if (inputVersion.current === token) {
+				setText(contents);
+			}
+		} catch (e) {
+			if (inputVersion.current === token) {
+				setError(e instanceof Error ? e.message : String(e));
+			}
+		}
 	};
 
 	const runImport = async () => {
@@ -343,6 +354,7 @@ export function ImportPanel({
 			<textarea
 				value={text}
 				onChange={(e) => {
+					inputVersion.current++;
 					setText(e.target.value);
 					setError(null);
 					setFallbackSource(null);
