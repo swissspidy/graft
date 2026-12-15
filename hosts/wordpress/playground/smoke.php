@@ -188,6 +188,11 @@ $wrong       = $queue['build'];
 $wrong['spec']['hash'] = 'sha256:' . str_repeat( '0', 64 );
 check( 'a build for other content is rejected', is_wp_error( Graft\attach_build( 'review-queue', 1, $wrong, array( 'passed' => true ) ) ) );
 
+$old_ui                   = $queue['build'];
+$old_ui['ui']['protocol'] = 'a2ui/v0.9';
+$refused                  = Graft\attach_build( 'review-queue', 1, $old_ui, array( 'passed' => true ) );
+check( 'a build in a UI protocol the renderer does not draw is refused, however it was verified', is_wp_error( $refused ) && 'graft_ui_protocol' === $refused->get_error_code(), $refused );
+
 $verified = Graft\attach_build( 'review-queue', 1, $queue['build'], array( 'passed' => true, 'runner' => 'smoke' ) );
 check( 'a verified build without a grant needs approval', 'needs_approval' === ( $verified['state'] ?? null ), $verified['state'] ?? $verified );
 $swapped = Graft\attach_build( 'review-queue', 1, $queue['build'], null );
