@@ -253,9 +253,12 @@ function Version({
 						Promote to site-wide
 					</Button>
 				) : null}
-				<Button variant="tertiary" disabled={busy} aria-describedby={describedBy} onClick={onExport}>
-					Export
-				</Button>
+				{/* A managed customization belongs to whoever manages the site: no actions on it here, export included. */}
+				{managed ? null : (
+					<Button variant="tertiary" disabled={busy} aria-describedby={describedBy} onClick={onExport}>
+						Export
+					</Button>
+				)}
 			</div>
 		</div>
 	);
