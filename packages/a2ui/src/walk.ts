@@ -379,10 +379,41 @@ export function truthy(value: unknown): boolean {
 	return Boolean(value);
 }
 
-/** A Text that is one Markdown heading ("## Title"): its level and text. */
+const isBlank = (char: string | undefined) => char === ' ' || char === '\t';
+
+/** `value` without the spaces and tabs it ends with. */
+function trimBlankEnd(value: string): string {
+	let end = value.length;
+	while (end > 0 && isBlank(value[end - 1])) end--;
+	return value.slice(0, end);
+}
+
+/**
+ * A Text that is one Markdown heading ("## Title", "## Title ##"): its level
+ * and text. Read in one pass, not with a regular expression, as every Text
+ * drawn goes through it and its text can come from data.
+ */
 export function headingOf(value: string): { level: number; text: string } | undefined {
-	const match = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(value);
-	return match && !value.includes('\n') ? { level: match[1]!.length, text: match[2]! } : undefined;
+	if (/[\n\r\u2028\u2029]/.test(value)) {
+		return undefined;
+	}
+	let at = 0;
+	while (at < 3 && value[at] === ' ') at++;
+	let level = 0;
+	while (value[at + level] === '#') level++;
+	if (level < 1 || level > 6 || !isBlank(value[at + level])) {
+		return undefined;
+	}
+	let start = at + level;
+	while (isBlank(value[start])) start++;
+	let text = trimBlankEnd(value.slice(start));
+	// A closing run of "#", after a space or tab, is not part of the text.
+	let end = text.length;
+	while (end > 0 && text[end - 1] === '#') end--;
+	if (end < text.length && isBlank(text[end - 1])) {
+		text = trimBlankEnd(text.slice(0, end));
+	}
+	return { level, text };
 }
 
 function text(value: unknown): string {

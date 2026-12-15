@@ -104,7 +104,8 @@ export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 		if (Array.isArray(value)) {
 			value.forEach(walk);
 		} else if (isObject(value)) {
-			const pointer = value['@path'];
+			// A binding, or a child template's list ({"componentId", "path"}).
+			const pointer = value['@path'] ?? (typeof value.componentId === 'string' ? value.path : undefined);
 			if (typeof pointer === 'string' && pointer.startsWith('/slot/')) {
 				used.add(pointer.split('/')[2]!);
 			}
