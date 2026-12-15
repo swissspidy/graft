@@ -118,6 +118,7 @@ export function ImportPanel({
 	const [text, setText] = useState('');
 	const [chosePersonal, setPersonal] = useState(false);
 	const [busy, setBusy] = useState(false);
+	const [reading, setReading] = useState(false);
 	const [log, setLog] = useState<string[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	const [fallbackSource, setFallbackSource] = useState<string | null>(null);
@@ -147,6 +148,7 @@ export function ImportPanel({
 			return;
 		}
 		const token = ++inputVersion.current;
+		setReading(true);
 		setError(null);
 		setFallbackSource(null);
 		try {
@@ -158,11 +160,15 @@ export function ImportPanel({
 			if (inputVersion.current === token) {
 				setError(e instanceof Error ? e.message : String(e));
 			}
+		} finally {
+			if (inputVersion.current === token) {
+				setReading(false);
+			}
 		}
 	};
 
 	const runImport = async () => {
-		if (!parsed?.ok || !validation?.spec || conflict) {
+		if (!parsed?.ok || !validation?.spec || conflict || reading) {
 			return;
 		}
 		const spec = validation.spec;
@@ -204,91 +210,86 @@ export function ImportPanel({
 
 			let verification: Verification | null = null;
 
-			if (!bundled.exact && verify) {
-				// Try the upgrade ladder if this site knows the source surface; otherwise re-verify directly against this surface.
-				let fromSurface: Surface | null = null;
-				try {
-					fromSurface = await apiFetch<Surface>({ path: `/graft/v1/surfaces/${candidate.surface.hash}` });
-				} catch {
-					fromSurface = null;
-				}
-				if (fromSurface) {
-					// Recompute refs against the source surface so sender-provided refs cannot steer staticCheck().
+			try {
+				if (!bundled.exact && verify) {
+					// Try the upgrade ladder if this site knows the source surface; otherwise re-verify directly against this surface.
+					let fromSurface: Surface | null = null;
 					try {
+						fromSurface = await apiFetch<Surface>({ path: `/graft/v1/surfaces/${candidate.surface.hash}` });
+					} catch {
+						fromSurface = null;
+					}
+					if (fromSurface) {
+						// Recompute refs against the source surface so sender-provided refs cannot steer staticCheck().
 						candidate.refs = extractRefs(candidate, fromSurface);
-					} catch (e) {
-						setError(`The bundled build could not be read for this site (${e instanceof Error ? e.message : String(e)}). Open its spec in the editor to compile a fresh build.`);
-						setFallbackSource(source);
-						return;
-					}
-					setLog((lines) => [...lines, 'The bundle was built for another surface; trying the upgrade ladder…']);
-					const upgraded = await upgradeBuild({
-						build: candidate,
-						spec,
-						specHash,
-						grant: spec.manifest.permissions,
-						from: fromSurface,
-						to: surface,
-						verify: (b, g, tg) => verify!(b, spec, g, tg),
-					});
-					const upgradedBuild = upgraded.build;
-					// A brand-new imported version must match its spec's mount slot and requested permissions;
-					// reanchored or needs_approval upgrades require updating the spec in the editor first.
-					const strictCheck =
-						upgradedBuild && upgraded.verification?.passed && (upgraded.outcome === 'survived' || upgraded.outcome === 'migrated')
-							? await validateBuild(upgradedBuild, surface, { spec: { spec, hash: specHash } })
-							: null;
-					const strictErrors = strictCheck?.diagnostics.filter((d) => d.severity === 'error') ?? [];
-					if (upgradedBuild && upgraded.verification?.passed && strictCheck && strictErrors.length === 0) {
-						candidate = upgradedBuild;
-						verification = upgraded.verification;
-						setLog((lines) => [...lines, `Upgraded (${upgraded.outcome}) and all checks pass on this site.`]);
-					} else {
-						const detail =
-							upgraded.outcome === 'needs_approval'
-								? 'the upgraded build needs permissions the imported spec does not request'
-								: upgraded.outcome === 'reanchored'
-									? 'the upgraded build mounts in a different slot than the imported spec'
-									: strictErrors.length > 0
-										? strictErrors.map((d) => d.message).join(' ')
-										: upgraded.outcome;
-						setError(`The bundled build could not be imported directly for this site (${detail}). Open its spec in the editor to update and compile a fresh build.`);
-						setFallbackSource(source);
-						return;
+						setLog((lines) => [...lines, 'The bundle was built for another surface; trying the upgrade ladder…']);
+						const upgraded = await upgradeBuild({
+							build: candidate,
+							spec,
+							specHash,
+							grant: spec.manifest.permissions,
+							from: fromSurface,
+							to: surface,
+							verify: (b, g, tg) => verify!(b, spec, g, tg),
+						});
+						const upgradedBuild = upgraded.build;
+						// A brand-new imported version must match its spec's mount slot and requested permissions;
+						// reanchored or needs_approval upgrades require updating the spec in the editor first.
+						const strictCheck =
+							upgradedBuild && upgraded.verification?.passed && (upgraded.outcome === 'survived' || upgraded.outcome === 'migrated')
+								? await validateBuild(upgradedBuild, surface, { spec: { spec, hash: specHash } })
+								: null;
+						const strictErrors = strictCheck?.diagnostics.filter((d) => d.severity === 'error') ?? [];
+						if (upgradedBuild && upgraded.verification?.passed && strictCheck && strictErrors.length === 0) {
+							candidate = upgradedBuild;
+							verification = upgraded.verification;
+							setLog((lines) => [...lines, `Upgraded (${upgraded.outcome}) and all checks pass on this site.`]);
+						} else {
+							const detail =
+								upgraded.outcome === 'needs_approval'
+									? 'the upgraded build needs permissions the imported spec does not request'
+									: upgraded.outcome === 'reanchored'
+										? 'the upgraded build mounts in a different slot than the imported spec'
+										: strictErrors.length > 0
+											? strictErrors.map((d) => d.message).join(' ')
+											: upgraded.outcome;
+							setError(`The bundled build could not be imported directly for this site (${detail}). Open its spec in the editor to update and compile a fresh build.`);
+							setFallbackSource(source);
+							return;
+						}
 					}
 				}
-			}
 
-			if (!verification) {
-				candidate = {
-					...candidate,
-					surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash },
-				};
-				try {
+				if (!verification) {
+					candidate = {
+						...candidate,
+						surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash },
+					};
 					candidate.refs = extractRefs(candidate, surface);
-				} catch (e) {
-					setError(`The bundled build could not be read for this site (${e instanceof Error ? e.message : String(e)}). Open its spec in the editor to compile a fresh build.`);
-					setFallbackSource(source);
-					return;
-				}
-				const check = await validateBuild(candidate, surface, { spec: { spec, hash: specHash } });
-				const errors = check.diagnostics.filter((d) => d.severity === 'error');
-				if (errors.length > 0) {
-					setError(`The bundled build does not fit this site's surface: ${errors.map((d) => d.message).join(' ')}`);
-					setFallbackSource(source);
-					return;
-				}
-				if (verify) {
-					setLog((lines) => [...lines, 'Running the build\'s checks against this site…']);
-					verification = await verify(candidate, spec);
-					if (!verification.passed) {
-						const failed = verification.results.filter((r) => !r.passed).map((r) => r.criterion);
-						setError(`Checks failed on this site (${failed.join(', ') || 'unchecked criteria'}). You can open its spec in the editor to recompile.`);
+					const check = await validateBuild(candidate, surface, { spec: { spec, hash: specHash } });
+					const errors = check.diagnostics.filter((d) => d.severity === 'error');
+					if (errors.length > 0) {
+						setError(`The bundled build does not fit this site's surface: ${errors.map((d) => d.message).join(' ')}`);
 						setFallbackSource(source);
 						return;
 					}
-					setLog((lines) => [...lines, 'All checks pass on this site.']);
+					if (verify) {
+						setLog((lines) => [...lines, 'Running the build\'s checks against this site…']);
+						verification = await verify(candidate, spec);
+						if (!verification.passed) {
+							const failed = verification.results.filter((r) => !r.passed).map((r) => r.criterion);
+							setError(`Checks failed on this site (${failed.join(', ') || 'unchecked criteria'}). You can open its spec in the editor to recompile.`);
+							setFallbackSource(source);
+							return;
+						}
+						setLog((lines) => [...lines, 'All checks pass on this site.']);
+					}
 				}
+			} catch (e) {
+				const detail = e instanceof Error ? e.message : ((e as { message?: string }).message ?? String(e));
+				setError(`The bundled build could not be verified on this site (${detail}). Open its spec in the editor to compile a fresh build.`);
+				setFallbackSource(source);
+				return;
 			}
 
 			const version = await apiFetch<{ version: number; state: string }>({
@@ -327,7 +328,7 @@ export function ImportPanel({
 
 	const specErrors = validation?.diagnostics.filter((d) => d.severity === 'error') ?? [];
 	const specWarnings = validation?.diagnostics.filter((d) => d.severity === 'warning') ?? [];
-	const canSubmit = Boolean(parsed?.ok && validation?.spec && specErrors.length === 0 && !conflict && !notForMe && !busy);
+	const canSubmit = Boolean(parsed?.ok && validation?.spec && specErrors.length === 0 && !conflict && !notForMe && !busy && !reading);
 	const needsAdmin =
 		personal &&
 		Boolean(
@@ -355,6 +356,7 @@ export function ImportPanel({
 				value={text}
 				onChange={(e) => {
 					inputVersion.current++;
+					setReading(false);
 					setText(e.target.value);
 					setError(null);
 					setFallbackSource(null);
