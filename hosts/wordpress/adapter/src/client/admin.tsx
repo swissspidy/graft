@@ -268,7 +268,7 @@ function App({ config }: { config: AdminConfig }) {
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
 	const [authoring, setAuthoring] = useState(false);
-	const [authoringSource, setAuthoringSource] = useState<string | undefined>(undefined);
+	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<string | null>(null);
 
@@ -378,7 +378,7 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
-							setAuthoringSource(undefined);
+							setAuthoringHandoff(undefined);
 							setAuthoring(true);
 						}}
 					>
@@ -404,9 +404,9 @@ function App({ config }: { config: AdminConfig }) {
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
 							{...(config.browserVerification ? { startVerifier } : {})}
-							onOpenInEditor={(source) => {
+							onOpenInEditor={(source, personal) => {
 								setImporting(false);
-								setAuthoringSource(source);
+								setAuthoringHandoff({ source, personal, imported: true });
 								setAuthoring(true);
 							}}
 							onCancel={() => setImporting(false)}
@@ -430,7 +430,9 @@ function App({ config }: { config: AdminConfig }) {
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
-							{...(authoringSource !== undefined ? { initialSource: authoringSource } : {})}
+							{...(authoringHandoff
+								? { initialSource: authoringHandoff.source, initialPersonal: authoringHandoff.personal, imported: authoringHandoff.imported }
+								: {})}
 							{...(config.browserVerification
 								? {
 										startVerifier: async () => {
@@ -441,11 +443,11 @@ function App({ config }: { config: AdminConfig }) {
 								: {})}
 							onCancel={() => {
 								setAuthoring(false);
-								setAuthoringSource(undefined);
+								setAuthoringHandoff(undefined);
 							}}
 							onSaved={(message) => {
 								setAuthoring(false);
-								setAuthoringSource(undefined);
+								setAuthoringHandoff(undefined);
 								setSaved(message);
 								void load();
 							}}

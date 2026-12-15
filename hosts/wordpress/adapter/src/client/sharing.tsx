@@ -99,7 +99,7 @@ export interface ImportPanelProps {
 	selfService?: string[];
 	roles?: string[];
 	startVerifier?: () => Promise<(build: Build, spec: Spec, grant?: string[], triggerGrant?: Record<string, string[]>) => Promise<Verification>>;
-	onOpenInEditor(source: string): void;
+	onOpenInEditor(source: string, personal: boolean): void;
 	onCancel(): void;
 	onImported(message: string): void;
 }
@@ -157,7 +157,7 @@ export function ImportPanel({
 		const spec = validation.spec;
 		const source = parsed.value.source;
 		if (!bundled) {
-			onOpenInEditor(source);
+			onOpenInEditor(source, personal);
 			return;
 		}
 
@@ -202,6 +202,8 @@ export function ImportPanel({
 					fromSurface = null;
 				}
 				if (fromSurface) {
+					// Recompute refs against the source surface so sender-provided refs cannot steer staticCheck().
+					candidate.refs = extractRefs(candidate, fromSurface);
 					setLog((lines) => [...lines, 'The bundle was built for another surface; trying the upgrade ladder…']);
 					const upgraded = await upgradeBuild({
 						build: candidate,
@@ -212,12 +214,28 @@ export function ImportPanel({
 						to: surface,
 						verify: (b, g, tg) => verify!(b, spec, g, tg),
 					});
-					if (upgraded.build && upgraded.verification?.passed) {
-						candidate = upgraded.build;
+					const upgradedBuild = upgraded.build;
+					// A brand-new imported version must match its spec's mount slot and requested permissions;
+					// reanchored or needs_approval upgrades require updating the spec in the editor first.
+					const strictCheck =
+						upgradedBuild && upgraded.verification?.passed && (upgraded.outcome === 'survived' || upgraded.outcome === 'migrated')
+							? await validateBuild(upgradedBuild, surface, { spec: { spec, hash: specHash } })
+							: null;
+					const strictErrors = strictCheck?.diagnostics.filter((d) => d.severity === 'error') ?? [];
+					if (upgradedBuild && upgraded.verification?.passed && strictCheck && strictErrors.length === 0) {
+						candidate = upgradedBuild;
 						verification = upgraded.verification;
 						setLog((lines) => [...lines, `Upgraded (${upgraded.outcome}) and all checks pass on this site.`]);
 					} else {
-						setError(`The bundled build could not be upgraded for this site (${upgraded.outcome}). You can open its spec in the editor and compile a fresh build.`);
+						const detail =
+							upgraded.outcome === 'needs_approval'
+								? 'the upgraded build needs permissions the imported spec does not request'
+								: upgraded.outcome === 'reanchored'
+									? 'the upgraded build mounts in a different slot than the imported spec'
+									: strictErrors.length > 0
+										? strictErrors.map((d) => d.message).join(' ')
+										: upgraded.outcome;
+						setError(`The bundled build could not be imported directly for this site (${detail}). Open its spec in the editor to update and compile a fresh build.`);
 						setFallbackSource(source);
 						return;
 					}
@@ -416,7 +434,7 @@ export function ImportPanel({
 						{error}
 						{fallbackSource ? (
 							<div style={{ marginTop: 8 }}>
-								<Button variant="secondary" onClick={() => onOpenInEditor(fallbackSource)}>
+								<Button variant="secondary" onClick={() => onOpenInEditor(fallbackSource, personal)}>
 									Open in editor to compile
 								</Button>
 							</div>

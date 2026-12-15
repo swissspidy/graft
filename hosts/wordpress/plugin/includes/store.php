@@ -847,7 +847,10 @@ function promote_spec( string $spec_id ) {
 	$from_owner = (int) $spec->post_author;
 	set_json_meta( $spec->ID, '_graft_scope', array( 'type' => 'org' ) );
 	delete_post_meta( $spec->ID, '_graft_active_version' );
-	delete_post_meta( $post->ID, '_graft_grant' );
+	// Clear inherited personal grants from every version so no pending sibling can activate without site-wide approval.
+	foreach ( get_version_posts( $spec ) as $sibling ) {
+		delete_post_meta( $sibling->ID, '_graft_grant' );
+	}
 
 	// Verified builds wait for an administrator's site-wide approval; unverified ones wait for a build.
 	$has_verified = false;

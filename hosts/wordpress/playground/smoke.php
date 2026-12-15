@@ -1226,6 +1226,32 @@ check(
 $promote_again = rest( 'POST', '/graft/v1/specs/my-approvals/promote' );
 check( 'promoting a site-wide customization is refused', 400 === $promote_again['status'] && 'graft_not_personal' === $promote_again['code'], $promote_again );
 
+// Regression: promoting a personal spec clears inherited personal grants from pending sibling versions too.
+wp_set_current_user( $self );
+$sib_source_v1               = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: my-sibling', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$sib_manifest                = $waiting['manifest'];
+$sib_manifest['id']          = 'my-sibling';
+$sib_manifest['audience']    = array( 'editor', 'administrator', 'contributor' );
+$sib_build_v1                = $waiting['build'];
+$sib_build_v1['spec']        = array( 'id' => 'my-sibling', 'hash' => Graft\hash_spec( $sib_source_v1 ) );
+$sib_build_v1['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $sib_source_v1, 'manifest' => $sib_manifest, 'scope' => array( 'type' => 'user' ) ) );
+rest( 'POST', '/graft/v1/specs/my-sibling/versions/1/builds', array( 'build' => $sib_build_v1, 'verification' => array( 'passed' => true ) ) );
+$sib_source_v2               = $sib_source_v1 . "\n<!-- v2 -->\n";
+$sib_build_v2                = $waiting['build'];
+$sib_build_v2['spec']        = array( 'id' => 'my-sibling', 'hash' => Graft\hash_spec( $sib_source_v2 ) );
+$sib_build_v2['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $sib_source_v2, 'manifest' => $sib_manifest, 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$sib_promoted = rest( 'POST', '/graft/v1/specs/my-sibling/promote' );
+$sib_v2_after = Graft\version_record( Graft\get_version_post( 'my-sibling', 2 ) );
+$sib_v2_built = rest( 'POST', '/graft/v1/specs/my-sibling/versions/2/builds', array( 'build' => $sib_build_v2, 'verification' => array( 'passed' => true ) ) );
+check(
+	'promoting clears inherited personal grants from pending sibling versions so they cannot auto-activate site-wide',
+	200 === $sib_promoted['status'] && null === $sib_v2_after['grant'] && 'needs_approval' === ( $sib_v2_built['data']['state'] ?? null ),
+	array( $sib_promoted, $sib_v2_after, $sib_v2_built )
+);
+
 
 global $wp_version;
 echo wp_json_encode(
