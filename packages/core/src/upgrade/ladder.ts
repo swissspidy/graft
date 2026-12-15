@@ -81,6 +81,7 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 	];
 	const slotAffected = check.changes.some((c) => c.kind === 'slot');
 	const replaces = await buildHash(build);
+	const frozenChecks = canonicalJson(build.checks);
 
 	let base = build;
 	const tried = new Set<string>();
@@ -100,10 +101,16 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		} else if (rung === 'reanchor') {
 			candidate = await reanchor(base, from, target, options.chooseSlot ? (c) => options.chooseSlot!(c, base) : undefined);
 		} else {
-			candidate = options.regenerate ? await options.regenerate({ previous: build, checks: build.checks, surface: target }) : undefined;
+			candidate = options.regenerate
+				? await options.regenerate({ previous: structuredClone(build), checks: structuredClone(build.checks), surface: target })
+				: undefined;
 		}
 		if (!candidate) {
 			path.push({ state: rung, note: rung === 'regenerate' ? 'no compiler available' : 'does not apply' });
+			continue;
+		}
+		if (canonicalJson(candidate.checks) !== frozenChecks) {
+			path.push({ state: rung, note: 'checks changed; frozen checks must stay unchanged' });
 			continue;
 		}
 

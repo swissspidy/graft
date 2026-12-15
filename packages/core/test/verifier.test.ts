@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildHash, extractRefs, FixtureError, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
+import { buildHash, extractRefs, FixtureError, hashSurface, matchesRecord, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
 import { createCan, fakeSandbox, fixtures, pageBuild, spec, specSource, surface } from './fixtures/acme.ts';
 
 describe('verifyBuild', () => {
@@ -200,5 +200,63 @@ describe('verificationProblem', () => {
 		// Rewriting the record to name another spec or surface does not make it fit.
 		expect(await verificationProblem({ ...verification, spec: { ...verification.spec, hash: 'sha256:other' } }, build)).toMatch(/another version of the spec/);
 		expect(await verificationProblem({ ...verification, surface: { ...verification.surface, hash: 'sha256:other' } }, build)).toMatch(/another surface/);
+	});
+
+	it('records the verified surface hash rather than trusting the build claim', async () => {
+		const build = await pageBuild();
+		build.surface.hash = 'sha256:claimed-by-build';
+		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		expect(verification.surface.hash).toBe(await hashSurface(surface));
+		expect(await verificationProblem(verification, build)).toMatch(/another surface/);
+	});
+});
+
+describe('matchesRecord', () => {
+	it('matches direct own properties and never falls back to nested objects', () => {
+		const row = { id: 1, title: 'Open A', author: { id: 3, name: 'Ada' } };
+		expect(matchesRecord({ id: 1, title: 'Open A' }, row)).toBe(true);
+		expect(matchesRecord({ id: 3 }, row)).toBe(false);
+		expect(matchesRecord({ name: 'Ada' }, row)).toBe(false);
+		expect(matchesRecord({ id: 3 }, { author: { id: 3 } })).toBe(false);
+		expect(matchesRecord({ toString: 'x' }, row)).toBe(false);
+		expect(matchesRecord({ id: 1 }, [{ id: 1 }])).toBe(false);
+	});
+
+	it('matches an extension slot subject directly without falling back to nested objects', async () => {
+		const build = await pageBuild();
+		build.mount = { slot: 'item.actions' };
+		build.data = {};
+		build.ui = {
+			...build.ui,
+			components: [
+				{
+					id: 'root',
+					component: 'Button',
+					actionId: 'close',
+					child: 'close-label',
+					action: { event: { name: 'close', context: { id: { path: '/slot/item/id' } } } },
+				},
+				{ id: 'close-label', component: 'Text', text: 'Close' },
+			],
+		};
+		build.events = { close: { call: 'items.close', input: { id: { $context: 'id' } }, then: ['reload:page'] } };
+		build.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				expect: [
+					{ action: 'close', row: { title: 'Open A' } },
+					{ action: 'close', row: { id: 99 }, available: false },
+				],
+			},
+		];
+		build.refs = extractRefs(build, surface);
+		const sandbox = fakeSandbox();
+		const baseSlots = sandbox.slotInstances.bind(sandbox);
+		sandbox.slotInstances = async (user, slot, options) =>
+			(await baseSlots(user, slot, options)).map((s) => (s.item ? { item: { ...(s.item as object), author: { id: 99, name: 'Ada' } } } : s));
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		expect(result.results[0]!.failures).toEqual([]);
 	});
 });

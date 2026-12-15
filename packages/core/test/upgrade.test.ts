@@ -257,6 +257,46 @@ describe('upgradeBuild', () => {
 		expect(result.extraScopes).toEqual(['items:admin']);
 		expect(result.verification?.passed).toBe(true);
 	});
+
+	it('rejects a regenerated build that changes or mutates the frozen checks', async () => {
+		const to = surfaceB((s) => {
+			s.capabilities['items.list']!.input = { type: 'object', properties: { state: { type: 'string' } }, additionalProperties: false };
+		});
+		const host = { statusKey: 'state' };
+
+		// Replacing checks with weaker ones fails instead of verifying them.
+		let verified = 0;
+		const replaced = await upgrade(await pageBuild(), to, host, {
+			verify: async (candidate, g) => {
+				verified++;
+				return verifyBuild({ build: candidate, spec, surface: to, sandbox: fakeSandbox(host), createCan, grant: g });
+			},
+			regenerate: async ({ previous, checks }) => {
+				const build = structuredClone(previous);
+				build.data.open!.input = { state: 'open' };
+				build.checks = checks.map((c) => ({ ...c, expect: [] }));
+				return build;
+			},
+		});
+		expect(replaced.outcome).toBe('failed');
+		expect(verified).toBe(0);
+		expect(replaced.path.at(-1)).toEqual({ state: 'regenerate', note: 'checks changed; frozen checks must stay unchanged' });
+
+		// Mutating the checks argument in place does not bypass the comparison either.
+		const original = await pageBuild();
+		const snapshot = JSON.stringify(original.checks);
+		const mutated = await upgrade(original, to, host, {
+			regenerate: async ({ previous, checks }) => {
+				checks[0]!.expect = [];
+				previous.data.open!.input = { state: 'open' };
+				previous.checks = checks;
+				return previous;
+			},
+		});
+		expect(mutated.outcome).toBe('failed');
+		expect(JSON.stringify(original.checks)).toBe(snapshot);
+		expect(mutated.path.at(-1)).toEqual({ state: 'regenerate', note: 'checks changed; frozen checks must stay unchanged' });
+	});
 });
 
 describe('runCanary', () => {

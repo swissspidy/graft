@@ -1,9 +1,20 @@
 import Anthropic from '@anthropic-ai/sdk';
-import type { ModelClient } from '@swissspidy/graft-core';
+import type { ModelClient, ModelRequest } from '@swissspidy/graft-core';
+
+export interface AnthropicUsage {
+	purpose: ModelRequest['purpose'];
+	model: string;
+	elapsedMs: number;
+	inputTokens: number | null;
+	outputTokens: number | null;
+	thoughtsTokens: number | null;
+}
 
 export interface AnthropicModelOptions {
 	model?: string;
 	effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+	/** Optional hook called after each completed model call with latency and token usage. */
+	onUsage?: (usage: AnthropicUsage) => void;
 	/** Injected for tests; a default client reads credentials from the environment. */
 	client?: Pick<Anthropic, 'beta'>;
 }
@@ -17,10 +28,11 @@ export const DEFAULT_MODEL = 'claude-opus-5-5';
  * another model, and a final refusal or truncation is an error rather than
  * half an answer.
  */
-export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', client }: AnthropicModelOptions = {}): ModelClient {
+export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', onUsage, client }: AnthropicModelOptions = {}): ModelClient {
 	const api = client ?? new Anthropic();
 	return {
-		async generate({ system, prompt, schema }) {
+		async generate({ purpose, system, prompt, schema }) {
+			const started = Date.now();
 			const stream = api.beta.messages.stream({
 				model,
 				max_tokens: 64000,
@@ -31,6 +43,28 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', client 
 				messages: [{ role: 'user', content: prompt }],
 			});
 			const message = await stream.finalMessage();
+			const usage = (
+				message as {
+					usage?: {
+						input_tokens?: number;
+						cache_creation_input_tokens?: number | null;
+						cache_read_input_tokens?: number | null;
+						output_tokens?: number;
+					};
+				}
+			).usage;
+			const inputTokens =
+				typeof usage?.input_tokens === 'number'
+					? usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0)
+					: null;
+			onUsage?.({
+				purpose,
+				model: message.model ?? model,
+				elapsedMs: Date.now() - started,
+				inputTokens,
+				outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null,
+				thoughtsTokens: null,
+			});
 			if (message.stop_reason === 'refusal') {
 				throw new Error(`The model declined to compile this spec (${message.stop_details?.category ?? 'no category'}).`);
 			}

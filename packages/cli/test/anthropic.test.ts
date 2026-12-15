@@ -9,14 +9,19 @@ function fakeClient(message: Record<string, unknown>) {
 const request = { purpose: 'ui' as const, system: 'SYSTEM', prompt: 'PROMPT', schema: { type: 'object' } };
 
 describe('anthropicModel', () => {
-	it('asks for structured output with a cached system prompt and fallbacks', async () => {
+	it('asks for structured output with a cached system prompt, fallbacks and usage reporting', async () => {
 		const { client, stream } = fakeClient({
 			model: 'claude-opus-5-5',
 			stop_reason: 'end_turn',
+			usage: { input_tokens: 50, cache_creation_input_tokens: 200, cache_read_input_tokens: 1250, output_tokens: 420 },
 			content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '{"nodes":' }, { type: 'text', text: '[],"data":[]}' }],
 		});
-		const response = await anthropicModel({ client }).generate(request);
+		const usages: unknown[] = [];
+		const response = await anthropicModel({ client, onUsage: (u) => usages.push(u) }).generate(request);
 		expect(response).toEqual({ output: { nodes: [], data: [] }, model: 'claude-opus-5-5' });
+		expect(usages).toEqual([
+			expect.objectContaining({ purpose: 'ui', model: 'claude-opus-5-5', inputTokens: 1500, outputTokens: 420, thoughtsTokens: null }),
+		]);
 		expect(stream).toHaveBeenCalledWith({
 			model: 'claude-opus-5-5',
 			max_tokens: 64000,
