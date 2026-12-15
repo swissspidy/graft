@@ -28,9 +28,6 @@ Commands:
     --surface <file>   Surface the build targets (required)
     --spec <file>      Also check it against the spec it implements
     --fix-refs         Recompute refs and hashes and rewrite the file
-    --upgrade          Bring a build in an earlier version of its UI format
-                       (A2UI v0.9) up to the current one, recompute its refs
-                       and rewrite the file
   check <path...>      Check, without a sandbox, that every build under the paths is
                        up to date: its spec (nearest by directory, matched by id)
                        and a surface still have the hashes it claims, and its refs
@@ -115,7 +112,6 @@ export async function main(argv: string[]): Promise<number> {
 				surface: { type: 'string' },
 				spec: { type: 'string' },
 				'fix-refs': { type: 'boolean', default: false },
-				upgrade: { type: 'boolean', default: false },
 			},
 		});
 		const [file] = positionals;
@@ -127,9 +123,8 @@ export async function main(argv: string[]): Promise<number> {
 			surface: values.surface,
 			...(values.spec ? { spec: values.spec } : {}),
 			fixRefs: values['fix-refs'],
-			upgrade: values.upgrade,
 		});
-		console.log(`${result.ok ? '✔' : '✖'} ${file}${result.upgraded ? '  (upgraded)' : result.fixed ? '  (refs recomputed)' : ''}`);
+		console.log(`${result.ok ? '✔' : '✖'} ${file}${result.fixed ? '  (refs recomputed)' : ''}`);
 		for (const d of result.diagnostics) {
 			console.log(`  ${formatBuildDiagnostic(d, values.spec)}`);
 		}

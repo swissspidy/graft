@@ -222,38 +222,3 @@ describe('graft build --fix-refs', () => {
 		expect(readFileSync(build, 'utf8')).toBe(before);
 	});
 });
-
-describe('graft build --upgrade', () => {
-	const files = (dir: string) => ({ build: join(dir, 'builds/upcoming-events.json'), options: { surface: join(dir, 'surface.json'), spec: join(dir, 'specs/upcoming-events.md') } });
-
-	/** The build as A2UI v0.9 wrote it: bindings `{"path"}` and calls `{"call"}`. */
-	function toV09(file: string): void {
-		const text = readFileSync(file, 'utf8').replaceAll('"@path"', '"path"').replaceAll('"@call"', '"call"').replace('"a2ui/v1.0"', '"a2ui/v0.9"');
-		writeFileSync(file, text);
-	}
-
-	it('refuses an A2UI v0.9 build without it', async () => {
-		const { build, options } = files(copyAgency());
-		toV09(build);
-		const result = await checkBuildFile(build, options);
-		expect(result.ok).toBe(false);
-		expect(result.diagnostics.map((d) => d.code)).toContain('a2ui-protocol');
-	});
-
-	it('rewrites an A2UI v0.9 build as v1.0, keeping its spec and surface stamps', async () => {
-		const { build, options } = files(copyAgency());
-		const before = readFileSync(build, 'utf8');
-		toV09(build);
-		expect(await checkBuildFile(build, { ...options, upgrade: true })).toMatchObject({ ok: true, upgraded: true });
-		expect(readFileSync(build, 'utf8')).toBe(before);
-	});
-
-	it('leaves a v1.0 build as it is', async () => {
-		const { build, options } = files(copyAgency());
-		const before = readFileSync(build, 'utf8');
-		const result = await checkBuildFile(build, { ...options, upgrade: true });
-		expect(result).toMatchObject({ ok: true });
-		expect(result.upgraded).toBeUndefined();
-		expect(readFileSync(build, 'utf8')).toBe(before);
-	});
-});

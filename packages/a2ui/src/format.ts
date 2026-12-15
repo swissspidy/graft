@@ -4,7 +4,6 @@ import { CATALOG_GUIDE } from './guide.ts';
 import { snapshotA2UI } from './snapshot.ts';
 import type { A2UIHost } from './walk.ts';
 import { isA2UIBuild, type A2UIBuild, type A2UIComponent, type EventBinding } from './types.ts';
-import { upgradeA2UI } from './upgrade.ts';
 import { collectScopes, validateA2UI } from './validate.ts';
 
 export interface A2UIFormatHost extends A2UIHost {
@@ -29,7 +28,6 @@ export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 		snapshot: (build, ctx, entered) => snapshotA2UI(build as unknown as A2UIBuild, ctx, entered, host),
 		migrate: (build, migration) => migrateA2UI(build as unknown as A2UIBuild, migration) as unknown as Build | undefined,
 		slotPropsUsed: (build) => slotPropsUsedA2UI(build as unknown as A2UIBuild),
-		upgrade: (build) => upgradeA2UI(build as unknown as A2UIBuild) as { build?: Build; problems: string[] },
 		compiler: {
 			system: (spec, surface, notes) => a2uiSystem(spec, surface, host, notes),
 			prompt: (spec, checks, previous, feedback) => a2uiPrompt(spec, checks, previous as unknown as A2UIBuild | undefined, feedback),

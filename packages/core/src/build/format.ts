@@ -43,13 +43,6 @@ export interface UiFormat {
 	migrate(build: Build, migration: Migration): Build | undefined;
 	/** The slot props the UI reads, for re-anchoring. */
 	slotPropsUsed(build: Build): string[];
-	/**
-	 * Brings a build written in an earlier version of the format up to the
-	 * current one, keeping what its checks see; the build as it was when it
-	 * is current. `problems` says why it cannot (then it has to be compiled
-	 * again). The caller recomputes refs.
-	 */
-	upgrade?(build: Build): { build?: Build; problems: string[] };
 	/** The compiler's UI phase for this format; without it, builds in the format are not compiled. */
 	compiler?: UiCompiler;
 }

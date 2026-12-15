@@ -28,11 +28,6 @@ This package has no renderer. It gives core the A2UI format
   snapshot is one drawer (`snapshot.ts`); EmDash's Block Kit renderer is
   another.
 - **Refs, migrations, slot props and the compiler's UI phase** (`format.ts`).
-- **The upgrade from A2UI v0.9** (`upgrade.ts`): rewrites a v0.9 surface
-  as v1.0 (`{"@path"}` and `{"@call"}`, `@checks`, `@accessibility`,
-  component ids that are identifiers, Markdown headings), for
-  `graft build --upgrade`. A v0.9 surface is otherwise refused with
-  `a2ui-protocol`.
 
 `@swissspidy/graft-a2ui/client` is what a browser renderer needs without core's
 validation: the Graft catalog, the data model's seeding, table fields and

@@ -11,14 +11,6 @@ const isBinding = (value: unknown): value is { '@path': string } => isObject(val
 const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } =>
 	isObject(value) && typeof value['@call'] === 'string' && Object.keys(value).every((k) => ['@call', 'args', 'returnType'].includes(k));
 const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
-/** A v0.9 binding or call (`{"path": ...}`, `{"call": ...}`), which v1.0 reads as a plain object. A template's `{"componentId", "path"}` is not one. */
-const legacyKey = (value: Record<string, unknown>): 'path' | 'call' | undefined =>
-	typeof value.path === 'string' && Object.keys(value).length === 1
-		? 'path'
-		: typeof value.call === 'string' && Object.keys(value).every((k) => ['call', 'args', 'returnType'].includes(k))
-			? 'call'
-			: undefined;
-
 /** Envelope keys of a v1.0 component that are not its own properties (`@checks` is one, on the components that take checks). */
 const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
 
@@ -107,13 +99,7 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		return diagnostics;
 	}
 	if (build.ui.protocol !== PROTOCOL) {
-		error(
-			'a2ui-protocol',
-			'/ui/protocol',
-			build.ui.protocol === 'a2ui/v0.9'
-				? 'This is an A2UI v0.9 surface; only A2UI v1.0 surfaces are supported. Upgrade it with `graft build <build> --surface <surface> --upgrade`, or compile it again.'
-				: `Only A2UI v1.0 surfaces ("${PROTOCOL}") are supported, not "${build.ui.protocol}".`,
-		);
+		error('a2ui-protocol', '/ui/protocol', `Only A2UI v1.0 surfaces ("${PROTOCOL}") are supported, not "${build.ui.protocol}". Compile it again.`);
 		return diagnostics;
 	}
 	if (build.ui.catalogId !== host.catalogId) {
@@ -180,10 +166,6 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		}
 		if (!isObject(item)) {
 			return;
-		}
-		const legacy = legacyKey(item);
-		if (legacy) {
-			error('a2ui-legacy-syntax', path, `{"${legacy}": ...} is A2UI v0.9: in v1.0 a ${legacy === 'path' ? 'binding' : 'function call'} is {"@${legacy}": ...}.`);
 		}
 		if (isCall(item)) {
 			const name = item['@call'];

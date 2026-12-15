@@ -27,6 +27,18 @@ describe('A2UI builds', () => {
 		});
 	});
 
+	it('are refused unless they are A2UI v1.0, and so are component ids that are not identifiers', async () => {
+		const old = await a2uiBuild((b) => {
+			b.ui.protocol = 'a2ui/v0.9';
+		});
+		expect((await validateBuild(old, surface)).diagnostics.map((d) => d.code)).toContain('a2ui-protocol');
+		const hyphen = await a2uiBuild((b) => {
+			b.ui.components[2]!.id = 'open-items';
+			(b.ui.components[0]!.children as string[]).splice((b.ui.components[0]!.children as string[]).indexOf('list'), 1, 'open-items');
+		});
+		expect((await validateBuild(hyphen, surface)).diagnostics.filter((d) => d.code === 'a2ui-component-id').map((d) => d.path)).toEqual(['/ui/components/2/id']);
+	});
+
 	it('pass their frozen checks, and fail the one a mistake breaks', async () => {
 		const good = await verifyBuild({ build: await a2uiBuild(), spec, surface, sandbox: fakeSandbox(), createCan });
 		expect(good.results.filter((r) => !r.passed)).toEqual([]);
