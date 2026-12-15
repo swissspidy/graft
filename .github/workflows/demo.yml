@@ -32,12 +32,16 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: Build the demo (verifies the examples in Playground)
-        run: pnpm demo:build --out _site --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
+      - name: Verify the example builds against their criteria
+        run: pnpm verify:examples --out "$RUNNER_TEMP/verifications"
+      - name: Build the demo
+        run: pnpm demo:build --out _site --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/" --verifications "$RUNNER_TEMP/verifications"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
         run: pnpm test:demo
+        env:
+          GRAFT_VERIFICATIONS_DIR: ${{ runner.temp }}/verifications
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site

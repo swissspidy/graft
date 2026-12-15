@@ -7,6 +7,14 @@
 
 require '/wordpress/wp-load.php';
 
+// Smoke test users never log in with passwords; keep bcrypt cost minimal in PHP-WASM.
+add_filter(
+	'wp_hash_password_options',
+	static function (): array {
+		return array( 'cost' => 4 );
+	}
+);
+
 $checks = array();
 function check( string $name, bool $ok, $detail = null ): void {
 	global $checks;

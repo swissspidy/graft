@@ -20,7 +20,11 @@ const dir = fileURLToPath(new URL('../../../test-results/e2e-agency', import.met
 await rm(dir, { recursive: true, force: true });
 await mkdir(dir, { recursive: true });
 const surface = JSON.parse(await readFile(join(agencyDir, 'surface.json'), 'utf8'));
-await writeFile(join(dir, 'examples.json'), JSON.stringify(await exampleFixtures({ dir: agencyDir, verifyAgainst: surface })));
+const verificationsDir = process.env.GRAFT_AGENCY_VERIFICATIONS_DIR ?? process.env.GRAFT_VERIFICATIONS_DIR;
+await writeFile(
+	join(dir, 'examples.json'),
+	JSON.stringify(await exampleFixtures({ dir: agencyDir, verifyAgainst: surface, ...(verificationsDir ? { verificationsDir } : {}) })),
+);
 await writeFile(
 	join(dir, 'blueprint.json'),
 	JSON.stringify({

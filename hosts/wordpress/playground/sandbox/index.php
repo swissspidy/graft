@@ -26,6 +26,14 @@
 require dirname( __DIR__ ) . '/wp-load.php';
 require_once ABSPATH . 'wp-admin/includes/user.php';
 
+// Verification fixtures never log in with passwords; keep bcrypt cost minimal in PHP-WASM.
+add_filter(
+	'wp_hash_password_options',
+	static function (): array {
+		return array( 'cost' => 4 );
+	}
+);
+
 header( 'Content-Type: application/json' );
 
 function respond( $data, int $status = 200 ): void {

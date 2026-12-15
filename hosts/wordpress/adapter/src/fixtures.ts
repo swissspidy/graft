@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hashSpec, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, hashSurface, validateSpec, verificationProblem, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
 import './a2ui.ts';
 import { verifyInWordPress } from './verify.ts';
 
@@ -17,12 +18,45 @@ export interface ExampleFixture {
 	verification?: Verification;
 }
 
+export interface ExampleFixturesOptions {
+	verifyAgainst?: Surface;
+	dir?: string;
+	buildsDir?: string;
+	/**
+	 * Directory of `<spec-id>.json` verification records (as written by
+	 * `graft verify --out <dir>`). A record is reused only when it passes
+	 * `verificationProblem` and matches the build, spec and surface hashes;
+	 * anything missing or stale is verified in WordPress as usual.
+	 */
+	verificationsDir?: string;
+}
+
+async function readValidVerification(dir: string, fixture: ExampleFixture, surfaceHash: string): Promise<Verification | undefined> {
+	if (!fixture.build) {
+		return undefined;
+	}
+	const id = String(fixture.manifest.id);
+	let record: Verification;
+	try {
+		record = JSON.parse(await readFile(join(dir, `${id}.json`), 'utf8')) as Verification;
+	} catch {
+		return undefined;
+	}
+	if (record.spec?.hash !== fixture.hash || record.surface?.hash !== surfaceHash) {
+		return undefined;
+	}
+	if (await verificationProblem(record, fixture.build as unknown as Build)) {
+		return undefined;
+	}
+	return record;
+}
+
 /**
  * The example specs and their hand-written builds, prepared for PHP. With a
  * surface, every build is verified in a WordPress sandbox first and the
  * verification record is included.
  */
-export async function exampleFixtures(options: { verifyAgainst?: Surface; dir?: string; buildsDir?: string } = {}): Promise<Record<string, ExampleFixture>> {
+export async function exampleFixtures(options: ExampleFixturesOptions = {}): Promise<Record<string, ExampleFixture>> {
 	const dir = options.dir ?? examplesDir;
 	// The builds may come from elsewhere.
 	const buildsDir = options.buildsDir ?? `${dir}/builds`;
@@ -52,16 +86,30 @@ export async function exampleFixtures(options: { verifyAgainst?: Surface; dir?: 
 	}
 	const surface = options.verifyAgainst;
 	if (surface) {
-		const withBuilds = Object.values(fixtures).filter((f) => f.build);
-		const verifications = await verifyInWordPress(
-			withBuilds.map((f) => ({ build: f.build as unknown as Build, spec: validateSpec(f.source).spec!, surface })),
-		);
-		withBuilds.forEach((fixture, i) => {
-			fixture.verification = verifications[i]!;
-			if (!verifications[i]!.passed) {
-				throw new Error(`The example build for ${fixture.manifest.id} does not pass verification.`);
+		const surfaceHash = await hashSurface(surface);
+		const unverified: ExampleFixture[] = [];
+		for (const fixture of Object.values(fixtures)) {
+			if (!fixture.build) {
+				continue;
 			}
-		});
+			const reused = options.verificationsDir ? await readValidVerification(options.verificationsDir, fixture, surfaceHash) : undefined;
+			if (reused) {
+				fixture.verification = reused;
+			} else {
+				unverified.push(fixture);
+			}
+		}
+		if (unverified.length > 0) {
+			const verifications = await verifyInWordPress(
+				unverified.map((f) => ({ build: f.build as unknown as Build, spec: validateSpec(f.source).spec!, surface })),
+			);
+			unverified.forEach((fixture, i) => {
+				fixture.verification = verifications[i]!;
+				if (!verifications[i]!.passed) {
+					throw new Error(`The example build for ${fixture.manifest.id} does not pass verification.`);
+				}
+			});
+		}
 	}
 	return fixtures;
 }

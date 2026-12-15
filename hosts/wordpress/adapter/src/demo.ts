@@ -19,16 +19,18 @@ import { DEFAULT_PHP, paths } from './playground.ts';
  * served from; the blueprint fetches the other files from there.
  */
 
-const USAGE = `Usage: demo:build [--out <dir>] [--base-url <url>]
+const USAGE = `Usage: demo:build [--out <dir>] [--base-url <url>] [--verifications <dir>]
 
-  --out <dir>        Where to write the demo (default: dist/demo)
-  --base-url <url>   Where the directory is served from
-                     (default: https://swissspidy.github.io/graft/)`;
+  --out <dir>            Where to write the demo (default: dist/demo)
+  --base-url <url>       Where the directory is served from
+                         (default: https://swissspidy.github.io/graft/)
+  --verifications <dir>  Reuse matching verification records written by graft verify --out`;
 
 const { values } = parseArgs({
 	options: {
 		out: { type: 'string', default: fileURLToPath(new URL('../../../../dist/demo', import.meta.url)) },
 		'base-url': { type: 'string', default: 'https://swissspidy.github.io/graft/' },
+		verifications: { type: 'string' },
 		help: { type: 'boolean', short: 'h' },
 	},
 });
@@ -40,6 +42,7 @@ if (values.help) {
 // Absolute: zip runs inside the staging directory.
 const out = resolve(values.out!);
 const base = values['base-url']!.endsWith('/') ? values['base-url']! : `${values['base-url']}/`;
+const verificationsDir = values.verifications ? resolve(values.verifications) : process.env.GRAFT_VERIFICATIONS_DIR;
 const wp = '7.1';
 
 await rm(out, { recursive: true, force: true });
@@ -54,7 +57,10 @@ await rm(staging, { recursive: true, force: true });
 
 // The examples, verified: the plugin only serves verified builds.
 const surface = JSON.parse(await readFile(join(paths.surfaces, `${wp}.json`), 'utf8'));
-await writeFile(join(out, 'demo.json'), JSON.stringify(await exampleFixtures({ verifyAgainst: surface })));
+await writeFile(
+	join(out, 'demo.json'),
+	JSON.stringify(await exampleFixtures({ verifyAgainst: surface, ...(verificationsDir ? { verificationsDir } : {}) })),
+);
 await copyFile(join(paths.playground, 'seed-demo.php'), join(out, 'seed-demo.php'));
 
 const blueprint = {

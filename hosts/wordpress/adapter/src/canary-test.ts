@@ -1,14 +1,15 @@
+import { availableParallelism } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { formatCanaryReport, type Build, type Surface, type Value } from '@swissspidy/graft-core';
+import { formatCanaryReport, type Build, type CanaryReport, type Surface, type Value } from '@swissspidy/graft-core';
 import './a2ui.ts';
-import { loadCorpus, runWordPressCanary, scenarios } from './canary.ts';
+import { loadCorpus, runWordPressCanary, scenarios, type Scenario } from './canary.ts';
 import { paths } from './playground.ts';
-import { startSandbox } from './sandbox.ts';
+import { startSandbox, type WordPressSandbox } from './sandbox.ts';
 
 /**
- * Runs every synthetic scenario against the canary corpus in one WordPress
- * sandbox and checks each customization reaches the expected outcome.
+ * Runs every synthetic scenario against the canary corpus in WordPress
+ * sandboxes and checks each customization reaches the expected outcome.
  *
  * Regeneration normally calls the compiler (Claude). Here a scripted
  * regenerator stands in: it renames "status" to "statuses" in data inputs,
@@ -37,18 +38,53 @@ async function scriptedRegenerate({ previous, surface }: { previous: Build; surf
 	return build;
 }
 
-const sandbox = await startSandbox();
+// --scenario <name> runs one.
+const only = process.argv.includes('--scenario') ? process.argv[process.argv.indexOf('--scenario') + 1] : undefined;
+const chosen = scenarios.filter((s) => !only || s.name === only);
 let mismatches = 0;
-try {
-	// --scenario <name> runs one.
-	const only = process.argv.includes('--scenario') ? process.argv[process.argv.indexOf('--scenario') + 1] : undefined;
-	const chosen = scenarios.filter((s) => !only || s.name === only);
-	if (chosen.length === 0) {
-		mismatches++;
-		console.log(`✖ No scenario "${only}". Scenarios: ${scenarios.map((s) => s.name).join(', ')}.`);
+if (chosen.length === 0) {
+	mismatches++;
+	console.log(`✖ No scenario "${only}". Scenarios: ${scenarios.map((s) => s.name).join(', ')}.`);
+} else {
+	const envConcurrency = Number(process.env.GRAFT_VERIFY_CONCURRENCY);
+	const requested = Number.isInteger(envConcurrency) && envConcurrency >= 1 ? envConcurrency : Math.min(4, availableParallelism());
+	const workerCount = Math.max(1, Math.min(chosen.length, requested));
+	// Warm Playground's download cache with the first sandbox before booting the rest in parallel.
+	const first = await startSandbox();
+	const sandboxes: WordPressSandbox[] = [first];
+	const reports = new Array<{ scenario: Scenario; report: CanaryReport }>(chosen.length);
+	let next = 0;
+	let closing = false;
+
+	const work = async (sandbox: WordPressSandbox): Promise<void> => {
+		while (!closing && next < chosen.length) {
+			const i = next++;
+			const scenario = chosen[i]!;
+			const { report } = await runWordPressCanary({ corpus, from, scenario, sandbox, regenerate: scriptedRegenerate });
+			reports[i] = { scenario, report };
+		}
+	};
+
+	try {
+		const extra = Array.from({ length: workerCount - 1 }, async () => {
+			if (closing || next >= chosen.length) {
+				return;
+			}
+			const sandbox = await startSandbox();
+			if (closing) {
+				await sandbox.close();
+				return;
+			}
+			sandboxes.push(sandbox);
+			await work(sandbox);
+		});
+		await Promise.all([work(first), ...extra]);
+	} finally {
+		closing = true;
+		await Promise.allSettled(sandboxes.map((s) => s.close()));
 	}
-	for (const scenario of chosen) {
-		const { report } = await runWordPressCanary({ corpus, from, scenario, sandbox, regenerate: scriptedRegenerate });
+
+	for (const { scenario, report } of reports) {
 		console.log(`\n## ${scenario.name}: ${scenario.description}\n`);
 		console.log(formatCanaryReport(report));
 		// A customization the corpus lost would otherwise pass by not being there.
@@ -67,8 +103,6 @@ try {
 			}
 		}
 	}
-} finally {
-	await sandbox.close();
 }
 console.log(mismatches ? `\n${mismatches} unexpected outcome(s)` : '\nEvery scenario reached the expected outcomes.');
 process.exitCode = mismatches ? 1 : 0;

@@ -9,6 +9,14 @@
 
 require_once '/wordpress/wp-load.php';
 
+// Throwaway e2e test site; keep bcrypt cost minimal so seeding and Playwright logins are fast in PHP-WASM.
+add_filter(
+	'wp_hash_password_options',
+	static function (): array {
+		return array( 'cost' => 4 );
+	}
+);
+
 wp_update_user(
 	array(
 		'ID'        => 1,
