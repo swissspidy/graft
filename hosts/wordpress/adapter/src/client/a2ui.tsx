@@ -80,9 +80,14 @@ function Table({ context }: ViewProps<unknown>) {
 		}
 		return at.resolveDynamicValue(value);
 	};
+	// As web_core's binder runs a Button's action: a local call runs in the row's scope; an event's context is resolved there, then dispatched.
 	const invoke = async (onClick: unknown) => {
 		const { action, path } = onClick as { action: Record<string, unknown>; path: string };
-		await new ComponentContext(surface, context.componentModel.id, path).dispatchAction(action);
+		const row = new ComponentContext(surface, context.componentModel.id, path);
+		const resolved = await row.dataContext.resolveAction(action, { userActivation: true });
+		if (!('functionCall' in action) && resolved !== undefined) {
+			await row.dispatchAction(resolved as Record<string, unknown>);
+		}
 	};
 
 	return (
