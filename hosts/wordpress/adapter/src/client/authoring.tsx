@@ -67,10 +67,12 @@ export interface AuthoringProps {
 	selfService?: string[];
 	/** The author's roles on the site: a customization of their own is shown to them as one of its audience. */
 	roles?: string[];
+	/** Optional starting spec source (e.g. from importing a spec-only file). */
+	initialSource?: string;
 }
 
-export function Authoring({ surface, onSaved, onCancel, startVerifier, personalOnly = false, selfService = [], roles = [] }: AuthoringProps) {
-	const [source, setSource] = useState(TEMPLATE);
+export function Authoring({ surface, onSaved, onCancel, startVerifier, personalOnly = false, selfService = [], roles = [], initialSource }: AuthoringProps) {
+	const [source, setSource] = useState(initialSource ?? TEMPLATE);
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);

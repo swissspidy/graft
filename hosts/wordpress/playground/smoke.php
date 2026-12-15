@@ -1166,6 +1166,66 @@ check( 'an experiment whose version stops being live ends without a decision', n
 $ended = rest( 'DELETE', '/graft/v1/specs/headline-check/experiment', array( 'outcome' => 'keep' ) );
 check( 'ending one that is not running says so', 404 === $ended['status'] && 'graft_experiment_none' === $ended['code'], $ended );
 
+// Sharing: export bundle, imports policy, and promoting a personal customization.
+wp_set_current_user( $admin );
+$exported = rest( 'GET', '/graft/v1/specs/review-queue/export' );
+check(
+	'export returns a portable CustomizationBundle with verified builds and no site-specific grant',
+	200 === $exported['status']
+		&& 1 === ( $exported['data']['graft'] ?? null )
+		&& 'customization' === ( $exported['data']['kind'] ?? null )
+		&& ! empty( $exported['data']['spec']['source'] )
+		&& ! empty( $exported['data']['builds'] )
+		&& ! isset( $exported['data']['grant'] ),
+	$exported
+);
+wp_set_current_user( $self );
+check( 'non-administrators cannot export a site-wide customization', 403 === rest( 'GET', '/graft/v1/specs/review-queue/export' )['status'] );
+check( 'people can export their own personal customization', 200 === rest( 'GET', '/graft/v1/specs/my-approvals/export' )['status'] );
+check( 'non-administrators cannot promote a personal customization', 403 === rest( 'POST', '/graft/v1/specs/my-approvals/promote' )['status'] );
+
+wp_set_current_user( $admin );
+$block_imports = static fn( array $p ): array => array_merge( $p, array( 'imports' => false ) );
+add_filter( 'graft_policy', $block_imports );
+$blocked_import = rest(
+	'POST',
+	'/graft/v1/specs',
+	array(
+		'source'   => str_replace( 'id: waiting-posts', 'id: imported-waiting', $waiting['source'] ),
+		'manifest' => array_merge( $waiting['manifest'], array( 'id' => 'imported-waiting' ) ),
+		'imported' => true,
+	)
+);
+remove_filter( 'graft_policy', $block_imports );
+check( 'policy imports: false refuses imported customizations', 403 === $blocked_import['status'] && 'graft_policy_imports' === $blocked_import['code'], $blocked_import );
+
+$ok_import = rest(
+	'POST',
+	'/graft/v1/specs',
+	array(
+		'source'   => str_replace( 'id: waiting-posts', 'id: imported-waiting', $waiting['source'] ),
+		'manifest' => array_merge( $waiting['manifest'], array( 'id' => 'imported-waiting' ) ),
+		'imported' => true,
+	)
+);
+$import_log = Graft\change_log();
+check( 'importing records an imported change-log entry', 201 === $ok_import['status'] && 'imported' === ( end( $import_log )['what'] ?? null ), array( $ok_import, end( $import_log ) ) );
+
+$promoted        = rest( 'POST', '/graft/v1/specs/my-approvals/promote' );
+$promoted_record = Graft\version_record( Graft\get_version_post( 'my-approvals', 1 ) );
+$promote_log     = Graft\change_log();
+check(
+	'promoting a personal customization moves it to site-wide needs_approval with its grant cleared',
+	200 === $promoted['status']
+		&& 'org' === ( $promoted_record['scope']['type'] ?? null )
+		&& 'needs_approval' === $promoted_record['state']
+		&& null === $promoted_record['grant']
+		&& 'promoted' === ( end( $promote_log )['what'] ?? null ),
+	array( $promoted, $promoted_record, end( $promote_log ) )
+);
+$promote_again = rest( 'POST', '/graft/v1/specs/my-approvals/promote' );
+check( 'promoting a site-wide customization is refused', 400 === $promote_again['status'] && 'graft_not_personal' === $promote_again['code'], $promote_again );
+
 
 global $wp_version;
 echo wp_json_encode(

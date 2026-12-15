@@ -33,6 +33,8 @@ const verbs: Record<string, string> = {
 	verified_within_grant: 'put live',
 	verified_needs_grant: 'sent for approval',
 	submit: 'submitted',
+	imported: 'imported',
+	promoted: 'promoted to site-wide',
 };
 
 /** What an entry says, in one sentence. */

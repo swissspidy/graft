@@ -14,6 +14,7 @@ import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.t
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
 import { Experiment, type ExperimentOptions, type ExperimentView } from './experiment.tsx';
+import { downloadBundle, ImportPanel } from './sharing.tsx';
 
 /**
  * Tools → Customizations: every spec on the site with its state, the
@@ -31,6 +32,7 @@ interface AdminConfig {
 		managedBy: string | null;
 		contact: string | null;
 		authoring: boolean;
+		imports?: boolean;
 		/** Slot titles customizations may use; null for all. */
 		slots: string[] | null;
 		/** What administrators may allow; null for everything. */
@@ -116,6 +118,8 @@ function Version({
 	version,
 	config,
 	onEvent,
+	onExport,
+	onPromote,
 	busy,
 	managed,
 	own = false,
@@ -125,6 +129,8 @@ function Version({
 	version: VersionRecord;
 	config: AdminConfig;
 	onEvent(event: string): void;
+	onExport(): void;
+	onPromote?: () => void;
 	busy: boolean;
 	managed: boolean;
 	own?: boolean;
@@ -227,7 +233,7 @@ function Version({
 				</p>
 			) : null}
 
-			<div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+			<div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
 				{/* What someone wrote for themselves they may take down; approving is an administrator's. */}
 				{(managed ? [] : (actions[version.state] ?? []).filter((action) => !own || action.event === 'archive')).map((action) => (
 					<Button
@@ -242,6 +248,14 @@ function Version({
 						{action.label}
 					</Button>
 				))}
+				{onPromote ? (
+					<Button variant="secondary" isBusy={busy} disabled={busy} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
+						Promote to site-wide
+					</Button>
+				) : null}
+				<Button variant="tertiary" disabled={busy} aria-describedby={describedBy} onClick={onExport}>
+					Export
+				</Button>
 			</div>
 		</div>
 	);
@@ -254,6 +268,8 @@ function App({ config }: { config: AdminConfig }) {
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
 	const [authoring, setAuthoring] = useState(false);
+	const [authoringSource, setAuthoringSource] = useState<string | undefined>(undefined);
+	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<string | null>(null);
 
 	const load = useCallback(async () => {
@@ -293,9 +309,34 @@ function App({ config }: { config: AdminConfig }) {
 		}
 	};
 
+	const onExport = async (spec: SpecRecord, version: VersionRecord) => {
+		setError(null);
+		try {
+			await downloadBundle(spec.spec_id, version.version);
+		} catch (e) {
+			setError((e as { message?: string }).message ?? 'Could not export this customization.');
+		}
+	};
+
+	const onPromote = async (spec: SpecRecord) => {
+		setBusy(spec.spec_id);
+		setError(null);
+		try {
+			await apiFetch({ path: `/graft/v1/specs/${spec.spec_id}/promote`, method: 'POST' });
+			setSaved(`Promoted "${spec.title}" to a site-wide customization. Review its permissions and approve it to put it live.`);
+			await load();
+		} catch (e) {
+			setError((e as { message?: string }).message ?? 'Could not promote this customization.');
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const importsAllowed = config.policy.authoring && config.policy.imports !== false;
+
 	return (
 		<div className="graft-admin" style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 960 }}>
-			{config.policy.managedBy || config.policy.slots || config.policy.scopes || config.policy.triggers !== null || !config.policy.authoring ? <PolicyNotice policy={config.policy} /> : null}
+			{config.policy.managedBy || config.policy.slots || config.policy.scopes || config.policy.triggers !== null || !config.policy.authoring || config.policy.imports === false ? <PolicyNotice policy={config.policy} /> : null}
 			{config.safeMode ? (
 				<Notice status="warning" isDismissible={false}>
 					<span data-graft-safe-mode="">
@@ -332,12 +373,51 @@ function App({ config }: { config: AdminConfig }) {
 					{saved}
 				</Notice>
 			) : null}
-			{config.surface && !authoring && config.policy.authoring ? (
-				<div>
-					<Button variant="primary" onClick={() => setAuthoring(true)}>
+			{config.surface && !authoring && !importing && config.policy.authoring ? (
+				<div style={{ display: 'flex', gap: 8 }}>
+					<Button
+						variant="primary"
+						onClick={() => {
+							setAuthoringSource(undefined);
+							setAuthoring(true);
+						}}
+					>
 						New customization
 					</Button>
+					{importsAllowed ? (
+						<Button variant="secondary" onClick={() => setImporting(true)}>
+							Import
+						</Button>
+					) : null}
 				</div>
+			) : null}
+			{config.surface && importing ? (
+				<Card>
+					<CardHeader>
+						<h2 style={{ margin: 0, fontSize: 'inherit' }}>Import customization</h2>
+					</CardHeader>
+					<CardBody>
+						<ImportPanel
+							surface={config.surface}
+							existing={specs ?? []}
+							personalOnly={!admin}
+							selfService={config.selfService ?? []}
+							roles={config.roles ?? []}
+							{...(config.browserVerification ? { startVerifier } : {})}
+							onOpenInEditor={(source) => {
+								setImporting(false);
+								setAuthoringSource(source);
+								setAuthoring(true);
+							}}
+							onCancel={() => setImporting(false)}
+							onImported={(message) => {
+								setImporting(false);
+								setSaved(message);
+								void load();
+							}}
+						/>
+					</CardBody>
+				</Card>
 			) : null}
 			{config.surface && authoring ? (
 				<Card>
@@ -350,6 +430,7 @@ function App({ config }: { config: AdminConfig }) {
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
+							{...(authoringSource !== undefined ? { initialSource: authoringSource } : {})}
 							{...(config.browserVerification
 								? {
 										startVerifier: async () => {
@@ -358,9 +439,13 @@ function App({ config }: { config: AdminConfig }) {
 										},
 									}
 								: {})}
-							onCancel={() => setAuthoring(false)}
+							onCancel={() => {
+								setAuthoring(false);
+								setAuthoringSource(undefined);
+							}}
 							onSaved={(message) => {
 								setAuthoring(false);
+								setAuthoringSource(undefined);
 								setSaved(message);
 								void load();
 							}}
@@ -405,6 +490,10 @@ function App({ config }: { config: AdminConfig }) {
 											managed={spec.managed_by !== null}
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
+											onExport={() => void onExport(spec, version)}
+											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
+												? { onPromote: () => void onPromote(spec) }
+												: {})}
 										/>
 										{admin && config.experiments && version === active && version.state === 'active' ? (
 											<Experiment
@@ -439,6 +528,7 @@ function PolicyNotice({ policy }: { policy: AdminConfig['policy'] }) {
 					{policy.managedBy ? <>This site is maintained by <strong>{policy.managedBy}</strong>. </> : null}
 					{policy.authoring ? null : `${who} does not allow new customizations here; the ones below come with the site.`}
 				</p>
+				{policy.authoring && policy.imports === false ? <p>{who} does not allow importing customizations from outside this site.</p> : null}
 				{policy.authoring && policy.slots ? <p>Customizations can go in: {policy.slots.join(', ')}.</p> : null}
 				{policy.authoring && policy.scopes ? <p>Customizations may: {policy.scopes.map((s) => s.charAt(0).toLowerCase() + s.slice(1)).join('; ')}.</p> : null}
 				{policy.triggers === false ? <p>Customizations may not act on their own.</p> : null}
