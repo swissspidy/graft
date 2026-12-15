@@ -1252,6 +1252,36 @@ check(
 	array( $sib_promoted, $sib_v2_after, $sib_v2_built )
 );
 
+// Regression: a zero-scope build with no grant (such as a pending sibling after promotion) still requires site-wide approval.
+wp_set_current_user( $self );
+$zero_source_v1                   = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: my-zero-scope', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$zero_manifest                    = $waiting['manifest'];
+$zero_manifest['id']              = 'my-zero-scope';
+$zero_manifest['audience']        = array( 'editor', 'administrator', 'contributor' );
+$zero_manifest['permissions']     = array();
+$zero_build_base                  = $waiting['build'];
+$zero_build_base['data']          = array();
+$zero_build_base['refs']['capabilities'] = array();
+$zero_build_base['refs']['scopes']       = array();
+$zero_build_v1                    = $zero_build_base;
+$zero_build_v1['spec']            = array( 'id' => 'my-zero-scope', 'hash' => Graft\hash_spec( $zero_source_v1 ) );
+$zero_build_v1['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $zero_source_v1, 'manifest' => $zero_manifest, 'scope' => array( 'type' => 'user' ) ) );
+rest( 'POST', '/graft/v1/specs/my-zero-scope/versions/1/builds', array( 'build' => $zero_build_v1, 'verification' => array( 'passed' => true ) ) );
+$zero_source_v2                   = $zero_source_v1 . "\n<!-- v2 -->\n";
+$zero_build_v2                    = $zero_build_base;
+$zero_build_v2['spec']            = array( 'id' => 'my-zero-scope', 'hash' => Graft\hash_spec( $zero_source_v2 ) );
+$zero_build_v2['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $zero_source_v2, 'manifest' => $zero_manifest, 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$zero_promoted = rest( 'POST', '/graft/v1/specs/my-zero-scope/promote' );
+$zero_v2_built = rest( 'POST', '/graft/v1/specs/my-zero-scope/versions/2/builds', array( 'build' => $zero_build_v2, 'verification' => array( 'passed' => true ) ) );
+check(
+	'zero-scope pending sibling after promotion still waits for site-wide approval',
+	200 === $zero_promoted['status'] && 'needs_approval' === ( $zero_v2_built['data']['state'] ?? null ),
+	array( $zero_promoted, $zero_v2_built )
+);
+
 
 global $wp_version;
 echo wp_json_encode(

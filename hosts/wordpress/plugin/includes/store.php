@@ -541,6 +541,9 @@ function grant_covers_build( ?array $grant, array $build ): bool {
  * @return bool
  */
 function grant_covers( ?array $grant, array $scopes ): bool {
+	if ( null === $grant ) {
+		return false;
+	}
 	$granted = is_array( $grant['scopes'] ?? null ) ? $grant['scopes'] : array();
 	return array() === array_diff( $scopes, $granted );
 }

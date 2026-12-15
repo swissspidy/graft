@@ -203,7 +203,13 @@ export function ImportPanel({
 				}
 				if (fromSurface) {
 					// Recompute refs against the source surface so sender-provided refs cannot steer staticCheck().
-					candidate.refs = extractRefs(candidate, fromSurface);
+					try {
+						candidate.refs = extractRefs(candidate, fromSurface);
+					} catch (e) {
+						setError(`The bundled build could not be read for this site (${e instanceof Error ? e.message : String(e)}). Open its spec in the editor to compile a fresh build.`);
+						setFallbackSource(source);
+						return;
+					}
 					setLog((lines) => [...lines, 'The bundle was built for another surface; trying the upgrade ladder…']);
 					const upgraded = await upgradeBuild({
 						build: candidate,
@@ -247,7 +253,13 @@ export function ImportPanel({
 					...candidate,
 					surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash },
 				};
-				candidate.refs = extractRefs(candidate, surface);
+				try {
+					candidate.refs = extractRefs(candidate, surface);
+				} catch (e) {
+					setError(`The bundled build could not be read for this site (${e instanceof Error ? e.message : String(e)}). Open its spec in the editor to compile a fresh build.`);
+					setFallbackSource(source);
+					return;
+				}
 				const check = await validateBuild(candidate, surface, { spec: { spec, hash: specHash } });
 				const errors = check.diagnostics.filter((d) => d.severity === 'error');
 				if (errors.length > 0) {
