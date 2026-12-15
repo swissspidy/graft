@@ -43,12 +43,25 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', onUsage
 				messages: [{ role: 'user', content: prompt }],
 			});
 			const message = await stream.finalMessage();
-			const usage = (message as { usage?: { input_tokens?: number; output_tokens?: number } }).usage;
+			const usage = (
+				message as {
+					usage?: {
+						input_tokens?: number;
+						cache_creation_input_tokens?: number | null;
+						cache_read_input_tokens?: number | null;
+						output_tokens?: number;
+					};
+				}
+			).usage;
+			const inputTokens =
+				typeof usage?.input_tokens === 'number'
+					? usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0)
+					: null;
 			onUsage?.({
 				purpose,
 				model: message.model ?? model,
 				elapsedMs: Date.now() - started,
-				inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : null,
+				inputTokens,
 				outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null,
 				thoughtsTokens: null,
 			});

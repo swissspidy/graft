@@ -1,4 +1,5 @@
-import { appendFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { compileSpec, hashSpec, validateSpec, type Build, type Spec, type Surface } from '../packages/core/src/index.ts';
@@ -168,7 +169,14 @@ async function loadExistingKeys(file: string): Promise<Set<string>> {
 	}
 
 	if (trimmedTail || (content.length > 0 && !content.endsWith('\n'))) {
-		await writeFile(file, validLines.length > 0 ? validLines.join('\n') + '\n' : '');
+		const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+		try {
+			await writeFile(tmp, validLines.length > 0 ? validLines.join('\n') + '\n' : '');
+			await rename(tmp, file);
+		} catch (error) {
+			await unlink(tmp).catch(() => {});
+			throw error;
+		}
 	}
 	return keys;
 }

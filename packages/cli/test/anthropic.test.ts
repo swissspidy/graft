@@ -13,7 +13,7 @@ describe('anthropicModel', () => {
 		const { client, stream } = fakeClient({
 			model: 'claude-opus-5-5',
 			stop_reason: 'end_turn',
-			usage: { input_tokens: 1500, output_tokens: 420 },
+			usage: { input_tokens: 50, cache_creation_input_tokens: 200, cache_read_input_tokens: 1250, output_tokens: 420 },
 			content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '{"nodes":' }, { type: 'text', text: '[],"data":[]}' }],
 		});
 		const usages: unknown[] = [];
