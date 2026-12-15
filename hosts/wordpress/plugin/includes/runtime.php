@@ -274,6 +274,7 @@ function admin_policy(): array {
 		'managedBy' => $policy['managed_by'],
 		'contact'   => $policy['contact'],
 		'authoring' => $policy['authoring'],
+		'imports'   => $policy['imports'],
 		'slots'     => null === $policy['slots'] ? null : array_values(
 			array_map(
 				static function ( string $slot ) use ( $slots ): string {

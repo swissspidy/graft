@@ -1166,6 +1166,122 @@ check( 'an experiment whose version stops being live ends without a decision', n
 $ended = rest( 'DELETE', '/graft/v1/specs/headline-check/experiment', array( 'outcome' => 'keep' ) );
 check( 'ending one that is not running says so', 404 === $ended['status'] && 'graft_experiment_none' === $ended['code'], $ended );
 
+// Sharing: export bundle, imports policy, and promoting a personal customization.
+wp_set_current_user( $admin );
+$exported = rest( 'GET', '/graft/v1/specs/review-queue/export' );
+check(
+	'export returns a portable CustomizationBundle with verified builds and no site-specific grant',
+	200 === $exported['status']
+		&& 1 === ( $exported['data']['graft'] ?? null )
+		&& 'customization' === ( $exported['data']['kind'] ?? null )
+		&& ! empty( $exported['data']['spec']['source'] )
+		&& ! empty( $exported['data']['builds'] )
+		&& ! isset( $exported['data']['grant'] ),
+	$exported
+);
+wp_set_current_user( $self );
+check( 'non-administrators cannot export a site-wide customization', 403 === rest( 'GET', '/graft/v1/specs/review-queue/export' )['status'] );
+check( 'people can export their own personal customization', 200 === rest( 'GET', '/graft/v1/specs/my-approvals/export' )['status'] );
+check( 'non-administrators cannot promote a personal customization', 403 === rest( 'POST', '/graft/v1/specs/my-approvals/promote' )['status'] );
+
+wp_set_current_user( $admin );
+$block_imports = static fn( array $p ): array => array_merge( $p, array( 'imports' => false ) );
+add_filter( 'graft_policy', $block_imports );
+$blocked_import = rest(
+	'POST',
+	'/graft/v1/specs',
+	array(
+		'source'   => str_replace( 'id: waiting-posts', 'id: imported-waiting', $waiting['source'] ),
+		'manifest' => array_merge( $waiting['manifest'], array( 'id' => 'imported-waiting' ) ),
+		'imported' => true,
+	)
+);
+remove_filter( 'graft_policy', $block_imports );
+check( 'policy imports: false refuses imported customizations', 403 === $blocked_import['status'] && 'graft_policy_imports' === $blocked_import['code'], $blocked_import );
+
+$ok_import = rest(
+	'POST',
+	'/graft/v1/specs',
+	array(
+		'source'   => str_replace( 'id: waiting-posts', 'id: imported-waiting', $waiting['source'] ),
+		'manifest' => array_merge( $waiting['manifest'], array( 'id' => 'imported-waiting' ) ),
+		'imported' => true,
+	)
+);
+$import_log = Graft\change_log();
+check( 'importing records an imported change-log entry', 201 === $ok_import['status'] && 'imported' === ( end( $import_log )['what'] ?? null ), array( $ok_import, end( $import_log ) ) );
+
+$promoted        = rest( 'POST', '/graft/v1/specs/my-approvals/promote' );
+$promoted_record = Graft\version_record( Graft\get_version_post( 'my-approvals', 1 ) );
+$promote_log     = Graft\change_log();
+check(
+	'promoting a personal customization moves it to site-wide needs_approval with its grant cleared',
+	200 === $promoted['status']
+		&& 'org' === ( $promoted_record['scope']['type'] ?? null )
+		&& 'needs_approval' === $promoted_record['state']
+		&& null === $promoted_record['grant']
+		&& 'promoted' === ( end( $promote_log )['what'] ?? null ),
+	array( $promoted, $promoted_record, end( $promote_log ) )
+);
+$promote_again = rest( 'POST', '/graft/v1/specs/my-approvals/promote' );
+check( 'promoting a site-wide customization is refused', 400 === $promote_again['status'] && 'graft_not_personal' === $promote_again['code'], $promote_again );
+
+// Regression: promoting a personal spec clears inherited personal grants from pending sibling versions too.
+wp_set_current_user( $self );
+$sib_source_v1               = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: my-sibling', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$sib_manifest                = $waiting['manifest'];
+$sib_manifest['id']          = 'my-sibling';
+$sib_manifest['audience']    = array( 'editor', 'administrator', 'contributor' );
+$sib_build_v1                = $waiting['build'];
+$sib_build_v1['spec']        = array( 'id' => 'my-sibling', 'hash' => Graft\hash_spec( $sib_source_v1 ) );
+$sib_build_v1['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $sib_source_v1, 'manifest' => $sib_manifest, 'scope' => array( 'type' => 'user' ) ) );
+rest( 'POST', '/graft/v1/specs/my-sibling/versions/1/builds', array( 'build' => $sib_build_v1, 'verification' => array( 'passed' => true ) ) );
+$sib_source_v2               = $sib_source_v1 . "\n<!-- v2 -->\n";
+$sib_build_v2                = $waiting['build'];
+$sib_build_v2['spec']        = array( 'id' => 'my-sibling', 'hash' => Graft\hash_spec( $sib_source_v2 ) );
+$sib_build_v2['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $sib_source_v2, 'manifest' => $sib_manifest, 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$sib_promoted = rest( 'POST', '/graft/v1/specs/my-sibling/promote' );
+$sib_v2_after = Graft\version_record( Graft\get_version_post( 'my-sibling', 2 ) );
+$sib_v2_built = rest( 'POST', '/graft/v1/specs/my-sibling/versions/2/builds', array( 'build' => $sib_build_v2, 'verification' => array( 'passed' => true ) ) );
+check(
+	'promoting clears inherited personal grants from pending sibling versions so they cannot auto-activate site-wide',
+	200 === $sib_promoted['status'] && null === $sib_v2_after['grant'] && 'needs_approval' === ( $sib_v2_built['data']['state'] ?? null ),
+	array( $sib_promoted, $sib_v2_after, $sib_v2_built )
+);
+
+// Regression: a zero-scope build with no grant (such as a pending sibling after promotion) still requires site-wide approval.
+wp_set_current_user( $self );
+$zero_source_v1                   = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: my-zero-scope', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$zero_manifest                    = $waiting['manifest'];
+$zero_manifest['id']              = 'my-zero-scope';
+$zero_manifest['audience']        = array( 'editor', 'administrator', 'contributor' );
+$zero_manifest['permissions']     = array();
+$zero_build_base                  = $waiting['build'];
+$zero_build_base['data']          = array();
+$zero_build_base['refs']['capabilities'] = array();
+$zero_build_base['refs']['scopes']       = array();
+$zero_build_v1                    = $zero_build_base;
+$zero_build_v1['spec']            = array( 'id' => 'my-zero-scope', 'hash' => Graft\hash_spec( $zero_source_v1 ) );
+$zero_build_v1['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $zero_source_v1, 'manifest' => $zero_manifest, 'scope' => array( 'type' => 'user' ) ) );
+rest( 'POST', '/graft/v1/specs/my-zero-scope/versions/1/builds', array( 'build' => $zero_build_v1, 'verification' => array( 'passed' => true ) ) );
+$zero_source_v2                   = $zero_source_v1 . "\n<!-- v2 -->\n";
+$zero_build_v2                    = $zero_build_base;
+$zero_build_v2['spec']            = array( 'id' => 'my-zero-scope', 'hash' => Graft\hash_spec( $zero_source_v2 ) );
+$zero_build_v2['surface']['hash'] = Graft\current_surface()['hash'];
+rest( 'POST', '/graft/v1/specs', array( 'source' => $zero_source_v2, 'manifest' => $zero_manifest, 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$zero_promoted = rest( 'POST', '/graft/v1/specs/my-zero-scope/promote' );
+$zero_v2_built = rest( 'POST', '/graft/v1/specs/my-zero-scope/versions/2/builds', array( 'build' => $zero_build_v2, 'verification' => array( 'passed' => true ) ) );
+check(
+	'zero-scope pending sibling after promotion still waits for site-wide approval',
+	200 === $zero_promoted['status'] && 'needs_approval' === ( $zero_v2_built['data']['state'] ?? null ),
+	array( $zero_promoted, $zero_v2_built )
+);
+
 
 global $wp_version;
 echo wp_json_encode(

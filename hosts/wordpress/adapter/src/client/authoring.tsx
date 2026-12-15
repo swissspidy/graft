@@ -67,16 +67,33 @@ export interface AuthoringProps {
 	selfService?: string[];
 	/** The author's roles on the site: a customization of their own is shown to them as one of its audience. */
 	roles?: string[];
+	/** Optional starting spec source (e.g. from importing a spec-only file). */
+	initialSource?: string;
+	/** Optional starting "Only for me" selection (preserved from import handoff). */
+	initialPersonal?: boolean;
+	/** Whether this spec was imported from outside (preserves import provenance in the change log). */
+	imported?: boolean;
 }
 
-export function Authoring({ surface, onSaved, onCancel, startVerifier, personalOnly = false, selfService = [], roles = [] }: AuthoringProps) {
-	const [source, setSource] = useState(TEMPLATE);
+export function Authoring({
+	surface,
+	onSaved,
+	onCancel,
+	startVerifier,
+	personalOnly = false,
+	selfService = [],
+	roles = [],
+	initialSource,
+	initialPersonal = false,
+	imported = false,
+}: AuthoringProps) {
+	const [source, setSource] = useState(initialSource ?? TEMPLATE);
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [debounced, setDebounced] = useState(source);
 	// For the person writing it only: a way to live with a customization before the whole audience gets it.
-	const [chosePersonal, setPersonal] = useState(false);
+	const [chosePersonal, setPersonal] = useState(initialPersonal);
 	const personal = personalOnly || chosePersonal;
 
 	useEffect(() => {
@@ -144,7 +161,13 @@ export function Authoring({ surface, onSaved, onCancel, startVerifier, personalO
 			const version = await apiFetch<{ version: number }>({
 				path: '/graft/v1/specs',
 				method: 'POST',
-				data: { source, manifest: parsed.spec.manifest, title: parsed.spec.title, ...(personal ? { scope: { type: 'user' } } : {}) },
+				data: {
+					source,
+					manifest: parsed.spec.manifest,
+					title: parsed.spec.title,
+					...(personal ? { scope: { type: 'user' } } : {}),
+					...(imported ? { imported: true } : {}),
+				},
 			});
 			const stored = await apiFetch<{ state: string }>({
 				path: `/graft/v1/specs/${parsed.spec.manifest.id}/versions/${version.version}/builds`,

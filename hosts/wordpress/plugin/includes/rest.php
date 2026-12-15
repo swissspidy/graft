@@ -62,7 +62,46 @@ function register_routes(): void {
 					),
 					'title'    => array( 'type' => 'string' ),
 					'scope'    => array( 'type' => 'object' ),
+					'imported' => array(
+						'type'    => 'boolean',
+						'default' => false,
+					),
 				),
+			),
+		)
+	);
+
+	register_rest_route(
+		REST_NAMESPACE,
+		'/specs/(?P<spec_id>[a-z0-9-]+)/export',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'callback'            => static function ( WP_REST_Request $request ) {
+				$version = $request->has_param( 'version' ) ? (int) $request['version'] : null;
+				return rest_ensure_response( export_bundle( (string) $request['spec_id'], $version ) );
+			},
+			'permission_callback' => static fn( WP_REST_Request $request ): bool => current_user_can( 'manage_options' ) || owns_personal( (string) $request['spec_id'] ),
+			'args'                => array(
+				'spec_id' => $version_args['spec_id'],
+				'version' => array(
+					'type'    => 'integer',
+					'minimum' => 1,
+				),
+			),
+		)
+	);
+
+	register_rest_route(
+		REST_NAMESPACE,
+		'/specs/(?P<spec_id>[a-z0-9-]+)/promote',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => static function ( WP_REST_Request $request ) {
+				return rest_ensure_response( promote_spec( (string) $request['spec_id'] ) );
+			},
+			'permission_callback' => $manage,
+			'args'                => array(
+				'spec_id' => $version_args['spec_id'],
 			),
 		)
 	);
@@ -271,7 +310,13 @@ function register_routes(): void {
  */
 function rest_create_version( WP_REST_Request $request ) {
 	$manifest = is_array( $request['manifest'] ) ? $request['manifest'] : array();
-	foreach ( array( policy_allows_authoring(), policy_allows_manifest( $manifest ), policy_allows_changing( (string) ( $manifest['id'] ?? '' ) ) ) as $allowed ) {
+	$imported = (bool) $request['imported'];
+	$checks   = array(
+		$imported ? policy_allows_imports() : policy_allows_authoring(),
+		policy_allows_manifest( $manifest ),
+		policy_allows_changing( (string) ( $manifest['id'] ?? '' ) ),
+	);
+	foreach ( $checks as $allowed ) {
 		if ( is_wp_error( $allowed ) ) {
 			return $allowed;
 		}
@@ -281,6 +326,7 @@ function rest_create_version( WP_REST_Request $request ) {
 		'manifest' => $request['manifest'],
 		'title'    => $request['title'] ?? null,
 		'scope'    => $request['scope'] ?? array( 'type' => 'org' ),
+		'imported' => $imported,
 	);
 	$record = create_version( array_filter( $args, static fn( $value ) => null !== $value ) );
 	if ( is_wp_error( $record ) ) {

@@ -25,6 +25,7 @@ function policy(): array {
 		'managed_by' => null,
 		'contact'    => null,
 		'authoring'  => true,
+		'imports'    => true,
 		'slots'      => null,
 		'scopes'     => null,
 		'managed'    => null,
@@ -38,6 +39,7 @@ function policy(): array {
 	 *     @type string|null   $managed_by Who maintains the site, shown to its administrators (e.g. an agency).
 	 *     @type string|null   $contact    Where to ask for more (a URL or an email address).
 	 *     @type bool          $authoring  Whether the site's own people may write and build customizations. Default true.
+	 *     @type bool          $imports    Whether customizations may be imported from bundles or specs. Default true.
 	 *     @type string[]|null $slots      Slots their customizations may use; null for all.
 	 *     @type string[]|null $scopes     Permission scopes their administrators may approve; null for all.
 	 *     @type string|null   $managed    Directory of customization bundles the maintainer ships and manages
@@ -58,6 +60,7 @@ function policy(): array {
 		'managed_by' => is_string( $policy['managed_by'] ) && '' !== $policy['managed_by'] ? $policy['managed_by'] : null,
 		'contact'    => is_string( $policy['contact'] ) && '' !== $policy['contact'] ? $policy['contact'] : null,
 		'authoring'  => (bool) $policy['authoring'],
+		'imports'    => (bool) $policy['imports'],
 		'slots'      => $list( $policy['slots'] ),
 		'scopes'     => $list( $policy['scopes'] ),
 		'managed'    => is_string( $policy['managed'] ) && '' !== $policy['managed'] ? $policy['managed'] : null,
@@ -94,6 +97,27 @@ function policy_allows_authoring() {
 		'graft_policy_authoring',
 		/* translators: %s: who maintains the site. */
 		sprintf( __( '%s does not allow new customizations on this site.', 'graft' ), maintainer() ),
+		array( 'status' => 403 )
+	);
+}
+
+/**
+ * Whether the site's policy allows importing customizations from outside.
+ *
+ * @return true|WP_Error
+ */
+function policy_allows_imports() {
+	$authoring = policy_allows_authoring();
+	if ( is_wp_error( $authoring ) ) {
+		return $authoring;
+	}
+	if ( policy()['imports'] ) {
+		return true;
+	}
+	return new WP_Error(
+		'graft_policy_imports',
+		/* translators: %s: who maintains the site. */
+		sprintf( __( '%s does not allow importing customizations on this site.', 'graft' ), maintainer() ),
 		array( 'status' => 403 )
 	);
 }

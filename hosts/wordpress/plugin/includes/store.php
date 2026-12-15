@@ -430,7 +430,8 @@ function create_version( array $args ) {
 	if ( $grant ) {
 		set_json_meta( $version_id, '_graft_grant', $grant );
 	}
-	record_change( 'created', $spec_id, $number, array( 'hash' => $hash ) );
+	$event = ! empty( $args['imported'] ) ? 'imported' : 'created';
+	record_change( $event, $spec_id, $number, array( 'hash' => $hash ) );
 	return version_record( get_post( $version_id ) );
 }
 
@@ -540,6 +541,9 @@ function grant_covers_build( ?array $grant, array $build ): bool {
  * @return bool
  */
 function grant_covers( ?array $grant, array $scopes ): bool {
+	if ( null === $grant ) {
+		return false;
+	}
 	$granted = is_array( $grant['scopes'] ?? null ) ? $grant['scopes'] : array();
 	return array() === array_diff( $scopes, $granted );
 }
@@ -749,6 +753,124 @@ function apply_event( string $spec_id, int $version, string $event ) {
 		return new WP_Error( 'graft_not_found', __( 'Spec version not found.', 'graft' ), array( 'status' => 404 ) );
 	}
 	return transition( $post, $event );
+}
+
+/**
+ * Exports one customization version as a portable CustomizationBundle:
+ * its spec source, parsed manifest, hash and verified builds (empty JSON
+ * objects preserved). Site-specific state (grants, approval history,
+ * owner, experiments) is never included.
+ *
+ * @param string   $spec_id Spec id.
+ * @param int|null $version Version number; default active version, else latest.
+ * @return array<string, mixed>|WP_Error
+ */
+function export_bundle( string $spec_id, ?int $version = null ) {
+	$spec = get_spec_post( $spec_id );
+	if ( ! $spec ) {
+		return new WP_Error( 'graft_not_found', __( 'Customization not found.', 'graft' ), array( 'status' => 404 ) );
+	}
+	if ( null !== $version ) {
+		$post = get_version_post( $spec_id, $version );
+	} else {
+		$active = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+		$post   = $active ? get_version_post( $spec_id, $active ) : ( get_version_posts( $spec )[0] ?? null );
+	}
+	if ( ! $post ) {
+		return new WP_Error( 'graft_not_found', __( 'Spec version not found.', 'graft' ), array( 'status' => 404 ) );
+	}
+	$record       = version_record( $post );
+	$raw_manifest = get_post_meta( $post->ID, '_graft_manifest', true );
+	$manifest     = is_string( $raw_manifest ) && '' !== $raw_manifest ? json_decode( $raw_manifest ) : $record['manifest'];
+	$builds       = array();
+	foreach ( get_object_vars( stored_builds( $post->ID ) ) as $entry ) {
+		if ( ! is_object( $entry ) || ! isset( $entry->build ) || ! is_object( $entry->verification ?? null ) || empty( $entry->verification->passed ) ) {
+			continue;
+		}
+		$builds[] = array(
+			'build'        => $entry->build,
+			'verification' => $entry->verification,
+		);
+	}
+	return array(
+		'graft'  => 1,
+		'kind'   => 'customization',
+		'title'  => $record['title'],
+		'spec'   => array(
+			'source'   => $record['source'],
+			'manifest' => $manifest,
+			'hash'     => $record['hash'],
+		),
+		'builds' => $builds,
+	);
+}
+
+/**
+ * Promotes a personal customization (scope: user) to a site-wide one
+ * (scope: org). Clears any personal grant and moves the promoted version
+ * to needs_approval (or building if unverified) so an administrator must
+ * review and approve it before it is served to the full audience.
+ *
+ * @param string $spec_id Spec id.
+ * @return array<string, mixed>|WP_Error Updated version record.
+ */
+function promote_spec( string $spec_id ) {
+	$spec = get_spec_post( $spec_id );
+	if ( ! $spec ) {
+		return new WP_Error( 'graft_not_found', __( 'Customization not found.', 'graft' ), array( 'status' => 404 ) );
+	}
+	$allowed = policy_allows_changing( $spec_id );
+	if ( is_wp_error( $allowed ) ) {
+		return $allowed;
+	}
+	$scope = get_json_meta( $spec->ID, '_graft_scope' );
+	if ( 'user' !== ( $scope['type'] ?? '' ) ) {
+		return new WP_Error( 'graft_not_personal', __( 'This customization is already for the whole site.', 'graft' ), array( 'status' => 400 ) );
+	}
+	$active = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+	$post   = $active ? get_version_post( $spec_id, $active ) : null;
+	if ( ! $post ) {
+		foreach ( get_version_posts( $spec ) as $candidate ) {
+			$state = (string) get_post_meta( $candidate->ID, '_graft_state', true );
+			if ( ! in_array( $state, array( 'archived', 'rejected', 'superseded' ), true ) ) {
+				$post = $candidate;
+				break;
+			}
+		}
+	}
+	if ( ! $post ) {
+		return new WP_Error( 'graft_not_found', __( 'No active or pending version to promote.', 'graft' ), array( 'status' => 400 ) );
+	}
+	$record = version_record( $post );
+	$allowed = policy_allows_version( $spec_id, (int) $record['version'] );
+	if ( is_wp_error( $allowed ) ) {
+		return $allowed;
+	}
+
+	$from_owner = (int) $spec->post_author;
+	set_json_meta( $spec->ID, '_graft_scope', array( 'type' => 'org' ) );
+	delete_post_meta( $spec->ID, '_graft_active_version' );
+	// Clear inherited personal grants from every version so no pending sibling can activate without site-wide approval.
+	foreach ( get_version_posts( $spec ) as $sibling ) {
+		delete_post_meta( $sibling->ID, '_graft_grant' );
+	}
+
+	// Verified builds wait for an administrator's site-wide approval; unverified ones wait for a build.
+	$has_verified = false;
+	foreach ( $record['builds'] as $entry ) {
+		if ( ! empty( $entry['verification']['passed'] ) ) {
+			$has_verified = true;
+			break;
+		}
+	}
+	update_post_meta( $post->ID, '_graft_state', $has_verified ? 'needs_approval' : 'building' );
+	record_change(
+		'promoted',
+		$spec_id,
+		(int) $record['version'],
+		array( 'from_owner' => $from_owner )
+	);
+	return version_record( get_post( $post->ID ) );
 }
 
 /**
