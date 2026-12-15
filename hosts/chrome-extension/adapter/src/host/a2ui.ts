@@ -171,7 +171,7 @@ export function nextState(state: Record<string, unknown>, set: { target: string;
 
 /** What the compiler should know about the browser host when building A2UI surfaces. */
 export const a2uiNotes = `Browser host specifics:
-- The customization is drawn inside a page of a web app the customer does not own, by a browser extension. It is drawn with the extension's own plain components: Text variants become headings, body text or captions; Buttons; Tables with per-row buttons; Row, Column and Card group them. There are no inputs: TextField and CheckBox do not exist here.
+- The customization is drawn inside a page of a web app the customer does not own, by a browser extension. It is drawn with the extension's own plain components: Text headings ("# …" to "### …") become headings, the "caption" variant captions, other text body text; Buttons; Tables with per-row buttons; Row, Column and Card group them. There are no inputs: TextField and CheckBox do not exist here.
 - Buttons a viewer cannot use are not drawn at all.
 - A table field's "tone" ("success", "warning", "error", "info") marks the cell.
 - Slots on a page provide one {"id"} per page parameter, e.g. /slot/project/id on a project page. Pass them to data source inputs with {"$slot": "project.id"}.
@@ -180,7 +180,7 @@ export const a2uiNotes = `Browser host specifics:
 
 /** What the compiler should know about the browser's own surface (`host: chrome`). */
 export const chromeA2UINotes = `Browser surface specifics:
-- The customization is drawn in the extension's side panel, next to whatever page the person has open, with the extension's own plain components: Text variants become headings, body text or captions; Buttons; Tables with per-row buttons; Row, Column and Card group them. There are no inputs: TextField and CheckBox do not exist here.
+- The customization is drawn in the extension's side panel, next to whatever page the person has open, with the extension's own plain components: Text headings ("# …" to "### …") become headings, the "caption" variant captions, other text body text; Buttons; Tables with per-row buttons; Row, Column and Card group them. There are no inputs: TextField and CheckBox do not exist here.
 - There is one person and no audiences: leave "audience" out. Buttons the grant does not cover are not drawn.
 - A table field's "tone" ("success", "warning", "error", "info") marks the cell.
 - The side panel provides no slot props.

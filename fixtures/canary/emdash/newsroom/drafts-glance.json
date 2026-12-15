@@ -25,7 +25,7 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:emdash",
 		"components": [
 			{
@@ -39,7 +39,7 @@
 				"id": "drafts_table",
 				"component": "Table",
 				"rows": {
-					"path": "/drafts/items"
+					"@path": "/drafts/items"
 				},
 				"fields": [
 					{

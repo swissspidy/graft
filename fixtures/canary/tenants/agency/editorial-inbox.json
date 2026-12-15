@@ -29,7 +29,7 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
@@ -44,8 +44,7 @@
 			{
 				"id": "heading",
 				"component": "Text",
-				"text": "Editorial inbox",
-				"variant": "h1"
+				"text": "# Editorial inbox"
 			},
 			{
 				"id": "intro",
@@ -57,7 +56,7 @@
 				"id": "queue_table",
 				"component": "Table",
 				"rows": {
-					"path": "/queue/items"
+					"@path": "/queue/items"
 				},
 				"fields": [
 					{
@@ -83,7 +82,7 @@
 						"label": "Approve",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.status:write"
 							}
@@ -93,7 +92,7 @@
 								"name": "approve",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

@@ -56,14 +56,14 @@
 					}
 				},
 				"ui": {
-					"protocol": "a2ui/v0.9",
+					"protocol": "a2ui/v1.0",
 					"catalogId": "graft:wordpress",
 					"components": [
 						{
 							"id": "root",
 							"component": "Table",
 							"rows": {
-								"path": "/events/items"
+								"@path": "/events/items"
 							},
 							"fields": [
 								{
@@ -82,30 +82,30 @@
 									"label": "Venue",
 									"type": "string",
 									"value": {
-										"call": "if",
+										"@call": "if",
 										"args": {
 											"condition": {
-												"call": "required",
+												"@call": "required",
 												"args": {
 													"value": {
-														"path": "meta/venue"
+														"@path": "meta/venue"
 													}
 												}
 											},
 											"then": {
-												"path": "meta/venue"
+												"@path": "meta/venue"
 											},
 											"else": "Venue missing"
 										}
 									},
 									"tone": {
-										"call": "if",
+										"@call": "if",
 										"args": {
 											"condition": {
-												"call": "required",
+												"@call": "required",
 												"args": {
 													"value": {
-														"path": "meta/venue"
+														"@path": "meta/venue"
 													}
 												}
 											},
@@ -126,23 +126,23 @@
 									"label": "Mark sold out",
 									"variant": "default",
 									"visible": {
-										"call": "and",
+										"@call": "and",
 										"args": {
 											"values": [
 												{
-													"call": "can",
+													"@call": "can",
 													"args": {
 														"scope": "posts.meta:write"
 													}
 												},
 												{
-													"call": "not",
+													"@call": "not",
 													"args": {
 														"value": {
-															"call": "equals",
+															"@call": "equals",
 															"args": {
 																"a": {
-																	"path": "meta/sold_out"
+																	"@path": "meta/sold_out"
 																},
 																"b": true
 															}
@@ -157,7 +157,7 @@
 											"name": "mark-sold-out",
 											"context": {
 												"id": {
-													"path": "id"
+													"@path": "id"
 												}
 											}
 										}
@@ -444,7 +444,7 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:9ee4276e08cee33483f324098b72b3891e5898f58a50763546458f015fe93a84",
+				"build": "sha256:38ebd4051ca6f663698792293bd5b7dafc4c95b18ecf11c2b2f24c9d1d9f3e32",
 				"spec": {
 					"id": "upcoming-events",
 					"hash": "sha256:c8323508e979adb469d1ce701c1204c55995305f6222118f2cbacd7fe9375135"
@@ -481,7 +481,7 @@
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2026-11-02T20:38:52.915Z"
+				"verifiedAt": "2026-12-15T20:47:20.858Z"
 			}
 		}
 	]

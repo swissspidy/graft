@@ -124,14 +124,14 @@ describe('verifyBuild', () => {
 					id: 'root',
 					component: 'Button',
 					actionId: 'close',
-					child: 'close-label',
-					action: { event: { name: 'close', context: { id: { path: '/slot/item/id' } } } },
-					checks: [
-						{ condition: { call: 'equals', args: { a: { path: '/slot/item/status' }, b: 'open' } }, message: 'Only open items close.' },
-						{ condition: { call: 'can', args: { scope: 'items:write' } }, message: 'Only managers close items.' },
+					child: 'close_label',
+					action: { event: { name: 'close', context: { id: { '@path': '/slot/item/id' } } } },
+					'@checks': [
+						{ condition: { '@call': 'equals', args: { a: { '@path': '/slot/item/status' }, b: 'open' } }, message: 'Only open items close.' },
+						{ condition: { '@call': 'can', args: { scope: 'items:write' } }, message: 'Only managers close items.' },
 					],
 				},
-				{ id: 'close-label', component: 'Text', text: 'Close' },
+				{ id: 'close_label', component: 'Text', text: 'Close' },
 			],
 		};
 		build.events = { close: { call: 'items.close', input: { id: { $context: 'id' } }, then: ['reload:page'] } };
@@ -233,10 +233,10 @@ describe('matchesRecord', () => {
 					id: 'root',
 					component: 'Button',
 					actionId: 'close',
-					child: 'close-label',
-					action: { event: { name: 'close', context: { id: { path: '/slot/item/id' } } } },
+					child: 'close_label',
+					action: { event: { name: 'close', context: { id: { '@path': '/slot/item/id' } } } },
 				},
-				{ id: 'close-label', component: 'Text', text: 'Close' },
+				{ id: 'close_label', component: 'Text', text: 'Close' },
 			],
 		};
 		build.events = { close: { call: 'items.close', input: { id: { $context: 'id' } }, then: ['reload:page'] } };

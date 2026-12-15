@@ -4,7 +4,7 @@
  * web_core.
  * `can` and `set` need the live surface and are bound by whoever draws it.
  */
-import { isSafeRegex } from '@a2ui/web_core/v0_9';
+import { analyzeRegex } from '@a2ui/web_core/v1_0';
 
 /** Reads a relative JSON Pointer ("author/name") from a value. */
 export function readPointer(value: unknown, pointer: string): unknown {
@@ -23,10 +23,11 @@ const text = (value: unknown): string => (value === null || value === undefined 
 const number = (value: unknown): number => (typeof value === 'number' ? value : Number(value));
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const DAY = 86_400_000;
-const safePattern = (pattern: unknown): boolean => {
+/** Whether a pattern is in A2UI's portable regex subset and cannot backtrack catastrophically, as web_core's `regex` requires. */
+export const safePattern = (pattern: unknown): boolean => {
 	try {
 		new RegExp(String(pattern));
-		return isSafeRegex(String(pattern));
+		return analyzeRegex(String(pattern)).ok;
 	} catch {
 		return false;
 	}

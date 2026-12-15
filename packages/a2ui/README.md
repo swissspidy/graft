@@ -1,6 +1,6 @@
 # @swissspidy/graft-a2ui
 
-A2UI v0.9 surfaces as a Graft build's UI, on [`@a2ui/web_core`](https://www.npmjs.com/package/@a2ui/web_core)
+A2UI v1.0 surfaces as a Graft build's UI, on [`@a2ui/web_core`](https://www.npmjs.com/package/@a2ui/web_core)
 (Apache-2.0). A build's UI is an A2UI surface (`ui`), with `events` binding
 its action events to capability calls. Everything else in the build, and
 everything around it (spec, frozen checks, gateway, grants, verification,
@@ -33,4 +33,4 @@ This package has no renderer. It gives core the A2UI format
 validation: the Graft catalog, the data model's seeding, table fields and
 event inputs. WordPress draws A2UI builds with
 [a2ui-wp](https://www.npmjs.com/package/@swissspidy/a2ui-wp) (React,
-`@wordpress/components`, on web_core) and those.
+`@wordpress/components`, on web_core and `@a2ui/react`) and those.

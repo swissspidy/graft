@@ -196,6 +196,11 @@ $wrong       = $queue['build'];
 $wrong['spec']['hash'] = 'sha256:' . str_repeat( '0', 64 );
 check( 'a build for other content is rejected', is_wp_error( Graft\attach_build( 'review-queue', 1, $wrong, array( 'passed' => true ) ) ) );
 
+$old_ui                   = $queue['build'];
+$old_ui['ui']['protocol'] = 'a2ui/v0.9';
+$refused                  = Graft\attach_build( 'review-queue', 1, $old_ui, array( 'passed' => true ) );
+check( 'a build in a UI protocol the renderer does not draw is refused, however it was verified', is_wp_error( $refused ) && 'graft_ui_protocol' === $refused->get_error_code(), $refused );
+
 $verified = Graft\attach_build( 'review-queue', 1, $queue['build'], array( 'passed' => true, 'runner' => 'smoke' ) );
 check( 'a verified build without a grant needs approval', 'needs_approval' === ( $verified['state'] ?? null ), $verified['state'] ?? $verified );
 $swapped = Graft\attach_build( 'review-queue', 1, $queue['build'], null );
@@ -697,8 +702,10 @@ check( 'the policy can turn authoring off', 403 === $off['status'] && 'graft_pol
 // Managed customizations ship as bundles.
 $dir = get_temp_dir() . 'graft-managed-' . wp_generate_password( 6, false );
 wp_mkdir_p( $dir );
-$stale  = $examples['stale-drafts'];
-$bundle = array(
+$stale                   = $examples['stale-drafts'];
+$old_ui                  = $stale['build'];
+$old_ui['ui']['protocol'] = 'a2ui/v0.9';
+$bundle                  = array(
 	'graft'  => 1,
 	'kind'   => 'customization',
 	'title'  => $stale['title'],
@@ -708,6 +715,11 @@ $bundle = array(
 		'hash'     => $stale['hash'],
 	),
 	'builds' => array(
+		// A build in a UI protocol this site does not draw is skipped, not fatal to the rest of the bundle.
+		array(
+			'build'        => $old_ui,
+			'verification' => array( 'passed' => true ),
+		),
 		array(
 			'build'        => $stale['build'],
 			'verification' => array( 'passed' => true ),
@@ -719,6 +731,7 @@ $policy['managed'] = $dir;
 $report            = Graft\sync_managed( true );
 $installed         = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
 check( 'a managed bundle is installed and active without an administrator', 'active' === $installed['state'] && 'policy' === ( $installed['grant']['approved_by'] ?? null ), $report );
+check( 'with its build in the UI protocol the site draws', Graft\UI_PROTOCOL === ( $installed['builds'][ $stale['build']['surface']['hash'] ]['build']['ui']['protocol'] ?? null ), $installed['builds'] ?? null );
 check( 'it is marked as managed', 'Acme Agency' === Graft\managed_by( 'stale-drafts' ) );
 $previous_user = get_current_user_id();
 wp_set_current_user( $admin );

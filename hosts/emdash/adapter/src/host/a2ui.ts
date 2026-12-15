@@ -26,10 +26,10 @@ registerUiFormat(emdashA2UIFormat);
 
 /** What the compiler should know about EmDash when building A2UI surfaces. */
 export const a2uiNotes = `EmDash specifics:
-- The surface renders as EmDash Block Kit on the server: Text "h1"/"h2"/"h3" become headers, "caption" context, other text sections; buttons in a Row (or next to each other) share one actions block. There are no inputs: TextField and CheckBox do not exist here.
+- The surface renders as EmDash Block Kit on the server: Text headings ("# …" to "### …") become headers, "caption" context, other text sections; buttons in a Row (or next to each other) share one actions block. There are no inputs: TextField and CheckBox do not exist here.
 - content.list returns {items: [{id, collection, title, slug, status, author: {id, name} | null, createdAt, updatedAt, publishedAt, can: {publish}}], hasMore}. Bind table rows to /<source>/items.
 - A table field's "type" is the admin's column format: "text" (default), "badge", "relative_time", "number" or "code". Tones show as a marker before the value, never on "relative_time".
-- Per-entry permission: {"call": "can", "args": {"scope": "content.status:write"}} in a table row uses that row's entry; in the editor panel pass "on": {"path": "/slot/entry"}.
+- Per-entry permission: {"@call": "can", "args": {"scope": "content.status:write"}} in a table row uses that row's entry; in the editor panel pass "on": {"@path": "/slot/entry"}.
 - The content.editor.panel slot renders once per saved entry with /slot/entry = {...same fields as content.list items}; checks match its actions with "row": {"title": ...}.
 - The server re-renders from fresh data after every action: use "then": ["refresh:<source>"] (or "reload:page" in the editor panel), not "remove-row".
 - Fixture entries are created and updated when the check starts. To see them older, give the check "advance_days".`;

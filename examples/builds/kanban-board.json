@@ -17,34 +17,34 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"computed": {
 			"draft": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "draft"
 				}
 			},
 			"pending": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "pending"
 				}
 			},
 			"publish": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "publish"
@@ -56,40 +56,39 @@
 				"id": "root",
 				"component": "Row",
 				"children": [
-					"lane-draft",
-					"lane-pending",
-					"lane-publish"
+					"lane_draft",
+					"lane_pending",
+					"lane_publish"
 				]
 			},
 			{
-				"id": "lane-draft",
+				"id": "lane_draft",
 				"component": "Column",
 				"dropTarget": "draft",
 				"children": [
-					"heading-draft",
-					"empty-draft",
-					"cards-draft"
+					"heading_draft",
+					"empty_draft",
+					"cards_draft"
 				]
 			},
 			{
-				"id": "heading-draft",
+				"id": "heading_draft",
 				"component": "Text",
-				"text": "Draft",
-				"variant": "h3"
+				"text": "### Draft"
 			},
 			{
-				"id": "empty-draft",
+				"id": "empty_draft",
 				"component": "Text",
 				"text": "No drafts.",
 				"variant": "caption",
 				"visible": {
-					"call": "equals",
+					"@call": "equals",
 					"args": {
 						"a": {
-							"call": "count",
+							"@call": "count",
 							"args": {
 								"value": {
-									"path": "/draft"
+									"@path": "/draft"
 								}
 							}
 						},
@@ -98,7 +97,7 @@
 				}
 			},
 			{
-				"id": "cards-draft",
+				"id": "cards_draft",
 				"component": "Column",
 				"children": {
 					"componentId": "card",
@@ -106,34 +105,33 @@
 				}
 			},
 			{
-				"id": "lane-pending",
+				"id": "lane_pending",
 				"component": "Column",
 				"dropTarget": "pending",
 				"children": [
-					"heading-pending",
-					"empty-pending",
-					"cards-pending"
+					"heading_pending",
+					"empty_pending",
+					"cards_pending"
 				]
 			},
 			{
-				"id": "heading-pending",
+				"id": "heading_pending",
 				"component": "Text",
-				"text": "Pending review",
-				"variant": "h3"
+				"text": "### Pending review"
 			},
 			{
-				"id": "empty-pending",
+				"id": "empty_pending",
 				"component": "Text",
 				"text": "Nothing is waiting for review.",
 				"variant": "caption",
 				"visible": {
-					"call": "equals",
+					"@call": "equals",
 					"args": {
 						"a": {
-							"call": "count",
+							"@call": "count",
 							"args": {
 								"value": {
-									"path": "/pending"
+									"@path": "/pending"
 								}
 							}
 						},
@@ -142,7 +140,7 @@
 				}
 			},
 			{
-				"id": "cards-pending",
+				"id": "cards_pending",
 				"component": "Column",
 				"children": {
 					"componentId": "card",
@@ -150,34 +148,33 @@
 				}
 			},
 			{
-				"id": "lane-publish",
+				"id": "lane_publish",
 				"component": "Column",
 				"dropTarget": "publish",
 				"children": [
-					"heading-publish",
-					"empty-publish",
-					"cards-publish"
+					"heading_publish",
+					"empty_publish",
+					"cards_publish"
 				]
 			},
 			{
-				"id": "heading-publish",
+				"id": "heading_publish",
 				"component": "Text",
-				"text": "Published",
-				"variant": "h3"
+				"text": "### Published"
 			},
 			{
-				"id": "empty-publish",
+				"id": "empty_publish",
 				"component": "Text",
 				"text": "Nothing published yet.",
 				"variant": "caption",
 				"visible": {
-					"call": "equals",
+					"@call": "equals",
 					"args": {
 						"a": {
-							"call": "count",
+							"@call": "count",
 							"args": {
 								"value": {
-									"path": "/publish"
+									"@path": "/publish"
 								}
 							}
 						},
@@ -186,7 +183,7 @@
 				}
 			},
 			{
-				"id": "cards-publish",
+				"id": "cards_publish",
 				"component": "Column",
 				"children": {
 					"componentId": "card",
@@ -197,10 +194,10 @@
 				"id": "card",
 				"component": "Card",
 				"draggable": true,
-				"child": "card-body"
+				"child": "card_body"
 			},
 			{
-				"id": "card-body",
+				"id": "card_body",
 				"component": "Column",
 				"children": [
 					"title",
@@ -213,15 +210,17 @@
 				"id": "title",
 				"component": "Text",
 				"text": {
-					"path": "title"
-				},
-				"variant": "h4"
+					"@call": "formatString",
+					"args": {
+						"value": "#### ${title}"
+					}
+				}
 			},
 			{
 				"id": "author",
 				"component": "Text",
 				"text": {
-					"path": "author/name"
+					"@path": "author/name"
 				},
 				"variant": "caption"
 			},
@@ -229,16 +228,16 @@
 				"id": "updated",
 				"component": "Text",
 				"text": {
-					"call": "if",
+					"@call": "if",
 					"args": {
 						"condition": {
-							"call": "lessThan",
+							"@call": "lessThan",
 							"args": {
 								"a": {
-									"call": "daysSince",
+									"@call": "daysSince",
 									"args": {
 										"value": {
-											"path": "modified"
+											"@path": "modified"
 										}
 									}
 								},
@@ -247,16 +246,16 @@
 						},
 						"then": "today",
 						"else": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "equals",
+									"@call": "equals",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "modified"
+													"@path": "modified"
 												}
 											}
 										},
@@ -265,7 +264,7 @@
 								},
 								"then": "1 day ago",
 								"else": {
-									"call": "formatString",
+									"@call": "formatString",
 									"args": {
 										"value": "${daysSince(value: ${modified})} days ago"
 									}
@@ -280,33 +279,33 @@
 				"id": "moves",
 				"component": "Row",
 				"children": [
-					"to-pending",
-					"to-draft",
+					"to_pending",
+					"to_draft",
 					"publish",
 					"unpublish"
 				]
 			},
 			{
-				"id": "to-pending",
+				"id": "to_pending",
 				"component": "Button",
-				"child": "to-pending-label",
+				"child": "to_pending_label",
 				"variant": "primary",
 				"dropTarget": "pending",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "status"
+										"@path": "status"
 									},
 									"b": "draft"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.review:write"
 								}
@@ -314,9 +313,9 @@
 						]
 					}
 				},
-				"accessibility": {
+				"@accessibility": {
 					"label": {
-						"call": "formatString",
+						"@call": "formatString",
 						"args": {
 							"value": "Move “${title}” to Pending review"
 						}
@@ -327,38 +326,39 @@
 						"name": "send-for-review",
 						"context": {
 							"id": {
-								"path": "id"
+								"@path": "id"
 							}
 						}
 					}
-				}
+				},
+				"actionId": "to-pending"
 			},
 			{
-				"id": "to-pending-label",
+				"id": "to_pending_label",
 				"component": "Text",
 				"text": "Pending review →"
 			},
 			{
-				"id": "to-draft",
+				"id": "to_draft",
 				"component": "Button",
-				"child": "to-draft-label",
+				"child": "to_draft_label",
 				"variant": "default",
 				"dropTarget": "draft",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "status"
+										"@path": "status"
 									},
 									"b": "pending"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.review:write"
 								}
@@ -366,9 +366,9 @@
 						]
 					}
 				},
-				"accessibility": {
+				"@accessibility": {
 					"label": {
-						"call": "formatString",
+						"@call": "formatString",
 						"args": {
 							"value": "Move “${title}” to Draft"
 						}
@@ -379,38 +379,39 @@
 						"name": "back-to-draft",
 						"context": {
 							"id": {
-								"path": "id"
+								"@path": "id"
 							}
 						}
 					}
-				}
+				},
+				"actionId": "to-draft"
 			},
 			{
-				"id": "to-draft-label",
+				"id": "to_draft_label",
 				"component": "Text",
 				"text": "← Draft"
 			},
 			{
 				"id": "publish",
 				"component": "Button",
-				"child": "publish-label",
+				"child": "publish_label",
 				"variant": "primary",
 				"dropTarget": "publish",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "status"
+										"@path": "status"
 									},
 									"b": "pending"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.status:write"
 								}
@@ -418,9 +419,9 @@
 						]
 					}
 				},
-				"accessibility": {
+				"@accessibility": {
 					"label": {
-						"call": "formatString",
+						"@call": "formatString",
 						"args": {
 							"value": "Move “${title}” to Published"
 						}
@@ -431,38 +432,38 @@
 						"name": "publish",
 						"context": {
 							"id": {
-								"path": "id"
+								"@path": "id"
 							}
 						}
 					}
 				}
 			},
 			{
-				"id": "publish-label",
+				"id": "publish_label",
 				"component": "Text",
 				"text": "Published →"
 			},
 			{
 				"id": "unpublish",
 				"component": "Button",
-				"child": "unpublish-label",
+				"child": "unpublish_label",
 				"variant": "default",
 				"dropTarget": "pending",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "status"
+										"@path": "status"
 									},
 									"b": "publish"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "posts.status:write"
 								}
@@ -470,9 +471,9 @@
 						]
 					}
 				},
-				"accessibility": {
+				"@accessibility": {
 					"label": {
-						"call": "formatString",
+						"@call": "formatString",
 						"args": {
 							"value": "Move “${title}” to Pending review"
 						}
@@ -483,14 +484,14 @@
 						"name": "unpublish",
 						"context": {
 							"id": {
-								"path": "id"
+								"@path": "id"
 							}
 						}
 					}
 				}
 			},
 			{
-				"id": "unpublish-label",
+				"id": "unpublish_label",
 				"component": "Text",
 				"text": "← Pending review"
 			}
@@ -1202,8 +1203,9 @@
 		],
 		"catalog": {
 			"Button": [
-				"accessibility",
+				"@accessibility",
 				"action",
+				"actionId",
 				"child",
 				"dropTarget",
 				"variant",

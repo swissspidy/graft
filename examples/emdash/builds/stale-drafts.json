@@ -24,21 +24,21 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:emdash",
 		"components": [
 			{
 				"id": "root",
 				"component": "Column",
 				"children": [
-					"drafts-table"
+					"drafts_table"
 				]
 			},
 			{
-				"id": "drafts-table",
+				"id": "drafts_table",
 				"component": "Table",
 				"rows": {
-					"path": "/drafts/items"
+					"@path": "/drafts/items"
 				},
 				"fields": [
 					{
@@ -51,24 +51,24 @@
 						"label": "Days since update",
 						"type": "number",
 						"value": {
-							"call": "daysSince",
+							"@call": "daysSince",
 							"args": {
 								"value": {
-									"path": "updatedAt"
+									"@path": "updatedAt"
 								}
 							}
 						},
 						"tone": {
-							"call": "if",
+							"@call": "if",
 							"args": {
 								"condition": {
-									"call": "greaterThan",
+									"@call": "greaterThan",
 									"args": {
 										"a": {
-											"call": "daysSince",
+											"@call": "daysSince",
 											"args": {
 												"value": {
-													"path": "updatedAt"
+													"@path": "updatedAt"
 												}
 											}
 										},
@@ -77,16 +77,16 @@
 								},
 								"then": "error",
 								"else": {
-									"call": "if",
+									"@call": "if",
 									"args": {
 										"condition": {
-											"call": "greaterThan",
+											"@call": "greaterThan",
 											"args": {
 												"a": {
-													"call": "daysSince",
+													"@call": "daysSince",
 													"args": {
 														"value": {
-															"path": "updatedAt"
+															"@path": "updatedAt"
 														}
 													}
 												},

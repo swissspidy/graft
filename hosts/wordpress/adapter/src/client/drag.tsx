@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useAction, useChecks, useDynamicBoolean, wordPressCatalog, type A2UIComponentProps } from '@swissspidy/a2ui-wp';
+import { truthy } from '@swissspidy/graft-a2ui/client';
+import { wordPressViews, type ViewProps } from '@swissspidy/a2ui-wp';
 
 /**
  * Dragging in the Graft catalog: a `draggable` Card can be dropped on a
@@ -66,13 +67,14 @@ function DropZone({ name, flex, children }: { name: string; flex: boolean; child
 	);
 }
 
-const BaseCard = wordPressCatalog.Card!;
-const BaseColumn = wordPressCatalog.Column!;
-const BaseRow = wordPressCatalog.Row!;
+const BaseCard = wordPressViews.Card!;
+const BaseColumn = wordPressViews.Column!;
+const BaseRow = wordPressViews.Row!;
 
 /** a2ui-wp's Card, draggable when `draggable` holds and a drop target when it has a `dropTarget`. */
-export function Card(props: A2UIComponentProps<{ draggable?: unknown; dropTarget?: string }>) {
-	const draggable = useDynamicBoolean(props.props.draggable ?? false);
+export function Card(props: ViewProps<{ draggable?: unknown; dropTarget?: string }>) {
+	const draggable = truthy(props.props.draggable ?? false);
+	const id = props.context.componentModel.id;
 	const { dragging, setDragging } = useContext(DragContext);
 	const [presses, setPresses] = useState<Presses>(() => new Map());
 	const register = useCallback(
@@ -94,11 +96,11 @@ export function Card(props: A2UIComponentProps<{ draggable?: unknown; dropTarget
 		card = (
 			<CardContext.Provider value={register}>
 				<div
-					data-graft-draggable={props.id}
+					data-graft-draggable={id}
 					draggable={movable}
 					onDragStart={(event) => {
 						event.dataTransfer.effectAllowed = 'move';
-						event.dataTransfer.setData('text/plain', props.id);
+						event.dataTransfer.setData('text/plain', id);
 						setDragging(presses);
 					}}
 					onDragEnd={() => setDragging(undefined)}
@@ -119,7 +121,7 @@ export function Card(props: A2UIComponentProps<{ draggable?: unknown; dropTarget
 }
 
 /** a2ui-wp's Column and Row, drop targets when they have a `dropTarget`. */
-export const Column = (props: A2UIComponentProps<{ dropTarget?: string }>) =>
+export const Column = (props: ViewProps<{ dropTarget?: string }>) =>
 	props.props.dropTarget ? (
 		<DropZone name={props.props.dropTarget} flex>
 			<BaseColumn {...props} />
@@ -128,7 +130,7 @@ export const Column = (props: A2UIComponentProps<{ dropTarget?: string }>) =>
 		<BaseColumn {...props} />
 	);
 
-export const Row = (props: A2UIComponentProps<{ dropTarget?: string }>) =>
+export const Row = (props: ViewProps<{ dropTarget?: string }>) =>
 	props.props.dropTarget ? (
 		<DropZone name={props.props.dropTarget} flex>
 			<BaseRow {...props} />
@@ -139,20 +141,20 @@ export const Row = (props: A2UIComponentProps<{ dropTarget?: string }>) =>
 
 /**
  * For a Button with a `dropTarget`: tells its draggable Card that a drop
- * there presses it, while it is drawn and its checks pass.
+ * there presses it, while it is drawn and its checks pass. `action` is the
+ * Button's action as the binder resolved it.
  */
-export function useDropButton(id: string, props: { dropTarget?: string; action?: unknown; checks?: unknown }) {
+export function useDropButton(target: string | undefined, action: (() => Promise<void>) | undefined, valid: boolean) {
 	const register = useContext(CardContext);
-	const { valid } = useChecks(props.checks as never);
-	const fire = useAction(props.action as never, id);
-	const latest = useRef(fire);
-	latest.current = fire;
-	const target = props.dropTarget;
+	const latest = useRef(action);
+	latest.current = action;
 	useEffect(() => {
 		if (!register || !target || !valid) {
 			return undefined;
 		}
-		register(target, () => latest.current());
+		register(target, () => {
+			latest.current?.().catch((error: unknown) => console.error('Graft: the dropped card\'s action failed.', error));
+		});
 		return () => register(target, undefined);
 	}, [register, target, valid]);
 }

@@ -26,7 +26,7 @@ const fakeBuild = (host: string, hash: string): Build =>
 		surface: { host, hostVersion: '7.1', hash },
 		mount: { slot: 'admin.page' },
 		data: {},
-		ui: { protocol: 'a2ui/v0.9', catalogId: 'graft:wordpress', components: [] },
+		ui: { protocol: 'a2ui/v1.0', catalogId: 'graft:wordpress', components: [] },
 		events: {},
 		checks: [],
 		refs: { slot: 'admin.page', capabilities: [], scopes: [], catalog: {} },

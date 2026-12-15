@@ -9,7 +9,7 @@ export interface A2UIComponent {
 	[property: string]: unknown;
 }
 
-/** A build's UI as an A2UI v0.9 surface. */
+/** A build's UI as an A2UI v1.0 surface. */
 export interface A2UISurface {
 	protocol: string;
 	catalogId: string;

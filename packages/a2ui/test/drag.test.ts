@@ -10,38 +10,38 @@ async function boardBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
 	const build = (await pageBuild({})) as unknown as A2UIBuild;
 	build.data = { items: { call: 'items.list', input: {} } };
 	build.ui = {
-		protocol: 'a2ui/v0.9',
+		protocol: 'a2ui/v1.0',
 		catalogId: 'graft:acme',
 		computed: {
-			open: { call: 'filter', args: { items: { path: '/items/items' }, by: 'status', equals: 'open' } },
-			done: { call: 'filter', args: { items: { path: '/items/items' }, by: 'status', equals: 'done' } },
+			open: { '@call': 'filter', args: { items: { '@path': '/items/items' }, by: 'status', equals: 'open' } },
+			done: { '@call': 'filter', args: { items: { '@path': '/items/items' }, by: 'status', equals: 'done' } },
 		},
 		components: [
-			{ id: 'root', component: 'Row', children: ['open-lane', 'done-lane'] },
-			{ id: 'open-lane', component: 'Column', dropTarget: 'open', children: ['open-title', 'open-cards'] },
-			{ id: 'open-title', component: 'Text', text: 'Open', variant: 'h3' },
-			{ id: 'open-cards', component: 'Column', children: { componentId: 'card', path: '/open' } },
-			{ id: 'done-lane', component: 'Column', dropTarget: 'done', children: ['done-title', 'done-cards'] },
-			{ id: 'done-title', component: 'Text', text: 'Done', variant: 'h3' },
-			{ id: 'done-cards', component: 'Column', children: { componentId: 'card', path: '/done' } },
-			{ id: 'card', component: 'Card', draggable: true, child: 'card-body' },
-			{ id: 'card-body', component: 'Column', children: ['card-title', 'card-status', 'close'] },
-			{ id: 'card-title', component: 'Text', text: { path: 'title' } },
-			{ id: 'card-status', component: 'Text', text: { path: 'status' } },
+			{ id: 'root', component: 'Row', children: ['open_lane', 'done_lane'] },
+			{ id: 'open_lane', component: 'Column', dropTarget: 'open', children: ['open_title', 'open_cards'] },
+			{ id: 'open_title', component: 'Text', text: '### Open' },
+			{ id: 'open_cards', component: 'Column', children: { componentId: 'card', path: '/open' } },
+			{ id: 'done_lane', component: 'Column', dropTarget: 'done', children: ['done_title', 'done_cards'] },
+			{ id: 'done_title', component: 'Text', text: '### Done' },
+			{ id: 'done_cards', component: 'Column', children: { componentId: 'card', path: '/done' } },
+			{ id: 'card', component: 'Card', draggable: true, child: 'card_body' },
+			{ id: 'card_body', component: 'Column', children: ['card_title', 'card_status', 'close'] },
+			{ id: 'card_title', component: 'Text', text: { '@path': 'title' } },
+			{ id: 'card_status', component: 'Text', text: { '@path': 'status' } },
 			{
 				id: 'close',
 				component: 'Button',
-				child: 'close-label',
+				child: 'close_label',
 				dropTarget: 'done',
-				visible: { call: 'and', args: { values: [{ call: 'equals', args: { a: { path: 'status' }, b: 'open' } }, { call: 'can', args: { scope: 'items:write' } }] } },
-				action: { event: { name: 'close', context: { id: { path: 'id' } } } },
+				visible: { '@call': 'and', args: { values: [{ '@call': 'equals', args: { a: { '@path': 'status' }, b: 'open' } }, { '@call': 'can', args: { scope: 'items:write' } }] } },
+				action: { event: { name: 'close', context: { id: { '@path': 'id' } } } },
 			},
-			{ id: 'close-label', component: 'Text', text: 'Done →' },
+			{ id: 'close_label', component: 'Text', text: 'Done →' },
 		],
 	};
 	build.events = { close: { call: 'items.close', input: { id: { $context: 'id' } }, then: ['refresh:items'] } };
 	build.checks = [
-		{ criterion: 'open-only', fixtures, view_as: 'm', expect: [{ rows: ['Open A'], in: 'open' }, { rows: ['Done B'], in: 'done' }, { cell: { row: { title: 'Done B' }, column: 'card-status', text: 'done' } }] },
+		{ criterion: 'open-only', fixtures, view_as: 'm', expect: [{ rows: ['Open A'], in: 'open' }, { rows: ['Done B'], in: 'done' }, { cell: { row: { title: 'Done B' }, column: 'card_status', text: 'done' } }] },
 		{ criterion: 'close', fixtures, view_as: 'm', steps: [{ drop: { title: 'Open A' }, on: 'done' }], expect: [{ rows: [], in: 'open' }, { rows: ['Open A', 'Done B'], in: 'done' }, { item: { title: 'Open A', status: 'done' } }] },
 		{ criterion: 'clerks', fixtures, view_as: 'c', expect: [{ action: 'close', row: { title: 'Open A' }, available: false }] },
 		// The button is hidden from a clerk, and the host refuses it when called anyway.
@@ -69,7 +69,7 @@ describe('cards and dragging', () => {
 			['done', ['Done B']],
 		]);
 		const [open, done] = snapshot.tables;
-		expect(open!.rows[0]!.cells).toEqual({ 'card-title': { text: 'Open A' }, 'card-status': { text: 'open' } });
+		expect(open!.rows[0]!.cells).toEqual({ 'card_title': { text: 'Open A' }, 'card_status': { text: 'open' } });
 		expect(open!.rows[0]!.actions).toMatchObject([{ id: 'close', label: 'Done →', available: true, dropTarget: 'done', row: items[0], action: { capability: 'items.close', input: { id: 1 } } }]);
 		// Hidden on cards already done: there, but not available (a direct call can still name it).
 		expect(done!.rows[0]!.actions).toMatchObject([{ id: 'close', available: false }]);
@@ -82,7 +82,7 @@ describe('cards and dragging', () => {
 		expect(good.results.filter((r) => !r.passed)).toEqual([]);
 
 		const everyone = await boardBuild((b) => {
-			b.ui.components.find((c) => c.id === 'close')!.visible = { call: 'equals', args: { a: { path: 'status' }, b: 'open' } };
+			b.ui.components.find((c) => c.id === 'close')!.visible = { '@call': 'equals', args: { a: { '@path': 'status' }, b: 'open' } };
 		});
 		const broken = await verifyBuild({ build: everyone, spec, surface, sandbox: fakeSandbox(), createCan });
 		expect(broken.results.filter((r) => !r.passed).map((r) => [r.criterion, r.failures])).toEqual([['clerks', ['Expected "close" not to be available for title "Open A", but it is.']]]);
@@ -110,9 +110,9 @@ describe('cards and dragging', () => {
 			const byId = (id: string) => b.ui.components.find((c) => c.id === id)!;
 			byId('close').dropTarget = 'archive';
 			(byId('root').children as string[]).push('loose');
-			b.ui.components.push({ id: 'loose', component: 'Button', child: 'close-label', dropTarget: 'done', action: { event: { name: 'close', context: {} } } });
-			(byId('open-lane').children as string[]).push('sticky');
-			b.ui.components.push({ id: 'sticky', component: 'Card', draggable: true, child: 'open-title' });
+			b.ui.components.push({ id: 'loose', component: 'Button', child: 'close_label', dropTarget: 'done', action: { event: { name: 'close', context: {} } } });
+			(byId('open_lane').children as string[]).push('sticky');
+			b.ui.components.push({ id: 'sticky', component: 'Card', draggable: true, child: 'open_title' });
 		});
 		expect(validateA2UI(build, surface, host).map((d) => `${d.code} ${d.path} ${d.message}`)).toEqual([
 			'a2ui-drag /ui/components/11/dropTarget The button "close" is pressed by a drop on "archive", but no Column, Row or Card has that "dropTarget" (open, done).',

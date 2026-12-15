@@ -3,5 +3,5 @@
  * ("author/name"), so its value is that binding unless it computes one.
  */
 export function tableField<T extends { id: string; value?: unknown }>(field: T): T {
-	return field.value === undefined ? { ...field, value: { path: field.id } } : field;
+	return field.value === undefined ? { ...field, value: { '@path': field.id } } : field;
 }

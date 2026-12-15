@@ -17,43 +17,41 @@
 	},
 	"data": {},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:emdash",
 		"components": [
 			{
 				"id": "root",
 				"component": "Column",
 				"children": [
-					"live-text",
-					"not-live-text",
+					"live_text",
+					"not_live_text",
 					"actions"
 				]
 			},
 			{
-				"id": "live-text",
+				"id": "live_text",
 				"component": "Text",
-				"text": "Live",
-				"variant": "h3",
+				"text": "### Live",
 				"visible": {
-					"call": "equals",
+					"@call": "equals",
 					"args": {
 						"a": {
-							"path": "/slot/entry/status"
+							"@path": "/slot/entry/status"
 						},
 						"b": "published"
 					}
 				}
 			},
 			{
-				"id": "not-live-text",
+				"id": "not_live_text",
 				"component": "Text",
-				"text": "Not live",
-				"variant": "h3",
+				"text": "### Not live",
 				"visible": {
-					"call": "notEquals",
+					"@call": "notEquals",
 					"args": {
 						"a": {
-							"path": "/slot/entry/status"
+							"@path": "/slot/entry/status"
 						},
 						"b": "published"
 					}
@@ -63,39 +61,39 @@
 				"id": "actions",
 				"component": "Row",
 				"children": [
-					"go-live",
-					"take-offline"
+					"go_live",
+					"take_offline"
 				]
 			},
 			{
-				"id": "go-live-label",
+				"id": "go_live_label",
 				"component": "Text",
 				"text": "Go live"
 			},
 			{
-				"id": "go-live",
+				"id": "go_live",
 				"component": "Button",
-				"child": "go-live-label",
+				"child": "go_live_label",
 				"variant": "primary",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "notEquals",
+								"@call": "notEquals",
 								"args": {
 									"a": {
-										"path": "/slot/entry/status"
+										"@path": "/slot/entry/status"
 									},
 									"b": "published"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "content.status:write",
 									"on": {
-										"path": "/slot/entry"
+										"@path": "/slot/entry"
 									}
 								}
 							}
@@ -107,44 +105,45 @@
 						"name": "go-live",
 						"context": {
 							"collection": {
-								"path": "/slot/entry/collection"
+								"@path": "/slot/entry/collection"
 							},
 							"id": {
-								"path": "/slot/entry/id"
+								"@path": "/slot/entry/id"
 							}
 						}
 					}
-				}
+				},
+				"actionId": "go-live"
 			},
 			{
-				"id": "take-offline-label",
+				"id": "take_offline_label",
 				"component": "Text",
 				"text": "Take offline"
 			},
 			{
-				"id": "take-offline",
+				"id": "take_offline",
 				"component": "Button",
-				"child": "take-offline-label",
+				"child": "take_offline_label",
 				"variant": "default",
 				"visible": {
-					"call": "and",
+					"@call": "and",
 					"args": {
 						"values": [
 							{
-								"call": "equals",
+								"@call": "equals",
 								"args": {
 									"a": {
-										"path": "/slot/entry/status"
+										"@path": "/slot/entry/status"
 									},
 									"b": "published"
 								}
 							},
 							{
-								"call": "can",
+								"@call": "can",
 								"args": {
 									"scope": "content.status:write",
 									"on": {
-										"path": "/slot/entry"
+										"@path": "/slot/entry"
 									}
 								}
 							}
@@ -156,14 +155,15 @@
 						"name": "take-offline",
 						"context": {
 							"collection": {
-								"path": "/slot/entry/collection"
+								"@path": "/slot/entry/collection"
 							},
 							"id": {
-								"path": "/slot/entry/id"
+								"@path": "/slot/entry/id"
 							}
 						}
 					}
-				}
+				},
+				"actionId": "take-offline"
 			}
 		]
 	},
@@ -341,6 +341,7 @@
 		"catalog": {
 			"Button": [
 				"action",
+				"actionId",
 				"child",
 				"variant",
 				"visible"
@@ -353,7 +354,6 @@
 			],
 			"Text": [
 				"text",
-				"variant",
 				"visible"
 			]
 		}

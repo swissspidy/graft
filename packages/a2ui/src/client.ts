@@ -4,8 +4,8 @@
  * model, table fields, event inputs and the build's types. Keeps a page
  * that draws A2UI builds small.
  */
-export { createGraftCatalog } from './catalog.ts';
-export { seed } from './walk.ts';
+export { BASE_COMPONENTS, createGraftCatalog, PROTOCOL, PROTOCOL_VERSION } from './catalog.ts';
+export { pathOf, seed, truthy } from './walk.ts';
 export { tableField } from './table.ts';
 export { withContext } from './events.ts';
 export type { A2UIBuild, A2UIComponent, A2UISurface, EventBinding } from './types.ts';

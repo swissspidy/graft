@@ -452,7 +452,9 @@ function install_managed( array $bundle ) {
 	set_json_meta( $spec->ID, '_graft_managed', array( 'by' => maintainer() ) );
 
 	foreach ( $bundle['builds'] as $i => $entry ) {
-		if ( ! is_array( $entry['build'] ?? null ) || empty( $entry['verification']['passed'] ) || ! surface_snapshot( (string) ( $entry['build']['surface']['hash'] ?? '' ) ) ) {
+		// Only builds this site can serve: verified, for a surface it knows, in the UI protocol its renderer draws.
+		// The others are skipped, as they would be refused, so the rest of the bundle still installs.
+		if ( ! is_array( $entry['build'] ?? null ) || empty( $entry['verification']['passed'] ) || ! surface_snapshot( (string) ( $entry['build']['surface']['hash'] ?? '' ) ) || UI_PROTOCOL !== ( $entry['build']['ui']['protocol'] ?? null ) ) {
 			continue;
 		}
 		$current = get_version_post( $spec_id, $record['version'] );

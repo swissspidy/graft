@@ -1,19 +1,7 @@
-import { useEffect, useMemo } from 'react';
-import { createGraftCatalog, seed, tableField, withContext, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
-import {
-	A2UIProcessor,
-	A2UIRenderer,
-	createCatalog,
-	useDynamicBoolean,
-	useDynamicString,
-	useProcessor,
-	useScopePath,
-	useSurface,
-	wordPressCatalog,
-	type A2UIComponentProps,
-	type ActionMessage,
-	type ComponentCatalog,
-} from '@swissspidy/a2ui-wp';
+import { useEffect, useMemo, useReducer } from 'react';
+import { ComponentContext, DataContext, type ComponentApi } from '@a2ui/web_core/v1_0';
+import { createGraftCatalog, PROTOCOL_VERSION, seed, tableField, truthy, withContext, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
+import { A2UIProcessor, A2UIRenderer, implementComponents, toText, wordPressViews, type ActionMessage, type View, type ViewProps } from '@swissspidy/a2ui-wp';
 import type { UiRootProps } from '@graft/renderer-react';
 import type { Field } from '../cells.ts';
 import { Card, Column, DragProvider, Row, useDropButton } from './drag.tsx';
@@ -21,21 +9,22 @@ import { Table as GraftTable } from './table.tsx';
 
 /**
  * Draws an A2UI build with a2ui-wp (@wordpress/components on
- * @a2ui/web_core), for GraftRoot: it gets the build's data sources as they
- * load and `invoke` for the actions its events resolve to, so data
- * loading, the gateway, `then`, notices and reloads are the runtime's
- * own. The Graft runtime plays the A2UI server: the data model is filled
- * from the data sources, and an action event becomes the capability call it
- * is bound to.
+ * @a2ui/web_core and @a2ui/react), for GraftRoot: it gets the build's data
+ * sources as they load and `invoke` for the actions its events resolve
+ * to, so data loading, the gateway, `then`, notices and reloads are the
+ * runtime's own. The Graft runtime plays the A2UI server: the data model
+ * is filled from the data sources, and an action event becomes the
+ * capability call it is bound to.
  *
  * The surface uses the same Graft catalog as the verifier (@swissspidy/graft-a2ui):
- * the same functions, resolved by the same web_core, so what the checks
- * proved is what the viewer gets. `can` refines on the row in scope, and
- * `set` writes the surface's data model through A2UI's own data context.
+ * the same components and functions, resolved by the same web_core, so
+ * what the checks proved is what the viewer gets. `can` refines on the
+ * row in scope, and `set` writes the surface's data model through A2UI's
+ * own data context. Each component is a2ui-wp's view, or Graft's own for
+ * what the basic catalog does not have (Table, dragging, action ids).
  */
 
 export const surfaceId = 'graft';
-const VERSION = 'v0.9';
 
 interface RowAction {
 	id: string;
@@ -47,80 +36,101 @@ interface RowAction {
 
 const isRowAction = (value: unknown): value is RowAction => typeof value === 'object' && value !== null && 'action' in value && 'label' in value;
 
+/** Draws again whenever the surface's data model changes: a table's cells read the model in each row's scope, past what the binder subscribed to. */
+function useModelVersion(context: ComponentContext): void {
+	const [, bump] = useReducer((n: number) => n + 1, 0);
+	useEffect(() => {
+		const subscription = context.dataContext.dataModel.subscribe('/', () => bump());
+		return () => subscription.unsubscribe();
+	}, [context]);
+}
+
 /**
  * The catalog's Table: Graft's own WordPress table, drawing rows, cells
- * and actions as the verifier reads them. Its `evaluate`
- * resolves the A2UI definitions in each row's scope; a row action
- * dispatches its A2UI action (an event, or a local `set`).
+ * and actions as the verifier reads them. It reads its properties as
+ * written, since fields and row actions resolve in each row's scope, not
+ * the table's; a row action dispatches its A2UI action (an event, or a
+ * local `set`) from that row.
  */
-function Table({ id, props }: A2UIComponentProps<{ rows?: { path: string }; fields?: Field[]; rowActions?: RowAction[]; empty?: unknown }>) {
-	const processor = useProcessor();
-	const surface = useSurface();
-	const scope = processor.createScope(surface, useScopePath());
-	const rowsScope = props.rows?.path ? scope.nested(props.rows.path) : undefined;
-	const rows = rowsScope ? surface.dataModel.get(rowsScope.path) : undefined;
-	const list = Array.isArray(rows) ? rows : undefined;
+function Table({ context }: ViewProps<unknown>) {
+	useModelVersion(context);
+	const raw = context.componentModel.properties as { rows?: { '@path'?: string }; fields?: Field[]; rowActions?: RowAction[]; empty?: unknown };
+	const scope = context.dataContext;
+	const surface = scope.surface!;
+	const rowsScope = typeof raw.rows?.['@path'] === 'string' ? scope.nested(raw.rows['@path']) : undefined;
+	const rows = rowsScope ? scope.dataModel.get(rowsScope.path) : undefined;
+	const list = Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : undefined;
 	// Field ids are JSON Pointers into the row: Graft's table reads them as bindings.
-	const fields = (props.fields ?? []).map(tableField);
+	const fields = (raw.fields ?? []).map(tableField);
+	const rowScope = (row: unknown): DataContext | undefined => (list && rowsScope && list.includes(row as never) ? rowsScope.nested(String(list.indexOf(row as never))) : undefined);
 
 	const evaluate = (value: unknown, row?: unknown): unknown => {
-		if (row === undefined || !list || !rowsScope) {
+		const at = row === undefined ? undefined : rowScope(row);
+		if (!at) {
 			return value;
 		}
-		const rowScope = rowsScope.nested(String(list.indexOf(row)));
 		if (isRowAction(value)) {
 			return {
 				id: value.id,
 				label: value.label,
 				primary: value.variant === 'primary',
-				visible: value.visible === undefined || Boolean(rowScope.resolveDynamicValue(value.visible)),
-				onClick: { action: value.action, path: rowScope.path },
+				visible: value.visible === undefined || truthy(at.resolveDynamicValue(value.visible)),
+				onClick: { action: value.action, path: at.path },
 			};
 		}
-		return rowScope.resolveDynamicValue(value);
+		return at.resolveDynamicValue(value);
 	};
+	// As web_core's binder runs a Button's action: a local call runs in the row's scope; an event's context is resolved there, then dispatched.
 	const invoke = async (onClick: unknown) => {
-		const { action, path } = onClick as { action: never; path: string };
-		processor.dispatchAction(surface.id, id, action, path);
+		const { action, path } = onClick as { action: Record<string, unknown>; path: string };
+		const row = new ComponentContext(surface, context.componentModel.id, path);
+		const resolved = await row.dataContext.resolveAction(action, { userActivation: true });
+		if (!('functionCall' in action) && resolved !== undefined) {
+			await row.dispatchAction(resolved as Record<string, unknown>);
+		}
 	};
 
 	return (
 		<GraftTable
-			props={{ rows: list as Array<Record<string, unknown>> | undefined, fields, empty: props.empty === undefined ? undefined : String(scope.resolveDynamicValue(props.empty) ?? '') }}
-			raw={{ fields, actions: props.rowActions ?? [] }}
+			props={{ rows: list, fields, empty: raw.empty === undefined ? undefined : toText(scope.resolveDynamicValue(raw.empty)) }}
+			raw={{ fields, actions: raw.rowActions ?? [] }}
 			evaluate={evaluate}
 			invoke={invoke}
 		/>
 	);
 }
 
-const BaseButton = wordPressCatalog.Button!;
+const BaseButton = wordPressViews.Button!;
 
 /**
  * a2ui-wp's Button, marked with its action id (`actionId`, else its
  * component id) as Graft's own buttons and row actions are. With a
  * `dropTarget`, dropping its draggable Card there presses it (./drag.tsx).
  */
-function Button(props: A2UIComponentProps<{ actionId?: unknown; dropTarget?: string; action?: unknown; checks?: unknown }>) {
-	const actionId = useDynamicString(props.props.actionId ?? '') || props.id;
-	useDropButton(props.id, props.props);
+function Button(view: ViewProps<{ actionId?: unknown; dropTarget?: string; action?: () => Promise<void>; isValid?: boolean; variant?: string }>) {
+	const { props, context } = view;
+	const actionId = toText(props.actionId) || context.componentModel.id;
+	useDropButton(props.dropTarget, props.action, props.isValid !== false);
+	// The catalog's "secondary" is a2ui-wp's default style.
+	const variant = props.variant === 'secondary' ? 'default' : props.variant;
 	return (
 		<span data-graft-action={actionId}>
-			<BaseButton {...props} />
+			<BaseButton {...view} props={{ ...props, variant }} />
 		</span>
 	);
 }
 
 /** The catalog's `visible`, on every component: false draws nothing. */
-const withVisible = (catalog: ComponentCatalog): ComponentCatalog =>
-	Object.fromEntries(
-		Object.entries(catalog).map(([name, Component]) => [
-			name,
-			(props: A2UIComponentProps<{ visible?: unknown }>) => (useDynamicBoolean(props.props.visible ?? true) ? <Component {...props} /> : null),
-		]),
-	);
+const withVisible =
+	(Inner: View): View =>
+	(view: ViewProps<{ visible?: unknown }>) =>
+		view.props.visible === undefined || truthy(view.props.visible) ? <Inner {...view} /> : null;
 
-export const catalog = withVisible(createCatalog({ ...wordPressCatalog, Button, Table, Card, Column, Row }));
+/** The view of every component of the Graft catalog, by name. */
+export const views: Record<string, View> = Object.fromEntries(Object.entries({ ...wordPressViews, Button, Table, Card, Column, Row }).map(([name, view]) => [name, withVisible(view)]));
+
+/** The Graft catalog's components as a2ui-wp draws them. */
+const implement = (apis: ComponentApi[]) => implementComponents(apis, views);
 
 /**
  * The A2UI processor for one mounted build, on the Graft catalog for this
@@ -128,14 +138,15 @@ export const catalog = withVisible(createCatalog({ ...wordPressCatalog, Button, 
  * every change of the model.
  */
 export function createProcessor(build: A2UIBuild, slot: Record<string, unknown>, can: UiRootProps['can']): A2UIProcessor {
-	const processor = new A2UIProcessor({ locale: 'en-US', catalogs: [createGraftCatalog({ id: build.ui.catalogId, can, now: new Date() })] });
+	const catalog = createGraftCatalog({ id: build.ui.catalogId, can, now: new Date(), implement });
+	const processor = new A2UIProcessor({ catalogs: [catalog] });
 	processor.processMessages([
-		{ version: VERSION, createSurface: { surfaceId, catalogId: build.ui.catalogId } },
-		{ version: VERSION, updateComponents: { surfaceId, components: build.ui.components } },
-		{ version: VERSION, updateDataModel: { surfaceId, path: '/slot', value: slot } },
+		{ version: PROTOCOL_VERSION, createSurface: { surfaceId, catalogId: build.ui.catalogId } },
+		{ version: PROTOCOL_VERSION, updateComponents: { surfaceId, components: build.ui.components } },
+		{ version: PROTOCOL_VERSION, updateDataModel: { surfaceId, path: '/slot', value: slot } },
 	]);
 	const surface = processor.getSurface(surfaceId)!;
-	const root = processor.createScope(surface, '/');
+	const root = new DataContext(surface, '/');
 	// The verifier's own seeding: values copied, so what the viewer enters never writes into the build.
 	seed(root, build.ui.initial);
 	if (build.ui.computed) {
@@ -172,7 +183,7 @@ export function A2UIRoot({ build: raw, data, slot, can, invoke }: UiRootProps) {
 	// Data sources into the model, as they load and change.
 	useEffect(() => {
 		for (const [name, value] of Object.entries(data)) {
-			processor.processMessage({ version: VERSION, updateDataModel: { surfaceId, path: `/${name}`, value: value ?? null } });
+			processor.processMessage({ version: PROTOCOL_VERSION, updateDataModel: { surfaceId, path: `/${name}`, value: value ?? null } });
 		}
 	}, [data, processor]);
 
@@ -197,7 +208,7 @@ export function A2UIRoot({ build: raw, data, slot, can, invoke }: UiRootProps) {
 
 	return (
 		<DragProvider>
-			<A2UIRenderer processor={processor} catalog={catalog} onAction={onAction} />
+			<A2UIRenderer processor={processor} onAction={onAction} />
 		</DragProvider>
 	);
 }

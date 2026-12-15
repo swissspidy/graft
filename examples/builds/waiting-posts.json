@@ -14,14 +14,14 @@
 		"title": "Waiting for review"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"components": [
 			{
 				"id": "root",
 				"component": "Table",
 				"rows": {
-					"path": "/pending/items"
+					"@path": "/pending/items"
 				},
 				"fields": [
 					{

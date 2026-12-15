@@ -67,7 +67,7 @@ async function build(): Promise<Build> {
 		mount: { slot: 'page' },
 		data: { items: { call: 'items.list', input: { status: 'open' } } },
 		ui: {
-			protocol: 'a2ui/v0.9',
+			protocol: 'a2ui/v1.0',
 			catalogId: 'graft:acme',
 			components: [
 				{ id: 'root', component: 'Column', children: ['title', 'list'] },
@@ -75,10 +75,10 @@ async function build(): Promise<Build> {
 				{
 					id: 'list',
 					component: 'Table',
-					rows: { path: '/items/items' },
+					rows: { '@path': '/items/items' },
 					fields: [{ id: 'title', label: 'Title', primary: true }],
 					rowActions: [
-						{ id: 'close', label: 'Close', visible: { call: 'can', args: { scope: 'items:write' } }, action: { event: { name: 'close', context: { id: { path: 'id' } } } } },
+						{ id: 'close', label: 'Close', visible: { '@call': 'can', args: { scope: 'items:write' } }, action: { event: { name: 'close', context: { id: { '@path': 'id' } } } } },
 					],
 					empty: 'Nothing open',
 				},

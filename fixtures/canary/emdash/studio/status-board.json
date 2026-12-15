@@ -24,7 +24,7 @@
 		}
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:emdash",
 		"initial": {
 			"form": {
@@ -33,38 +33,38 @@
 		},
 		"computed": {
 			"drafts": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "draft"
 				}
 			},
 			"published": {
-				"call": "filter",
+				"@call": "filter",
 				"args": {
 					"items": {
-						"path": "/posts/items"
+						"@path": "/posts/items"
 					},
 					"by": "status",
 					"equals": "published"
 				}
 			},
 			"draftCount": {
-				"call": "count",
+				"@call": "count",
 				"args": {
 					"value": {
-						"path": "/drafts"
+						"@path": "/drafts"
 					}
 				}
 			},
 			"publishedCount": {
-				"call": "count",
+				"@call": "count",
 				"args": {
 					"value": {
-						"path": "/published"
+						"@path": "/published"
 					}
 				}
 			}
@@ -84,7 +84,7 @@
 				"id": "counts",
 				"component": "Text",
 				"text": {
-					"call": "formatString",
+					"@call": "formatString",
 					"args": {
 						"value": "Drafts: ${/draftCount} · Published: ${/publishedCount}"
 					}
@@ -106,7 +106,7 @@
 				"variant": "default",
 				"action": {
 					"functionCall": {
-						"call": "set",
+						"@call": "set",
 						"args": {
 							"target": "/form/status",
 							"value": "draft"
@@ -118,7 +118,7 @@
 				"id": "draftsLabel",
 				"component": "Text",
 				"text": {
-					"call": "formatString",
+					"@call": "formatString",
 					"args": {
 						"value": "Drafts (${/draftCount})"
 					}
@@ -131,7 +131,7 @@
 				"variant": "default",
 				"action": {
 					"functionCall": {
-						"call": "set",
+						"@call": "set",
 						"args": {
 							"target": "/form/status",
 							"value": "published"
@@ -143,7 +143,7 @@
 				"id": "publishedLabel",
 				"component": "Text",
 				"text": {
-					"call": "formatString",
+					"@call": "formatString",
 					"args": {
 						"value": "Published (${/publishedCount})"
 					}
@@ -153,16 +153,16 @@
 				"id": "draftsTable",
 				"component": "Table",
 				"visible": {
-					"call": "notEquals",
+					"@call": "notEquals",
 					"args": {
 						"a": {
-							"path": "/form/status"
+							"@path": "/form/status"
 						},
 						"b": "published"
 					}
 				},
 				"rows": {
-					"path": "/drafts"
+					"@path": "/drafts"
 				},
 				"fields": [
 					{
@@ -182,7 +182,7 @@
 						"label": "Publish",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "content.status:write"
 							}
@@ -192,7 +192,7 @@
 								"name": "publish",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}
@@ -205,16 +205,16 @@
 				"id": "publishedTable",
 				"component": "Table",
 				"visible": {
-					"call": "equals",
+					"@call": "equals",
 					"args": {
 						"a": {
-							"path": "/form/status"
+							"@path": "/form/status"
 						},
 						"b": "published"
 					}
 				},
 				"rows": {
-					"path": "/published"
+					"@path": "/published"
 				},
 				"fields": [
 					{
@@ -234,7 +234,7 @@
 						"label": "Unpublish",
 						"variant": "default",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "content.status:write"
 							}
@@ -244,7 +244,7 @@
 								"name": "unpublish",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

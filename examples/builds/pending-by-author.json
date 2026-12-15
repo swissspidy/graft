@@ -14,7 +14,7 @@
 		"title": "Pending by author"
 	},
 	"ui": {
-		"protocol": "a2ui/v0.9",
+		"protocol": "a2ui/v1.0",
 		"catalogId": "graft:wordpress",
 		"initial": {
 			"form": {
@@ -23,38 +23,38 @@
 		},
 		"computed": {
 			"authors": {
-				"call": "distinct",
+				"@call": "distinct",
 				"args": {
 					"items": {
-						"path": "/pending/items"
+						"@path": "/pending/items"
 					},
 					"by": "author/id"
 				}
 			},
 			"shown": {
-				"call": "if",
+				"@call": "if",
 				"args": {
 					"condition": {
-						"call": "equals",
+						"@call": "equals",
 						"args": {
 							"a": {
-								"path": "/form/author"
+								"@path": "/form/author"
 							},
 							"b": ""
 						}
 					},
 					"then": {
-						"path": "/pending/items"
+						"@path": "/pending/items"
 					},
 					"else": {
-						"call": "filter",
+						"@call": "filter",
 						"args": {
 							"items": {
-								"path": "/pending/items"
+								"@path": "/pending/items"
 							},
 							"by": "author/id",
 							"equals": {
-								"path": "/form/author"
+								"@path": "/form/author"
 							}
 						}
 					}
@@ -66,26 +66,26 @@
 				"id": "root",
 				"component": "Column",
 				"children": [
-					"authors-row",
-					"pending-table"
+					"authors_row",
+					"pending_table"
 				]
 			},
 			{
-				"id": "authors-row",
+				"id": "authors_row",
 				"component": "Row",
 				"children": [
 					"everyone",
-					"author-list"
+					"author_list"
 				]
 			},
 			{
 				"id": "everyone",
 				"component": "Button",
-				"child": "everyone-label",
+				"child": "everyone_label",
 				"variant": "default",
 				"action": {
 					"functionCall": {
-						"call": "set",
+						"@call": "set",
 						"args": {
 							"target": "/form/author",
 							"value": ""
@@ -94,53 +94,53 @@
 				}
 			},
 			{
-				"id": "everyone-label",
+				"id": "everyone_label",
 				"component": "Text",
 				"text": "Everyone"
 			},
 			{
-				"id": "author-list",
+				"id": "author_list",
 				"component": "Row",
 				"children": {
-					"componentId": "author-btn",
+					"componentId": "author_btn",
 					"path": "/authors"
 				}
 			},
 			{
-				"id": "author-btn",
+				"id": "author_btn",
 				"component": "Button",
-				"child": "author-btn-label",
+				"child": "author_btn_label",
 				"variant": "default",
 				"actionId": {
-					"call": "formatString",
+					"@call": "formatString",
 					"args": {
 						"value": "author-${lower(value: ${author/name})}"
 					}
 				},
 				"action": {
 					"functionCall": {
-						"call": "set",
+						"@call": "set",
 						"args": {
 							"target": "/form/author",
 							"value": {
-								"path": "author/id"
+								"@path": "author/id"
 							}
 						}
 					}
 				}
 			},
 			{
-				"id": "author-btn-label",
+				"id": "author_btn_label",
 				"component": "Text",
 				"text": {
-					"path": "author/name"
+					"@path": "author/name"
 				}
 			},
 			{
-				"id": "pending-table",
+				"id": "pending_table",
 				"component": "Table",
 				"rows": {
-					"path": "/shown"
+					"@path": "/shown"
 				},
 				"fields": [
 					{
@@ -166,7 +166,7 @@
 						"label": "Approve",
 						"variant": "primary",
 						"visible": {
-							"call": "can",
+							"@call": "can",
 							"args": {
 								"scope": "posts.status:write"
 							}
@@ -176,7 +176,7 @@
 								"name": "approve",
 								"context": {
 									"id": {
-										"path": "id"
+										"@path": "id"
 									}
 								}
 							}

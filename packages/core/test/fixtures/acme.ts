@@ -137,18 +137,18 @@ export async function pageBuild(input: Build['data'][string]['input'] = { status
 		mount: { slot: 'page' },
 		data: { open: { call: 'items.list', input } },
 		ui: {
-			protocol: 'a2ui/v0.9',
+			protocol: 'a2ui/v1.0',
 			catalogId: 'graft:acme',
 			components: [
 				{ id: 'root', component: 'Column', children: ['title', 'list'] },
-				{ id: 'title', component: 'Text', text: 'Open items', variant: 'h1' },
+				{ id: 'title', component: 'Text', text: '# Open items' },
 				{
 					id: 'list',
 					component: 'Table',
-					rows: { path: '/open/items' },
+					rows: { '@path': '/open/items' },
 					fields: [{ id: 'title', label: 'Title', primary: true }],
 					rowActions: [
-						{ id: 'close', label: 'Close', visible: { call: 'can', args: { scope: 'items:write' } }, action: { event: { name: 'close', context: { id: { path: 'id' } } } } },
+						{ id: 'close', label: 'Close', visible: { '@call': 'can', args: { scope: 'items:write' } }, action: { event: { name: 'close', context: { id: { '@path': 'id' } } } } },
 					],
 					empty: 'All done',
 				},

@@ -23,6 +23,9 @@ use WP_Post;
 const SPEC_POST_TYPE    = 'graft_spec';
 const VERSION_POST_TYPE = 'graft_spec_version';
 
+/** The UI protocol the renderer (`build/a2ui.js`) draws. A build in any other is refused, however it was verified. */
+const UI_PROTOCOL = 'a2ui/v1.0';
+
 /**
  * Registers the post types.
  */
@@ -577,6 +580,14 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 	$record = version_record( $post );
 	if ( ( $build['spec']['id'] ?? null ) !== $spec_id || ( $build['spec']['hash'] ?? null ) !== $record['hash'] ) {
 		return new WP_Error( 'graft_build_mismatch', __( 'The build is for a different spec or version.', 'graft' ), array( 'status' => 400 ) );
+	}
+	if ( ( $build['ui']['protocol'] ?? null ) !== UI_PROTOCOL ) {
+		return new WP_Error(
+			'graft_ui_protocol',
+			/* translators: 1: the build's UI protocol, 2: the supported one. */
+			sprintf( __( 'The build is a %1$s surface; this plugin only draws %2$s. Compile it again.', 'graft' ), (string) ( $build['ui']['protocol'] ?? '?' ), UI_PROTOCOL ),
+			array( 'status' => 400 )
+		);
 	}
 	$surface_hash = (string) ( $build['surface']['hash'] ?? '' );
 	$snapshot     = surface_snapshot( $surface_hash );

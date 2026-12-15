@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import type { A2UIBuild } from '@swissspidy/graft-a2ui/client';
+import { PROTOCOL, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
 import { createProcessor, surfaceId } from '../src/client/a2ui.tsx';
 
 // Tests run from the repository root.
@@ -35,5 +35,12 @@ describe('the A2UI client', () => {
 		// What the author buttons' `set` writes.
 		model.set('/form/author', 4);
 		expect((model.get('/shown') as Array<{ title: string }>).map((p) => p.title)).toEqual(['Bob one']);
+	});
+});
+
+describe('the plugin', () => {
+	it('refuses builds in any UI protocol but the one the renderer draws', () => {
+		const store = readFileSync(`${process.cwd()}/hosts/wordpress/plugin/includes/store.php`, 'utf8');
+		expect(/const UI_PROTOCOL = '([^']+)';/.exec(store)?.[1]).toBe(PROTOCOL);
 	});
 });
