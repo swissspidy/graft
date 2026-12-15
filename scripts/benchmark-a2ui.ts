@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { compileSpec, hashSpec, validateSpec, type Build, type Spec, type Surface } from '../packages/core/src/index.ts';
 import { anthropicModel } from '../packages/cli/src/anthropic.ts';
-import { geminiModel, type GeminiUsage } from '../packages/cli/src/gemini.ts';
+import { geminiModel } from '../packages/cli/src/gemini.ts';
 import { hostTools } from '../packages/cli/src/hosts.ts';
 import { loadSurface } from '../packages/cli/src/validate.ts';
 
@@ -29,12 +29,22 @@ const HOST_TARGETS: Record<string, HostTarget> = {
 	},
 };
 
+interface UsageEvent {
+	purpose: 'checks' | 'ui';
+	model: string;
+	elapsedMs: number;
+	inputTokens: number | null;
+	outputTokens: number | null;
+	thoughtsTokens: number | null;
+}
+
 export interface BenchmarkRecord {
 	timestamp: string;
 	host: string;
 	surfaceVersion: string;
 	surfaceHash: string;
 	spec: string;
+	specHash?: string;
 	model: string;
 	reportedModels: string[];
 	run: number;
@@ -48,9 +58,9 @@ export interface BenchmarkRecord {
 	wallMs: number;
 	modelMs: number;
 	verifyMs: number;
-	inputTokens: number;
-	outputTokens: number;
-	thoughtsTokens: number;
+	inputTokens: number | null;
+	outputTokens: number | null;
+	thoughtsTokens: number | null;
 	unverifiable?: Array<{ criterion: string; reason: string }>;
 	referenceCheck?: {
 		passed: boolean;
@@ -64,6 +74,33 @@ export interface BenchmarkRecord {
 		verified?: boolean;
 	}>;
 	error?: string;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function parsePositiveInt(name: string, raw: string, max = Number.MAX_SAFE_INTEGER): number {
+	if (!/^\d+$/.test(raw.trim())) {
+		throw new Error(`Invalid --${name} "${raw}": expected a positive integer.`);
+	}
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+		throw new Error(`Invalid --${name} "${raw}": must be an integer between 1 and ${max}.`);
+	}
+	return value;
+}
+
+function sumTokens(values: Array<number | null>): number | null {
+	if (values.length === 0) {
+		return null;
+	}
+	if (values.some((v) => v === null)) {
+		return null;
+	}
+	return values.reduce<number>((sum, v) => sum + (v ?? 0), 0);
+}
+
+function resumeKey(record: Pick<BenchmarkRecord, 'model' | 'host' | 'spec' | 'run' | 'surfaceHash' | 'specHash' | 'attemptsLimit'>): string {
+	return `${record.model}|${record.host}|${record.spec}|${record.run}|${record.surfaceHash}|${record.specHash ?? ''}|${record.attemptsLimit}`;
 }
 
 /** Simple FIFO mutex so concurrent model calls share one sandbox safely during verification. */
@@ -84,21 +121,56 @@ function createMutex() {
 	};
 }
 
+/**
+ * Loads completed resume keys from an existing JSONL log. Missing files return
+ * an empty set; a truncated final line from an interrupted append is trimmed
+ * after warning so subsequent appends remain valid JSONL; malformed earlier
+ * lines or unreadable files fail fast.
+ */
 async function loadExistingKeys(file: string): Promise<Set<string>> {
+	let content: string;
 	try {
-		const content = await readFile(file, 'utf8');
-		const keys = new Set<string>();
-		for (const line of content.split('\n')) {
-			if (!line.trim()) {
-				continue;
-			}
-			const record = JSON.parse(line) as BenchmarkRecord;
-			keys.add(`${record.model}|${record.host}|${record.spec}|${record.run}`);
+		content = await readFile(file, 'utf8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+			return new Set();
 		}
-		return keys;
-	} catch {
-		return new Set();
+		throw error;
 	}
+
+	const rawLines = content.split('\n');
+	// Drop trailing empty line(s) from normal newline termination.
+	while (rawLines.length > 0 && rawLines.at(-1) === '') {
+		rawLines.pop();
+	}
+
+	const keys = new Set<string>();
+	const validLines: string[] = [];
+	let trimmedTail = false;
+
+	for (let i = 0; i < rawLines.length; i++) {
+		const line = rawLines[i]!;
+		if (!line.trim()) {
+			continue;
+		}
+		try {
+			const record = JSON.parse(line) as BenchmarkRecord;
+			keys.add(resumeKey(record));
+			validLines.push(line);
+		} catch (error) {
+			const isLast = i === rawLines.length - 1;
+			if (!isLast) {
+				throw new Error(`Malformed JSONL in ${file} at line ${i + 1}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			trimmedTail = true;
+			console.error(`Warning: trimming incomplete final record in ${file} (line ${i + 1}) before resuming.`);
+		}
+	}
+
+	if (trimmedTail || (content.length > 0 && !content.endsWith('\n'))) {
+		await writeFile(file, validLines.length > 0 ? validLines.join('\n') + '\n' : '');
+	}
+	return keys;
 }
 
 async function loadSpecs(target: HostTarget, surface: Surface, filter?: Set<string>): Promise<Array<{ id: string; source: string; spec: Spec; specHash: string; reference?: Build }>> {
@@ -142,12 +214,24 @@ async function main() {
 	});
 
 	const models = values.models.split(',').map((s) => s.trim()).filter(Boolean);
+	if (models.length === 0) {
+		throw new Error('Pass at least one model in --models.');
+	}
 	const hostNames = values.hosts.split(',').map((s) => s.trim()).filter(Boolean);
+	if (hostNames.length === 0) {
+		throw new Error('Pass at least one host in --hosts.');
+	}
+	for (const hostName of hostNames) {
+		if (!HOST_TARGETS[hostName]) {
+			throw new Error(`Unknown host "${hostName}". Expected one of: ${Object.keys(HOST_TARGETS).join(', ')}.`);
+		}
+	}
+
 	const specFilter = values.specs ? new Set(values.specs.split(',').map((s) => s.trim()).filter(Boolean)) : undefined;
-	const runs = Number(values.runs);
-	const attemptsLimit = Number(values.attempts);
-	const concurrency = Math.max(1, Number(values.concurrency));
-	const timeoutMs = Number(values['timeout-ms']);
+	const runs = parsePositiveInt('runs', values.runs);
+	const attemptsLimit = parsePositiveInt('attempts', values.attempts);
+	const concurrency = parsePositiveInt('concurrency', values.concurrency);
+	const timeoutMs = parsePositiveInt('timeout-ms', values['timeout-ms'], MAX_TIMEOUT_MS);
 	const outFile = values.out;
 
 	await mkdir(dirname(outFile), { recursive: true });
@@ -162,10 +246,7 @@ async function main() {
 	const writeMutex = createMutex();
 
 	for (const hostName of hostNames) {
-		const target = HOST_TARGETS[hostName];
-		if (!target) {
-			throw new Error(`Unknown host "${hostName}". Expected one of: ${Object.keys(HOST_TARGETS).join(', ')}.`);
-		}
+		const target = HOST_TARGETS[hostName]!;
 		const surface = await loadSurface(target.surfaceFile);
 		const specs = await loadSpecs(target, surface, specFilter);
 		const host = await hostTools(surface);
@@ -179,7 +260,15 @@ async function main() {
 		for (const model of models) {
 			for (let run = 1; run <= runs; run++) {
 				for (const specEntry of specs) {
-					const key = `${model}|${hostName}|${specEntry.id}|${run}`;
+					const key = resumeKey({
+						model,
+						host: hostName,
+						spec: specEntry.id,
+						run,
+						surfaceHash: surface.hash ?? '',
+						specHash: specEntry.specHash,
+						attemptsLimit,
+					});
 					if (!done.has(key)) {
 						jobs.push({ model, specEntry, run });
 					}
@@ -200,14 +289,15 @@ async function main() {
 
 		const runJob = async (job: Job): Promise<void> => {
 			const started = Date.now();
-			const usages: GeminiUsage[] = [];
+			const usages: UsageEvent[] = [];
 			let verifyMs = 0;
-			const client = job.model.startsWith('gemini-')
-				? geminiModel({ model: job.model, timeoutMs, onUsage: (u) => usages.push(u) })
-				: anthropicModel({ model: job.model });
 
 			let record: BenchmarkRecord;
 			try {
+				const client = job.model.startsWith('gemini-')
+					? geminiModel({ model: job.model, timeoutMs, onUsage: (u) => usages.push(u) })
+					: anthropicModel({ model: job.model, onUsage: (u) => usages.push(u) });
+
 				const result = await compileSpec({
 					spec: job.specEntry.spec,
 					specHash: job.specEntry.specHash,
@@ -260,6 +350,7 @@ async function main() {
 					surfaceVersion: surface.hostVersion,
 					surfaceHash: surface.hash ?? '',
 					spec: job.specEntry.id,
+					specHash: job.specEntry.specHash,
 					model: job.model,
 					reportedModels: [...new Set(usages.map((u) => u.model))],
 					run: job.run,
@@ -273,9 +364,9 @@ async function main() {
 					wallMs: Date.now() - started,
 					modelMs: usages.reduce((sum, u) => sum + u.elapsedMs, 0),
 					verifyMs,
-					inputTokens: usages.reduce((sum, u) => sum + u.inputTokens, 0),
-					outputTokens: usages.reduce((sum, u) => sum + u.outputTokens, 0),
-					thoughtsTokens: usages.reduce((sum, u) => sum + u.thoughtsTokens, 0),
+					inputTokens: sumTokens(usages.map((u) => u.inputTokens)),
+					outputTokens: sumTokens(usages.map((u) => u.outputTokens)),
+					thoughtsTokens: sumTokens(usages.map((u) => u.thoughtsTokens)),
 					...(result.unverifiable?.length ? { unverifiable: result.unverifiable } : {}),
 					...(referenceCheck ? { referenceCheck } : {}),
 					attempts: result.attempts.map((a) => ({
@@ -291,6 +382,7 @@ async function main() {
 					surfaceVersion: surface.hostVersion,
 					surfaceHash: surface.hash ?? '',
 					spec: job.specEntry.id,
+					specHash: job.specEntry.specHash,
 					model: job.model,
 					reportedModels: [...new Set(usages.map((u) => u.model))],
 					run: job.run,
@@ -304,9 +396,9 @@ async function main() {
 					wallMs: Date.now() - started,
 					modelMs: usages.reduce((sum, u) => sum + u.elapsedMs, 0),
 					verifyMs,
-					inputTokens: usages.reduce((sum, u) => sum + u.inputTokens, 0),
-					outputTokens: usages.reduce((sum, u) => sum + u.outputTokens, 0),
-					thoughtsTokens: usages.reduce((sum, u) => sum + u.thoughtsTokens, 0),
+					inputTokens: sumTokens(usages.map((u) => u.inputTokens)),
+					outputTokens: sumTokens(usages.map((u) => u.outputTokens)),
+					thoughtsTokens: sumTokens(usages.map((u) => u.thoughtsTokens)),
 					attempts: [],
 					error: error instanceof Error ? error.message : String(error),
 				};
@@ -320,7 +412,7 @@ async function main() {
 				console.error(
 					`[${completed}/${jobs.length}] ${record.host}/${record.spec} (${record.model} #${record.run}): ${record.outcome} ` +
 						`checks=${record.checksAttempts} ui=${record.uiAttempts} ${(record.wallMs / 1000).toFixed(1)}s ` +
-						`tok=${record.inputTokens}/${record.outputTokens}${ref}${extra}`,
+						`tok=${record.inputTokens ?? 'n/a'}/${record.outputTokens ?? 'n/a'}${ref}${extra}`,
 				);
 			});
 		};
@@ -332,7 +424,11 @@ async function main() {
 					await runJob(job);
 				}
 			});
-			await Promise.all(workers);
+			const settled = await Promise.allSettled(workers);
+			const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+			if (rejected) {
+				throw rejected.reason;
+			}
 		} finally {
 			await sandbox.close();
 		}
