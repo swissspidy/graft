@@ -63,23 +63,43 @@ export async function verifyInWordPress(
 		}
 	};
 
+	let failure: unknown;
+	const runTask = async (task: Promise<void>): Promise<void> => {
+		try {
+			await task;
+		} catch (error) {
+			if (failure === undefined) {
+				failure = error;
+			}
+			closing = true;
+		}
+	};
+
+	const extra = Array.from({ length: workerCount - 1 }, () =>
+		runTask(
+			(async () => {
+				if (closing || next >= targets.length) {
+					return;
+				}
+				const sandbox = await start(options);
+				if (closing) {
+					await sandbox.close();
+					return;
+				}
+				sandboxes.push(sandbox);
+				await work(sandbox);
+			})(),
+		),
+	);
+
 	try {
-		const extra = Array.from({ length: workerCount - 1 }, async () => {
-			if (closing || next >= targets.length) {
-				return;
-			}
-			const sandbox = await start(options);
-			if (closing) {
-				await sandbox.close();
-				return;
-			}
-			sandboxes.push(sandbox);
-			await work(sandbox);
-		});
-		await Promise.all([work(first), ...extra]);
-		return results;
+		await Promise.allSettled([runTask(work(first)), ...extra]);
 	} finally {
 		closing = true;
 		await Promise.allSettled(sandboxes.map((s) => s.close()));
 	}
+	if (failure !== undefined) {
+		throw failure;
+	}
+	return results;
 }

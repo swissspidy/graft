@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildHash, hashSpec, hashSurface, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
-import { exampleFixtures, examplesDir } from '../src/fixtures.ts';
+import { exampleFixtures } from '../src/fixtures.ts';
 import { paths } from '../src/playground.ts';
 import type { WordPressSandbox } from '../src/sandbox.ts';
 import { verifyInWordPress, type VerifyTarget } from '../src/verify.ts';
@@ -138,6 +138,49 @@ describe('verifyInWordPress', () => {
 
 		expect(closed.length).toBe(started);
 	});
+
+	it('waits for pending sandbox startups to close before rejecting', async () => {
+		const surface = JSON.parse(await readFile(join(paths.surfaces, '7.1.json'), 'utf8')) as Surface;
+		const targets = ['one', 'two'].map((id) => minimalTarget(id, surface));
+		let started = 0;
+		const closed: number[] = [];
+		let releaseSecond!: () => void;
+		const secondReady = new Promise<void>((resolve) => {
+			releaseSecond = resolve;
+		});
+
+		const run = verifyInWordPress(targets, {
+			concurrency: 2,
+			start: async () => {
+				const id = ++started;
+				if (id === 2) {
+					await secondReady;
+				}
+				return fakeSandbox(
+					id,
+					() => {
+						throw new Error('worker failed');
+					},
+					closed,
+				);
+			},
+		});
+
+		let settled = false;
+		const caught = run.catch((error: unknown) => {
+			settled = true;
+			return error;
+		});
+
+		await new Promise((r) => setTimeout(r, 25));
+		expect(settled).toBe(false);
+		releaseSecond();
+
+		const error = await caught;
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe('worker failed');
+		expect(closed.sort()).toEqual([1, 2]);
+	});
 });
 
 describe('exampleFixtures verification reuse', () => {
@@ -177,30 +220,61 @@ describe('exampleFixtures verification reuse', () => {
 		}
 	});
 
-	it('ignores a verification record for a different surface hash', async () => {
+	it('re-verifies fixtures whose cached records are stale or non-objects', async () => {
 		const surface = JSON.parse(await readFile(join(paths.surfaces, '7.1.json'), 'utf8')) as Surface;
+		const surfaceHash = await hashSurface(surface);
 		const dir = await mkdtemp(join(tmpdir(), 'graft-verifications-stale-'));
-		const specDir = await mkdtemp(join(tmpdir(), 'graft-example-one-'));
 		try {
-			const source = await readFile(join(examplesDir, 'specs/waiting-posts.md'), 'utf8');
-			const buildText = await readFile(join(examplesDir, 'builds/waiting-posts.json'), 'utf8');
-			const build = JSON.parse(buildText) as Build;
-			await writeFile(join(dir, 'waiting-posts.json'), JSON.stringify({
-				passed: true,
-				build: await buildHash(build),
-				spec: { id: 'waiting-posts', hash: await hashSpec(source) },
-				surface: { host: surface.host, hostVersion: surface.hostVersion, hash: 'sha256:stale' },
-				results: build.checks.map((c, i) => ({ criterion: c.criterion, check: i, passed: true, failures: [] })),
-				unchecked: [],
-				verifiedAt: '2026-01-01T00:00:00.000Z',
-			}));
-			// Confirm the stale record is rejected (does not match).
-			const { verificationProblem } = await import('@swissspidy/graft-core');
-			const parsed = JSON.parse(await readFile(join(dir, 'waiting-posts.json'), 'utf8')) as Verification;
-			expect(await verificationProblem(parsed, build)).toBeDefined();
+			const raw = await exampleFixtures();
+			for (const [id, fixture] of Object.entries(raw)) {
+				if (!fixture.build) {
+					continue;
+				}
+				if (id === 'stale-drafts') {
+					await writeFile(join(dir, `${id}.json`), 'null');
+					continue;
+				}
+				const build = fixture.build as unknown as Build;
+				const record: Verification = {
+					passed: true,
+					build: await buildHash(build),
+					spec: { id, hash: id === 'waiting-posts' ? 'sha256:stale-spec' : await hashSpec(fixture.source) },
+					surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surfaceHash },
+					results: build.checks.map((c, i) => ({ criterion: c.criterion, check: i, passed: true, failures: [] })),
+					unchecked: [],
+					verifiedAt: '2026-01-01T00:00:00.000Z',
+				};
+				await writeFile(join(dir, `${id}.json`), JSON.stringify(record));
+			}
+
+			const verified: string[] = [];
+			const loaded = await exampleFixtures({
+				verifyAgainst: surface,
+				verificationsDir: dir,
+				verify: async (targets) => {
+					return Promise.all(
+						targets.map(async ({ build, spec }) => {
+							verified.push(spec.manifest.id);
+							return {
+								passed: true,
+								build: await buildHash(build),
+								spec: { id: spec.manifest.id, hash: build.spec.hash },
+								surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surfaceHash },
+								results: build.checks.map((c, i) => ({ criterion: c.criterion, check: i, passed: true, failures: [] })),
+								unchecked: [],
+								verifiedAt: '2026-01-02T00:00:00.000Z',
+							};
+						}),
+					);
+				},
+			});
+
+			expect(verified.sort()).toEqual(['stale-drafts', 'waiting-posts']);
+			expect(loaded['waiting-posts']?.verification?.verifiedAt).toBe('2026-01-02T00:00:00.000Z');
+			expect(loaded['stale-drafts']?.verification?.verifiedAt).toBe('2026-01-02T00:00:00.000Z');
+			expect(loaded['review-queue']?.verification?.verifiedAt).toBe('2026-01-01T00:00:00.000Z');
 		} finally {
 			await rm(dir, { recursive: true, force: true });
-			await rm(specDir, { recursive: true, force: true });
 		}
 	});
 });

@@ -23,12 +23,16 @@ export interface ExampleFixturesOptions {
 	dir?: string;
 	buildsDir?: string;
 	/**
-	 * Directory of `<spec-id>.json` verification records (as written by
-	 * `graft verify --out <dir>`). A record is reused only when it passes
-	 * `verificationProblem` and matches the build, spec and surface hashes;
-	 * anything missing or stale is verified in WordPress as usual.
+	 * Directory of `<spec-id>.json` verification records produced for the
+	 * current checkout (as written by `graft verify --out <dir>`). Callers are
+	 * responsible for supplying records from a compatible run; a record is
+	 * reused only when it passes `verificationProblem` and matches the build,
+	 * spec and surface hashes, and anything missing or stale is verified in
+	 * WordPress as usual.
 	 */
 	verificationsDir?: string;
+	/** @internal Verifier override, for testing cache fallback without booting Playground. */
+	verify?: typeof verifyInWordPress;
 }
 
 async function readValidVerification(dir: string, fixture: ExampleFixture, surfaceHash: string): Promise<Verification | undefined> {
@@ -36,12 +40,16 @@ async function readValidVerification(dir: string, fixture: ExampleFixture, surfa
 		return undefined;
 	}
 	const id = String(fixture.manifest.id);
-	let record: Verification;
+	let parsed: unknown;
 	try {
-		record = JSON.parse(await readFile(join(dir, `${id}.json`), 'utf8')) as Verification;
+		parsed = JSON.parse(await readFile(join(dir, `${id}.json`), 'utf8')) as unknown;
 	} catch {
 		return undefined;
 	}
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		return undefined;
+	}
+	const record = parsed as Verification;
 	if (record.spec?.hash !== fixture.hash || record.surface?.hash !== surfaceHash) {
 		return undefined;
 	}
@@ -100,7 +108,8 @@ export async function exampleFixtures(options: ExampleFixturesOptions = {}): Pro
 			}
 		}
 		if (unverified.length > 0) {
-			const verifications = await verifyInWordPress(
+			const verify = options.verify ?? verifyInWordPress;
+			const verifications = await verify(
 				unverified.map((f) => ({ build: f.build as unknown as Build, spec: validateSpec(f.source).spec!, surface })),
 			);
 			unverified.forEach((fixture, i) => {
