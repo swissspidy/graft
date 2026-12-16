@@ -385,6 +385,25 @@ describe('upgrading a build whose UI format moved on', () => {
 		expect(formatCanaryReport(report)).toContain('failed          the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0');
 	});
 
+	it('keeps the reason in the canary report whatever the outcome', async () => {
+		const { formatCanaryReport } = await import('../src/index.ts');
+		const reason = 'the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0';
+		const build = await pageBuild();
+		const entry = { spec: 'open-items', specHash: 'sha256:x', changes: [], outdated: reason, path: [], shared: false };
+		const text = formatCanaryReport({
+			from: { hostVersion: '1', hash: 'sha256:a' },
+			to: { hostVersion: '1', hash: 'sha256:a' },
+			entries: [
+				{ ...entry, tenant: 'north', outcome: 'needs_approval', extraScopes: ['items:admin'] },
+				{ ...entry, tenant: 'south', outcome: 'reanchored', build: { ...build, mount: { ...build.mount, slot: 'items.aside' } } },
+			],
+			counts: { survived: 0, migrated: 0, reanchored: 1, regenerated: 0, needs_approval: 1, failed: 0 },
+			runs: 2,
+		});
+		expect(text).toContain(`needs items:admin; ${reason}`);
+		expect(text).toContain(`moved to items.aside; ${reason}`);
+	});
+
 	it('rewrites it mechanically, verifies it with the frozen checks, and serves it as migrated', async () => {
 		const original = await outdatedBuild();
 		const result = await withRewrite(

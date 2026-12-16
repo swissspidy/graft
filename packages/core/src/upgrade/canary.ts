@@ -156,15 +156,17 @@ export function formatCanaryReport(report: CanaryReport): string {
 	const lines = [`Canary: ${report.from.hostVersion} → ${report.to.hostVersion}`, ''];
 	const width = Math.max(...report.entries.map((e) => `${e.tenant} / ${e.spec}`.length), 10);
 	for (const entry of report.entries) {
+		// Every outcome keeps the reason an outdated UI was rewritten (ADR 0019).
+		const outdated = entry.outdated ? `; ${entry.outdated}` : '';
 		let detail = [...entry.changes, ...(entry.outdated ? [entry.outdated] : [])].join('; ') || 'nothing it uses changed';
 		if (entry.outcome === 'reanchored' && entry.build) {
-			detail = `moved to ${entry.build.mount.slot}`;
+			detail = `moved to ${entry.build.mount.slot}${outdated}`;
 		} else if (entry.outcome === 'needs_approval') {
 			const needs = [
 				...(entry.extraScopes ?? []),
 				...Object.entries(entry.extraTriggerScopes ?? {}).map(([id, scopes]) => `${scopes.join(', ')} for the trigger "${id}"`),
 			];
-			detail = `needs ${needs.join('; ') || 'approval'}`;
+			detail = `needs ${needs.join('; ') || 'approval'}${outdated}`;
 		} else if (entry.outcome === 'failed') {
 			detail = `${detail}${entry.failing?.length ? `; failing: ${entry.failing.join(', ')}` : ''}`;
 		}
