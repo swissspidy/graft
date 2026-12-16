@@ -90,7 +90,10 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   only when the build for the live surface is the maintainer's: a build
   made on the site that needs more than the grant waits, until the
   maintainer's next bundle ships a build for that surface and replaces
-  it.
+  it. A version that waits for a wider grant after an upgrade takes
+  upgraded builds as an upgrading one does, so that build may need the
+  wider grant too. A build stored unverified is attached again from the
+  bundle, not only marked.
 - **Check and upgrade** says before it starts when rebuilding would send
   a customization's spec, checks and earlier build to the site's AI
   service.

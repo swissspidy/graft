@@ -472,8 +472,9 @@ function install_managed( array $bundle ) {
 				continue;
 			}
 			// The build there is the one this bundle ships, kept with the runner the bundle carried by an install
-			// before ADR 0019: it is marked as the maintainer's.
-			if ( wp_json_encode( $occupant ) === wp_json_encode( json_decode( (string) wp_json_encode( $raw ), true ) ) ) {
+			// before ADR 0019: it is marked as the maintainer's. One stored unverified is attached again, verified.
+			$same = wp_json_encode( $occupant ) === wp_json_encode( json_decode( (string) wp_json_encode( $raw ), true ) );
+			if ( $same && ! empty( $current['builds'][ $hash ]['verification']['passed'] ) ) {
 				$post   = get_version_post( $spec_id, $record['version'] );
 				$stored = stored_builds( $post->ID );
 				$stored->{ $hash }->verification = (object) array_merge( (array) ( $stored->{ $hash }->verification ?? array() ), array( 'runner' => 'managed' ) );

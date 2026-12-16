@@ -860,6 +860,14 @@ Graft\set_json_meta( $managed_post->ID, '_graft_builds', $managed_builds );
 Graft\sync_managed( true );
 $reconciled = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['builds'][ $shipped_hash ]['verification']['runner'] ?? null;
 check( 'a sync marks the build it ships as the maintainer\'s again', 'managed' === $reconciled, $reconciled );
+// One stored unverified is not marked as it is: the bundle's verified build is attached again.
+$managed_builds                                            = Graft\stored_builds( $managed_post->ID );
+$managed_builds->{ $shipped_hash }->verification->passed = false;
+$managed_builds->{ $shipped_hash }->verification->runner = 'browser-import';
+Graft\set_json_meta( $managed_post->ID, '_graft_builds', $managed_builds );
+Graft\sync_managed( true );
+$reverified = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['builds'][ $shipped_hash ]['verification'] ?? null;
+check( 'nor kept unverified when the bundle ships it verified', 'managed' === ( $reverified['runner'] ?? null ) && true === ( $reverified['passed'] ?? null ), $reverified );
 // A build made on this site that needs more than the grant waits: the policy approves only what the maintainer shipped.
 Graft\transition( Graft\get_version_post( 'stale-drafts', 1 ), 'host_changed' );
 $wider                       = $rebuilt;
@@ -879,13 +887,18 @@ check(
 	'needs_approval' === ( $site_wider['data']['state'] ?? null ) && 'needs_approval' === $site_waits['state'] && ! in_array( 'posts.publish:write', (array) ( $site_waits['grant']['scopes'] ?? array() ), true ),
 	array( $site_wider['status'], $site_wider['data']['state'] ?? $site_wider['code'] ?? null, $site_waits['state'], $site_waits['grant'] )
 );
-file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $shipped ) );
-Graft\sync_managed( true );
-$replaced = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
+// The maintainer's next bundle replaces it, with a build of their own that may need the wider grant too.
+$maintainer_wider                     = $wider;
+$maintainer_wider['refs']['scopes'][] = 'posts:read';
+$shipped_wider                        = $shipped;
+$shipped_wider['builds'][0]['build']  = $maintainer_wider;
+file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $shipped_wider ) );
+$replace_report = Graft\sync_managed( true );
+$replaced       = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
 check(
 	'until the maintainer\'s next bundle replaces it and puts the customization back',
-	'active' === $replaced['state'] && 'managed' === ( $replaced['builds'][ $here ]['verification']['runner'] ?? null ) && ! in_array( 'posts.publish:write', (array) ( $replaced['grant']['scopes'] ?? array() ), true ),
-	array( $replaced['state'], $replaced['builds'][ $here ]['verification'] ?? null, $replaced['grant'] )
+	'active' === $replaced['state'] && 'managed' === ( $replaced['builds'][ $here ]['verification']['runner'] ?? null ) && $maintainer_wider['refs']['scopes'] === ( $replaced['builds'][ $here ]['build']['refs']['scopes'] ?? null ) && in_array( 'posts.publish:write', (array) ( $replaced['grant']['scopes'] ?? array() ), true ),
+	array( $replace_report, $replaced['state'], $replaced['builds'][ $here ]['verification'] ?? null, $replaced['grant'] )
 );
 unlink( "$dir/stale-drafts.json" );
 Graft\sync_managed( true );

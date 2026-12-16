@@ -595,7 +595,11 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 		return new WP_Error( 'graft_unknown_surface', __( 'The build targets a surface this plugin does not know.', 'graft' ), array( 'status' => 400 ) );
 	}
 	$slot       = (string) ( $build['mount']['slot'] ?? '' );
-	$upgrading  = 'active' === $record['state'] || 'upgrading' === $record['state'];
+	// A version that was live and waits for a wider grant after an upgrade still owns the active slot and keeps
+	// its grant (a promotion clears it): it takes upgraded builds too, so its next one need not be its first.
+	$owner      = (int) get_post_meta( (int) $post->post_parent, '_graft_active_version', true );
+	$regranting = 'needs_approval' === $record['state'] && null !== $record['grant'] && $owner === $version;
+	$upgrading  = 'active' === $record['state'] || 'upgrading' === $record['state'] || $regranting;
 	// Only an upgrade moves a customization to another slot: a new build mounts where its spec says.
 	$reanchored = $upgrading && 'reanchored' === ( $build['provenance']['strategy'] ?? null ) && isset( $snapshot['slots'][ $slot ] );
 	// Validate the mount against the slot on this host. A build re-anchored
@@ -691,7 +695,6 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 	if ( 'upgrading' === $record['state'] ) {
 		$current = current_surface();
 		// Only the version that still owns the active slot comes back: one activated meanwhile is not superseded by it.
-		$owner = (int) get_post_meta( (int) $post->post_parent, '_graft_active_version', true );
 		if ( $current && $current['hash'] === $surface_hash && $owner === $version ) {
 			return transition( $post, grant_covers_build( $record['grant'], $build ) ? 'upgraded' : 'upgrade_needs_grant' );
 		}
