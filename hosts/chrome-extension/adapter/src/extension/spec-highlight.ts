@@ -103,6 +103,12 @@ function tokenizeYamlValue(value: string): SpecToken[] {
 	return tokens;
 }
 
+function appendTokens(target: SpecToken[], source: SpecToken[]): void {
+	for (const token of source) {
+		target.push(token);
+	}
+}
+
 function tokenizeYamlLine(line: string): SpecToken[] {
 	if (/^\s*#/.test(line)) {
 		return [{ kind: 'comment', text: line }];
@@ -117,9 +123,10 @@ function tokenizeYamlLine(line: string): SpecToken[] {
 		tokens.push({ kind: 'bullet', text: bullet });
 		const kv = /^([A-Za-z0-9_.-]+)(:)(.*)$/.exec(rest);
 		if (kv) {
-			tokens.push({ kind: 'key', text: kv[1]! }, { kind: 'punct', text: kv[2]! }, ...tokenizeYamlValue(kv[3]!));
+			tokens.push({ kind: 'key', text: kv[1]! }, { kind: 'punct', text: kv[2]! });
+			appendTokens(tokens, tokenizeYamlValue(kv[3]!));
 		} else {
-			tokens.push(...tokenizeYamlValue(rest));
+			appendTokens(tokens, tokenizeYamlValue(rest));
 		}
 		return tokens;
 	}
@@ -130,7 +137,8 @@ function tokenizeYamlLine(line: string): SpecToken[] {
 		if (indent) {
 			tokens.push({ kind: 'plain', text: indent });
 		}
-		tokens.push({ kind: 'key', text: key }, { kind: 'punct', text: colon }, ...tokenizeYamlValue(rest));
+		tokens.push({ kind: 'key', text: key }, { kind: 'punct', text: colon });
+		appendTokens(tokens, tokenizeYamlValue(rest));
 		return tokens;
 	}
 	return tokenizeYamlValue(line);
@@ -171,7 +179,8 @@ function tokenizeMarkdownLine(line: string): SpecToken[] {
 		if (indent) {
 			tokens.push({ kind: 'plain', text: indent });
 		}
-		tokens.push({ kind: 'bullet', text: bullet }, ...tokenizeMarkdownInline(rest));
+		tokens.push({ kind: 'bullet', text: bullet });
+		appendTokens(tokens, tokenizeMarkdownInline(rest));
 		return tokens;
 	}
 	return tokenizeMarkdownInline(line);
