@@ -64,11 +64,11 @@ Three gaps stood between Graft's prototype and daily use:
   let the verification sandbox answer deterministically from check
   fixtures without calling a live model.
 
-### 4. Nightly WordPress plugin release channel
+### 4. Nightly WordPress plugin and Chrome extension release channel
 
-- `.github/workflows/demo.yml` builds a timestamped nightly plugin archive
-  (`0.1.0.YYYYMMDD.HHMMSS-<sha>`) with `Update URI` stamped to
-  `https://swissspidy.github.io/graft/wordpress/update.json`, publishes
+- `.github/workflows/demo.yml` builds a timestamped nightly WordPress
+  plugin archive (`0.1.0.YYYYMMDD.HHMMSS-<sha>`) with `Update URI` stamped
+  to `https://swissspidy.github.io/graft/wordpress/update.json`, publishes
   `wordpress/graft.zip`, `wordpress/graft-<version>.zip`,
   `wordpress/update.json`, and `wordpress/archives.json`, and carries
   forward up to 10 previous versioned archives so cached update checks do
@@ -76,6 +76,12 @@ Three gaps stood between Graft's prototype and daily use:
 - `includes/updater.php` pins downloads to HTTPS on the `Update URI` host,
   cross-checks the unpacked `graft.php` Version header against the offered
   version, and restores active state if a package fails verification.
+- The same workflow also builds and publishes a nightly unpacked Chrome
+  extension archive at
+  `https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip`
+  (with a monotonic MV3 numeric `version`, readable `version_name`, and
+  `latest.json`, plus a `graft-chrome-extension` workflow artifact) for
+  local testing via `chrome://extensions` → **Load unpacked**.
 
 ## Consequences
 

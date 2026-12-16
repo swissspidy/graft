@@ -61,6 +61,35 @@ jobs:
             nightly+=(--retain-from "${base_url}wordpress/")
           fi
           pnpm demo:build --out _site --base-url "$base_url" --verifications "$RUNNER_TEMP/verifications" "${nightly[@]}"
+      - name: Build the nightly Chrome extension archive
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: |
+          base_url="https://${OWNER,,}.github.io/${REPOSITORY}/"
+          info="$(git log -1 --format='%ct %h' -- hosts/chrome-extension examples/browser examples/chrome-extension packages/core packages/a2ui)"
+          if [ -z "$info" ]; then
+            info="$(git log -1 --format='%ct %h')"
+          fi
+          ts="${info%% *}"
+          sha="${info#* }"
+          stamp="$(date -u -d "@$ts" +%Y%m%d.%H%M%S)"
+          # Chrome MV3 manifest.version requires 1-4 dot-separated integers (0-65535).
+          epoch_2026="$(date -u -d '2026-01-01 00:00:00' +%s)"
+          days="$(( (ts - epoch_2026) / 86400 ))"
+          if [ "$days" -lt 0 ]; then days=0; fi
+          mins="$(( ((ts % 86400) + 86400) % 86400 / 60 ))"
+          ext_version="0.1.${days}.${mins}"
+          ext_version_name="0.1.0.${stamp}-${sha}"
+          mkdir -p _site/chrome-extension
+          versioned="graft-chrome-extension-${ext_version_name}.zip"
+          pnpm build:extension --version "$ext_version" --version-name "$ext_version_name" --zip "_site/chrome-extension/${versioned}"
+          cp "_site/chrome-extension/${versioned}" "_site/chrome-extension/graft-chrome-extension.zip"
+          node -e '
+            const fs = require("node:fs");
+            const [version, version_name, sha, pkg, url] = process.argv.slice(1);
+            fs.writeFileSync("_site/chrome-extension/latest.json", JSON.stringify({ version, version_name, sha, package: pkg, url }, null, "\t") + "\n");
+          ' "$ext_version" "$ext_version_name" "$sha" "${base_url}chrome-extension/${versioned}" "https://github.com/${OWNER}/${REPOSITORY}"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
@@ -71,6 +100,12 @@ jobs:
         with:
           name: graft-wordpress-plugin
           path: _site/wordpress/graft.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: graft-chrome-extension
+          path: _site/chrome-extension/graft-chrome-extension.zip
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
