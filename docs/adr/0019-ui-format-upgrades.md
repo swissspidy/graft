@@ -112,9 +112,10 @@ through the path they already use for new builds.
 ## Consequences
 
 - An update of Graft that changes the UI format no longer requires every
-  customization to be compiled again by hand. Customizations disappear
-  only until an administrator runs **Check and upgrade**, or not at all
-  when upgraded builds were shipped with the update.
+  customization to be compiled again by hand. On WordPress,
+  customizations disappear until an administrator runs **Check and
+  upgrade**, or, for managed ones, until the first admin or REST request
+  installs the maintainer's bundle. They always disappear for a while.
 - A format change that comes with a rewrite costs no model calls. One
   without a rewrite costs one compile per customization.
 - The WordPress plugin does not run the ladder on the server, so a site
