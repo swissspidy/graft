@@ -1,5 +1,5 @@
 import { compileSchema, FixtureError, SandboxCallError, verifyBuild, type Sandbox, type Surface, type Verification } from '@swissspidy/graft-core';
-import { tabsPerform, type Tab, type Tabs } from '../browser/tabs.ts';
+import { tabJson, tabsPerform, type Bookmark, type Tab, type TabGroup, type TabGroupColor, type Tabs } from '../browser/tabs.ts';
 import { createCan } from '../host/can.ts';
 import { CallError } from '../host/http.ts';
 import { runInstalledTrigger, type TriggerState } from '../host/runner.ts';
@@ -9,15 +9,16 @@ import '../host/a2ui.ts';
 
 /**
  * The verification sandbox of the browser surface: an in-memory browser
- * with the tabs a check's fixtures describe, never the person's own.
- * Capability calls run the same tab functions as the extension
- * (../browser/tabs.ts), and triggers run with the extension's runner and
- * gateway checks (../host/runner.ts), so a check proves the code the
- * extension runs, apart from Chrome itself (the end-to-end tests cover
- * that).
+ * with the tabs, groups and bookmarks a check's fixtures describe, never
+ * the person's own. Capability calls run the same functions as the
+ * extension (../browser/tabs.ts), and triggers run with the extension's
+ * runner and gateway checks (../host/runner.ts), so a check proves the
+ * code the extension runs, apart from Chrome itself (the end-to-end tests
+ * cover that).
  */
 
 const DAY = 24 * 60 * 60 * 1000;
+const GROUP_COLORS = new Set<string>(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
 
 /** The person: the only viewer there is. */
 export const PERSON = 'you';
@@ -30,14 +31,39 @@ interface TabFixture {
 	unused_days?: unknown;
 }
 
+interface GroupFixture {
+	title?: unknown;
+	color?: unknown;
+	collapsed?: unknown;
+	tabs?: unknown;
+}
+
+interface BookmarkFixture {
+	title?: unknown;
+	url?: unknown;
+	parentId?: unknown;
+}
+
+interface StoredGroup extends TabGroup {
+	tabIds: number[];
+}
+
 /** An in-memory browser. */
 export class FakeTabs implements Tabs {
 	private tabs: Tab[] = [];
+	private groups: StoredGroup[] = [];
+	private bookmarks: Bookmark[] = [];
 	private next = 1;
+	private nextGroup = 1;
+	private nextBookmark = 1;
 
 	reset(): void {
 		this.tabs = [];
+		this.groups = [];
+		this.bookmarks = [];
 		this.next = 1;
+		this.nextGroup = 1;
+		this.nextBookmark = 1;
 	}
 
 	seed(fixtures: TabFixture[], now: number): void {
@@ -62,8 +88,49 @@ export class FakeTabs implements Tabs {
 		}
 	}
 
+	seedGroups(fixtures: GroupFixture[]): void {
+		for (const fixture of fixtures) {
+			const title = typeof fixture.title === 'string' ? fixture.title : '';
+			const color = typeof fixture.color === 'string' && GROUP_COLORS.has(fixture.color) ? (fixture.color as TabGroupColor) : 'grey';
+			const collapsed = fixture.collapsed === true;
+			const tabIds: number[] = [];
+			if (Array.isArray(fixture.tabs)) {
+				for (const ref of fixture.tabs) {
+					const found = typeof ref === 'string' ? this.tabs.find((t) => t.title === ref) : typeof ref === 'number' ? this.tabs.find((t) => t.id === ref) : undefined;
+					if (!found) {
+						throw new FixtureError(`Group "${title}" names unknown tab "${String(ref)}".`);
+					}
+					tabIds.push(found.id);
+				}
+			}
+			this.groups.push({ id: this.nextGroup++, title, color, collapsed, tabIds });
+		}
+	}
+
+	seedBookmarks(fixtures: BookmarkFixture[]): void {
+		for (const fixture of fixtures) {
+			if (typeof fixture.title !== 'string' || fixture.title === '') {
+				throw new FixtureError('Every bookmark needs a "title".');
+			}
+			const url = fixture.url ?? `https://example.com/${encodeURIComponent(fixture.title.toLowerCase().replace(/\s+/g, '-'))}`;
+			if (typeof url !== 'string') {
+				throw new FixtureError(`"url" of bookmark "${fixture.title}" must be a string.`);
+			}
+			const parentId = typeof fixture.parentId === 'string' ? fixture.parentId : '1';
+			this.bookmarks.push({ id: String(this.nextBookmark++), title: fixture.title, url, parentId });
+		}
+	}
+
 	all(): Tab[] {
 		return [...this.tabs];
+	}
+
+	allGroups(): StoredGroup[] {
+		return this.groups.map((g) => ({ ...g, tabIds: [...g.tabIds] }));
+	}
+
+	allBookmarks(): Bookmark[] {
+		return [...this.bookmarks];
 	}
 
 	async query(): Promise<Tab[]> {
@@ -76,6 +143,10 @@ export class FakeTabs implements Tabs {
 
 	async remove(id: number): Promise<void> {
 		this.tabs = this.tabs.filter((tab) => tab.id !== id);
+		for (const group of this.groups) {
+			group.tabIds = group.tabIds.filter((tid) => tid !== id);
+		}
+		this.groups = this.groups.filter((g) => g.tabIds.length > 0);
 	}
 
 	async create(url: string): Promise<Tab> {
@@ -89,6 +160,56 @@ export class FakeTabs implements Tabs {
 		const now = Date.now();
 		this.tabs = this.tabs.map((t) => (t.id === id ? { ...t, active: true, lastAccessed: now } : { ...t, active: false }));
 		return { ...this.tabs.find((t) => t.id === id)! };
+	}
+
+	async listGroups(): Promise<TabGroup[]> {
+		return this.groups.map(({ id, title, color, collapsed }) => ({ id, title, color, collapsed }));
+	}
+
+	async groupTabs(tabIds: number[], options?: { title?: string; color?: TabGroupColor }): Promise<{ groupId: number; title: string; color: TabGroupColor }> {
+		const idSet = new Set(tabIds);
+		for (const group of this.groups) {
+			group.tabIds = group.tabIds.filter((tid) => !idSet.has(tid));
+		}
+		this.groups = this.groups.filter((g) => g.tabIds.length > 0);
+		const group: StoredGroup = {
+			id: this.nextGroup++,
+			title: options?.title ?? '',
+			color: options?.color ?? 'grey',
+			collapsed: false,
+			tabIds: [...tabIds],
+		};
+		this.groups.push(group);
+		return { groupId: group.id, title: group.title, color: group.color };
+	}
+
+	async ungroupTabs(tabIds: number[]): Promise<void> {
+		const idSet = new Set(tabIds);
+		for (const group of this.groups) {
+			group.tabIds = group.tabIds.filter((tid) => !idSet.has(tid));
+		}
+		this.groups = this.groups.filter((g) => g.tabIds.length > 0);
+	}
+
+	async listBookmarks(options?: { query?: string; limit?: number }): Promise<Bookmark[]> {
+		const q = options?.query?.toLowerCase();
+		const filtered = q ? this.bookmarks.filter((b) => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q)) : this.bookmarks;
+		return options?.limit !== undefined ? filtered.slice(0, options.limit) : [...filtered];
+	}
+
+	async createBookmark(title: string, url: string): Promise<{ id: string; title: string; url: string }> {
+		const created: Bookmark = { id: String(this.nextBookmark++), title, url, parentId: '1' };
+		this.bookmarks.push(created);
+		return { id: created.id, title: created.title, url: created.url };
+	}
+
+	async removeBookmark(id: string): Promise<{ id: string; title: string; url: string } | undefined> {
+		const index = this.bookmarks.findIndex((b) => b.id === id);
+		if (index < 0) {
+			return undefined;
+		}
+		const [removed] = this.bookmarks.splice(index, 1);
+		return { id: removed!.id, title: removed!.title, url: removed!.url };
 	}
 }
 
@@ -119,15 +240,27 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 			states = {};
 		},
 		async seed(fixtures) {
-			const { tabs: list = [], ...rest } = fixtures as { tabs?: unknown };
+			const { tabs: tabList = [], groups: groupList = [], bookmarks: bookmarkList = [], ...rest } = fixtures as {
+				tabs?: unknown;
+				groups?: unknown;
+				bookmarks?: unknown;
+			};
 			const unknown = Object.keys(rest).filter((key) => key !== 'users');
 			if (unknown.length > 0) {
-				throw new FixtureError(`The browser has no fixtures called ${unknown.map((k) => `"${k}"`).join(', ')}: only "tabs".`);
+				throw new FixtureError(`The browser has no fixtures called ${unknown.map((k) => `"${k}"`).join(', ')}: only "tabs", "groups", and "bookmarks".`);
 			}
-			if (!Array.isArray(list)) {
+			if (!Array.isArray(tabList)) {
 				throw new FixtureError('"tabs" must be a list.');
 			}
-			tabs.seed(list as TabFixture[], Date.now());
+			if (!Array.isArray(groupList)) {
+				throw new FixtureError('"groups" must be a list.');
+			}
+			if (!Array.isArray(bookmarkList)) {
+				throw new FixtureError('"bookmarks" must be a list.');
+			}
+			tabs.seed(tabList as TabFixture[], Date.now());
+			tabs.seedGroups(groupList as GroupFixture[]);
+			tabs.seedBookmarks(bookmarkList as BookmarkFixture[]);
 			return { users: { [PERSON]: [] } };
 		},
 		async scopes(_user, scopes) {
@@ -155,15 +288,31 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 			return current().slots[slot] ? [{}] : [];
 		},
 		async assert(kind, expected) {
-			if (kind !== 'tabs' || !Array.isArray(expected)) {
-				return { ok: false, actual: `The browser has no assertion "${kind}" of that shape: use {"tabs": ["<title>", ...]}.` };
+			if (kind === 'tabs' && Array.isArray(expected)) {
+				const open = tabs
+					.all()
+					.map((tab) => tab.title)
+					.sort();
+				const want = expected.map(String).sort();
+				return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
 			}
-			const open = tabs
-				.all()
-				.map((tab) => tab.title)
-				.sort();
-			const want = expected.map(String).sort();
-			return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
+			if (kind === 'groups' && Array.isArray(expected)) {
+				const open = tabs
+					.allGroups()
+					.map((g) => g.title)
+					.sort();
+				const want = expected.map(String).sort();
+				return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
+			}
+			if (kind === 'bookmarks' && Array.isArray(expected)) {
+				const open = tabs
+					.allBookmarks()
+					.map((b) => b.title)
+					.sort();
+				const want = expected.map(String).sort();
+				return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
+			}
+			return { ok: false, actual: `The browser has no assertion "${kind}" of that shape: use {"tabs": [...]}, {"groups": [...]}, or {"bookmarks": [...]}.` };
 		},
 		async fire(options) {
 			const key = options.trigger;
@@ -174,6 +323,26 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 				triggerGrants: { [options.trigger]: options.grant },
 				manifest: { triggers: { [options.trigger]: { limit: options.limit } } },
 			} as unknown as Installed;
+			const declared = options.build.triggers?.[options.trigger];
+			let subject: unknown;
+			if (declared?.event && options.target) {
+				const found = tabs.all().find((t) => {
+					if (typeof options.target!.title === 'string' && t.title !== options.target!.title) {
+						return false;
+					}
+					if (typeof options.target!.url === 'string' && t.url !== options.target!.url) {
+						return false;
+					}
+					if (typeof options.target!.id === 'number' && t.id !== options.target!.id) {
+						return false;
+					}
+					return true;
+				});
+				if (!found) {
+					throw new FixtureError(`No tab matches event target ${JSON.stringify(options.target)}.`);
+				}
+				subject = tabJson(found);
+			}
 			const { run, state } = await runInstalledTrigger({
 				installed,
 				surface: current(),
@@ -181,6 +350,7 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 				perform: tabsPerform(tabs, () => options.now),
 				state: states[key] ?? { specHash: options.build.spec.hash, failures: 0, handled: [] },
 				now: options.now,
+				...(subject !== undefined ? { subject } : {}),
 			});
 			states[key] = state;
 			return run;

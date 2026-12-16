@@ -1,6 +1,6 @@
 # ADR 0015: A website as a host, for experiments that change a site's source
 
-- Status: Accepted (implemented in [the lab](https://github.com/swissspidy/lab))
+- Status: Archived (was implemented in [the lab](https://github.com/swissspidy/lab), which is now archived)
 - Date: 2026-11-15
 - Builds on: [ADR 0001](0001-architecture.md), [ADR 0011](0011-browser-extension-host.md)
 

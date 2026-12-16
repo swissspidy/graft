@@ -459,6 +459,8 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 
 const VIEW_KINDS = ['rows', 'columns', 'text', 'cell', 'input', 'action', 'run', 'refused'];
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === 'string');
+const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
 /**
  * Why an expectation cannot be evaluated as written, if it cannot: a check
@@ -470,14 +472,96 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 	if (kinds.length > 1) {
 		return `The expectation ${canonicalJson(expectation)} names ${list(kinds)}: an expectation checks one thing, so only the first would count. Write one expectation for each.`;
 	}
-	if ('rows' in expectation && !strings(expectation.rows)) {
-		return `"rows" must be a list of row labels, not ${canonicalJson(expectation.rows ?? null)}.`;
+	if ('rows' in expectation) {
+		if (!strings(expectation.rows)) {
+			return `"rows" must be a list of row labels, not ${canonicalJson(expectation.rows ?? null)}.`;
+		}
+		if (expectation.in !== undefined && typeof expectation.in !== 'string') {
+			return `"in" on a "rows" expectation must be a string, not ${canonicalJson(expectation.in)}.`;
+		}
 	}
 	if ('columns' in expectation && !strings(expectation.columns)) {
 		return `"columns" must be a list of column labels, not ${canonicalJson(expectation.columns ?? null)}.`;
 	}
-	if ('cell' in expectation && (typeof expectation.cell !== 'object' || expectation.cell === null || Array.isArray(expectation.cell))) {
-		return `"cell" must be an object with "row", "column" and "text" or "tone", not ${canonicalJson(expectation.cell ?? null)}.`;
+	if ('text' in expectation && typeof expectation.text !== 'string') {
+		return `"text" must be a string, not ${canonicalJson(expectation.text ?? null)}.`;
+	}
+	if ('cell' in expectation) {
+		if (!isPlainObject(expectation.cell)) {
+			return `"cell" must be an object with "column" and "text" or "tone", not ${canonicalJson(expectation.cell ?? null)}.`;
+		}
+		const cell = expectation.cell;
+		if (!isNonEmptyString(cell.column)) {
+			return `"cell" must name a non-empty string "column", not ${canonicalJson(cell.column ?? null)}.`;
+		}
+		if (cell.text !== undefined && typeof cell.text !== 'string') {
+			return `"cell.text" must be a string, not ${canonicalJson(cell.text)}.`;
+		}
+		if (cell.tone !== undefined && typeof cell.tone !== 'string') {
+			return `"cell.tone" must be a string, not ${canonicalJson(cell.tone)}.`;
+		}
+		if (cell.text === undefined && cell.tone === undefined) {
+			return `"cell" for column "${cell.column}" must specify at least one of "text" or "tone".`;
+		}
+		if (cell.row !== undefined && !isPlainObject(cell.row)) {
+			return `"cell.row" must be an object, not ${canonicalJson(cell.row)}.`;
+		}
+	}
+	if ('action' in expectation) {
+		if (!isNonEmptyString(expectation.action)) {
+			return `"action" must be a non-empty string, not ${canonicalJson(expectation.action ?? null)}.`;
+		}
+		if (expectation.available !== undefined && typeof expectation.available !== 'boolean') {
+			return `"available" on an "action" expectation must be a boolean, not ${canonicalJson(expectation.available)}.`;
+		}
+		if (expectation.row !== undefined && !isPlainObject(expectation.row)) {
+			return `"row" on an "action" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
+		}
+	}
+	if ('input' in expectation) {
+		if (!isNonEmptyString(expectation.input)) {
+			return `"input" must be a non-empty string, not ${canonicalJson(expectation.input ?? null)}.`;
+		}
+		if (!('value' in expectation)) {
+			return `"input" expectation for "${expectation.input}" must include "value".`;
+		}
+		if (expectation.row !== undefined && !isPlainObject(expectation.row)) {
+			return `"row" on an "input" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
+		}
+	}
+	if ('refused' in expectation) {
+		if (!isNonEmptyString(expectation.refused)) {
+			return `"refused" must be a non-empty string, not ${canonicalJson(expectation.refused ?? null)}.`;
+		}
+		if (expectation.row !== undefined && !isPlainObject(expectation.row)) {
+			return `"row" on a "refused" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
+		}
+	}
+	if ('run' in expectation) {
+		if (!isPlainObject(expectation.run)) {
+			return `"run" must be an object, not ${canonicalJson(expectation.run ?? null)}.`;
+		}
+		const run = expectation.run;
+		if (run.trigger !== undefined && typeof run.trigger !== 'string') {
+			return `"run.trigger" must be a string, not ${canonicalJson(run.trigger)}.`;
+		}
+		for (const key of ['calls', 'failed', 'skipped', 'matched'] as const) {
+			if (run[key] !== undefined && (typeof run[key] !== 'number' || !Number.isFinite(run[key]))) {
+				return `"run.${key}" must be a number, not ${canonicalJson(run[key])}.`;
+			}
+		}
+		if (run.status !== undefined && typeof run.status !== 'string') {
+			return `"run.status" must be a string, not ${canonicalJson(run.status)}.`;
+		}
+		if (
+			run.calls === undefined &&
+			run.failed === undefined &&
+			run.skipped === undefined &&
+			run.matched === undefined &&
+			run.status === undefined
+		) {
+			return '"run" must specify at least one of "calls", "failed", "skipped", "matched" or "status".';
+		}
 	}
 	return undefined;
 }

@@ -292,6 +292,370 @@
 			"binding": {
 				"api": "tabs.focus"
 			}
+		},
+		"tab-groups.list": {
+			"kind": "read",
+			"description": "The tab groups open across every window.",
+			"input": {
+				"type": "object",
+				"properties": {},
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"groups": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"id": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"color": {
+									"type": "string",
+									"enum": [
+										"grey",
+										"blue",
+										"red",
+										"yellow",
+										"green",
+										"pink",
+										"purple",
+										"cyan",
+										"orange"
+									]
+								},
+								"collapsed": {
+									"type": "boolean"
+								}
+							},
+							"required": [
+								"id",
+								"title",
+								"color",
+								"collapsed"
+							],
+							"additionalProperties": false
+						}
+					}
+				},
+				"required": [
+					"groups"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"tab_groups:read"
+			],
+			"binding": {
+				"api": "tab-groups.list"
+			}
+		},
+		"tab-groups.group": {
+			"kind": "write",
+			"description": "Groups open tabs into a titled, colored tab group.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"tabIds": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"minimum": 0
+						},
+						"minItems": 1
+					},
+					"title": {
+						"type": "string",
+						"maxLength": 100
+					},
+					"color": {
+						"type": "string",
+						"enum": [
+							"grey",
+							"blue",
+							"red",
+							"yellow",
+							"green",
+							"pink",
+							"purple",
+							"cyan",
+							"orange"
+						]
+					}
+				},
+				"required": [
+					"tabIds"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"groupId": {
+						"type": "integer"
+					},
+					"title": {
+						"type": "string"
+					},
+					"color": {
+						"type": "string",
+						"enum": [
+							"grey",
+							"blue",
+							"red",
+							"yellow",
+							"green",
+							"pink",
+							"purple",
+							"cyan",
+							"orange"
+						]
+					}
+				},
+				"required": [
+					"groupId",
+					"title",
+					"color"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"tab_groups:write"
+			],
+			"binding": {
+				"api": "tab-groups.group",
+				"undo": {
+					"capability": "tab-groups.ungroup",
+					"input": {
+						"tabIds": {
+							"input": "tabIds"
+						}
+					}
+				}
+			}
+		},
+		"tab-groups.ungroup": {
+			"kind": "write",
+			"description": "Removes tabs from their tab group.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"tabIds": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"minimum": 0
+						},
+						"minItems": 1
+					}
+				},
+				"required": [
+					"tabIds"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"tabIds": {
+						"type": "array",
+						"items": {
+							"type": "integer"
+						}
+					}
+				},
+				"required": [
+					"tabIds"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"tab_groups:write"
+			],
+			"binding": {
+				"api": "tab-groups.ungroup"
+			}
+		},
+		"bookmarks.list": {
+			"kind": "read",
+			"description": "Searches or lists your bookmarks.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"query": {
+						"type": "string",
+						"maxLength": 200
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 500
+					}
+				},
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"bookmarks": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"id": {
+									"type": "string"
+								},
+								"title": {
+									"type": "string"
+								},
+								"url": {
+									"type": "string"
+								},
+								"parentId": {
+									"type": [
+										"string",
+										"null"
+									]
+								}
+							},
+							"required": [
+								"id",
+								"title",
+								"url",
+								"parentId"
+							],
+							"additionalProperties": false
+						}
+					}
+				},
+				"required": [
+					"bookmarks"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"bookmarks:read"
+			],
+			"binding": {
+				"api": "bookmarks.list"
+			}
+		},
+		"bookmarks.create": {
+			"kind": "write",
+			"description": "Creates a bookmark for a web page (http or https).",
+			"input": {
+				"type": "object",
+				"properties": {
+					"title": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 200
+					},
+					"url": {
+						"type": "string",
+						"pattern": "^https?://",
+						"maxLength": 2048
+					}
+				},
+				"required": [
+					"title",
+					"url"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"title": {
+						"type": "string"
+					},
+					"url": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"title",
+					"url"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"bookmarks:write"
+			],
+			"binding": {
+				"api": "bookmarks.create",
+				"undo": {
+					"capability": "bookmarks.remove",
+					"input": {
+						"id": {
+							"output": "/id"
+						}
+					}
+				}
+			}
+		},
+		"bookmarks.remove": {
+			"kind": "write",
+			"description": "Removes a bookmark. Answers with the bookmark as it was, so it can be created again.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string",
+						"minLength": 1
+					}
+				},
+				"required": [
+					"id"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"title": {
+						"type": "string"
+					},
+					"url": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"title",
+					"url"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"bookmarks:write"
+			],
+			"binding": {
+				"api": "bookmarks.remove",
+				"undo": {
+					"capability": "bookmarks.create",
+					"input": {
+						"title": {
+							"output": "/title"
+						},
+						"url": {
+							"output": "/url"
+						}
+					}
+				}
+			}
 		}
 	},
 	"scopes": {
@@ -300,6 +664,18 @@
 		},
 		"tabs:write": {
 			"title": "Open, close and switch between your tabs"
+		},
+		"tab_groups:read": {
+			"title": "See your tab groups"
+		},
+		"tab_groups:write": {
+			"title": "Group and ungroup your tabs"
+		},
+		"bookmarks:read": {
+			"title": "Search and read your bookmarks"
+		},
+		"bookmarks:write": {
+			"title": "Create and remove your bookmarks"
 		}
 	},
 	"model": {
@@ -307,7 +683,19 @@
 			"tabs:read": [
 				"tabs"
 			],
-			"tabs:write": []
+			"tabs:write": [],
+			"tab_groups:read": [
+				"tabGroups"
+			],
+			"tab_groups:write": [
+				"tabGroups"
+			],
+			"bookmarks:read": [
+				"bookmarks"
+			],
+			"bookmarks:write": [
+				"bookmarks"
+			]
 		},
 		"pages": {
 			"side-panel": "sidepanel.html"
@@ -317,11 +705,101 @@
 		"identity": "the extension in your browser, with only the permissions approved for each trigger",
 		"minInterval": 3600,
 		"maxPerRun": 20,
+		"maxEventRunsPerHour": 60,
 		"capabilities": [
 			"tabs.list",
-			"tabs.close"
+			"tabs.close",
+			"tab-groups.list",
+			"tab-groups.group",
+			"tab-groups.ungroup",
+			"bookmarks.list",
+			"bookmarks.create",
+			"bookmarks.remove"
 		],
-		"events": {}
+		"events": {
+			"tabs.on_created": {
+				"title": "A tab is created",
+				"description": "Runs when a new tab is opened in any window.",
+				"provides": {
+					"type": "object",
+					"properties": {
+						"id": {
+							"type": "integer"
+						},
+						"title": {
+							"type": "string"
+						},
+						"url": {
+							"type": "string"
+						},
+						"pinned": {
+							"type": "boolean"
+						},
+						"active": {
+							"description": "Whether it is the tab shown in its window.",
+							"type": "boolean"
+						},
+						"lastUsed": {
+							"description": "When the person last had it in front of them (ISO 8601), or null when Chrome does not know.",
+							"type": [
+								"string",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"id",
+						"title",
+						"url",
+						"pinned",
+						"active",
+						"lastUsed"
+					],
+					"additionalProperties": false
+				}
+			},
+			"tabs.on_updated": {
+				"title": "A tab is updated",
+				"description": "Runs when a tab finishes loading or changes its title, address or pinned state.",
+				"provides": {
+					"type": "object",
+					"properties": {
+						"id": {
+							"type": "integer"
+						},
+						"title": {
+							"type": "string"
+						},
+						"url": {
+							"type": "string"
+						},
+						"pinned": {
+							"type": "boolean"
+						},
+						"active": {
+							"description": "Whether it is the tab shown in its window.",
+							"type": "boolean"
+						},
+						"lastUsed": {
+							"description": "When the person last had it in front of them (ISO 8601), or null when Chrome does not know.",
+							"type": [
+								"string",
+								"null"
+							]
+						}
+					},
+					"required": [
+						"id",
+						"title",
+						"url",
+						"pinned",
+						"active",
+						"lastUsed"
+					],
+					"additionalProperties": false
+				}
+			}
+		}
 	},
-	"hash": "sha256:09a2a51fd7e522dd49d3dba66a774bba5ac421a4c195705a036d1cb5a6f4d17c"
+	"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
 }

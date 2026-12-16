@@ -17,9 +17,19 @@ import { undoProblems, type Undo } from '../host/undo.ts';
 
 export const CHROME = 'chrome';
 
-/** Which tab function a capability runs. */
+/** Which browser function a capability runs. */
 export interface TabsBinding {
-	api: 'tabs.list' | 'tabs.close' | 'tabs.open' | 'tabs.focus';
+	api:
+		| 'tabs.list'
+		| 'tabs.close'
+		| 'tabs.open'
+		| 'tabs.focus'
+		| 'tab-groups.list'
+		| 'tab-groups.group'
+		| 'tab-groups.ungroup'
+		| 'bookmarks.list'
+		| 'bookmarks.create'
+		| 'bookmarks.remove';
 	undo?: Undo;
 }
 
@@ -30,6 +40,8 @@ export interface BrowserModel {
 	/** The extension page each owned slot is drawn in. */
 	pages: Record<string, string>;
 }
+
+const GROUP_COLORS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'] as const;
 
 const tab: JsonSchema = {
 	type: 'object',
@@ -46,6 +58,41 @@ const tab: JsonSchema = {
 };
 
 const tabId = { type: 'object', properties: { id: { type: 'integer', minimum: 0 } }, required: ['id'], additionalProperties: false } as const;
+
+const tabGroup: JsonSchema = {
+	type: 'object',
+	properties: {
+		id: { type: 'integer' },
+		title: { type: 'string' },
+		color: { type: 'string', enum: [...GROUP_COLORS] },
+		collapsed: { type: 'boolean' },
+	},
+	required: ['id', 'title', 'color', 'collapsed'],
+	additionalProperties: false,
+};
+
+const bookmark: JsonSchema = {
+	type: 'object',
+	properties: {
+		id: { type: 'string' },
+		title: { type: 'string' },
+		url: { type: 'string' },
+		parentId: { type: ['string', 'null'] },
+	},
+	required: ['id', 'title', 'url', 'parentId'],
+	additionalProperties: false,
+};
+
+const bookmarkSummary: JsonSchema = {
+	type: 'object',
+	properties: {
+		id: { type: 'string' },
+		title: { type: 'string' },
+		url: { type: 'string' },
+	},
+	required: ['id', 'title', 'url'],
+	additionalProperties: false,
+};
 
 const capabilities: Record<string, Capability & { binding: TabsBinding }> = {
 	'tabs.list': {
@@ -92,11 +139,115 @@ const capabilities: Record<string, Capability & { binding: TabsBinding }> = {
 		scopes: ['tabs:write'],
 		binding: { api: 'tabs.focus' },
 	},
+	'tab-groups.list': {
+		kind: 'read',
+		description: 'The tab groups open across every window.',
+		input: { type: 'object', properties: {}, additionalProperties: false },
+		output: { type: 'object', properties: { groups: { type: 'array', items: tabGroup } }, required: ['groups'], additionalProperties: false },
+		scopes: ['tab_groups:read'],
+		binding: { api: 'tab-groups.list' },
+	},
+	'tab-groups.group': {
+		kind: 'write',
+		description: 'Groups open tabs into a titled, colored tab group.',
+		input: {
+			type: 'object',
+			properties: {
+				tabIds: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 1 },
+				title: { type: 'string', maxLength: 100 },
+				color: { type: 'string', enum: [...GROUP_COLORS] },
+			},
+			required: ['tabIds'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				groupId: { type: 'integer' },
+				title: { type: 'string' },
+				color: { type: 'string', enum: [...GROUP_COLORS] },
+			},
+			required: ['groupId', 'title', 'color'],
+			additionalProperties: false,
+		},
+		scopes: ['tab_groups:write'],
+		binding: { api: 'tab-groups.group', undo: { capability: 'tab-groups.ungroup', input: { tabIds: { input: 'tabIds' } } } },
+	},
+	'tab-groups.ungroup': {
+		kind: 'write',
+		description: 'Removes tabs from their tab group.',
+		input: {
+			type: 'object',
+			properties: {
+				tabIds: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 1 },
+			},
+			required: ['tabIds'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				tabIds: { type: 'array', items: { type: 'integer' } },
+			},
+			required: ['tabIds'],
+			additionalProperties: false,
+		},
+		scopes: ['tab_groups:write'],
+		binding: { api: 'tab-groups.ungroup' },
+	},
+	'bookmarks.list': {
+		kind: 'read',
+		description: 'Searches or lists your bookmarks.',
+		input: {
+			type: 'object',
+			properties: {
+				query: { type: 'string', maxLength: 200 },
+				limit: { type: 'integer', minimum: 1, maximum: 500 },
+			},
+			additionalProperties: false,
+		},
+		output: { type: 'object', properties: { bookmarks: { type: 'array', items: bookmark } }, required: ['bookmarks'], additionalProperties: false },
+		scopes: ['bookmarks:read'],
+		binding: { api: 'bookmarks.list' },
+	},
+	'bookmarks.create': {
+		kind: 'write',
+		description: 'Creates a bookmark for a web page (http or https).',
+		input: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', minLength: 1, maxLength: 200 },
+				url: { type: 'string', pattern: '^https?://', maxLength: 2048 },
+			},
+			required: ['title', 'url'],
+			additionalProperties: false,
+		},
+		output: bookmarkSummary,
+		scopes: ['bookmarks:write'],
+		binding: { api: 'bookmarks.create', undo: { capability: 'bookmarks.remove', input: { id: { output: '/id' } } } },
+	},
+	'bookmarks.remove': {
+		kind: 'write',
+		description: 'Removes a bookmark. Answers with the bookmark as it was, so it can be created again.',
+		input: {
+			type: 'object',
+			properties: { id: { type: 'string', minLength: 1 } },
+			required: ['id'],
+			additionalProperties: false,
+		},
+		output: bookmarkSummary,
+		scopes: ['bookmarks:write'],
+		binding: { api: 'bookmarks.remove', undo: { capability: 'bookmarks.create', input: { title: { output: '/title' }, url: { output: '/url' } } } },
+	},
 };
 
 const scopes: Record<string, Scope> = {
 	'tabs:read': { title: 'See the titles and addresses of your open tabs' },
 	'tabs:write': { title: 'Open, close and switch between your tabs' },
+	'tab_groups:read': { title: 'See your tab groups' },
+	'tab_groups:write': { title: 'Group and ungroup your tabs' },
+	'bookmarks:read': { title: 'Search and read your bookmarks' },
+	'bookmarks:write': { title: 'Create and remove your bookmarks' },
 };
 
 const slots: Record<string, Slot> = {
@@ -119,12 +270,40 @@ const triggers: SurfaceTriggers = {
 	identity: 'the extension in your browser, with only the permissions approved for each trigger',
 	minInterval: 3600,
 	maxPerRun: 20,
-	capabilities: ['tabs.list', 'tabs.close'],
-	events: {},
+	maxEventRunsPerHour: 60,
+	capabilities: [
+		'tabs.list',
+		'tabs.close',
+		'tab-groups.list',
+		'tab-groups.group',
+		'tab-groups.ungroup',
+		'bookmarks.list',
+		'bookmarks.create',
+		'bookmarks.remove',
+	],
+	events: {
+		'tabs.on_created': {
+			title: 'A tab is created',
+			description: 'Runs when a new tab is opened in any window.',
+			provides: tab,
+		},
+		'tabs.on_updated': {
+			title: 'A tab is updated',
+			description: 'Runs when a tab finishes loading or changes its title, address or pinned state.',
+			provides: tab,
+		},
+	},
 };
 
 const model: BrowserModel = {
-	permissions: { 'tabs:read': ['tabs'], 'tabs:write': [] },
+	permissions: {
+		'tabs:read': ['tabs'],
+		'tabs:write': [],
+		'tab_groups:read': ['tabGroups'],
+		'tab_groups:write': ['tabGroups'],
+		'bookmarks:read': ['bookmarks'],
+		'bookmarks:write': ['bookmarks'],
+	},
 	pages: { 'side-panel': 'sidepanel.html' },
 };
 

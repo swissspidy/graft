@@ -1,17 +1,17 @@
 import { compileSchema, describeCheck, setSchemaEngine, validateSpec, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
 import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME, browserModel } from '../browser/surface.ts';
-import { tabsPerform } from '../browser/tabs.ts';
+import { tabJson, tabsPerform } from '../browser/tabs.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
 import { describers } from '../host/describe.ts';
 import { act, asPreview, fromBundle, guarded, httpPerform, mountsFor, previewGrant, renderMount, unservable, unverified, type CallRecord, type Context, type Installed, type Mount, type PageContext } from '../host/gateway.ts';
 import { CallError } from '../host/http.ts';
 import { originMatches } from '../host/pages.ts';
-import { afterRun, describeTrigger, dueTriggers, nextRun, pauseOrResume, runInstalledTrigger, SAFE_MODE_REASON, stateFor, stopReason, stoppable, triggerKey, unrunnable, type TriggerState } from '../host/runner.ts';
+import { afterRun, describeTrigger, dueTriggers, eventTriggers, nextRun, pauseOrResume, runInstalledTrigger, SAFE_MODE_REASON, stateFor, stopReason, stoppable, triggerKey, unrunnable, type TriggerState } from '../host/runner.ts';
 import { HOST, appModel } from '../host/surface.ts';
-import type { ActivityReply, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
+import type { ActivityReply, AuthoringConfig, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
 import { createQueue } from './queue.ts';
-import { chromeTabs } from './tabs.ts';
+import { chromeTabs, toTab } from './tabs.ts';
 import '../host/a2ui.ts';
 
 /**
@@ -20,10 +20,10 @@ import '../host/a2ui.ts';
  * extension ships with, which the options page approves, and answers the
  * content scripts and the side panel. It also keeps the activity log
  * (every write and refusal, with undo), and runs triggers when
- * `chrome.alarms` wakes it. Nothing here listens to web pages: the
- * manifest has no externally_connectable and no web-accessible
- * resources, so only the extension's own content scripts and pages reach
- * it.
+ * `chrome.alarms` or `chrome.tabs` events wake it. Nothing here listens to
+ * web pages: the manifest has no externally_connectable and no
+ * web-accessible resources, so only the extension's own content scripts
+ * and pages reach it.
  *
  * Manifest V3 forbids generated code, so schemas are validated with the
  * cfworker engine instead of Ajv.
@@ -32,6 +32,7 @@ import '../host/a2ui.ts';
 setSchemaEngine(cfworkerEngine());
 
 const PACKAGED = 'packaged';
+const USER = 'user';
 const ALARM = 'graft-triggers';
 const RUNS_LIMIT = 100;
 
@@ -83,6 +84,9 @@ async function installPackaged(): Promise<void> {
 			}
 			shipped.add(installed.id);
 			const previous = customizations[installed.id];
+			if (previous?.from === USER) {
+				continue;
+			}
 			const keep = previous && previous.specHash === installed.specHash && previous.grant;
 			customizations[installed.id] = keep
 				? {
@@ -95,6 +99,7 @@ async function installPackaged(): Promise<void> {
 		}
 	}
 	// What an update of the extension withdrew, or ships in a form that no longer installs, goes with its grant.
+	// User-installed customizations (`from: 'user'`) are never deleted by extension updates.
 	for (const [id, installed] of Object.entries(customizations)) {
 		if (installed.from === PACKAGED && !shipped.has(id)) {
 			delete customizations[id];
@@ -311,20 +316,20 @@ async function recordRun(record: RunRecord): Promise<void> {
 /** Triggers running now, by key: a trigger runs once at a time. */
 const running = new Set<string>();
 
-async function runTrigger(installed: Installed, surface: Surface, trigger: string, how: RunRecord['how'], now: number): Promise<RunRecord> {
+async function runTrigger(installed: Installed, surface: Surface, trigger: string, how: RunRecord['how'], now: number, subject?: unknown): Promise<RunRecord> {
 	const key = triggerKey(installed.id, trigger);
 	if (running.has(key)) {
 		throw new Error('It is running already.');
 	}
 	running.add(key);
 	try {
-		return await runTriggerOnce(installed, surface, trigger, how, now);
+		return await runTriggerOnce(installed, surface, trigger, how, now, subject);
 	} finally {
 		running.delete(key);
 	}
 }
 
-async function runTriggerOnce(installed: Installed, surface: Surface, trigger: string, how: RunRecord['how'], now: number): Promise<RunRecord> {
+async function runTriggerOnce(installed: Installed, surface: Surface, trigger: string, how: RunRecord['how'], now: number, subject?: unknown): Promise<RunRecord> {
 	const states = await triggerStates();
 	const before = stateFor(installed, trigger, states);
 	// Tabs "unused for more than N days" count to the run's clock.
@@ -336,6 +341,7 @@ async function runTriggerOnce(installed: Installed, surface: Surface, trigger: s
 		perform: stoppable(queue.exclusive, (peek) => stopReason(peek, installed, trigger, how), tabs),
 		state: before,
 		now,
+		...(subject !== undefined ? { subject } : {}),
 		dryRun: how === 'dry-run',
 		onCall: recorder(installed, surface, { kind: 'trigger', trigger }),
 	});
@@ -370,9 +376,42 @@ async function tick(now: number = Date.now()): Promise<RunRecord[]> {
 	return records;
 }
 
+/** Runs approved, unpaused event triggers matching a Chrome tab event, respecting safe mode, pause and hourly bounds. */
+async function fireEvent(eventName: 'tabs.on_created' | 'tabs.on_updated', tab: chrome.tabs.Tab, now: number = Date.now()): Promise<RunRecord[]> {
+	await whenReady();
+	if ((await read('triggersPaused', false)) || (await safeMode())) {
+		return [];
+	}
+	const { surfaces } = await loadPackaged();
+	const list = Object.values(await stored());
+	const matching = await eventTriggers(list, (installed) => surfaces.find((s) => s.hash === installed.build.surface.hash), await triggerStates(), eventName, now);
+	const subject = tabJson(toTab(tab));
+	const records: RunRecord[] = [];
+	for (const { installed, surface, trigger } of matching) {
+		try {
+			records.push(await runTrigger(installed, surface, trigger, 'event', now, subject));
+		} catch (error) {
+			console.warn(`Graft: "${trigger}" of ${installed.id} on ${eventName} not started:`, (error as Error).message);
+		}
+	}
+	return records;
+}
+
 chrome.alarms?.onAlarm.addListener((alarm) => {
 	if (alarm.name === ALARM) {
 		void tick();
+	}
+});
+
+chrome.tabs?.onCreated?.addListener((tab) => {
+	if (typeof tab.id === 'number') {
+		void fireEvent('tabs.on_created', tab);
+	}
+});
+
+chrome.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+	if (typeof tab.id === 'number' && (changeInfo.status === 'complete' || changeInfo.title !== undefined || changeInfo.url !== undefined || changeInfo.pinned !== undefined)) {
+		void fireEvent('tabs.on_updated', tab);
 	}
 });
 
@@ -514,9 +553,86 @@ async function activity(): Promise<ActivityReply> {
 	};
 }
 
+const DEFAULT_AUTHORING: AuthoringConfig = { provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' };
+
+/** Validates a user-provided CustomizationBundle against installed surfaces and stores it unapproved (`from: 'user'`). */
+async function installUserBundle(raw: unknown): Promise<{ id: string; title: string }> {
+	let parsed: unknown = raw;
+	if (typeof raw === 'string') {
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			throw new Error('The bundle is not valid JSON.');
+		}
+	}
+	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+		throw new Error('Not a customization bundle.');
+	}
+	const bundle = parsed as CustomizationBundle;
+	const { surfaces } = await loadPackaged();
+	const allProblems: string[] = [];
+	for (const surface of surfaces) {
+		const { installed, problems } = await fromBundle(bundle, surface, USER);
+		if (installed) {
+			// Always unapproved on install: human approval happens on the options page.
+			const fresh: Installed = { ...installed, grant: null };
+			await update<Record<string, Installed>>('customizations', {}, (latest) => ({ ...latest, [fresh.id]: fresh }));
+			return { id: fresh.id, title: fresh.title };
+		}
+		allProblems.push(...problems);
+	}
+	const unique = [...new Set(allProblems)];
+	throw new Error(unique.length > 0 ? unique.join(' ') : 'The bundle does not match any surface in this extension.');
+}
+
+/** Removes a user-installed customization and its preview/trigger state. */
+async function removeUserCustomization(id: string): Promise<void> {
+	const customizations = await stored();
+	const installed = customizations[id];
+	if (!installed) {
+		throw new Error('No such customization.');
+	}
+	if (installed.from !== USER) {
+		throw new Error('Customizations shipped with the extension cannot be removed; revoke them instead.');
+	}
+	await update<Record<string, Installed>>('customizations', {}, (latest) => {
+		const { [id]: _removed, ...rest } = latest;
+		return rest;
+	});
+	await update<Record<string, Preview>>('previews', {}, (previews) => {
+		const { [id]: _removed, ...rest } = previews;
+		return rest;
+	});
+	await update<Record<string, TriggerState>>('triggers', {}, (states) =>
+		Object.fromEntries(Object.entries(states).filter(([key]) => !key.startsWith(`${id}/`))),
+	);
+}
+
 async function fromOptions(message: OptionsMessage, now: number = Date.now()): Promise<unknown> {
 	if (message.type === 'list') {
 		return listed();
+	}
+	if (message.type === 'surfaces') {
+		return (await loadPackaged()).surfaces;
+	}
+	if (message.type === 'install-bundle') {
+		return installUserBundle(message.bundle);
+	}
+	if (message.type === 'remove') {
+		await removeUserCustomization(String(message.id));
+		return null;
+	}
+	if (message.type === 'authoring-config') {
+		return read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING);
+	}
+	if (message.type === 'save-authoring-config') {
+		const patch = message.config ?? {};
+		const saved = await update<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING, (current) => ({
+			provider: patch.provider === 'anthropic' || patch.provider === 'openai' || patch.provider === 'gemini' ? patch.provider : current.provider,
+			model: typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : current.model,
+			apiKey: typeof patch.apiKey === 'string' ? patch.apiKey.trim() : current.apiKey,
+		}));
+		return saved;
 	}
 	if (message.type === 'activity') {
 		return activity();
@@ -545,7 +661,6 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 		if (!surface || !installed.build.triggers?.[trigger]) {
 			throw new Error(`It has no trigger "${trigger}".`);
 		}
-		const key = triggerKey(installed.id, trigger);
 		const state = stateFor(installed, trigger, await triggerStates());
 		// Pause and resume change the state as it is stored when their turn in the queue comes, never a copy read
 		// before: a run that saved meanwhile keeps its schedule and the targets it handled.
@@ -648,15 +763,17 @@ void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(
 
 /**
  * For the end-to-end tests and debugging from the service worker's own
- * console; not reachable from pages. `runTrigger` and `tick` take a clock,
- * so a test can run "a week later" without waiting a week.
+ * console; not reachable from pages. `runTrigger`, `tick` and `fireEvent`
+ * take a clock, so a test can run "a week later" without waiting a week.
  */
 (globalThis as { graft?: unknown }).graft = {
 	handle,
 	stored,
 	store,
 	installPackaged,
+	installUserBundle,
 	tick,
+	fireEvent,
 	runTrigger: async (id: string, trigger: string, options: { now?: number; dryRun?: boolean } = {}) => {
 		const installed = (await stored())[id];
 		const surface = installed ? await surfaceOf(installed) : undefined;

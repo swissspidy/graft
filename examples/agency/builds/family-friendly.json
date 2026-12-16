@@ -6,8 +6,8 @@
 	},
 	"surface": {
 		"host": "wordpress",
-		"hostVersion": "7.1.3",
-		"hash": "sha256:e9d83d1f7acd2e3327eab924517c67a9a3ed894b05aa36837458120f1cd036b7"
+		"hostVersion": "7.1.5",
+		"hash": "sha256:4e9ce5120e1915d49ef82aa1779fed59519bd92b6540e8fe4f3cdf7c38f9d1ac"
 	},
 	"mount": {
 		"slot": "posts.list.row-actions",

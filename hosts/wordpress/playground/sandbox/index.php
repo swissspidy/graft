@@ -111,11 +111,19 @@ switch ( $request['op'] ?? '' ) {
 			}
 		}
 		delete_option( 'graft_sandbox_handled' );
+		delete_option( 'graft_sandbox_ai_classify' );
+		delete_option( 'graft_sandbox_ai_extract' );
 		wp_cache_flush();
 		respond( array( 'ok' => true ) );
 
 	case 'seed':
 		$fixtures = $request['fixtures'] ?? array();
+		if ( isset( $fixtures['ai_classify'] ) && is_array( $fixtures['ai_classify'] ) ) {
+			update_option( 'graft_sandbox_ai_classify', $fixtures['ai_classify'], false );
+		}
+		if ( isset( $fixtures['ai_extract'] ) && is_array( $fixtures['ai_extract'] ) ) {
+			update_option( 'graft_sandbox_ai_extract', $fixtures['ai_extract'], false );
+		}
 		$users    = array();
 		foreach ( $fixtures['users'] ?? array() as $user ) {
 			$id = wp_insert_user(
@@ -186,7 +194,42 @@ switch ( $request['op'] ?? '' ) {
 		if ( ! isset( $map[ $cap ] ) || ! wp_get_ability( $map[ $cap ]['ability'] ) ) {
 			respond( array( 'error' => array( 'code' => 'graft_capability_unavailable', 'message' => "Unknown capability $cap" ) ) );
 		}
+		$ai_classify_hook = static function ( $pre, array $input ) {
+			$rules = get_option( 'graft_sandbox_ai_classify', array() );
+			if ( ! is_array( $rules ) || array() === $rules ) {
+				return $pre;
+			}
+			$text = (string) ( $input['text'] ?? '' );
+			foreach ( $rules as $rule ) {
+				if ( is_array( $rule ) && ( ! isset( $rule['contains'] ) || false !== stripos( $text, (string) $rule['contains'] ) ) ) {
+					return array(
+						'label'  => (string) ( $rule['label'] ?? '' ),
+						'reason' => (string) ( $rule['reason'] ?? 'Matched sandbox fixture.' ),
+					);
+				}
+			}
+			return $pre;
+		};
+		$ai_extract_hook  = static function ( $pre, array $input ) {
+			$rules = get_option( 'graft_sandbox_ai_extract', array() );
+			if ( ! is_array( $rules ) || array() === $rules ) {
+				return $pre;
+			}
+			$text = (string) ( $input['text'] ?? '' );
+			foreach ( $rules as $rule ) {
+				if ( is_array( $rule ) && ( ! isset( $rule['contains'] ) || false !== stripos( $text, (string) $rule['contains'] ) ) ) {
+					return array(
+						'values' => is_array( $rule['values'] ?? null ) ? $rule['values'] : array(),
+					);
+				}
+			}
+			return $pre;
+		};
+		add_filter( 'graft_pre_ai_classify', $ai_classify_hook, 10, 2 );
+		add_filter( 'graft_pre_ai_extract', $ai_extract_hook, 10, 2 );
 		$result = wp_get_ability( $map[ $cap ]['ability'] )->execute( $request['input'] ?? null );
+		remove_filter( 'graft_pre_ai_classify', $ai_classify_hook, 10 );
+		remove_filter( 'graft_pre_ai_extract', $ai_extract_hook, 10 );
 		if ( is_wp_error( $result ) ) {
 			respond( array( 'error' => array( 'code' => $result->get_error_code(), 'message' => $result->get_error_message() ) ) );
 		}

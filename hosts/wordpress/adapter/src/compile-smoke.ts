@@ -20,7 +20,7 @@ const handwritten = JSON.parse(await readFile(`${examplesDir}/builds/review-queu
 const surface = JSON.parse(await readFile(`${paths.surfaces}/7.1.json`, 'utf8'));
 const spec = validateSpec(source, { surface }).spec!;
 
-const answers = {
+const answers: Record<'checks' | 'ui', unknown[]> = {
 	checks: [modelAnswers(handwritten).checks],
 	ui: [modelAnswers(handwritten, { queue: { orderby: 'date', order: 'asc' } }).ui, modelAnswers(handwritten).ui],
 };
@@ -28,7 +28,8 @@ const prompts: string[] = [];
 const model: ModelClient = {
 	async generate(request) {
 		prompts.push(request.prompt);
-		return { output: answers[request.purpose].shift(), model: 'scripted' };
+		const queue = request.purpose === 'checks' || request.purpose === 'ui' ? answers[request.purpose] : [];
+		return { output: queue.shift(), model: 'scripted' };
 	},
 };
 

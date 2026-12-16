@@ -1,13 +1,18 @@
-name: Playground demo
+name: Playground demo & nightly plugin
 
-# Publishes the WordPress Playground demo to GitHub Pages on every push to
-# main, once it passes its test: the plugin zip, the verified example customizations, the seed script
-# and the blueprint the README's "Try it" badge opens.
+# Publishes the WordPress Playground demo and the nightly WordPress plugin
+# (with Update URI update.json and retained versioned archives) to GitHub Pages
+# on every push to main, once the demo passes its test.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      retain_archives:
+        description: 'Carry forward previously published nightly plugin archives'
+        type: boolean
+        default: true
 
 # One deployment at a time; a newer push waits for the running one.
 concurrency:
@@ -24,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # latest commit touching the WordPress plugin, for its nightly version
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -34,14 +40,39 @@ jobs:
       - run: pnpm build
       - name: Verify the example builds against their criteria
         run: pnpm verify:examples --out "$RUNNER_TEMP/verifications"
-      - name: Build the demo
-        run: pnpm demo:build --out _site --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/" --verifications "$RUNNER_TEMP/verifications"
+      - name: Build the demo and nightly WordPress plugin
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          RETAIN_ARCHIVES: ${{ inputs.retain_archives }}
+        run: |
+          base_url="https://${OWNER,,}.github.io/${REPOSITORY}/"
+          base_ver="$(sed -n 's/^ \* Version:[[:space:]]*\([0-9]\+\.[0-9]\+\).*/\1/p' hosts/wordpress/plugin/graft.php)"
+          info="$(git log -1 --format='%ct %h' -- hosts/wordpress/plugin hosts/wordpress/adapter/src/client packages/core packages/a2ui packages/renderer-react)"
+          if [ -z "$info" ]; then
+            info="$(git log -1 --format='%ct %h')"
+          fi
+          ts="${info%% *}"
+          sha="${info#* }"
+          stamp="$(date -u -d "@$ts" +%Y%m%d.%H%M%S)"
+          plugin_version="${base_ver}.${stamp}-${sha}"
+          nightly=(--plugin-version "$plugin_version" --nightly)
+          if [ "$RETAIN_ARCHIVES" != "false" ]; then
+            nightly+=(--retain-from "${base_url}wordpress/")
+          fi
+          pnpm demo:build --out _site --base-url "$base_url" --verifications "$RUNNER_TEMP/verifications" "${nightly[@]}"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
         run: pnpm test:demo
         env:
           GRAFT_VERIFICATIONS_DIR: ${{ runner.temp }}/verifications
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: graft-wordpress-plugin
+          path: _site/wordpress/graft.zip
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site

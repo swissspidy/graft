@@ -8,3 +8,9 @@ button.secondary{background:transparent;color:var(--accent)}button+button{margin
 .activity li,.runs li{margin:4px 0}.muted{opacity:.8;font-size:13px}
 body.panel{max-width:none;margin:8px;padding:0}
 .preview{border-left:3px solid var(--accent);padding-left:10px;margin:12px 0}
+textarea,input[type="text"],input[type="password"],select{font:inherit;color:inherit;background:transparent;border:1px solid var(--border);border-radius:4px;padding:6px 8px;box-sizing:border-box}
+textarea{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.4;resize:vertical}
+.field{margin:10px 0}.field label{display:block;font-weight:600;margin-bottom:4px;font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.ok{color:#007017}@media (prefers-color-scheme:dark){.ok{color:#68de7c}}
+details{margin:10px 0}summary{cursor:pointer;font-weight:600}

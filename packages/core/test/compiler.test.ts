@@ -17,13 +17,13 @@ const specHash = await hashSpec(specSource);
 const host = { fixtures: 'users: [{as, role}], items: [{title, status}]', assertions: '{"item": {"title", "status"}}', ui: 'A2UI' };
 
 /** A model that answers from a script, recording what it was asked. */
-function scripted(answers: Record<ModelRequest['purpose'], unknown[]>): ModelClient & { requests: ModelRequest[] } {
+function scripted(answers: Partial<Record<ModelRequest['purpose'], unknown[]>>): ModelClient & { requests: ModelRequest[] } {
 	const requests: ModelRequest[] = [];
 	return {
 		requests,
 		async generate(request) {
 			requests.push(request);
-			const output = answers[request.purpose].shift();
+			const output = answers[request.purpose]?.shift();
 			if (output === undefined) {
 				throw new Error(`No scripted answer left for ${request.purpose}`);
 			}
@@ -171,6 +171,38 @@ describe('compileSpec', () => {
 			'Data source name "Bad Name" must start with a lowercase letter, use letters, digits, _ or -, and not be "slot".',
 			expect.stringContaining('Input of data source "Bad Name" is not valid JSON'),
 		]);
+	});
+
+	it('rejects malformed expectations (such as cell missing column) in phase 1 and retries', async () => {
+		const badCell = check('open-only', [{ cell: { row: { title: 'Open A' }, text: 'Open' } }]);
+		const model = scripted({
+			checks: [{ unverifiable: [], checks: [badCell, ...goodChecks.checks.slice(1)] }, goodChecks],
+			ui: [ui({ status: 'open' })],
+		});
+		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		expect(result.ok).toBe(true);
+		expect(result.attempts[0]!.phase).toBe('checks');
+		expect(result.attempts[0]!.problems).toEqual([
+			expect.stringContaining('"cell" must name a non-empty string "column"'),
+		]);
+		expect(model.requests[1]!.prompt).toContain('"cell" must name a non-empty string "column"');
+		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
+	});
+
+	it('rejects a refused expectation without a matching direct: true step in phase 1 and retries', async () => {
+		const missingDirect = check('clerks', [{ refused: 'close', row: { title: 'Open A' } }], [{ action: 'close', row: { title: 'Open A' } }], 'c');
+		const model = scripted({
+			checks: [{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 2), missingDirect, goodChecks.checks[3]!] }, goodChecks],
+			ui: [ui({ status: 'open' })],
+		});
+		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		expect(result.ok).toBe(true);
+		expect(result.attempts[0]!.phase).toBe('checks');
+		expect(result.attempts[0]!.problems).toEqual([
+			'Check 3 (clerks) expects "close" to be refused, but has no step {"action": "close", "direct": true}.',
+		]);
+		expect(model.requests[1]!.prompt).toContain('no step {"action": "close", "direct": true}');
+		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
 	});
 });
 

@@ -38,12 +38,15 @@ export interface TriggerState {
 	paused?: { at: string; reason: string };
 	/** Ids of targets acted on, for `once`. */
 	handled: string[];
+	/** Timestamps (ms) of recent event-triggered runs, for `maxEventRunsPerHour`. */
+	eventRuns?: number[];
 }
 
 /** Failed runs in a row after which a trigger pauses itself. */
 export const PAUSE_AFTER_FAILURES = 3;
 
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 /** The key of a customization's trigger in the extension's state. */
 export const triggerKey = (customization: string, trigger: string) => `${customization}/${trigger}`;
@@ -88,8 +91,11 @@ export async function unrunnable(installed: Installed, surface: Surface, id: str
 	if (blocked) {
 		return blocked;
 	}
-	if (!trigger.schedule) {
-		return 'Only scheduled triggers run in the browser yet.';
+	if (!trigger.schedule && !trigger.event) {
+		return 'This trigger has neither a schedule nor an event.';
+	}
+	if (trigger.event && !surface.triggers.events[trigger.event]) {
+		return `This host does not fire "${trigger.event}".`;
 	}
 	const grant = installed.triggerGrants?.[id] ?? [];
 	const missing = triggerScopes(trigger, surface).filter((scope) => !grant.includes(scope));
@@ -132,6 +138,38 @@ export async function dueTriggers(
 	return due;
 }
 
+/** The approved, unpaused event triggers matching `eventName` that are within their hourly run limit. */
+export async function eventTriggers(
+	list: Installed[],
+	surfaceFor: (installed: Installed) => Surface | undefined,
+	states: Record<string, TriggerState>,
+	eventName: string,
+	now: number,
+): Promise<Array<{ installed: Installed; surface: Surface; trigger: string; state: TriggerState }>> {
+	const matching = [];
+	for (const installed of list) {
+		const surface = surfaceFor(installed);
+		for (const [trigger, declared] of Object.entries(installed.build.triggers ?? {})) {
+			if (!surface || declared.event !== eventName || (await unrunnable(installed, surface, trigger))) {
+				continue;
+			}
+			const state = stateFor(installed, trigger, states);
+			if (state.paused) {
+				continue;
+			}
+			const maxPerHour = surface.triggers?.maxEventRunsPerHour;
+			if (typeof maxPerHour === 'number') {
+				const recent = (state.eventRuns ?? []).filter((t) => now - t < HOUR);
+				if (recent.length >= maxPerHour) {
+					continue;
+				}
+			}
+			matching.push({ installed, surface, trigger, state });
+		}
+	}
+	return matching;
+}
+
 export interface RunOptions extends GatewayHooks {
 	installed: Installed;
 	surface: Surface;
@@ -139,6 +177,7 @@ export interface RunOptions extends GatewayHooks {
 	perform: Perform;
 	state: TriggerState;
 	now: number;
+	subject?: unknown;
 	dryRun?: boolean;
 }
 
@@ -153,6 +192,7 @@ export async function runInstalledTrigger(options: RunOptions): Promise<{ run: T
 		trigger,
 		limit: triggerLimit(installed.manifest.triggers?.[options.trigger], surface),
 		now,
+		...(options.subject !== undefined ? { subject: options.subject } : {}),
 		handled,
 		...(options.dryRun ? { dryRun: true } : {}),
 		call: (capability, input) => {
@@ -171,10 +211,12 @@ export async function runInstalledTrigger(options: RunOptions): Promise<{ run: T
 		return { run, state: options.state };
 	}
 	const failures = run.status === 'failed' ? options.state.failures + 1 : 0;
+	const eventRuns = trigger.event ? [...(options.state.eventRuns ?? []).filter((t) => now - t < HOUR), now] : options.state.eventRuns;
 	const state: TriggerState = {
 		...options.state,
 		lastRun: now,
-		nextRun: trigger.schedule ? nextRun(trigger.schedule, now, true) : now,
+		...(trigger.schedule ? { nextRun: nextRun(trigger.schedule, now, true) } : {}),
+		...(eventRuns ? { eventRuns } : {}),
 		failures,
 		handled: [...handled],
 		...(failures >= PAUSE_AFTER_FAILURES ? { paused: { at: new Date(now).toISOString(), reason: `It failed ${failures} times in a row: ${run.error ?? run.calls.find((c) => !c.ok)?.error ?? 'see its runs'}` } } : {}),
@@ -220,9 +262,9 @@ export const SAFE_MODE_REASON = 'Safe mode is on: nothing is shown or run.';
 /**
  * Why a trigger run must stop before its next call, from what is stored
  * now: safe mode, the approval or this trigger's grant revoked since the
- * run started, and for a scheduled run, Pause all or its own pause.
+ * run started, and for a scheduled or event run, Pause all or its own pause.
  */
-export async function stopReason(peek: Peek, installed: Installed, trigger: string, how: 'schedule' | 'manual' | 'dry-run'): Promise<string | undefined> {
+export async function stopReason(peek: Peek, installed: Installed, trigger: string, how: 'schedule' | 'event' | 'manual' | 'dry-run'): Promise<string | undefined> {
 	// A dry run makes no write, and safe mode leaves dry runs working (ADR 0018); a revocation still stops it.
 	if (how !== 'dry-run' && (await peek('safeMode', false))) {
 		return SAFE_MODE_REASON;
@@ -232,7 +274,7 @@ export async function stopReason(peek: Peek, installed: Installed, trigger: stri
 	if (!current?.grant || current.specHash !== installed.specHash || !granted.every((scope) => current.triggerGrants?.[trigger]?.includes(scope))) {
 		return 'Its approval was revoked.';
 	}
-	if (how === 'schedule' && ((await peek('triggersPaused', false)) || stateFor(current, trigger, await peek<Record<string, TriggerState>>('triggers', {})).paused)) {
+	if ((how === 'schedule' || how === 'event') && ((await peek('triggersPaused', false)) || stateFor(current, trigger, await peek<Record<string, TriggerState>>('triggers', {})).paused)) {
 		return 'It was paused.';
 	}
 	return undefined;
