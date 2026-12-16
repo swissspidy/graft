@@ -368,7 +368,8 @@ function sync_managed( bool $force = false ): array {
 	if ( ! $force && null === policy()['managed'] && false === get_option( 'graft_managed_digest' ) ) {
 		return array();
 	}
-	$digest = md5( (string) wp_json_encode( array( managed_files(), policy()['managed_by'], current_surface()['hash'] ?? null ) ) );
+	// The UI protocol too: a bundle skipped for being ahead of this Graft installs once Graft catches up (ADR 0019).
+	$digest = md5( (string) wp_json_encode( array( managed_files(), policy()['managed_by'], current_surface()['hash'] ?? null, UI_PROTOCOL ) ) );
 	if ( ! $force && get_option( 'graft_managed_digest' ) === $digest ) {
 		return array();
 	}
@@ -458,9 +459,10 @@ function install_managed( array $bundle ) {
 			continue;
 		}
 		// A build already there stays, unless it is in a UI protocol the site no longer draws: the maintainer's replaces it.
-		$current  = get_version_post( $spec_id, $record['version'] );
-		$occupant = version_record( $current )['builds'][ $entry['build']['surface']['hash'] ]['build'] ?? null;
-		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) ) {
+		// A version still upgrading takes it again, so a sync cut short after saving the build finishes the job.
+		$current  = version_record( get_version_post( $spec_id, $record['version'] ) );
+		$occupant = $current['builds'][ $entry['build']['surface']['hash'] ]['build'] ?? null;
+		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) && 'upgrading' !== $current['state'] ) {
 			continue;
 		}
 		$raw      = $bundle['raw_builds'][ $i ]->build ?? $entry['build'];

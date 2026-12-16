@@ -67,12 +67,21 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   The ladder runs in the browser and verifies each candidate in
   Playground. Where the policy allows writing customizations, its last
   rung recompiles through the site's AI client.
-- Builds shipped ahead, by `graft canary --out` or in managed bundles,
-  avoid the gap entirely: the site finds a verified build in the current
-  protocol and never stops serving. A managed bundle replaces a build in
-  an earlier protocol for the same surface; it keeps a current one.
-  **Check and upgrade** does not replace a build a maintainer shipped:
-  their next bundle does.
+- A site keeps one build per surface, and takes only builds in the
+  protocol it draws. A build can be shipped ahead only for a surface the
+  site does not have yet, so only an update that also changes the
+  surface can avoid the gap. When only the protocol changes, the gap
+  lasts until the new build is installed.
+- Managed bundles keep that gap short. A bundle in a protocol ahead of
+  the site is skipped, and the protocol is part of the sync digest, so
+  the first admin or REST request after the update installs it. It
+  replaces a build in an earlier protocol for the same surface and keeps
+  a current one. A sync cut short after saving the build finishes it on
+  the next run. **Check and upgrade** does not replace a build a
+  maintainer shipped, and the version says that their next bundle does.
+- **Check and upgrade** says before it starts when rebuilding would send
+  a customization's spec, checks and earlier build to the site's AI
+  service.
 
 ### EmDash and the extension hold outdated builds back
 

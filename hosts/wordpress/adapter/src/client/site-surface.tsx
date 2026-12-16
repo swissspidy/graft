@@ -158,7 +158,7 @@ export function Upgrades({
 	const cause = siteChanged && graftUpdated ? 'this site changed and Graft was updated' : siteChanged ? 'this site changed' : 'Graft was updated';
 	const intro =
 		candidates.length > 0
-			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because ${cause} (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.`
+			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because ${cause} (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.${model ? " One that can only be rebuilt is sent to the site's AI service: its spec, its checks and its earlier build." : ''}`
 			: null;
 	const lines = outcomes.map(
 		(o) =>

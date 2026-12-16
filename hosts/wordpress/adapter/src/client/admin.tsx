@@ -162,6 +162,10 @@ function Version({
 					<strong>Not showing.</strong> {version.not_served.message}
 				</p>
 			) : null}
+			{/* Check and upgrade does not replace a build a maintainer shipped (ADR 0019). */}
+			{managed && version.state === 'upgrading' && current ? (
+				<p data-graft-managed-upgrade="">Its maintainer replaces this build with their next bundle.</p>
+			) : null}
 
 			<Heading>Permissions</Heading>
 			<ul className="graft-permissions">

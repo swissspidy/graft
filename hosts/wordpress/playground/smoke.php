@@ -808,6 +808,13 @@ file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $shipped ) );
 Graft\sync_managed( true );
 $resynced = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
 check( 'and its next bundle replaces that build and puts it back', 'active' === $resynced['state'] && Graft\UI_PROTOCOL === ( $resynced['builds'][ $here ]['build']['ui']['protocol'] ?? null ), array( $resynced['state'], $resynced['builds'][ $here ]['build']['ui'] ?? null ) );
+// A sync cut short after saving the build left the version upgrading, and an older Graft recorded the digest
+// without the protocol: the first unforced sync after the update takes the build again and puts the version back.
+Graft\transition( Graft\get_version_post( 'stale-drafts', 1 ), 'host_changed' );
+update_option( 'graft_managed_digest', md5( (string) wp_json_encode( array( Graft\managed_files(), Graft\policy()['managed_by'], $here ) ) ) );
+Graft\sync_managed();
+$finished = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['state'];
+check( 'a sync after an update of Graft alone finishes an install that was cut short', 'active' === $finished, $finished );
 file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $bundle ) );
 Graft\sync_managed( true );
 $previous_user = get_current_user_id();
