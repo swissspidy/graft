@@ -290,7 +290,8 @@ Later decisions each have their own record:
 | [0016](docs/adr/0016-experiments.md) | Experiments: a customization for a share of its audience (removed after the lab was archived) |
 | [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | The browser extension's activity log and undo, triggers on `chrome.alarms`, and the browser itself as a surface (exploratory prototype) |
 | [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (exploratory prototype) |
-| [0019](docs/adr/0019-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly WordPress plugin builds |
+| [0019](docs/adr/0019-ui-format-upgrades.md) | Upgrading builds through the ladder when their UI format moves on, and WordPress treating a protocol change like a surface change |
+| [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly WordPress plugin builds |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) lists what a full read of the
 code found, what was fixed and what is still open, and compares Graft with

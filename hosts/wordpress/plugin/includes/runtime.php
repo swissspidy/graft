@@ -251,7 +251,7 @@ function surface_change_notice(): void {
 			esc_html(
 				sprintf(
 					/* translators: %s: list of customizations. */
-					__( 'These customizations are not shown until they are upgraded for this version of WordPress: %s', 'graft' ),
+					__( 'These customizations are not shown until they are upgraded for this version of WordPress and of Graft: %s', 'graft' ),
 					implode( ', ', $waiting )
 				)
 			)

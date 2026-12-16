@@ -1,17 +1,4 @@
-import {
-	compileSchema,
-	evaluate,
-	extractRefs,
-	hashSpec,
-	validateBuild,
-	validateSpec,
-	verificationProblem,
-	type Build,
-	type CustomizationBundle,
-	type SpecManifest,
-	type Surface,
-	type Verification,
-} from '@swissspidy/graft-core';
+import { compileSchema, evaluate, extractRefs, hashSpec, uiFormatOf, validateBuild, validateSpec, verificationProblem, type Build, type CustomizationBundle, type SpecManifest, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Capability } from '@swissspidy/graft-core';
 import { nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
 import { createCan, usableScopes } from './can.ts';
@@ -126,6 +113,10 @@ export async function unverified(installed: Installed, surface: Surface): Promis
 	const { build, verification } = installed;
 	if (build.surface.hash !== surface.hash) {
 		return 'Its build is for another version of the app.';
+	}
+	// A UI in a format this version of Graft no longer draws (ADR 0019): the next bundle replaces it.
+	if (uiFormatOf(build)?.outdated?.(build)) {
+		return 'Its build was made for an earlier version of Graft, which drew customizations differently.';
 	}
 	if (build.spec.hash !== installed.specHash || (await hashSpec(installed.source)) !== installed.specHash) {
 		return 'Its build is for another version of its spec.';

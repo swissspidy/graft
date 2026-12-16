@@ -49,6 +49,14 @@ describe('the gateway', () => {
 		expect((await fromBundle(edited, surface, 'test')).problems).toEqual(['Its build was not verified for this spec and this version of the app.']);
 	});
 
+	it('does not serve a build made for an earlier version of Graft, until a new bundle replaces it', async () => {
+		const installed = await approved();
+		const outdated: Installed = { ...installed, build: { ...installed.build, ui: { ...installed.build.ui, protocol: 'a2ui/v0.9' } } };
+		expect(await unservable(outdated, surface)).toBe('Its build was made for an earlier version of Graft, which drew customizations differently.');
+		expect(await mountsFor([outdated], surface, `${app.url}/projects/launch`)).toHaveLength(0);
+		expect(await unservable(installed, surface)).toBeUndefined();
+	});
+
 	it('mounts only on the app’s pages that have the slot', async () => {
 		const installed = await approved();
 		expect(await mountsFor([installed], surface, `${app.url}/projects/launch`)).toHaveLength(1);

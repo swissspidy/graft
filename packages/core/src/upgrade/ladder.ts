@@ -1,3 +1,4 @@
+import { uiFormatOf } from '../build/format.ts';
 import { extractRefs } from '../build/refs.ts';
 import { triggerScopes } from '../build/triggers.ts';
 import type { Build, Check } from '../build/types.ts';
@@ -68,26 +69,38 @@ export interface UpgradeResult {
  * verified with the frozen checks. A failing rung escalates to the next.
  * A candidate that needs scopes outside the grant exits as needs_approval
  * (verified with the widened grant, so it is known to work once approved).
+ *
+ * The same ladder takes a build whose UI is in an earlier version of its
+ * format (the host's renderer moved on, with or without a surface change)
+ * to the current one: the format's mechanical rewrite is part of the
+ * migrate rung, and without one the build is regenerated. `from` and `to`
+ * may then be the same surface.
  */
 export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResult> {
 	const { build, spec, from, to, grant } = options;
 	const target: Surface = { ...to, hash: to.hash ?? (await hashSurface(to)) };
 	const check = staticCheck(build, from, target);
-	const path: UpgradeStep[] = [
-		{
-			state: 'static_check',
-			note: check.changes.length === 0 ? 'no referenced symbol changed' : check.changes.map(describeChange).join('; '),
-		},
-	];
+	const format = uiFormatOf(build);
+	const outdated = format?.outdated?.(build);
+	const notes = [check.changes.length === 0 ? 'no referenced symbol changed' : check.changes.map(describeChange).join('; ')];
+	let start = check.start;
+	// An outdated UI is never served as it is: the ladder starts at the rewrite.
+	let rewritten: Build | undefined;
+	if (outdated) {
+		notes.push(outdated);
+		start = start === 'reverify' ? 'migrate' : start;
+		rewritten = upgradeFormat(format!, build);
+	}
+	const path: UpgradeStep[] = [{ state: 'static_check', note: notes.join('; ') }];
 	const slotAffected = check.changes.some((c) => c.kind === 'slot');
 	const replaces = await buildHash(build);
 	const frozenChecks = canonicalJson(build.checks);
 
-	let base = build;
+	let base = outdated ? rewritten : build;
 	const tried = new Set<string>();
 	let lastVerification: Verification | undefined;
 
-	for (let i = UPGRADE_LADDER.findIndex((r) => r.rung === check.start); i < UPGRADE_LADDER.length; i++) {
+	for (let i = UPGRADE_LADDER.findIndex((r) => r.rung === start); i < UPGRADE_LADDER.length; i++) {
 		const { rung, verify, outcome } = UPGRADE_LADDER[i]!;
 		if (rung === 'reanchor' && !slotAffected) {
 			continue;
@@ -97,9 +110,18 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		if (rung === 'reverify') {
 			candidate = structuredClone(build);
 		} else if (rung === 'migrate') {
-			candidate = applyMigrations(build, target.migrations ?? []);
+			if (outdated && !rewritten) {
+				path.push({ state: rung, note: `no rewrite of the UI into the current ${format!.name}` });
+				continue;
+			}
+			candidate = applyMigrations(rewritten ?? build, target.migrations ?? []);
 		} else if (rung === 'reanchor') {
-			candidate = await reanchor(base, from, target, options.chooseSlot ? (c) => options.chooseSlot!(c, base) : undefined);
+			if (!base) {
+				path.push({ state: rung, note: 'does not apply' });
+				continue;
+			}
+			const anchored = base;
+			candidate = await reanchor(anchored, from, target, options.chooseSlot ? (c) => options.chooseSlot!(c, anchored) : undefined);
 		} else {
 			candidate = options.regenerate
 				? await options.regenerate({ previous: structuredClone(build), checks: structuredClone(build.checks), surface: target })
@@ -166,6 +188,15 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		result.verification = lastVerification;
 	}
 	return result;
+}
+
+/** The format's rewrite of an outdated build, or undefined when it has none or it fails. */
+function upgradeFormat(format: NonNullable<ReturnType<typeof uiFormatOf>>, build: Build): Build | undefined {
+	try {
+		return format.upgrade?.(structuredClone(build));
+	} catch {
+		return undefined;
+	}
 }
 
 function rebase(candidate: Build, to: Surface, rung: LadderStart, replaces: string): Build {

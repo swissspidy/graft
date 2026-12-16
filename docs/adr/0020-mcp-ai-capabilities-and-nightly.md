@@ -1,4 +1,4 @@
-# ADR 0019: External agent authoring (MCP and WebMCP), bounded AI capabilities, and nightly builds
+# ADR 0020: External agent authoring (MCP and WebMCP), bounded AI capabilities, and nightly builds
 
 - Status: Accepted
 - Date: 2026-12-16
