@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { lintTools } from '@swissspidy/webmcp-lint';
 import { buildHash, hashSpec, validateSpec, type Build, type CustomizationBundle, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { tabJson, tabsPerform } from '../src/browser/tabs.ts';
 import { createBrowserModel, draftSpecFromDescription, STARTER_SPEC } from '../src/extension/authoring.ts';
@@ -294,6 +295,17 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 			'graft_chrome_install_bundle',
 			'graft_chrome_validate_spec',
 		]);
+
+		const lint = lintTools(
+			[...registered.values()].map(({ name, description, inputSchema, annotations }) => ({
+				name,
+				description,
+				inputSchema,
+				...(annotations ? { annotations } : {}),
+			})),
+		);
+		expect(lint.counts.error, JSON.stringify(lint.findings)).toBe(0);
+		expect(lint.counts.warning, JSON.stringify(lint.findings)).toBe(0);
 
 		const described = (await registered.get('graft_chrome_describe_surface')!.execute({ format: 'text' })) as {
 			hash: string;

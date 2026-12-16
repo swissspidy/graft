@@ -81,6 +81,7 @@ export function registerWebMcpTools(modelContext: ModelContext | undefined, hand
 				required: ['bundle'],
 				additionalProperties: false,
 			},
+			annotations: { readOnlyHint: false },
 			async execute(input) {
 				const installed = await handlers.installBundle(input?.bundle);
 				await handlers.onChanged?.();

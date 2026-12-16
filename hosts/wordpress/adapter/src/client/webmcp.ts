@@ -1,9 +1,11 @@
 /**
- * WebMCP registration for Tools → Customizations (navigator.modelContext).
+ * WebMCP registration for Tools → Customizations (`document.modelContext`,
+ * with fallback to `navigator.modelContext`).
  *
- * When a browser exposes `navigator.modelContext`, Graft registers its
- * surface inspection, customization listing, spec drafting, and compile/verify
- * tools so a user's browser agent can author customizations on their behalf.
+ * When a browser exposes `document.modelContext` (Chrome's WebMCP API), Graft
+ * registers its surface inspection, customization listing, spec drafting, and
+ * compile/verify tools so a user's browser agent can author customizations on
+ * their behalf.
  *
  * Approval is intentionally NOT registered as a WebMCP tool: granting scopes
  * and activating customizations stays a human click on the screen.
@@ -15,11 +17,12 @@ export interface WebMcpTool {
 	name: string;
 	description: string;
 	inputSchema: Record<string, unknown>;
+	annotations?: { readOnlyHint?: boolean };
 	execute: (input: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface ModelContext {
-	registerTool?: (tool: WebMcpTool) => void;
+	registerTool?: (tool: WebMcpTool, options?: { signal?: AbortSignal }) => void;
 	unregisterTool?: (name: string) => void;
 }
 
@@ -30,17 +33,35 @@ export interface WebMcpHandlers {
 	saveAndBuildSpec: (source: string) => Promise<unknown>;
 }
 
+function resolveModelContext(explicit?: ModelContext | null): ModelContext | undefined {
+	if (explicit !== undefined) {
+		return explicit ?? undefined;
+	}
+	if (typeof document !== 'undefined') {
+		const docCtx = (document as Document & { modelContext?: ModelContext }).modelContext;
+		if (docCtx) {
+			return docCtx;
+		}
+	}
+	if (typeof navigator !== 'undefined') {
+		return (navigator as Navigator & { modelContext?: ModelContext }).modelContext;
+	}
+	return undefined;
+}
+
 export function registerGraftWebMcp(handlers: WebMcpHandlers, modelContext?: ModelContext | null): () => void {
-	const ctx = modelContext ?? (typeof navigator !== 'undefined' ? (navigator as Navigator & { modelContext?: ModelContext }).modelContext : undefined);
+	const ctx = resolveModelContext(modelContext);
 	if (!ctx?.registerTool) {
 		return () => {};
 	}
 
+	const controller = new AbortController();
 	const tools: WebMcpTool[] = [
 		{
 			name: 'graft_describe_surface',
 			description: 'Return the WordPress site Graft surface: slots, capabilities, permission scopes, audiences, and trigger bounds.',
 			inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+			annotations: { readOnlyHint: true },
 			execute: async () => ({
 				host: handlers.surface.host,
 				hostVersion: handlers.surface.hostVersion,
@@ -56,6 +77,7 @@ export function registerGraftWebMcp(handlers: WebMcpHandlers, modelContext?: Mod
 			name: 'graft_list_customizations',
 			description: 'List existing Graft customizations on this site with their versions, lifecycle states, and permissions.',
 			inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+			annotations: { readOnlyHint: true },
 			execute: async () => handlers.listCustomizations(),
 		},
 		{
@@ -69,6 +91,7 @@ export function registerGraftWebMcp(handlers: WebMcpHandlers, modelContext?: Mod
 				required: ['request'],
 				additionalProperties: false,
 			},
+			annotations: { readOnlyHint: true },
 			execute: async (input) => handlers.draftSpec(String(input.request ?? '')),
 		},
 		{
@@ -82,15 +105,17 @@ export function registerGraftWebMcp(handlers: WebMcpHandlers, modelContext?: Mod
 				required: ['source'],
 				additionalProperties: false,
 			},
+			annotations: { readOnlyHint: false },
 			execute: async (input) => handlers.saveAndBuildSpec(String(input.source ?? '')),
 		},
 	];
 
 	for (const tool of tools) {
-		ctx.registerTool(tool);
+		ctx.registerTool(tool, { signal: controller.signal });
 	}
 
 	return () => {
+		controller.abort();
 		for (const tool of tools) {
 			ctx.unregisterTool?.(tool.name);
 		}

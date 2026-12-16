@@ -535,8 +535,11 @@ async function draw(fallback?: string): Promise<void> {
 	}
 }
 
-// Register WebMCP tools when navigator.modelContext is available.
-registerWebMcpTools((navigator as unknown as { modelContext?: ModelContext }).modelContext, {
+// Register WebMCP tools when document.modelContext (or navigator.modelContext) is available.
+const modelContext =
+	(document as unknown as { modelContext?: ModelContext }).modelContext ??
+	(navigator as unknown as { modelContext?: ModelContext }).modelContext;
+registerWebMcpTools(modelContext, {
 	getChromeSurface,
 	listCustomizations: () => send<Listed[]>({ type: 'list' }),
 	installBundle: (bundle) => send<{ id: string; title: string }>({ type: 'install-bundle', bundle }),

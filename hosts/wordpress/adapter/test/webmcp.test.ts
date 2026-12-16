@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { lintTools } from '@swissspidy/webmcp-lint';
 import type { Surface } from '@swissspidy/graft-core';
 import { registerGraftWebMcp, type WebMcpTool } from '../src/client/webmcp.ts';
 
@@ -14,8 +15,9 @@ const surface: Surface = {
 };
 
 describe('registerGraftWebMcp', () => {
-	it('registers surface, list, draft, and compile tools and unregisters them on cleanup', async () => {
+	it('registers lint-clean tools with AbortSignal cleanup and never exposes approval', async () => {
 		const registered = new Map<string, WebMcpTool>();
+		const signals: AbortSignal[] = [];
 		const cleanup = registerGraftWebMcp(
 			{
 				surface,
@@ -24,7 +26,12 @@ describe('registerGraftWebMcp', () => {
 				saveAndBuildSpec: async (source) => ({ ok: true, source }),
 			},
 			{
-				registerTool: (tool) => registered.set(tool.name, tool),
+				registerTool: (tool, options) => {
+					registered.set(tool.name, tool);
+					if (options?.signal) {
+						signals.push(options.signal);
+					}
+				},
 				unregisterTool: (name) => registered.delete(name),
 			},
 		);
@@ -38,6 +45,17 @@ describe('registerGraftWebMcp', () => {
 		// Approval is intentionally never exposed over WebMCP.
 		expect(registered.has('graft_approve')).toBe(false);
 
+		const lint = lintTools(
+			[...registered.values()].map(({ name, description, inputSchema, annotations }) => ({
+				name,
+				description,
+				inputSchema,
+				...(annotations ? { annotations } : {}),
+			})),
+		);
+		expect(lint.counts.error, JSON.stringify(lint.findings)).toBe(0);
+		expect(lint.counts.warning, JSON.stringify(lint.findings)).toBe(0);
+
 		const described = (await registered.get('graft_describe_surface')!.execute({})) as { host: string; hash: string };
 		expect(described.host).toBe('wordpress');
 		expect(described.hash).toBe('sha256:test');
@@ -50,9 +68,11 @@ describe('registerGraftWebMcp', () => {
 
 		cleanup();
 		expect(registered.size).toBe(0);
+		expect(signals.length).toBe(4);
+		expect(signals.every((s) => s.aborted)).toBe(true);
 	});
 
-	it('is a no-op when navigator.modelContext is absent', () => {
+	it('is a no-op when modelContext is absent', () => {
 		const cleanup = registerGraftWebMcp(
 			{
 				surface,
