@@ -419,7 +419,7 @@ function App({ config }: { config: AdminConfig }) {
 	};
 
 	const importsAllowed = config.policy.authoring && config.policy.imports !== false;
-	const aiAvailable = config.ai?.available !== false;
+	const [aiAvailable, setAiAvailable] = useState(config.ai?.available !== false);
 	const connectorsUrl = config.ai?.connectorsUrl ?? null;
 
 	return (
@@ -535,6 +535,7 @@ function App({ config }: { config: AdminConfig }) {
 							scopes={config.scopes}
 							aiAvailable={aiAvailable}
 							connectorsUrl={connectorsUrl}
+							onAiReady={() => setAiAvailable(true)}
 							onNotify={notify}
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}

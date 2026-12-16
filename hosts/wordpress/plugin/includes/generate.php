@@ -86,7 +86,7 @@ function ai_available(): bool {
 	if ( ! function_exists( 'wp_ai_client_prompt' ) || ! wp_supports_ai() ) {
 		return false;
 	}
-	return (bool) wp_ai_client_prompt( '' )->is_supported_for_text_generation();
+	return (bool) wp_ai_client_prompt( 'ok' )->is_supported_for_text_generation();
 }
 
 /**

@@ -25,26 +25,80 @@ export interface SpecToken {
 
 function tokenizeYamlValue(value: string): SpecToken[] {
 	const tokens: SpecToken[] = [];
-	const regex = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\b(?:true|false|null)\b|\b\d+(?:\.\d+)?\b)|([{}\[\],:])|(\s+#.*$)/g;
-	let last = 0;
-	for (const match of value.matchAll(regex)) {
-		const index = match.index ?? 0;
-		if (index > last) {
-			tokens.push({ kind: 'plain', text: value.slice(last, index) });
+	const push = (kind: SpecTokenKind, text: string) => {
+		if (!text) {
+			return;
 		}
-		if (match[1]) {
-			tokens.push({ kind: 'string', text: match[1] });
-		} else if (match[2]) {
-			tokens.push({ kind: 'number', text: match[2] });
-		} else if (match[3]) {
-			tokens.push({ kind: 'punct', text: match[3] });
-		} else if (match[4]) {
-			tokens.push({ kind: 'comment', text: match[4] });
+		const prev = tokens[tokens.length - 1];
+		if (prev && prev.kind === kind) {
+			prev.text += text;
+		} else {
+			tokens.push({ kind, text });
 		}
-		last = index + match[0].length;
-	}
-	if (last < value.length) {
-		tokens.push({ kind: 'plain', text: value.slice(last) });
+	};
+
+	let i = 0;
+	const n = value.length;
+	while (i < n) {
+		const ch = value[i]!;
+
+		// Whitespace run: consume once; if followed by '#', the rest of the line is a comment.
+		if (ch === ' ' || ch === '\t') {
+			let end = i + 1;
+			while (end < n && (value[end] === ' ' || value[end] === '\t')) {
+				end++;
+			}
+			if (end < n && value[end] === '#') {
+				push('comment', value.slice(i));
+				break;
+			}
+			push('plain', value.slice(i, end));
+			i = end;
+			continue;
+		}
+
+		// Quoted string (double or single): scan linearly, respecting escapes.
+		if (ch === '"' || ch === "'") {
+			let end = i + 1;
+			while (end < n) {
+				if (ch === '"' && value[end] === '\\' && end + 1 < n) {
+					end += 2;
+					continue;
+				}
+				if (value[end] === ch) {
+					end++;
+					break;
+				}
+				end++;
+			}
+			push('string', value.slice(i, end));
+			i = end;
+			continue;
+		}
+
+		// Punctuation.
+		if (ch === '{' || ch === '}' || ch === '[' || ch === ']' || ch === ',' || ch === ':') {
+			push('punct', ch);
+			i++;
+			continue;
+		}
+
+		// Word / scalar token up to next delimiter.
+		let end = i + 1;
+		while (end < n) {
+			const c = value[end]!;
+			if (c === ' ' || c === '\t' || c === '"' || c === "'" || c === '{' || c === '}' || c === '[' || c === ']' || c === ',' || c === ':') {
+				break;
+			}
+			end++;
+		}
+		const word = value.slice(i, end);
+		if (word === 'true' || word === 'false' || word === 'null' || /^\d+(?:\.\d+)?$/.test(word)) {
+			push('number', word);
+		} else {
+			push('plain', word);
+		}
+		i = end;
 	}
 	return tokens;
 }

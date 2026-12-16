@@ -302,7 +302,9 @@ export interface AuthoringProps {
 	onCancel(): void;
 	/** Optional toast/snackbar callback for errors and status updates. */
 	onNotify?: (message: string, status?: 'error' | 'success' | 'info') => void;
-	/** Whether the site has an AI text-generation connector configured. Defaults to true when omitted. */
+	/** Called when a model request succeeds after an initial unavailable snapshot. */
+	onAiReady?: () => void;
+	/** Whether the site had an AI text-generation connector configured at page load. Defaults to true when omitted. */
 	aiAvailable?: boolean;
 	/** URL to Settings → Connectors (for administrators). */
 	connectorsUrl?: string | null;
@@ -334,6 +336,7 @@ export function Authoring({
 	onSaved,
 	onCancel,
 	onNotify,
+	onAiReady,
 	aiAvailable = true,
 	connectorsUrl = null,
 	startVerifier,
@@ -354,10 +357,22 @@ export function Authoring({
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [debounced, setDebounced] = useState(source);
+	const [aiReady, setAiReady] = useState(aiAvailable);
 	const requestRef = useRef<HTMLTextAreaElement>(null);
 	// For the person writing it only: a way to live with a customization before the whole audience gets it.
 	const [chosePersonal, setPersonal] = useState(initialPersonal);
 	const personal = personalOnly || chosePersonal;
+
+	useEffect(() => {
+		setAiReady(aiAvailable);
+	}, [aiAvailable]);
+
+	const markAiReady = () => {
+		if (!aiReady) {
+			setAiReady(true);
+			onAiReady?.();
+		}
+	};
 
 	const reportError = (message: string) => {
 		setError(message);
@@ -377,7 +392,7 @@ export function Authoring({
 
 	const draft = async () => {
 		const trimmed = request.trim();
-		if (!trimmed || !aiAvailable) {
+		if (!trimmed) {
 			return;
 		}
 		setDrafting(true);
@@ -390,6 +405,7 @@ export function Authoring({
 				model: restModel,
 				...(personal ? { scope: 'user' as const, roles } : {}),
 			});
+			markAiReady();
 			if (drafted.spec) {
 				setSource(drafted.spec);
 				setDebounced(drafted.spec);
@@ -411,9 +427,6 @@ export function Authoring({
 	};
 
 	const build = async () => {
-		if (!aiAvailable) {
-			return;
-		}
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
 			return;
@@ -453,6 +466,7 @@ export function Authoring({
 				...(verify ? { verify: (candidate: Build) => verify(candidate, spec) } : {}),
 				onEvent: (event) => setLog((lines) => [...lines, describe(event)]),
 			});
+			markAiReady();
 			if (result.unverifiable?.length) {
 				reportError(
 					`Some criteria cannot be checked, so nothing could guarantee them: ${result.unverifiable
@@ -536,13 +550,17 @@ export function Authoring({
 	return (
 		<div className="graft-authoring" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
 			<Stepper step={activeStep} />
-			{!aiAvailable ? (
+			{!aiReady ? (
 				<Notice status="warning" isDismissible={false}>
 					<span data-graft-ai-unavailable="">
 						No AI connector is configured on this site.{' '}
 						{connectorsUrl ? (
 							<>
-								Configure one under <a href={connectorsUrl}>Settings → Connectors</a> to draft and build customizations.
+								Configure one under{' '}
+								<a href={connectorsUrl} target="_blank" rel="noopener noreferrer">
+									Settings → Connectors
+								</a>{' '}
+								to draft and build customizations, then try again here without losing your edits.
 							</>
 						) : (
 							'Ask an administrator to configure one under Settings → Connectors.'
@@ -577,7 +595,7 @@ export function Authoring({
 							<button
 								key={idea.label}
 								type="button"
-								disabled={working || !aiAvailable}
+								disabled={working}
 								onClick={() => {
 									setRequest(idea.prompt);
 									requestRef.current?.focus();
@@ -589,8 +607,8 @@ export function Authoring({
 									border: '1px solid #c3c4c7',
 									background: '#fff',
 									color: '#1d2327',
-									cursor: working || !aiAvailable ? 'default' : 'pointer',
-									opacity: working || !aiAvailable ? 0.6 : 1,
+									cursor: working ? 'default' : 'pointer',
+									opacity: working ? 0.6 : 1,
 								}}
 							>
 								{idea.label}
@@ -604,7 +622,7 @@ export function Authoring({
 					value={request}
 					onChange={(event) => setRequest(event.target.value)}
 					onKeyDown={(event) => {
-						if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && aiAvailable && !working && request.trim().length > 0) {
+						if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !working && request.trim().length > 0) {
 							event.preventDefault();
 							void draft();
 						}
@@ -622,14 +640,14 @@ export function Authoring({
 						resize: 'vertical',
 						boxSizing: 'border-box',
 					}}
-					disabled={working || !aiAvailable}
+					disabled={working}
 				/>
 				<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
 					<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
 						<Button
 							variant={hasSpec ? 'secondary' : 'primary'}
 							isBusy={drafting}
-							disabled={working || !aiAvailable || request.trim().length === 0}
+							disabled={working || request.trim().length === 0}
 							onClick={() => void draft()}
 						>
 							{hasSpec ? 'Re-draft spec' : 'Draft spec'}
@@ -653,11 +671,9 @@ export function Authoring({
 							</Button>
 						) : null}
 					</div>
-					{aiAvailable ? (
-						<span className="description" style={{ fontSize: 12, margin: 0 }}>
-							Ctrl/⌘ + Enter to draft
-						</span>
-					) : null}
+					<span className="description" style={{ fontSize: 12, margin: 0 }}>
+						Ctrl/⌘ + Enter to draft
+					</span>
 				</div>
 				{questions.length > 0 ? (
 					<Notice status="info" isDismissible={false}>
@@ -766,7 +782,7 @@ export function Authoring({
 					) : null}
 					{personalSection}
 					<div style={{ display: 'flex', gap: 8 }}>
-						<Button variant="primary" isBusy={busy} disabled={busy || !aiAvailable || !validation.ok || !current || notForMe} onClick={() => void build()}>
+						<Button variant="primary" isBusy={busy} disabled={busy || !validation.ok || !current || notForMe} onClick={() => void build()}>
 							Build it
 						</Button>
 						<Button variant="tertiary" disabled={busy} onClick={onCancel}>

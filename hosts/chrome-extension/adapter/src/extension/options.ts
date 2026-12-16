@@ -398,6 +398,7 @@ function setupAuthoring(): void {
 		providerBadge.className = hasKey ? 'pill ok' : 'pill warn';
 		providerBadge.textContent = hasKey ? `${providerSelect.value} · configured` : 'API key needed for AI drafting';
 	};
+	keyInput.addEventListener('input', refreshProviderBadge);
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
@@ -517,6 +518,8 @@ function setupAuthoring(): void {
 	const editorBody = el('div', undefined, 'spec-editor-body');
 	const gutter = el('div', undefined, 'spec-gutter');
 	gutter.setAttribute('aria-hidden', 'true');
+	const gutterInner = el('div', undefined, 'spec-gutter-inner');
+	gutter.append(gutterInner);
 	const codeWrap = el('div', undefined, 'spec-code-wrap');
 	const pre = el('pre', undefined, 'spec-pre');
 	pre.setAttribute('aria-hidden', 'true');
@@ -526,9 +529,8 @@ function setupAuthoring(): void {
 	specInput.wrap = 'off';
 	specInput.value = STARTER_SPEC;
 	specInput.addEventListener('scroll', () => {
-		pre.scrollTop = specInput.scrollTop;
-		pre.scrollLeft = specInput.scrollLeft;
-		gutter.scrollTop = specInput.scrollTop;
+		pre.style.transform = `translate3d(${-specInput.scrollLeft}px, ${-specInput.scrollTop}px, 0)`;
+		gutterInner.style.transform = `translateY(${-specInput.scrollTop}px)`;
 	});
 	codeWrap.append(pre, specInput);
 	editorBody.append(gutter, codeWrap);
@@ -545,6 +547,12 @@ function setupAuthoring(): void {
 
 	let hasSpec = false;
 	let sourceVisible = false;
+	let specValid = false;
+	let compiling = false;
+
+	const syncCompileBtn = () => {
+		compileBtn.disabled = compiling || !specValid;
+	};
 
 	const updateVisibility = () => {
 		reviewArea.hidden = !hasSpec;
@@ -607,11 +615,12 @@ function setupAuthoring(): void {
 					lineSeverity.set(d.line, d.severity);
 				}
 			}
-			renderHighlightedSpec(specInput.value, pre, gutter, lineSeverity);
+			renderHighlightedSpec(specInput.value, pre, gutterInner, lineSeverity);
 			renderSummary(result.spec, surface);
 			const errorCount = result.diagnostics.filter((d) => d.severity === 'error').length;
 			specEditorBox.className = errorCount > 0 ? 'spec-editor has-error' : 'spec-editor';
-			compileBtn.disabled = !result.ok;
+			specValid = result.ok;
+			syncCompileBtn();
 
 			if (result.ok) {
 				editorBadge.className = 'pill ok';
@@ -629,6 +638,8 @@ function setupAuthoring(): void {
 				validationBox.replaceChildren(list);
 			}
 		} catch (error) {
+			specValid = false;
+			syncCompileBtn();
 			validationBox.className = 'diagnostics-panel error';
 			validationBox.replaceChildren(el('span', error instanceof Error ? error.message : String(error)));
 		}
@@ -708,7 +719,8 @@ function setupAuthoring(): void {
 		}
 		compileStatus.className = 'status';
 		compileStatus.textContent = 'Compiling and verifying in the in-memory Chrome sandbox…';
-		compileBtn.disabled = true;
+		compiling = true;
+		syncCompileBtn();
 		try {
 			const surface = await getChromeSurface();
 			const model = createBrowserModel({
@@ -747,7 +759,8 @@ function setupAuthoring(): void {
 			compileStatus.textContent = msg;
 			showToast(msg, 'error');
 		} finally {
-			compileBtn.disabled = false;
+			compiling = false;
+			syncCompileBtn();
 		}
 	});
 

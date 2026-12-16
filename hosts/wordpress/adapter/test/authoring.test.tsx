@@ -44,6 +44,13 @@ describe('tokenizeSpecLines', () => {
 		const criterionLine = lines.find((l) => l.some((t) => t.kind === 'criterion'));
 		expect(criterionLine?.find((t) => t.kind === 'criterion')?.text).toBe('{#first-behavior}');
 	});
+	it('highlights YAML comments and stays linear on long whitespace runs and escaped quotes', () => {
+		const spec = `---\ntitle: a${' '.repeat(20000)}\nnote: "${'\\"'.repeat(2000)}\ninline: foo  # trailing comment\n---\n`;
+		const start = performance.now();
+		const lines = tokenizeSpecLines(spec);
+		expect(performance.now() - start).toBeLessThan(100);
+		expect(lines[3]?.some((t) => t.kind === 'comment' && t.text === '  # trailing comment')).toBe(true);
+	});
 });
 
 describe('extractRestError', () => {
@@ -111,7 +118,7 @@ describe('Authoring', () => {
 		expect(requestInput?.value.length).toBeGreaterThan(20);
 	});
 
-	it('shows an AI connector warning with link and disables Draft spec when aiAvailable is false', () => {
+	it('shows an AI connector warning with link while still allowing in-place retry', () => {
 		const el = render(
 			<Authoring
 				surface={minimalSurface}
@@ -124,8 +131,8 @@ describe('Authoring', () => {
 		const notice = el.querySelector('[data-graft-ai-unavailable]');
 		expect(notice?.textContent).toContain('No AI connector is configured');
 		expect(notice?.querySelector('a')?.getAttribute('href')).toBe('/wp-admin/options-connectors.php');
-		const draftButton = [...el.querySelectorAll('button')].find((b) => b.textContent === 'Draft spec');
-		expect(draftButton?.disabled).toBe(true);
+		const requestInput = el.querySelector<HTMLTextAreaElement>('#graft-spec-request');
+		expect(requestInput?.disabled).toBe(false);
 	});
 });
 

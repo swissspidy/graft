@@ -59,29 +59,83 @@ const tokenStyles: Record<TokenKind, CSSProperties> = {
 	bold: { color: '#1d2327', fontWeight: 700 },
 };
 
-/** Tokenizes a YAML value segment (strings, numbers, booleans, brackets, inline keys). */
+/** Tokenizes a YAML value segment linearly (strings, numbers, booleans, brackets, comments). */
 function tokenizeYamlValue(value: string): Token[] {
 	const tokens: Token[] = [];
-	const regex = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\b(?:true|false|null)\b|\b\d+(?:\.\d+)?\b)|([{}\[\],:])|(\s+#.*$)/g;
-	let last = 0;
-	for (const match of value.matchAll(regex)) {
-		const index = match.index ?? 0;
-		if (index > last) {
-			tokens.push({ kind: 'plain', text: value.slice(last, index) });
+	const push = (kind: TokenKind, text: string) => {
+		if (!text) {
+			return;
 		}
-		if (match[1]) {
-			tokens.push({ kind: 'string', text: match[1] });
-		} else if (match[2]) {
-			tokens.push({ kind: 'number', text: match[2] });
-		} else if (match[3]) {
-			tokens.push({ kind: 'punct', text: match[3] });
-		} else if (match[4]) {
-			tokens.push({ kind: 'comment', text: match[4] });
+		const prev = tokens[tokens.length - 1];
+		if (prev && prev.kind === kind) {
+			prev.text += text;
+		} else {
+			tokens.push({ kind, text });
 		}
-		last = index + match[0].length;
-	}
-	if (last < value.length) {
-		tokens.push({ kind: 'plain', text: value.slice(last) });
+	};
+
+	let i = 0;
+	const n = value.length;
+	while (i < n) {
+		const ch = value[i]!;
+
+		// Whitespace run: consume once; if followed by '#', the rest of the line is a comment.
+		if (ch === ' ' || ch === '\t') {
+			let end = i + 1;
+			while (end < n && (value[end] === ' ' || value[end] === '\t')) {
+				end++;
+			}
+			if (end < n && value[end] === '#') {
+				push('comment', value.slice(i));
+				break;
+			}
+			push('plain', value.slice(i, end));
+			i = end;
+			continue;
+		}
+
+		// Quoted string (double or single): scan linearly, respecting escapes.
+		if (ch === '"' || ch === "'") {
+			let end = i + 1;
+			while (end < n) {
+				if (ch === '"' && value[end] === '\\' && end + 1 < n) {
+					end += 2;
+					continue;
+				}
+				if (value[end] === ch) {
+					end++;
+					break;
+				}
+				end++;
+			}
+			push('string', value.slice(i, end));
+			i = end;
+			continue;
+		}
+
+		// Punctuation.
+		if (ch === '{' || ch === '}' || ch === '[' || ch === ']' || ch === ',' || ch === ':') {
+			push('punct', ch);
+			i++;
+			continue;
+		}
+
+		// Word / scalar token up to next delimiter.
+		let end = i + 1;
+		while (end < n) {
+			const c = value[end]!;
+			if (c === ' ' || c === '\t' || c === '"' || c === "'" || c === '{' || c === '}' || c === '[' || c === ']' || c === ',' || c === ':') {
+				break;
+			}
+			end++;
+		}
+		const word = value.slice(i, end);
+		if (word === 'true' || word === 'false' || word === 'null' || /^\d+(?:\.\d+)?$/.test(word)) {
+			push('number', word);
+		} else {
+			push('plain', word);
+		}
+		i = end;
 	}
 	return tokens;
 }
@@ -210,11 +264,10 @@ export function SpecEditor({ id, value, onChange, disabled = false, diagnostics,
 
 	const syncScroll = (target: HTMLTextAreaElement) => {
 		if (preRef.current) {
-			preRef.current.scrollTop = target.scrollTop;
-			preRef.current.scrollLeft = target.scrollLeft;
+			preRef.current.style.transform = `translate3d(${-target.scrollLeft}px, ${-target.scrollTop}px, 0)`;
 		}
 		if (gutterRef.current) {
-			gutterRef.current.scrollTop = target.scrollTop;
+			gutterRef.current.style.transform = `translateY(${-target.scrollTop}px)`;
 		}
 	};
 
@@ -305,11 +358,9 @@ export function SpecEditor({ id, value, onChange, disabled = false, diagnostics,
 				}}
 			>
 				<div
-					ref={gutterRef}
 					aria-hidden="true"
 					style={{
 						overflow: 'hidden',
-						padding: `${EDITOR_PADDING}px 0`,
 						background: '#f6f7f7',
 						borderRight: '1px solid #e2e4e7',
 						userSelect: 'none',
@@ -318,27 +369,30 @@ export function SpecEditor({ id, value, onChange, disabled = false, diagnostics,
 						lineHeight: `${LINE_HEIGHT}px`,
 						color: '#8c8f94',
 						textAlign: 'right',
+						position: 'relative',
 					}}
 				>
-					{tokenizedLines.map((_, idx) => {
-						const lineNum = idx + 1;
-						const severity = lineSeverity.get(lineNum);
-						return (
-							<div
-								key={lineNum}
-								data-graft-line-status={severity}
-								style={{
-									paddingRight: 10,
-									height: LINE_HEIGHT,
-									color: severity === 'error' ? '#d63638' : severity === 'warning' ? '#996800' : '#8c8f94',
-									fontWeight: severity ? 700 : 400,
-									background: severity === 'error' ? 'rgba(214, 54, 56, 0.10)' : severity === 'warning' ? 'rgba(219, 166, 23, 0.14)' : 'transparent',
-								}}
-							>
-								{lineNum}
-							</div>
-						);
-					})}
+					<div ref={gutterRef} style={{ padding: `${EDITOR_PADDING}px 0`, willChange: 'transform' }}>
+						{tokenizedLines.map((_, idx) => {
+							const lineNum = idx + 1;
+							const severity = lineSeverity.get(lineNum);
+							return (
+								<div
+									key={lineNum}
+									data-graft-line-status={severity}
+									style={{
+										paddingRight: 10,
+										height: LINE_HEIGHT,
+										color: severity === 'error' ? '#d63638' : severity === 'warning' ? '#996800' : '#8c8f94',
+										fontWeight: severity ? 700 : 400,
+										background: severity === 'error' ? 'rgba(214, 54, 56, 0.10)' : severity === 'warning' ? 'rgba(219, 166, 23, 0.14)' : 'transparent',
+									}}
+								>
+									{lineNum}
+								</div>
+							);
+						})}
+					</div>
 				</div>
 				<div style={{ position: 'relative', overflow: 'hidden' }}>
 					<pre
@@ -347,10 +401,14 @@ export function SpecEditor({ id, value, onChange, disabled = false, diagnostics,
 						style={{
 							...sharedTextStyle,
 							position: 'absolute',
-							inset: 0,
-							overflow: 'hidden',
+							top: 0,
+							left: 0,
+							minWidth: '100%',
+							minHeight: '100%',
+							overflow: 'visible',
 							pointerEvents: 'none',
 							background: 'transparent',
+							willChange: 'transform',
 						}}
 					>
 						{tokenizedLines.map((tokens, idx) => {
