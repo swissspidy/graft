@@ -63,6 +63,9 @@ function not_served_reason( array $record, ?array $surface = null ): ?array {
 	if ( ! is_array( $build ) ) {
 		return $reason( 'no_build', __( 'It has no build for this site as it is now. It was built for an earlier version of the site.', 'graft' ) );
 	}
+	if ( UI_PROTOCOL !== ( $build['ui']['protocol'] ?? null ) ) {
+		return $reason( 'outdated_ui', __( 'Its build was made for an earlier version of Graft, which drew customizations differently. It is shown again once it is upgraded.', 'graft' ) );
+	}
 	if ( ! build_is_verified( $record, $surface['hash'] ) ) {
 		return $reason( 'unverified', __( 'Its build for this site has not passed its checks.', 'graft' ) );
 	}

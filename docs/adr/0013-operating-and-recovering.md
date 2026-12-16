@@ -68,7 +68,9 @@ replaced from wp-admin; the route did not tell the two apart. Now it
 does: for a managed customization, a build for a surface it has no build
 for is accepted, and one for a surface it has a build for is refused
 (`graft_managed`). What the maintainer shipped is only changed by the
-maintainer.
+maintainer. [ADR 0019](0019-ui-format-upgrades.md) narrows the refusal to
+builds the maintainer shipped: a build made on the site for such a
+customization can be replaced on the site.
 
 ### The spec is stored as written
 

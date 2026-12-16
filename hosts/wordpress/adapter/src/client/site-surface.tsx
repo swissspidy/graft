@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Notice, Spinner } from '@wordpress/components';
-import { hasErrors, upgradeBuild, validateSpec, validateSurface, type Build, type Surface, type UpgradeResult, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, hasErrors, upgradeBuild, validateSpec, validateSurface, type Build, type ModelClient, type Surface, type UpgradeResult, type Verification } from '@swissspidy/graft-core';
+import { hostGuide } from '../guide.ts';
 import { assembleSurface } from '../assemble.ts';
 import type { HostDump } from '../surface-types.ts';
 
@@ -91,6 +92,8 @@ interface Outcome {
 	title: string;
 	result?: UpgradeResult;
 	error?: string;
+	/** The build was saved, but the version stayed hidden: another version took the slot, or the site changed again. */
+	notBack?: boolean;
 }
 
 const outcomeLabels: Record<string, string> = {
@@ -102,21 +105,27 @@ const outcomeLabels: Record<string, string> = {
 	failed: 'could not be upgraded; it needs a new build',
 };
 
+const notBack = 'was upgraded and saved, but is not shown again: another version of it is active now, or the site changed again';
+
 /**
  * Takes customizations to the site's current surface with the upgrade
  * ladder, verified in Playground in this browser: after the site's content
- * model changed, or its surface was recorded for the first time. Builds
- * that pass are attached, which puts each version back (or asks for the
- * new permissions).
+ * model changed, its surface was recorded for the first time, or Graft
+ * started drawing another UI protocol. Builds that pass are attached, which
+ * puts each version back (or asks for the new permissions). With a model,
+ * the last rung recompiles a customization nothing mechanical could carry
+ * over, with its frozen checks (ADR 0019).
  */
 export function Upgrades({
 	candidates,
 	surface,
+	model,
 	startVerifier,
 	onDone,
 }: {
 	candidates: UpgradeCandidate[];
 	surface: Surface & { hash: string };
+	model?: ModelClient;
 	startVerifier: () => Promise<(build: Build, grant: string[], spec: NonNullable<ReturnType<typeof validateSpec>['spec']>, triggerGrant?: Record<string, string[]>) => Promise<Verification>>;
 	onDone(): void;
 }) {
@@ -132,7 +141,7 @@ export function Upgrades({
 		try {
 			const verify = await startVerifier();
 			for (const candidate of candidates) {
-				const outcome = await upgradeOne(candidate, surface, verify);
+				const outcome = await upgradeOne(candidate, surface, verify, model);
 				setOutcomes((current) => [...current, outcome]);
 			}
 		} catch (e) {
@@ -143,13 +152,17 @@ export function Upgrades({
 		}
 	};
 
+	// A candidate whose last build is for this very surface waits only because Graft draws another UI protocol now.
+	const siteChanged = candidates.some((c) => c.build.surface.hash !== surface.hash);
+	const graftUpdated = candidates.some((c) => c.build.surface.hash === surface.hash);
+	const cause = siteChanged && graftUpdated ? 'this site changed and Graft was updated' : siteChanged ? 'this site changed' : 'Graft was updated';
 	const intro =
 		candidates.length > 0
-			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because this site changed (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.`
+			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because ${cause} (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.${model ? " One that can only be rebuilt is sent to the site's AI service: its spec, its checks and its earlier build." : ''}`
 			: null;
 	const lines = outcomes.map(
 		(o) =>
-			`${o.error ?? outcomeLabels[o.result!.outcome]}${o.result && o.result.outcome !== 'survived' ? ` (${o.result.path.map((step) => step.note).join('; ')})` : ''}`,
+			`${o.error ?? (o.notBack ? notBack : outcomeLabels[o.result!.outcome])}${o.result && o.result.outcome !== 'survived' ? ` (${o.result.path.map((step) => step.note).join('; ')})` : ''}`,
 	);
 	return (
 		<Notice status="warning" isDismissible={false} spokenMessage={[intro, ...outcomes.map((o, i) => `${o.title} ${lines[i]}`)].filter(Boolean).join(' ')}>
@@ -178,6 +191,7 @@ async function upgradeOne(
 	candidate: UpgradeCandidate,
 	to: Surface & { hash: string },
 	verify: (build: Build, grant: string[], spec: NonNullable<ReturnType<typeof validateSpec>['spec']>, triggerGrant?: Record<string, string[]>) => Promise<Verification>,
+	model?: ModelClient,
 ): Promise<Outcome> {
 	try {
 		const from = await apiFetch<Surface>({ path: `/graft/v1/surfaces/${candidate.build.surface.hash}` });
@@ -194,13 +208,25 @@ async function upgradeOne(
 			from,
 			to,
 			verify: (build, grant, triggerGrant) => verify(build, grant, spec, triggerGrant),
+			...(model
+				? {
+						regenerate: async ({ previous, checks, surface: target }: { previous: Build; checks: Build['checks']; surface: Surface }) => {
+							const compiled = await compileSpec({ spec, specHash: candidate.build.spec.hash, surface: target, model, host: hostGuide, previous, checks });
+							return compiled.ok ? compiled.build : undefined;
+						},
+					}
+				: {}),
 		});
 		if (result.build && result.verification) {
-			await apiFetch({
+			const attached = await apiFetch<{ state: string }>({
 				path: `/graft/v1/specs/${candidate.specId}/versions/${candidate.version}/builds`,
 				method: 'POST',
 				data: { build: result.build, verification: { ...result.verification, runner: 'browser-upgrade' } },
 			});
+			// The site puts a version back only while it still owns the active slot (ADR 0019).
+			if (attached.state === 'upgrading') {
+				return { title: candidate.title, result, notBack: true };
+			}
 		}
 		return { title: candidate.title, result };
 	} catch (e) {

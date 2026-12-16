@@ -73,6 +73,18 @@ pnpm graft site pull --site https://example.com --token <token> --out corpus/<te
 local EmDash sandbox before sending it. Administrators then approve its
 permissions in the Manage tab.
 
+A build made for an earlier version of Graft, which drew customizations
+in another A2UI version, is not served. The Manage tab says so. Pull the
+site, rebuild it with the canary, and install the result
+([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)):
+
+```sh
+pnpm graft site pull --site https://example.com --token <token> --out corpus/<tenant>
+pnpm graft canary --corpus corpus --from hosts/emdash/adapter/surfaces/1.7.json \
+  --to hosts/emdash/adapter/surfaces/1.7.json --regenerate --out upgraded
+pnpm graft site install corpus/<tenant>/<spec>.md upgraded/<tenant>/<spec>.json --site https://example.com --token <token>
+```
+
 ## Try it
 
 ```sh

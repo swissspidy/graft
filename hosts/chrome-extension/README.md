@@ -87,6 +87,12 @@ slots and capabilities drifted, writes the observed surface, and with
 `--spec` takes each build up the upgrade ladder, verified in a copy of
 the changed app. It exits 1 when the app drifted.
 
+A build made for an earlier version of Graft, which drew customizations
+in another A2UI version, is not served, previewed or triggered. The
+options page says so. Every update of the extension installs its bundles
+again, so compile the spec again and ship the new bundle
+([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)).
+
 The drift probe, the surface command and the end-to-end tests need
 Chromium: Playwright's own (`pnpm exec playwright install chromium`), or
 another one with `CHROMIUM=/path/to/chrome`.

@@ -220,13 +220,19 @@ plugin's own gateway is covered by `pnpm test:wp` and `pnpm test:e2e`.
   Re-anchored builds may mount elsewhere than the spec says, and upgraded
   builds may need scopes beyond the grant: those are stored but not served
   until approved.
-- On every admin and REST request the plugin compares its surface with the
-  last one it saw (`graft_surface_hash`). On a change, active versions with
-  a verified build for the new surface keep serving, those whose build
-  needs a wider grant move to `needs_approval`, and the rest move to
+- On every admin and REST request the plugin compares its surface and the
+  UI protocol it draws with the last ones it saw (`graft_surface_hash`,
+  `graft_ui_protocol`). On a change, active versions with a verified build
+  for the new surface, in the current protocol, keep serving, those whose
+  build needs a wider grant move to `needs_approval`, and the rest move to
   `upgrading` and are hidden until a build arrives (`upgraded`). Admins
   see a notice listing them. `upgrade_failed` and `retry` are available as
   REST events.
+- **Check and upgrade** in Tools → Customizations runs the upgrade ladder
+  for those versions in the browser, verified in Playground. A build in
+  an earlier UI protocol is rewritten when the format has a rewrite, and
+  otherwise recompiled through the site's AI client, where the policy
+  allows writing customizations (ADR 0019).
 - The sandbox's `canary.php` mu-plugin applies synthetic host changes
   (renamed or removed capabilities, changed scopes, aliased and deprecated
   slots, an ability with a different input) through the plugin's surface

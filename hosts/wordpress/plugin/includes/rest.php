@@ -216,11 +216,17 @@ function register_routes(): void {
 					}
 					$verification['runner'] = 'author';
 				}
+				// Only the bundle installer marks a build as its maintainer's.
+				if ( is_array( $verification ) && 'managed' === ( $verification['runner'] ?? null ) ) {
+					unset( $verification['runner'] );
+				}
 				// A managed customization can be carried over to a surface it has no build for (an upgrade
-				// on this site). The build its maintainer shipped for a surface is not replaced from here.
-				$hash    = (string) ( is_object( $build ) ? ( $build->surface->hash ?? '' ) : ( $build['surface']['hash'] ?? '' ) );
-				$version = get_version_post( $request['spec_id'], (int) $request['version'] );
-				if ( $version && isset( version_record( $version )['builds'][ $hash ] ) ) {
+				// on this site), and a build made on this site can be replaced. The build its maintainer
+				// shipped for a surface is not replaced from here (ADR 0019).
+				$hash     = (string) ( is_object( $build ) ? ( $build->surface->hash ?? '' ) : ( $build['surface']['hash'] ?? '' ) );
+				$version  = get_version_post( $request['spec_id'], (int) $request['version'] );
+				$occupant = $version ? ( version_record( $version )['builds'][ $hash ] ?? null ) : null;
+				if ( null !== $occupant && 'managed' === ( $occupant['verification']['runner'] ?? null ) ) {
 					$allowed = policy_allows_changing( $request['spec_id'] );
 					if ( is_wp_error( $allowed ) ) {
 						return $allowed;

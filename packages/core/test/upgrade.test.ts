@@ -4,6 +4,7 @@ import {
 	compatibleSchema,
 	extractRefs,
 	hashSpec,
+	registerUiFormat,
 	staticCheck,
 	upgradeBuild,
 	verifyBuild,
@@ -11,7 +12,7 @@ import {
 	type Surface,
 	type UpgradeOptions,
 } from '../src/index.ts';
-import { createCan, fakeSandbox, pageBuild, spec, specSource, surface, type FakeHostOptions } from './fixtures/acme.ts';
+import { createCan, fakeSandbox, format, pageBuild, spec, specSource, surface, type FakeHostOptions } from './fixtures/acme.ts';
 
 const specHash = await hashSpec(specSource);
 const grant = ['items:read', 'items:write'];
@@ -335,5 +336,135 @@ describe('runCanary', () => {
 		expect(text).toContain('north / open-items  needs approval  needs items:admin');
 		expect(text).toContain('(shared)');
 		expect(text).toContain('4 customizations, 3 distinct upgrade runs');
+	});
+});
+
+describe('upgrading a build whose UI format moved on', () => {
+	/** The page build as if compiled for an earlier A2UI. */
+	async function outdatedBuild(): Promise<Build> {
+		const build = await pageBuild();
+		build.ui.protocol = 'a2ui/v0.9';
+		return build;
+	}
+
+	/** Runs `fn` with the test format given a rewrite from the earlier version. */
+	async function withRewrite<T>(upgrade: (build: Build) => Build | undefined, fn: () => Promise<T>): Promise<T> {
+		registerUiFormat({ ...format, upgrade });
+		try {
+			return await fn();
+		} finally {
+			registerUiFormat(format);
+		}
+	}
+
+	it('never serves the outdated build as it is, and fails without a rewrite or a compiler', async () => {
+		const result = await upgrade(await outdatedBuild(), surface);
+		expect(result.outcome).toBe('failed');
+		expect(result.path).toEqual([
+			{ state: 'static_check', note: 'no referenced symbol changed; the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0' },
+			{ state: 'migrate', note: 'no rewrite of the UI into the current A2UI' },
+			{ state: 'regenerate', note: 'no compiler available' },
+		]);
+	});
+
+	it('is caught by a canary between two copies of the same surface, which says why', async () => {
+		const { runCanary, formatCanaryReport } = await import('../src/index.ts');
+		const report = await runCanary({
+			corpus: [
+				{ tenant: 'north', source: specSource, build: await outdatedBuild(), grant },
+				{ tenant: 'south', source: specSource, build: await pageBuild(), grant },
+			],
+			from: surface,
+			to: surface,
+			verify: (candidate, s, g) => verifyBuild({ build: candidate, spec: s, surface, sandbox: fakeSandbox(), createCan, grant: g }),
+		});
+		expect(report.entries.map((e) => [e.tenant, e.outcome, e.outdated])).toEqual([
+			['north', 'failed', 'the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0'],
+			['south', 'survived', undefined],
+		]);
+		expect(formatCanaryReport(report)).toContain('failed          the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0');
+	});
+
+	it('keeps the reason in the canary report whatever the outcome', async () => {
+		const { formatCanaryReport } = await import('../src/index.ts');
+		const reason = 'the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0';
+		const build = await pageBuild();
+		const entry = { spec: 'open-items', specHash: 'sha256:x', changes: [], outdated: reason, path: [], shared: false };
+		const text = formatCanaryReport({
+			from: { hostVersion: '1', hash: 'sha256:a' },
+			to: { hostVersion: '1', hash: 'sha256:a' },
+			entries: [
+				{ ...entry, tenant: 'north', outcome: 'needs_approval', extraScopes: ['items:admin'] },
+				{ ...entry, tenant: 'south', outcome: 'reanchored', build: { ...build, mount: { ...build.mount, slot: 'items.aside' } } },
+			],
+			counts: { survived: 0, migrated: 0, reanchored: 1, regenerated: 0, needs_approval: 1, failed: 0 },
+			runs: 2,
+		});
+		expect(text).toContain(`needs items:admin; ${reason}`);
+		expect(text).toContain(`moved to items.aside; ${reason}`);
+	});
+
+	it('rewrites it mechanically, verifies it with the frozen checks, and serves it as migrated', async () => {
+		const original = await outdatedBuild();
+		const result = await withRewrite(
+			(build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }),
+			() => upgrade(original, surface),
+		);
+		expect(result.outcome).toBe('migrated');
+		expect(result.path.map((p) => p.state)).toEqual(['static_check', 'verify_migrated']);
+		expect(result.build!.ui.protocol).toBe('a2ui/v1.0');
+		expect(result.build!.checks).toEqual(original.checks);
+		expect(result.build!.provenance.strategy).toBe('migrated');
+		expect(result.verification?.passed).toBe(true);
+	});
+
+	it('applies the rewrite and the host migrations together when the surface changed too', async () => {
+		const to = surfaceB((s) => {
+			s.capabilities['items.query'] = s.capabilities['items.list']!;
+			delete s.capabilities['items.list'];
+			s.migrations = [{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' }];
+		});
+		const result = await withRewrite(
+			(build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }),
+			async () => upgrade(await outdatedBuild(), to, { aliases: { 'items.query': 'items.list' } }),
+		);
+		expect(result.outcome).toBe('migrated');
+		expect(result.build!.ui.protocol).toBe('a2ui/v1.0');
+		expect(result.build!.refs.capabilities).toContain('items.query');
+		expect(result.build!.surface.hostVersion).toBe('2.0');
+	});
+
+	it('regenerates when the rewrite gives no current build', async () => {
+		const result = await withRewrite(
+			(build) => build,
+			async () =>
+				upgrade(await outdatedBuild(), surface, {}, {
+					regenerate: async ({ previous, checks }) => {
+						expect(previous.ui.protocol).toBe('a2ui/v0.9');
+						const build = structuredClone(previous);
+						build.ui.protocol = 'a2ui/v1.0';
+						build.checks = checks;
+						build.provenance = { compiler: 'test', strategy: 'regenerated' };
+						return build;
+					},
+				}),
+		);
+		expect(result.outcome).toBe('regenerated');
+		expect(result.path[1]).toMatchObject({ state: 'migrate' });
+		expect(result.path[1]!.note).toContain('invalid for the new surface');
+		expect(result.build!.ui.protocol).toBe('a2ui/v1.0');
+	});
+
+	it('regenerates without a rewrite, and tells the compiler the previous build is outdated', async () => {
+		const { a2uiPrompt } = await import('../../a2ui/src/index.ts');
+		let prompt = '';
+		const result = await upgrade(await outdatedBuild(), surface, {}, {
+			regenerate: async ({ previous, checks }) => {
+				prompt = a2uiPrompt(spec, checks, previous as never, []);
+				return { ...structuredClone(previous), ui: { ...previous.ui, protocol: 'a2ui/v1.0' }, provenance: { compiler: 'test', strategy: 'regenerated' } };
+			},
+		});
+		expect(result.outcome).toBe('regenerated');
+		expect(prompt).toContain('written in an earlier version of A2UI (the UI is a2ui/v0.9');
 	});
 });

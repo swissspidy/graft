@@ -43,6 +43,20 @@ export interface UiFormat {
 	migrate(build: Build, migration: Migration): Build | undefined;
 	/** The slot props the UI reads, for re-anchoring. */
 	slotPropsUsed(build: Build): string[];
+	/**
+	 * Why the build's UI is in an earlier version of the format than the
+	 * host draws now (for example an earlier protocol), or undefined when it
+	 * is current. An outdated build cannot be served as it is: the upgrade
+	 * ladder rewrites it with `upgrade` or regenerates it.
+	 */
+	outdated?(build: Build): string | undefined;
+	/**
+	 * Rewrites an outdated build's UI into the current version of the
+	 * format, mechanically (no model). Undefined when it cannot; the ladder
+	 * then regenerates. The result is validated and verified with the
+	 * build's frozen checks like any other candidate.
+	 */
+	upgrade?(build: Build): Build | undefined;
 	/** The compiler's UI phase for this format; without it, builds in the format are not compiled. */
 	compiler?: UiCompiler;
 }

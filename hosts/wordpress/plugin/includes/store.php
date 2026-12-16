@@ -595,7 +595,11 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 		return new WP_Error( 'graft_unknown_surface', __( 'The build targets a surface this plugin does not know.', 'graft' ), array( 'status' => 400 ) );
 	}
 	$slot       = (string) ( $build['mount']['slot'] ?? '' );
-	$upgrading  = 'active' === $record['state'] || 'upgrading' === $record['state'];
+	// A version that was live and waits for a wider grant after an upgrade still owns the active slot and keeps
+	// its grant (a promotion clears it): it takes upgraded builds too, so its next one need not be its first.
+	$owner      = (int) get_post_meta( (int) $post->post_parent, '_graft_active_version', true );
+	$regranting = 'needs_approval' === $record['state'] && null !== $record['grant'] && $owner === $version;
+	$upgrading  = 'active' === $record['state'] || 'upgrading' === $record['state'] || $regranting;
 	// Only an upgrade moves a customization to another slot: a new build mounts where its spec says.
 	$reanchored = $upgrading && 'reanchored' === ( $build['provenance']['strategy'] ?? null ) && isset( $snapshot['slots'][ $slot ] );
 	// Validate the mount against the slot on this host. A build re-anchored
@@ -690,7 +694,8 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 
 	if ( 'upgrading' === $record['state'] ) {
 		$current = current_surface();
-		if ( $current && $current['hash'] === $surface_hash ) {
+		// Only the version that still owns the active slot comes back: one activated meanwhile is not superseded by it.
+		if ( $current && $current['hash'] === $surface_hash && $owner === $version ) {
 			return transition( $post, grant_covers_build( $record['grant'], $build ) ? 'upgraded' : 'upgrade_needs_grant' );
 		}
 		return version_record( get_post( $post->ID ) );
@@ -747,7 +752,12 @@ function approve_version( string $spec_id, int $version, $approver = null ) {
 		$grant['triggers'][ (string) $id ] = array_values( array_unique( array_merge( (array) $trigger['permissions'], $uses ) ) );
 	}
 	set_json_meta( $post->ID, '_graft_grant', $grant );
-	return transition( $post, 'approve' );
+	$approved = transition( $post, 'approve' );
+	// A build in a UI protocol this Graft no longer draws is not served: the version waits for an upgrade (ADR 0019).
+	if ( ! is_wp_error( $approved ) && is_array( $build ) && UI_PROTOCOL !== ( $build['ui']['protocol'] ?? null ) ) {
+		return transition( $post, 'host_changed' );
+	}
+	return $approved;
 }
 
 /**
@@ -941,20 +951,24 @@ function list_specs( bool $output = false, int $owner = 0 ): array {
 
 /**
  * Reacts to the host changing surface (a WordPress update, a plugin that
- * filters the surface). Active versions with a build prepared for the new
- * surface keep serving; those whose build needs a wider grant wait for
- * approval; the rest go to upgrading and are not served until a build for
- * the new surface is attached. Runs once per change.
+ * filters the surface) or the plugin drawing another UI protocol (an update
+ * of Graft). Active versions with a build prepared for the new surface, in
+ * the protocol drawn now, keep serving; those whose build needs a wider
+ * grant wait for approval; the rest go to upgrading and are not served
+ * until such a build is attached (ADR 0019). Runs once per change.
  */
 function check_surface_change(): void {
-	$current = current_surface();
-	$hash    = $current['hash'] ?? 'unknown';
-	$last    = get_option( 'graft_surface_hash' );
-	if ( $last === $hash ) {
+	$current       = current_surface();
+	$hash          = $current['hash'] ?? 'unknown';
+	$last          = get_option( 'graft_surface_hash' );
+	$last_protocol = get_option( 'graft_ui_protocol' );
+	if ( $last === $hash && UI_PROTOCOL === $last_protocol ) {
 		return;
 	}
-	update_option( 'graft_surface_hash', $hash );
+	// A new site has nothing to upgrade. (A site from before the protocol was recorded is checked once.)
 	if ( false === $last ) {
+		update_option( 'graft_surface_hash', $hash );
+		update_option( 'graft_ui_protocol', UI_PROTOCOL );
 		return;
 	}
 	foreach ( list_specs() as $spec ) {
@@ -967,7 +981,7 @@ function check_surface_change(): void {
 			continue;
 		}
 		$ready = $record['builds'][ $hash ] ?? null;
-		$ready = $ready && ! empty( $ready['verification']['passed'] ) ? $ready['build'] : null;
+		$ready = $ready && ! empty( $ready['verification']['passed'] ) && UI_PROTOCOL === ( $ready['build']['ui']['protocol'] ?? null ) ? $ready['build'] : null;
 		if ( 'active' === $record['state'] ) {
 			if ( $ready && grant_covers_build( $record['grant'], $ready ) ) {
 				continue;
@@ -980,4 +994,7 @@ function check_surface_change(): void {
 			transition( $post, grant_covers_build( $record['grant'], $ready ) ? 'upgraded' : 'upgrade_needs_grant' );
 		}
 	}
+	// Remembered once every version was handled, so a request cut short leaves the rest to the next one.
+	update_option( 'graft_surface_hash', $hash );
+	update_option( 'graft_ui_protocol', UI_PROTOCOL );
 }
