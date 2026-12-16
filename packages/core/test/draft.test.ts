@@ -133,4 +133,68 @@ describe('draftSpec', () => {
 		expect(result.spec).toBe(invalidSpec);
 		expect(result.questions).toEqual(['Which permission?']);
 	});
+
+	it('normalizes structured clarifying questions with suggested options and passes follow-up answers into the prompt', async () => {
+		const model = scripted([
+			{
+				spec: validSpec,
+				questions: [
+					{
+						id: 'limit',
+						question: 'How many items should be shown?',
+						options: ['5', '10', '25', '10'],
+						multiple: false,
+						allowFreeform: true,
+						placeholder: 'Or enter a custom number',
+					},
+					{
+						id: 'columns',
+						question: 'Which columns should appear?',
+						options: ['Title', 'Author', 'Status'],
+						multiple: true,
+					},
+				],
+			},
+			{ spec: validSpec, questions: [] },
+		]);
+
+		const first = await draftSpec({ request: 'Show open items.', surface, model });
+		expect(first.ok).toBe(true);
+		if (!first.ok) {
+			return;
+		}
+		expect(first.questions).toEqual(['How many items should be shown?', 'Which columns should appear?']);
+		expect(first.clarifyingQuestions).toEqual([
+			{
+				id: 'limit',
+				question: 'How many items should be shown?',
+				options: ['5', '10', '25'],
+				multiple: false,
+				allowFreeform: true,
+				placeholder: 'Or enter a custom number',
+			},
+			{
+				id: 'columns',
+				question: 'Which columns should appear?',
+				options: ['Title', 'Author', 'Status'],
+				multiple: true,
+				allowFreeform: true,
+			},
+		]);
+
+		const second = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			previousSpec: first.spec,
+			answers: [
+				{ question: 'How many items should be shown?', answer: '10' },
+				{ question: 'Which columns should appear?', answer: 'Title, Status' },
+			],
+		});
+		expect(second.ok).toBe(true);
+		expect(model.requests[1]!.prompt).toContain('Previous draft spec to refine:');
+		expect(model.requests[1]!.prompt).toContain('How many items should be shown?: 10');
+		expect(model.requests[1]!.prompt).toContain('Which columns should appear?: Title, Status');
+	});
 });

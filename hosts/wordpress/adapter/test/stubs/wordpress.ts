@@ -10,6 +10,7 @@ const element =
 	(tag: string) =>
 	({ children, onClick, disabled, ...props }: { children?: ReactNode; onClick?: () => void; disabled?: boolean; [prop: string]: unknown }) =>
 		createElement(tag, { onClick, disabled, ...Object.fromEntries(Object.entries(props).filter(([key]) => key.startsWith('data-') || key.startsWith('aria-'))) }, children);
+
 export const Button = element('button');
 export const Notice = ({ children, status }: { children?: ReactNode; status?: string }) =>
 	createElement('div', { className: 'components-notice', 'data-status': status }, children);
@@ -19,6 +20,54 @@ export const SnackbarList = ({ notices }: { notices: Array<{ id: string; content
 		{ className: 'components-snackbar-list' },
 		notices.map((n) => createElement('div', { key: n.id, className: 'components-snackbar' }, n.content)),
 	);
+export const BaseControl = ({ label, children, id }: { label?: string; children?: ReactNode; id?: string }) =>
+	createElement('div', { className: 'components-base-control', 'data-control-id': id }, label ? createElement('label', { htmlFor: id }, label) : null, children);
+export const TextControl = ({
+	label,
+	value,
+	placeholder,
+	onChange,
+	id,
+}: {
+	label?: string;
+	value: string;
+	placeholder?: string;
+	onChange(value: string): void;
+	id?: string;
+}) =>
+	createElement(
+		'label',
+		null,
+		label,
+		createElement('input', {
+			id,
+			type: 'text',
+			value,
+			placeholder,
+			onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+		}),
+	);
+export const TextareaControl = ({
+	label,
+	value,
+	placeholder,
+	onChange,
+}: {
+	label?: string;
+	value: string;
+	placeholder?: string;
+	onChange(value: string): void;
+}) =>
+	createElement(
+		'label',
+		null,
+		label,
+		createElement('textarea', {
+			value,
+			placeholder,
+			onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+		}),
+	);
 export const CheckboxControl = ({ label, checked, onChange }: { label?: string; checked: boolean; onChange(checked: boolean): void }) =>
 	createElement(
 		'label',
@@ -26,6 +75,62 @@ export const CheckboxControl = ({ label, checked, onChange }: { label?: string; 
 		createElement('input', { type: 'checkbox', checked, onChange: (e: { target: { checked: boolean } }) => onChange(e.target.checked) }),
 		label,
 	);
+export const RadioControl = ({
+	label,
+	selected,
+	options,
+	onChange,
+}: {
+	label?: string;
+	selected?: string;
+	options: Array<{ label: string; value: string }>;
+	onChange(value: string): void;
+}) =>
+	createElement(
+		'fieldset',
+		null,
+		label ? createElement('legend', null, label) : null,
+		options.map((opt) =>
+			createElement(
+				'label',
+				{ key: opt.value },
+				createElement('input', { type: 'radio', checked: selected === opt.value, value: opt.value, onChange: () => onChange(opt.value) }),
+				opt.label,
+			),
+		),
+	);
+export const __experimentalToggleGroupControl = ({
+	children,
+	value,
+	onChange,
+}: {
+	children?: ReactNode;
+	value?: string;
+	onChange?: (value: string) => void;
+}) =>
+	createElement(
+		'div',
+		{
+			role: 'radiogroup',
+			'data-value': value ?? '',
+			onClick: (e: { target: HTMLElement }) => {
+				const btn = e.target.closest<HTMLButtonElement>('button[data-toggle-value]');
+				if (btn?.dataset.toggleValue !== undefined) {
+					onChange?.(btn.dataset.toggleValue);
+				}
+			},
+		},
+		children,
+	);
+export const __experimentalToggleGroupControlOption = ({ value, label }: { value: string; label: string }) =>
+	createElement('button', { type: 'button', 'data-toggle-value': value }, label);
+export const SearchControl = stub;
+export const DatePicker = stub;
+export const DateTimePicker = stub;
+export const Dropdown = stub;
+export const Modal = stub;
+export const RangeControl = stub;
+export const TimePicker = stub;
 export const Card = element('div');
 export const CardHeader = element('div');
 export const CardBody = element('div');

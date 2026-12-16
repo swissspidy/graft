@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostGuide } from '../guide.ts';
+import { ClarifyingQuestions } from './clarifying-questions.tsx';
 import { SpecEditor } from './spec-editor.tsx';
 
 /**
@@ -349,7 +350,7 @@ export function Authoring({
 }: AuthoringProps) {
 	const [request, setRequest] = useState('');
 	const [drafting, setDrafting] = useState(false);
-	const [questions, setQuestions] = useState<string[]>([]);
+	const [questions, setQuestions] = useState<ClarifyingQuestion[]>([]);
 	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
 	const [sourceVisible, setSourceVisible] = useState(Boolean(initialSource));
 	const [source, setSource] = useState(initialSource ?? TEMPLATE);
@@ -390,20 +391,23 @@ export function Authoring({
 	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
 	const ideas = useMemo(() => WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots), [surface.slots]);
 
-	const draft = async () => {
+	const draft = async (answers?: DraftAnswer[]) => {
 		const trimmed = request.trim();
-		if (!trimmed) {
+		if (!trimmed && (!answers || answers.length === 0)) {
 			return;
 		}
 		setDrafting(true);
 		setError(null);
-		setQuestions([]);
+		if (!answers || answers.length === 0) {
+			setQuestions([]);
+		}
 		try {
 			const drafted = await draftSpec({
-				request: trimmed,
+				request: trimmed || 'Refine the customization spec based on the clarifying answers.',
 				surface,
 				model: restModel,
 				...(personal ? { scope: 'user' as const, roles } : {}),
+				...(answers && answers.length > 0 ? { answers, ...(hasSpec ? { previousSpec: source } : {}) } : {}),
 			});
 			markAiReady();
 			if (drafted.spec) {
@@ -413,11 +417,12 @@ export function Authoring({
 				// Keep raw source tucked behind "Edit spec source" when the draft is already valid.
 				setSourceVisible(!drafted.ok);
 			}
-			if (drafted.questions && drafted.questions.length > 0) {
-				setQuestions(drafted.questions);
-			}
+			const nextQuestions = drafted.clarifyingQuestions ?? [];
+			setQuestions(nextQuestions);
 			if (!drafted.ok) {
 				reportError(drafted.errors.join(' ') || 'Could not draft a valid spec from that description. Try adding more specific details.');
+			} else if (answers && answers.length > 0) {
+				onNotify?.('Updated the spec with your answers.', 'success');
 			}
 		} catch (e) {
 			reportError(await extractRestError(e, 'Drafting failed.'));
@@ -676,16 +681,12 @@ export function Authoring({
 					</span>
 				</div>
 				{questions.length > 0 ? (
-					<Notice status="info" isDismissible={false}>
-						<div data-graft-draft-questions="">
-							<strong>Clarifying questions:</strong>
-							<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
-								{questions.map((q, i) => (
-									<li key={i}>{q}</li>
-								))}
-							</ul>
-						</div>
-					</Notice>
+					<ClarifyingQuestions
+						questions={questions}
+						disabled={working}
+						onSubmit={(answers) => void draft(answers)}
+						onDismiss={() => setQuestions([])}
+					/>
 				) : null}
 			</div>
 			{error ? (
