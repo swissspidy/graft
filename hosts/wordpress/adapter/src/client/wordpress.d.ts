@@ -22,6 +22,16 @@ declare module '@wordpress/components' {
 		onRemove?: () => void;
 		children?: ReactNode;
 	}>;
+	export const SnackbarList: ComponentType<{
+		notices: Array<{
+			id: string;
+			content: string;
+			status?: 'info' | 'success' | 'warning' | 'error';
+			explicitDismiss?: boolean;
+		}>;
+		className?: string;
+		onRemove: (id: string) => void;
+	}>;
 	export const Card: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
 	export const CardHeader: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
 	export const CardBody: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
@@ -40,7 +50,7 @@ declare module '@wordpress/components' {
 }
 
 declare module '@wordpress/api-fetch' {
-	export default function apiFetch<T = unknown>(options: { path: string; method?: string; data?: unknown }): Promise<T>;
+	export default function apiFetch<T = unknown>(options: { path: string; method?: string; data?: unknown; parse?: boolean }): Promise<T>;
 }
 
 // PHP files imported as text (esbuild's text loader), e.g. the sandbox endpoint.

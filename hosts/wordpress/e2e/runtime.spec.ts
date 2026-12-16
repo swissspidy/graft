@@ -215,6 +215,9 @@ test('admins write a spec in wp-admin, see it validated, and build it', async ({
 	await page.goto('/wp-admin/tools.php?page=graft-customizations');
 	await page.getByRole('button', { name: 'New customization' }).click();
 	const editor = page.locator('#graft-spec-source');
+	await expect(editor).toHaveCount(0);
+	await page.getByRole('button', { name: 'Write spec manually' }).click();
+	await expect(editor).toBeVisible();
 
 	await editor.fill(copySource.replace('posts:read', 'posts:delete'));
 	await expect(page.locator('.graft-diagnostics')).toContainText('Line 10:');

@@ -1,15 +1,17 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostGuide } from '../guide.ts';
+import { SpecEditor } from './spec-editor.tsx';
 
 /**
  * Writing a customization in wp-admin: describe what you want in plain
- * English to draft a spec, or edit the spec IR directly with live validation
- * against this site's surface, and compile in the browser. Model requests go
- * through the site (POST /graft/v1/generate → the WordPress AI client), so
- * no provider key reaches the browser.
+ * English (or start from an idea chip) to draft a spec, review its plain-
+ * language summary or edit the syntax-highlighted spec IR directly with live
+ * validation against this site's surface, and compile in the browser. Model
+ * requests go through the site (POST /graft/v1/generate → the WordPress AI
+ * client), so no provider key reaches the browser.
  */
 
 export const TEMPLATE = `---
@@ -33,9 +35,110 @@ Who sees it, what they see, and what they can do.
 - One observable behavior per line {#first-behavior}
 `;
 
+export interface StarterIdea {
+	label: string;
+	slot: string;
+	prompt: string;
+}
+
+export const WORDPRESS_IDEAS: StarterIdea[] = [
+	{
+		label: 'Pending posts widget',
+		slot: 'dashboard.widget',
+		prompt: 'A dashboard widget showing up to 5 pending posts waiting for review, with a quick approve button for editors.',
+	},
+	{
+		label: 'Stale drafts audit',
+		slot: 'admin.page',
+		prompt: 'An admin page under Posts listing drafts not updated in 14 days, showing title, author, and days since last update.',
+	},
+	{
+		label: 'Pre-publish checklist',
+		slot: 'editor.panel',
+		prompt: 'A block editor sidebar panel checking that the headline is 20 to 70 characters and an excerpt is filled in before publishing.',
+	},
+	{
+		label: 'Editorial Kanban board',
+		slot: 'admin.page',
+		prompt: 'An admin page under Posts showing posts grouped in columns by status (draft, pending, published) with drag-and-drop to change status.',
+	},
+];
+
+function tryParseJson(text: string): Record<string, unknown> | null {
+	const trimmed = text.trim();
+	if (!trimmed) {
+		return null;
+	}
+	try {
+		const parsed = JSON.parse(trimmed);
+		return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+	} catch {
+		// PHP warnings or notices emitted before a REST JSON body break strict JSON.parse.
+		const start = trimmed.indexOf('{');
+		const end = trimmed.lastIndexOf('}');
+		if (start !== -1 && end > start) {
+			try {
+				const parsed = JSON.parse(trimmed.slice(start, end + 1));
+				return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+			} catch {
+				return null;
+			}
+		}
+		return null;
+	}
+}
+
+/** Extracts a readable error message from a REST Response or thrown error. */
+export async function extractRestError(error: unknown, fallback: string): Promise<string> {
+	if (typeof Response !== 'undefined' && error instanceof Response) {
+		try {
+			const text = await error.text();
+			const parsed = tryParseJson(text);
+			if (parsed && typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
+				return parsed.message;
+			}
+		} catch {
+			// Fall through to status-based fallback below.
+		}
+		return `${fallback} (HTTP ${error.status})`;
+	}
+	if (error && typeof error === 'object' && 'message' in error && typeof (error as { message: unknown }).message === 'string') {
+		return (error as { message: string }).message;
+	}
+	return fallback;
+}
+
 export const restModel: ModelClient = {
 	async generate(request) {
-		return apiFetch({ path: '/graft/v1/generate', method: 'POST', data: request });
+		try {
+			const response = await apiFetch<Response | ModelResponse>({
+				path: '/graft/v1/generate',
+				method: 'POST',
+				data: request,
+				parse: false,
+			});
+			if (typeof Response !== 'undefined' && response instanceof Response) {
+				const text = await response.text();
+				const parsed = tryParseJson(text);
+				if (!response.ok) {
+					const message =
+						parsed && typeof parsed.message === 'string' && parsed.message.trim().length > 0
+							? parsed.message
+							: `AI request failed (HTTP ${response.status}).`;
+					throw new Error(message);
+				}
+				if (!parsed) {
+					throw new Error('The AI endpoint returned an unexpected response.');
+				}
+				return parsed as unknown as ModelResponse;
+			}
+			return response as ModelResponse;
+		} catch (error) {
+			if (error instanceof Error) {
+				throw error;
+			}
+			throw new Error(await extractRestError(error, 'AI request failed.'));
+		}
 	},
 };
 
@@ -50,10 +153,159 @@ function describe(event: CompileEvent): string {
 	}
 }
 
+function Stepper({ step }: { step: 1 | 2 | 3 }) {
+	const items = [
+		{ num: 1, label: 'Describe' },
+		{ num: 2, label: 'Review' },
+		{ num: 3, label: 'Build & verify' },
+	] as const;
+	return (
+		<ol
+			data-graft-steps=""
+			aria-label="Customization steps"
+			style={{
+				display: 'flex',
+				alignItems: 'center',
+				gap: 16,
+				margin: 0,
+				padding: 0,
+				listStyle: 'none',
+				fontSize: 13,
+				flexWrap: 'wrap',
+			}}
+		>
+			{items.map((item) => {
+				const done = item.num < step;
+				const active = item.num === step;
+				return (
+					<li
+						key={item.num}
+						aria-current={active ? 'step' : undefined}
+						style={{
+							display: 'flex',
+							alignItems: 'center',
+							gap: 6,
+							color: active ? '#1d2327' : done ? '#005c12' : '#646970',
+							fontWeight: active ? 600 : 400,
+						}}
+					>
+						<span
+							style={{
+								display: 'inline-flex',
+								alignItems: 'center',
+								justifyContent: 'center',
+								width: 20,
+								height: 20,
+								borderRadius: '50%',
+								fontSize: 11,
+								fontWeight: 600,
+								background: active ? '#2271b1' : done ? '#edfaef' : '#f0f0f1',
+								color: active ? '#fff' : done ? '#005c12' : '#646970',
+								border: done ? '1px solid #b8e6bf' : 'none',
+							}}
+						>
+							{done ? '✓' : item.num}
+						</span>
+						{item.label}
+					</li>
+				);
+			})}
+		</ol>
+	);
+}
+
+function SpecSummaryCard({
+	spec,
+	surface,
+	scopes,
+	personal,
+	sourceVisible,
+	onToggleSource,
+}: {
+	spec: Spec;
+	surface: Surface;
+	scopes: Record<string, string>;
+	personal: boolean;
+	sourceVisible: boolean;
+	onToggleSource(): void;
+}) {
+	const slotTitle = surface.slots[spec.manifest.mount.slot]?.title ?? spec.manifest.mount.slot;
+	const audienceLabel = personal
+		? 'Only you'
+		: spec.manifest.audience && spec.manifest.audience.length > 0
+			? spec.manifest.audience.join(', ')
+			: 'All logged-in users';
+
+	return (
+		<div
+			data-graft-spec-summary=""
+			style={{
+				padding: 14,
+				border: '1px solid #dcdcde',
+				borderRadius: 6,
+				background: '#fff',
+				display: 'flex',
+				flexDirection: 'column',
+				gap: 10,
+			}}
+		>
+			<div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+				<div>
+					<div style={{ fontWeight: 600, fontSize: 15, color: '#1d2327' }}>{spec.title}</div>
+					<div className="description" style={{ margin: '2px 0 0', fontSize: 12 }}>
+						In <strong>{slotTitle}</strong> · Visible to <strong>{audienceLabel}</strong> · <code>{spec.manifest.id}</code>
+					</div>
+				</div>
+				<Button variant="tertiary" size="compact" data-graft-toggle-source="" onClick={onToggleSource}>
+					{sourceVisible ? 'Hide spec source' : 'Edit spec source'}
+				</Button>
+			</div>
+			{spec.manifest.permissions.length > 0 ? (
+				<div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+					<span style={{ fontSize: 12, color: '#646970', fontWeight: 500 }}>Permissions:</span>
+					{spec.manifest.permissions.map((scope) => (
+						<span
+							key={scope}
+							style={{
+								fontSize: 12,
+								padding: '2px 8px',
+								borderRadius: 999,
+								background: '#f0f6fc',
+								color: '#0a4b78',
+								border: '1px solid #c5d9ed',
+							}}
+						>
+							{scopes[scope] ?? surface.scopes[scope]?.title ?? scope}
+						</span>
+					))}
+				</div>
+			) : null}
+			{spec.criteria.length > 0 ? (
+				<div>
+					<div style={{ fontSize: 12, color: '#646970', fontWeight: 600, marginBottom: 4 }}>What Graft will verify:</div>
+					<ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: '#1d2327', display: 'flex', flexDirection: 'column', gap: 2 }}>
+						{spec.criteria.map((c) => (
+							<li key={c.id}>{c.text}</li>
+						))}
+					</ul>
+				</div>
+			) : null}
+		</div>
+	);
+}
+
 export interface AuthoringProps {
 	surface: Surface;
+	/** Plain-language scope titles (falls back to surface.scopes). */
+	scopes?: Record<string, string>;
 	onSaved(message: string): void;
 	onCancel(): void;
+	/** Optional toast/snackbar callback for errors and status updates. */
+	onNotify?: (message: string, status?: 'error' | 'success' | 'info') => void;
+	/** Whether the site has an AI text-generation connector configured. Defaults to true when omitted. */
+	aiAvailable?: boolean;
+	/** URL to Settings → Connectors (for administrators). */
+	connectorsUrl?: string | null;
 	/**
 	 * Starts a sandbox and returns a function that runs a build's checks in
 	 * it. Without it, or when it fails to start, builds are saved unverified.
@@ -78,8 +330,12 @@ export interface AuthoringProps {
 
 export function Authoring({
 	surface,
+	scopes = {},
 	onSaved,
 	onCancel,
+	onNotify,
+	aiAvailable = true,
+	connectorsUrl = null,
 	startVerifier,
 	personalOnly = false,
 	selfService = [],
@@ -91,14 +347,22 @@ export function Authoring({
 	const [request, setRequest] = useState('');
 	const [drafting, setDrafting] = useState(false);
 	const [questions, setQuestions] = useState<string[]>([]);
+	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
+	const [sourceVisible, setSourceVisible] = useState(Boolean(initialSource));
 	const [source, setSource] = useState(initialSource ?? TEMPLATE);
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [debounced, setDebounced] = useState(source);
+	const requestRef = useRef<HTMLTextAreaElement>(null);
 	// For the person writing it only: a way to live with a customization before the whole audience gets it.
 	const [chosePersonal, setPersonal] = useState(initialPersonal);
 	const personal = personalOnly || chosePersonal;
+
+	const reportError = (message: string) => {
+		setError(message);
+		onNotify?.(message, 'error');
+	};
 
 	useEffect(() => {
 		const timer = setTimeout(() => setDebounced(source), 300);
@@ -109,10 +373,11 @@ export function Authoring({
 	// A customization for oneself is shown to its author as one of the roles its spec names: its checks ran as those.
 	const audience = validation.spec?.manifest.audience ?? [];
 	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
+	const ideas = useMemo(() => WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots), [surface.slots]);
 
 	const draft = async () => {
 		const trimmed = request.trim();
-		if (!trimmed) {
+		if (!trimmed || !aiAvailable) {
 			return;
 		}
 		setDrafting(true);
@@ -128,21 +393,27 @@ export function Authoring({
 			if (drafted.spec) {
 				setSource(drafted.spec);
 				setDebounced(drafted.spec);
+				setHasSpec(true);
+				// Keep raw source tucked behind "Edit spec source" when the draft is already valid.
+				setSourceVisible(!drafted.ok);
 			}
 			if (drafted.questions && drafted.questions.length > 0) {
 				setQuestions(drafted.questions);
 			}
 			if (!drafted.ok) {
-				setError(drafted.errors.join(' ') || 'Could not draft a valid spec from that description. Try adding more specific details.');
+				reportError(drafted.errors.join(' ') || 'Could not draft a valid spec from that description. Try adding more specific details.');
 			}
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'Drafting failed.');
+			reportError(await extractRestError(e, 'Drafting failed.'));
 		} finally {
 			setDrafting(false);
 		}
 	};
 
 	const build = async () => {
+		if (!aiAvailable) {
+			return;
+		}
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
 			return;
@@ -156,7 +427,7 @@ export function Authoring({
 			let verify: ((build: Build, spec: Spec) => Promise<Verification>) | undefined;
 			let sandboxFailed: string | null = null;
 			if (personalOnly && !startVerifier) {
-				setError('This site does not check customizations in the browser, so you cannot build your own here. Ask an administrator.');
+				reportError('This site does not check customizations in the browser, so you cannot build your own here. Ask an administrator.');
 				return;
 			}
 			if (startVerifier) {
@@ -167,7 +438,7 @@ export function Authoring({
 					sandboxFailed = (e as { message?: string }).message ?? 'it did not start';
 					if (personalOnly) {
 						// Before any model call: nothing unverified of one's own can be saved.
-						setError(`The private WordPress that runs the checks could not start in this browser (${sandboxFailed}), and your customization can only be saved once its checks pass.`);
+						reportError(`The private WordPress that runs the checks could not start in this browser (${sandboxFailed}), and your customization can only be saved once its checks pass.`);
 						return;
 					}
 					setLog((lines) => [...lines, `The private WordPress could not start (${sandboxFailed}); the build will be saved unverified.`]);
@@ -183,15 +454,16 @@ export function Authoring({
 				onEvent: (event) => setLog((lines) => [...lines, describe(event)]),
 			});
 			if (result.unverifiable?.length) {
-				setError(
+				reportError(
 					`Some criteria cannot be checked, so nothing could guarantee them: ${result.unverifiable
 						.map((u) => `"${u.criterion}": ${u.reason}`)
 						.join(' ')} Make them observable (what someone sees or can do), or move them out of the acceptance criteria.`,
 				);
+				setSourceVisible(true);
 				return;
 			}
 			if (!result.ok || !result.build) {
-				setError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
+				reportError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
 				return;
 			}
 			const version = await apiFetch<{ version: number }>({
@@ -222,7 +494,7 @@ export function Authoring({
 						: `${title} was built. It needs verification before it can be approved${sandboxFailed ? ` (the in-browser check could not run: ${sandboxFailed})` : ''}.`,
 			);
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'Building failed.');
+			reportError(await extractRestError(e, 'Building failed.'));
 		} finally {
 			setBusy(false);
 		}
@@ -231,97 +503,12 @@ export function Authoring({
 	const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 	const warnings = validation.diagnostics.filter((d) => d.severity === 'warning');
 	const working = busy || drafting;
-	return (
-		<div className="graft-authoring" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-			<div data-graft-describe-box="" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-				<div>
-					<label htmlFor="graft-spec-request">
-						<strong>Describe what you want</strong>
-					</label>{' '}
-					<span id="graft-spec-request-hint" className="description">
-						Plain English; Graft drafts a spec with objective acceptance criteria you can review below.
-					</span>
-				</div>
-				<div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-					<textarea
-						id="graft-spec-request"
-						value={request}
-						onChange={(event) => setRequest(event.target.value)}
-						rows={3}
-						placeholder="e.g. A dashboard widget listing pending posts older than 3 days with a quick approve button for editors."
-						aria-describedby="graft-spec-request-hint"
-						style={{ flex: 1 }}
-						disabled={working}
-					/>
-					<Button variant="secondary" isBusy={drafting} disabled={working || request.trim().length === 0} onClick={() => void draft()}>
-						Draft spec
-					</Button>
-				</div>
-				{questions.length > 0 ? (
-					<Notice status="info" isDismissible={false}>
-						<div data-graft-draft-questions="">
-							<strong>Clarifying questions:</strong>
-							<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
-								{questions.map((q, i) => (
-									<li key={i}>{q}</li>
-								))}
-							</ul>
-						</div>
-					</Notice>
-				) : null}
-			</div>
-			<div>
-				<label htmlFor="graft-spec-source">
-					<strong>Spec</strong>
-				</label>{' '}
-				<span id="graft-spec-source-hint" className="description">
-					Markdown with YAML frontmatter; see the examples for the format.
-				</span>
-			</div>
-			<textarea
-				id="graft-spec-source"
-				value={source}
-				onChange={(event) => setSource(event.target.value)}
-				rows={22}
-				spellCheck={false}
-				autoCapitalize="none"
-				autoCorrect="off"
-				aria-describedby="graft-spec-source-hint graft-spec-diagnostics"
-				aria-invalid={current && errors.length > 0 ? true : undefined}
-				style={{ fontFamily: 'Menlo, Consolas, monospace', width: '100%' }}
-				disabled={working}
-			/>
-			<ul id="graft-spec-diagnostics" className="graft-diagnostics" aria-live="polite">
-				{current && validation.ok && errors.length === 0 ? <li>Valid for this site.</li> : null}
-				{[...errors, ...warnings].map((d, i) => (
-					<li key={i} className={d.severity === 'error' ? 'graft-error' : 'graft-warning'}>
-						{d.line ? `Line ${d.line}: ` : ''}
-						{d.message}
-					</li>
-				))}
-			</ul>
-			{error ? (
-				<Notice status="error" isDismissible={false}>
-					{error}
-				</Notice>
-			) : null}
-			{log.length > 0 ? (
-				<ol className="graft-build-log">
-					{log.map((line, i) => (
-						<li key={i}>{line}</li>
-					))}
-				</ol>
-			) : null}
-			{notForMe ? (
-				<Notice status="warning" isDismissible={false}>
-					<span data-graft-not-for-me="">
-						This customization is for you alone, but its audience ({audience.join(', ')}) does not include your role ({roles.join(', ') || 'none'}), so you would not see it. Add your
-						role to <code>audience</code>, and say in the criteria what you should see.
-					</span>
-				</Notice>
-			) : null}
+	const activeStep: 1 | 2 | 3 = busy ? 3 : hasSpec ? 2 : 1;
+
+	const personalSection = (
+		<>
 			{personalOnly ? (
-				<p data-graft-personal-only="">
+				<p data-graft-personal-only="" style={{ margin: 0 }}>
 					This customization is yours alone: only you will see it. If all it asks for is{' '}
 					{selfService.length > 0
 						? selfService.map((scope, i) => (
@@ -340,17 +527,254 @@ export function Authoring({
 					label="Only for me"
 					help="Shown to you alone, as one of the roles its audience names. It still needs approval. A customization for everyone is a new one, with its own id."
 					checked={chosePersonal}
-					onChange={(checked) => (busy ? undefined : setPersonal(checked))}
+					onChange={(checked) => (working ? undefined : setPersonal(checked))}
 				/>
 			</div>
-			<div style={{ display: 'flex', gap: 8 }}>
-				<Button variant="primary" isBusy={busy} disabled={busy || !validation.ok || !current || notForMe} onClick={() => void build()}>
-					Build it
-				</Button>
-				<Button variant="tertiary" disabled={busy} onClick={onCancel}>
-					Cancel
-				</Button>
+		</>
+	);
+
+	return (
+		<div className="graft-authoring" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+			<Stepper step={activeStep} />
+			{!aiAvailable ? (
+				<Notice status="warning" isDismissible={false}>
+					<span data-graft-ai-unavailable="">
+						No AI connector is configured on this site.{' '}
+						{connectorsUrl ? (
+							<>
+								Configure one under <a href={connectorsUrl}>Settings → Connectors</a> to draft and build customizations.
+							</>
+						) : (
+							'Ask an administrator to configure one under Settings → Connectors.'
+						)}
+					</span>
+				</Notice>
+			) : null}
+			<div
+				data-graft-describe-box=""
+				style={{
+					display: 'flex',
+					flexDirection: 'column',
+					gap: 10,
+					padding: 14,
+					background: '#f6f7f7',
+					border: '1px solid #dcdcde',
+					borderRadius: 6,
+				}}
+			>
+				<div>
+					<label htmlFor="graft-spec-request" style={{ fontWeight: 600, color: '#1d2327' }}>
+						Describe what you want
+					</label>
+					<p id="graft-spec-request-hint" className="description" style={{ margin: '2px 0 0' }}>
+						Plain English; Graft drafts a spec with objective acceptance criteria you can review before building.
+					</p>
+				</div>
+				{ideas.length > 0 && !hasSpec ? (
+					<div data-graft-ideas="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+						<span style={{ fontSize: 12, color: '#646970' }}>Try an idea:</span>
+						{ideas.map((idea) => (
+							<button
+								key={idea.label}
+								type="button"
+								disabled={working || !aiAvailable}
+								onClick={() => {
+									setRequest(idea.prompt);
+									requestRef.current?.focus();
+								}}
+								style={{
+									fontSize: 12,
+									padding: '3px 10px',
+									borderRadius: 999,
+									border: '1px solid #c3c4c7',
+									background: '#fff',
+									color: '#1d2327',
+									cursor: working || !aiAvailable ? 'default' : 'pointer',
+									opacity: working || !aiAvailable ? 0.6 : 1,
+								}}
+							>
+								{idea.label}
+							</button>
+						))}
+					</div>
+				) : null}
+				<textarea
+					ref={requestRef}
+					id="graft-spec-request"
+					value={request}
+					onChange={(event) => setRequest(event.target.value)}
+					onKeyDown={(event) => {
+						if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && aiAvailable && !working && request.trim().length > 0) {
+							event.preventDefault();
+							void draft();
+						}
+					}}
+					rows={3}
+					placeholder="e.g. A dashboard widget listing pending posts older than 3 days with a quick approve button for editors."
+					aria-describedby="graft-spec-request-hint"
+					style={{
+						width: '100%',
+						padding: '10px 12px',
+						border: '1px solid #c3c4c7',
+						borderRadius: 4,
+						fontSize: 13,
+						lineHeight: 1.5,
+						resize: 'vertical',
+						boxSizing: 'border-box',
+					}}
+					disabled={working || !aiAvailable}
+				/>
+				<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+					<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+						<Button
+							variant={hasSpec ? 'secondary' : 'primary'}
+							isBusy={drafting}
+							disabled={working || !aiAvailable || request.trim().length === 0}
+							onClick={() => void draft()}
+						>
+							{hasSpec ? 'Re-draft spec' : 'Draft spec'}
+						</Button>
+						{!hasSpec ? (
+							<Button
+								variant="secondary"
+								disabled={working}
+								data-graft-open-spec=""
+								onClick={() => {
+									setHasSpec(true);
+									setSourceVisible(true);
+								}}
+							>
+								Write spec manually
+							</Button>
+						) : null}
+						{!hasSpec ? (
+							<Button variant="tertiary" disabled={working} onClick={onCancel}>
+								Cancel
+							</Button>
+						) : null}
+					</div>
+					{aiAvailable ? (
+						<span className="description" style={{ fontSize: 12, margin: 0 }}>
+							Ctrl/⌘ + Enter to draft
+						</span>
+					) : null}
+				</div>
+				{questions.length > 0 ? (
+					<Notice status="info" isDismissible={false}>
+						<div data-graft-draft-questions="">
+							<strong>Clarifying questions:</strong>
+							<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
+								{questions.map((q, i) => (
+									<li key={i}>{q}</li>
+								))}
+							</ul>
+						</div>
+					</Notice>
+				) : null}
 			</div>
+			{error ? (
+				<Notice status="error" onRemove={() => setError(null)}>
+					{error}
+				</Notice>
+			) : null}
+			{!hasSpec ? personalSection : null}
+			{hasSpec ? (
+				<>
+					{validation.spec ? (
+						<SpecSummaryCard
+							spec={validation.spec}
+							surface={surface}
+							scopes={scopes}
+							personal={personal}
+							sourceVisible={sourceVisible}
+							onToggleSource={() => setSourceVisible((v) => !v)}
+						/>
+					) : null}
+					{sourceVisible || !validation.spec ? (
+						<>
+							<SpecEditor
+								id="graft-spec-source"
+								value={source}
+								onChange={setSource}
+								disabled={working}
+								diagnostics={validation.diagnostics}
+								validating={!current}
+								valid={validation.ok}
+								describedBy="graft-spec-diagnostics"
+							/>
+							<ul
+								id="graft-spec-diagnostics"
+								className="graft-diagnostics"
+								aria-live="polite"
+								style={{
+									margin: 0,
+									padding: '10px 14px',
+									listStyle: 'none',
+									borderRadius: 6,
+									border: `1px solid ${errors.length > 0 ? '#f0b8b8' : warnings.length > 0 ? '#f0d78c' : '#dcdcde'}`,
+									background: errors.length > 0 ? '#fcf0f1' : warnings.length > 0 ? '#fcf9e8' : '#f6f7f7',
+									display: 'flex',
+									flexDirection: 'column',
+									gap: 4,
+									fontSize: 13,
+								}}
+							>
+								{current && validation.ok && errors.length === 0 ? (
+									<li style={{ color: '#005c12', fontWeight: 500 }}>Valid for this site.</li>
+								) : null}
+								{!current ? <li style={{ color: '#646970' }}>Checking spec…</li> : null}
+								{[...errors, ...warnings].map((d, i) => (
+									<li
+										key={i}
+										className={d.severity === 'error' ? 'graft-error' : 'graft-warning'}
+										style={{ color: d.severity === 'error' ? '#8a1c1c' : '#614200' }}
+									>
+										{d.line ? `Line ${d.line}: ` : ''}
+										{d.message}
+									</li>
+								))}
+							</ul>
+						</>
+					) : null}
+					{log.length > 0 ? (
+						<ol
+							className="graft-build-log"
+							style={{
+								margin: 0,
+								padding: '10px 14px 10px 28px',
+								background: '#f6f7f7',
+								border: '1px solid #dcdcde',
+								borderRadius: 6,
+								fontSize: 13,
+								display: 'flex',
+								flexDirection: 'column',
+								gap: 4,
+							}}
+						>
+							{log.map((line, i) => (
+								<li key={i}>{line}</li>
+							))}
+						</ol>
+					) : null}
+					{notForMe ? (
+						<Notice status="warning" isDismissible={false}>
+							<span data-graft-not-for-me="">
+								This customization is for you alone, but its audience ({audience.join(', ')}) does not include your role ({roles.join(', ') || 'none'}), so you would not see it. Add your
+								role to <code>audience</code>, and say in the criteria what you should see.
+							</span>
+						</Notice>
+					) : null}
+					{personalSection}
+					<div style={{ display: 'flex', gap: 8 }}>
+						<Button variant="primary" isBusy={busy} disabled={busy || !aiAvailable || !validation.ok || !current || notForMe} onClick={() => void build()}>
+							Build it
+						</Button>
+						<Button variant="tertiary" disabled={busy} onClick={onCancel}>
+							Cancel
+						</Button>
+					</div>
+				</>
+			) : null}
 		</div>
 	);
 }

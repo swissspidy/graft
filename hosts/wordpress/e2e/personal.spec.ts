@@ -31,6 +31,8 @@ test('people who are not administrators have their own customizations under Tool
 	await expect(page.locator('[data-graft-personal-only]')).toContainText('yours alone');
 	await expect(page.locator('[data-graft-personal-only]')).toContainText('posts:read');
 	await expect(page.getByRole('checkbox', { name: 'Only for me' })).toBeHidden();
+	await expect(page.locator('#graft-spec-source')).toHaveCount(0);
+	await page.getByRole('button', { name: 'Write spec manually' }).click();
 	// The template's audience names editors and administrators: the editor says so, and does not build.
 	await expect(page.locator('[data-graft-not-for-me]')).toContainText('does not include your role (contributor)');
 	await expect(page.getByRole('button', { name: 'Build it' })).toBeDisabled();
@@ -58,6 +60,7 @@ test('a contributor builds a customization that only reads, and it is live for t
 	await login(page, 'contributor');
 	await page.goto('/wp-admin/tools.php?page=graft-customizations');
 	await page.getByRole('button', { name: 'New customization' }).click();
+	await page.getByRole('button', { name: 'Write spec manually' }).click();
 	await page.locator('#graft-spec-source').fill(source);
 	await expect(page.locator('.graft-diagnostics')).toContainText('Valid for this site.');
 	await page.getByRole('button', { name: 'Build it' }).click();

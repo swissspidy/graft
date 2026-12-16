@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
-import { Button, Card, CardBody, CardHeader, Notice, Spinner } from '@wordpress/components';
+import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
 import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, uiFormatOf, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { hostGuide } from '../guide.ts';
@@ -43,6 +43,8 @@ interface AdminConfig {
 	};
 	/** Who triggers run as; null when the site runs none. */
 	triggers: { identity: string } | null;
+	/** Whether an AI text-generation connector is configured on this site. */
+	ai?: { available: boolean; connectorsUrl?: string | null };
 	/** GRAFT_SAFE_MODE: nothing is served and nothing runs. */
 	safeMode?: boolean;
 	/** Whether the viewer manages every customization; otherwise they see and write their own (ADR 0014). */
@@ -275,14 +277,25 @@ function App({ config }: { config: AdminConfig }) {
 	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<string | null>(null);
+	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
+
+	const notify = useCallback((content: string, status: 'error' | 'success' | 'info' = 'info') => {
+		const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		setSnackbars((prev) => [...prev.slice(-3), { id, content, status }]);
+	}, []);
+	const dismissSnackbar = useCallback((id: string) => {
+		setSnackbars((prev) => prev.filter((item) => item.id !== id));
+	}, []);
 
 	const load = useCallback(async () => {
 		try {
 			setSpecs(await apiFetch<SpecRecord[]>({ path: '/graft/v1/specs' }));
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'Could not load customizations.');
+			const message = (e as { message?: string }).message ?? 'Could not load customizations.';
+			setError(message);
+			notify(message, 'error');
 		}
-	}, []);
+	}, [notify]);
 	useEffect(() => void load(), [load]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
@@ -368,7 +381,9 @@ function App({ config }: { config: AdminConfig }) {
 			await apiFetch({ path: `/graft/v1/specs/${spec.spec_id}/versions/${version.version}/${event}`, method: 'POST' });
 			await load();
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'That did not work.');
+			const message = (e as { message?: string }).message ?? 'That did not work.';
+			setError(message);
+			notify(message, 'error');
 		} finally {
 			setBusy(null);
 		}
@@ -379,7 +394,9 @@ function App({ config }: { config: AdminConfig }) {
 		try {
 			await downloadBundle(spec.spec_id, version.version);
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'Could not export this customization.');
+			const message = (e as { message?: string }).message ?? 'Could not export this customization.';
+			setError(message);
+			notify(message, 'error');
 		}
 	};
 
@@ -388,16 +405,22 @@ function App({ config }: { config: AdminConfig }) {
 		setError(null);
 		try {
 			await apiFetch({ path: `/graft/v1/specs/${spec.spec_id}/promote`, method: 'POST' });
-			setSaved(`Promoted "${spec.title}" to a site-wide customization. Review its permissions and approve it to put it live.`);
+			const message = `Promoted "${spec.title}" to a site-wide customization. Review its permissions and approve it to put it live.`;
+			setSaved(message);
+			notify(message, 'success');
 			await load();
 		} catch (e) {
-			setError((e as { message?: string }).message ?? 'Could not promote this customization.');
+			const message = (e as { message?: string }).message ?? 'Could not promote this customization.';
+			setError(message);
+			notify(message, 'error');
 		} finally {
 			setBusy(null);
 		}
 	};
 
 	const importsAllowed = config.policy.authoring && config.policy.imports !== false;
+	const aiAvailable = config.ai?.available !== false;
+	const connectorsUrl = config.ai?.connectorsUrl ?? null;
 
 	return (
 		<div className="graft-admin" style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 960 }}>
@@ -407,6 +430,20 @@ function App({ config }: { config: AdminConfig }) {
 					<span data-graft-safe-mode="">
 						Safe mode is on (<code>GRAFT_SAFE_MODE</code> in the site configuration): no customization is shown and none acts on its own. Archive the one that
 						causes trouble here, then turn safe mode off.
+					</span>
+				</Notice>
+			) : null}
+			{config.policy.authoring && !aiAvailable && !authoring ? (
+				<Notice status="warning" isDismissible={false}>
+					<span data-graft-ai-unavailable="">
+						No AI connector is configured on this site.{' '}
+						{connectorsUrl ? (
+							<>
+								Configure one under <a href={connectorsUrl}>Settings → Connectors</a> to draft and build customizations.
+							</>
+						) : (
+							'Ask an administrator to configure one under Settings → Connectors.'
+						)}
 					</span>
 				</Notice>
 			) : null}
@@ -480,6 +517,7 @@ function App({ config }: { config: AdminConfig }) {
 							onImported={(message) => {
 								setImporting(false);
 								setSaved(message);
+								notify(message, 'success');
 								void load();
 							}}
 						/>
@@ -494,6 +532,10 @@ function App({ config }: { config: AdminConfig }) {
 					<CardBody>
 						<Authoring
 							surface={config.surface}
+							scopes={config.scopes}
+							aiAvailable={aiAvailable}
+							connectorsUrl={connectorsUrl}
+							onNotify={notify}
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
@@ -516,6 +558,7 @@ function App({ config }: { config: AdminConfig }) {
 								setAuthoring(false);
 								setAuthoringHandoff(undefined);
 								setSaved(message);
+								notify(message, 'success');
 								void load();
 							}}
 						/>
@@ -572,6 +615,20 @@ function App({ config }: { config: AdminConfig }) {
 				);
 			})}
 			{admin ? <History scopes={config.scopes} /> : null}
+			{SnackbarList && snackbars.length > 0 ? (
+				<div
+					className="graft-snackbars"
+					style={{
+						position: 'fixed',
+						bottom: 24,
+						right: 24,
+						zIndex: 100000,
+						maxWidth: 420,
+					}}
+				>
+					<SnackbarList notices={snackbars} onRemove={dismissSnackbar} />
+				</div>
+			) : null}
 		</div>
 	);
 }
