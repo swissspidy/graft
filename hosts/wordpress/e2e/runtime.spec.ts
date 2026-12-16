@@ -417,6 +417,23 @@ test('after an update of Graft that draws another UI protocol, admins rebuild a 
 	await expect(page.locator('#graft-waiting-posts')).toContainText('Waiting for review');
 });
 
+test('Check and upgrade finishes an upgrade that a cut-short request left waiting with its build saved', async ({ page }) => {
+	test.skip(!browserVerify, 'Verifies in Playground in the browser (needs playground.wordpress.net).');
+	test.setTimeout(300_000);
+	await login(page, 'admin');
+	await page.goto('/wp-admin/tools.php?page=graft-customizations');
+	// Upgrading again, with its current build already stored (playground/e2e-outdate.php).
+	expect(await page.evaluate(() => window.wp.apiFetch({ path: '/graft-e2e/v1/strand', method: 'POST', data: { spec: 'waiting-posts' } }))).toEqual({ state: 'upgrading' });
+
+	await page.reload();
+	const upgrades = page.locator('[data-graft-upgrades]');
+	await expect(upgrades).toContainText('One customization is not shown');
+	await upgrades.getByRole('button', { name: 'Check and upgrade' }).click();
+	// The stored build is checked again, as it is, and puts the version back.
+	await expect(page.locator('[data-graft-upgrade-outcome="survived"]')).toHaveCount(1, { timeout: 240_000 });
+	await expect(page.locator('[data-graft-spec="waiting-posts"] [data-graft-state]').first()).toHaveText('Active');
+});
+
 interface EditorData {
 	wp: {
 		data: {

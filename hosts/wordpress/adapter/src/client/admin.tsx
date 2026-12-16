@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, Spinner } from '@wordpress/components';
-import { describeCheck, describeWhen, triggerLimit, uiFormatOf, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { describeCheck, describeWhen, triggerLimit, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { playgroundVersion } from '../playground-version.ts';
 import '../a2ui.ts';
@@ -565,16 +565,17 @@ function testable(spec: SpecRecord, version: VersionRecord): string | null {
 }
 
 /**
- * Active versions waiting for a build for this surface, or for one in the
- * UI protocol drawn now, that have a verified build for another surface or
- * protocol: what the upgrade ladder can try to carry over.
+ * Active versions waiting for an upgrade that have a verified build: what
+ * the upgrade ladder can try to carry over. That includes one whose current
+ * build was saved by a request cut short before it put the version back:
+ * the ladder checks that build again and attaches it.
  */
 function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[] {
 	const candidates: UpgradeCandidate[] = [];
 	for (const spec of specs) {
 		const version = spec.versions.find((v) => v.version === spec.active_version);
 		const ready = version?.builds[hash];
-		if (!version || version.state !== 'upgrading' || (ready?.verification?.passed && !uiFormatOf(ready.build)?.outdated?.(ready.build))) {
+		if (!version || version.state !== 'upgrading') {
 			continue;
 		}
 		// The build a maintainer shipped for this surface is replaced by their next bundle, not from here (the site refuses it).

@@ -66,7 +66,9 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
 - Tools → Customizations lists those versions under **Check and upgrade**.
   The ladder runs in the browser and verifies each candidate in
   Playground. Where the policy allows writing customizations, its last
-  rung recompiles through the site's AI client.
+  rung recompiles through the site's AI client. A version that is still
+  upgrading with a verified build already saved, because a request was
+  cut short, is listed too: its build is checked again and attached.
 - A site keeps one build per surface, and takes only builds in the
   protocol it draws. A build can be shipped ahead only for a surface the
   site does not have yet, so only an update that also changes the
