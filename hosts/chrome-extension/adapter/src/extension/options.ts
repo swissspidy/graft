@@ -1,8 +1,9 @@
-import { setSchemaEngine, validateSpec, type Surface } from '@swissspidy/graft-core';
+import { setSchemaEngine, validateSpec, type Spec, type Surface } from '@swissspidy/graft-core';
 import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME } from '../browser/surface.ts';
 import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, draftSpecFromDescription, STARTER_SPEC } from './authoring.ts';
 import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
+import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
 /**
@@ -319,6 +320,35 @@ function setupInstallBundle(): void {
 	root.replaceChildren(section);
 }
 
+function showToast(text: string, kind: 'info' | 'ok' | 'error' = 'info'): void {
+	let stack = document.querySelector<HTMLElement>('.toast-stack');
+	if (!stack) {
+		stack = el('div', undefined, 'toast-stack');
+		stack.setAttribute('aria-live', 'polite');
+		document.body.append(stack);
+	}
+	const toast = el('div', undefined, kind === 'info' ? 'toast' : `toast ${kind}`);
+	toast.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+	const body = el('span', text);
+	const close = el('button', '×');
+	close.type = 'button';
+	close.setAttribute('aria-label', 'Dismiss');
+	close.addEventListener('click', () => toast.remove());
+	toast.append(body, close);
+	stack.append(toast);
+	while (stack.children.length > 4) {
+		stack.firstElementChild?.remove();
+	}
+	setTimeout(() => toast.remove(), kind === 'error' ? 8000 : 5000);
+}
+
+const BROWSER_IDEAS = [
+	{ label: 'Group tabs by site', prompt: 'A side panel listing open tabs grouped by hostname, with buttons to focus or close a tab.' },
+	{ label: 'Stale tabs cleaner', prompt: 'A side panel showing open tabs that are not pinned, with a quick button to close each tab.' },
+	{ label: 'Bookmark finder', prompt: 'A side panel to search my bookmarks by title or URL and open a match in a new tab.' },
+	{ label: 'Pinned tabs overview', prompt: 'A side panel showing all my pinned tabs with quick switch and unpin actions.' },
+];
+
 function setupAuthoring(): void {
 	const root = document.getElementById('authoring');
 	if (!root) {
@@ -327,12 +357,17 @@ function setupAuthoring(): void {
 	const section = el('section');
 	section.append(
 		el('h2', 'Write a customization'),
-		el('p', 'Write a Markdown spec for your browser (host: chrome), validate it live, or configure an AI provider key to draft and compile it in-browser.', 'muted'),
+		el('p', 'Describe what you want in plain English, review what it asks to do, and compile & verify it right in your browser.', 'muted'),
 	);
 
 	// Provider settings (stored in chrome.storage.local, never exposed to web pages).
 	const settings = el('details');
-	settings.append(el('summary', 'Provider settings (API key stays in local extension storage)'));
+	const summary = el('summary');
+	summary.append(document.createTextNode('AI provider '));
+	const providerBadge = el('span', 'Checking…', 'pill');
+	summary.append(providerBadge);
+	settings.append(summary);
+
 	const providerSelect = el('select');
 	providerSelect.id = 'authoring-provider';
 	for (const p of ['gemini', 'anthropic', 'openai'] as const) {
@@ -347,7 +382,7 @@ function setupAuthoring(): void {
 	const keyInput = el('input');
 	keyInput.id = 'authoring-key';
 	keyInput.type = 'password';
-	keyInput.placeholder = 'API key';
+	keyInput.placeholder = 'API key (stays in local extension storage)';
 	keyInput.autocomplete = 'off';
 
 	const configStatus = el('span', '', 'muted');
@@ -358,12 +393,20 @@ function setupAuthoring(): void {
 
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
 
+	const refreshProviderBadge = () => {
+		const hasKey = Boolean((keyInput.value || currentConfig.apiKey).trim());
+		providerBadge.className = hasKey ? 'pill ok' : 'pill warn';
+		providerBadge.textContent = hasKey ? `${providerSelect.value} · configured` : 'API key needed for AI drafting';
+	};
+	keyInput.addEventListener('input', refreshProviderBadge);
+
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
 		modelInput.placeholder = DEFAULT_MODELS[p];
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
+		refreshProviderBadge();
 	});
 
 	saveConfigBtn.addEventListener('click', async () => {
@@ -377,8 +420,15 @@ function setupAuthoring(): void {
 				},
 			});
 			configStatus.textContent = currentConfig.apiKey ? 'Saved.' : 'Saved (no API key set).';
+			refreshProviderBadge();
+			if (currentConfig.apiKey) {
+				settings.open = false;
+				showToast(`Saved ${currentConfig.provider} provider settings.`, 'ok');
+			}
 		} catch (error) {
-			configStatus.textContent = error instanceof Error ? error.message : String(error);
+			const msg = error instanceof Error ? error.message : String(error);
+			configStatus.textContent = msg;
+			showToast(msg, 'error');
 		}
 	});
 
@@ -386,6 +436,7 @@ function setupAuthoring(): void {
 		keyInput.value = '';
 		currentConfig = await send<AuthoringConfig>({ type: 'save-authoring-config', config: { apiKey: '' } });
 		configStatus.textContent = 'API key cleared.';
+		refreshProviderBadge();
 	});
 
 	const providerRow = el('div', undefined, 'row');
@@ -399,51 +450,198 @@ function setupAuthoring(): void {
 			providerSelect.value = loaded.provider;
 			modelInput.value = loaded.model;
 			keyInput.value = loaded.apiKey;
+			refreshProviderBadge();
 		})
-		.catch(() => {});
+		.catch(() => {
+			refreshProviderBadge();
+		});
 
-	// Plain-English drafting.
-	const draftField = el('div', undefined, 'field');
+	// Plain-English drafting composer + idea chips.
+	const describeBox = el('div', undefined, 'describe-box');
 	const draftLabel = el('label', 'Describe what you want');
 	draftLabel.htmlFor = 'authoring-prompt';
+	const draftHint = el('p', 'Plain English; Graft drafts a spec with objective checks you can review before building.', 'muted');
+	draftHint.style.margin = '0 0 8px';
+
+	const ideasRow = el('div', undefined, 'ideas');
+	ideasRow.append(el('span', 'Try an idea:', 'muted'));
 	const draftInput = el('textarea');
 	draftInput.id = 'authoring-prompt';
-	draftInput.rows = 2;
+	draftInput.rows = 3;
 	draftInput.placeholder = 'Example: Group open tabs by site or list my bookmarks matching a search query in the side panel.';
-	draftField.append(draftLabel, draftInput);
+	for (const idea of BROWSER_IDEAS) {
+		const chip = el('button', idea.label, 'idea-chip');
+		chip.type = 'button';
+		chip.addEventListener('click', () => {
+			draftInput.value = idea.prompt;
+			draftInput.focus();
+		});
+		ideasRow.append(chip);
+	}
 
-	const draftBtn = el('button', 'Draft from plain English', 'secondary');
+	const draftBtn = el('button', 'Draft spec');
 	draftBtn.type = 'button';
+	const openManualBtn = el('button', 'Write spec manually', 'secondary');
+	openManualBtn.type = 'button';
+	const shortcutHint = el('span', 'Ctrl/⌘ + Enter to draft', 'muted');
 
-	// Spec Markdown editor + live validation.
-	const specField = el('div', undefined, 'field');
-	const specLabel = el('label', 'Spec Markdown (host: chrome)');
-	specLabel.htmlFor = 'authoring-spec';
-	const specInput = el('textarea');
-	specInput.id = 'authoring-spec';
-	specInput.rows = 12;
-	specInput.value = STARTER_SPEC;
-	specField.append(specLabel, specInput);
+	const describeActions = el('div', undefined, 'row');
+	describeActions.style.justifyContent = 'space-between';
+	const describeLeft = el('div', undefined, 'row');
+	describeLeft.style.margin = '0';
+	describeLeft.append(draftBtn, openManualBtn);
+	describeActions.append(describeLeft, shortcutHint);
 
-	const validationBox = el('div');
+	describeBox.append(draftLabel, draftHint, ideasRow, draftInput, describeActions);
+
 	const compileStatus = el('p', '', 'status');
 	compileStatus.setAttribute('role', 'status');
+
+	// Review area: hidden until drafted or opened manually.
+	const reviewArea = el('div');
+	reviewArea.hidden = true;
+
+	const summaryCard = el('div', undefined, 'spec-summary');
+	summaryCard.hidden = true;
+
+	const editorWrap = el('div');
+	editorWrap.hidden = true;
+
+	const specEditorBox = el('div', undefined, 'spec-editor');
+	const editorBar = el('div', undefined, 'spec-editor-bar');
+	const specLabel = el('label', 'Spec (Markdown + YAML frontmatter)');
+	specLabel.htmlFor = 'authoring-spec';
+	specLabel.style.fontWeight = '600';
+	const editorBadge = el('span', '', 'pill');
+	editorBar.append(specLabel, editorBadge);
+
+	const editorBody = el('div', undefined, 'spec-editor-body');
+	const gutter = el('div', undefined, 'spec-gutter');
+	gutter.setAttribute('aria-hidden', 'true');
+	const gutterInner = el('div', undefined, 'spec-gutter-inner');
+	gutter.append(gutterInner);
+	const codeWrap = el('div', undefined, 'spec-code-wrap');
+	const pre = el('pre', undefined, 'spec-pre');
+	pre.setAttribute('aria-hidden', 'true');
+	const specInput = el('textarea', undefined, 'spec-textarea');
+	specInput.id = 'authoring-spec';
+	specInput.spellcheck = false;
+	specInput.wrap = 'off';
+	specInput.value = STARTER_SPEC;
+	specInput.addEventListener('scroll', () => {
+		pre.style.transform = `translate3d(${-specInput.scrollLeft}px, ${-specInput.scrollTop}px, 0)`;
+		gutterInner.style.transform = `translateY(${-specInput.scrollTop}px)`;
+	});
+	codeWrap.append(pre, specInput);
+	editorBody.append(gutter, codeWrap);
+	specEditorBox.append(editorBar, editorBody);
+
+	const validationBox = el('div', undefined, 'diagnostics-panel');
+	editorWrap.append(specEditorBox, validationBox);
+
+	const compileBtn = el('button', 'Compile & verify');
+	compileBtn.type = 'button';
+	const reviewActions = el('div', undefined, 'row');
+	reviewActions.append(compileBtn);
+	reviewArea.append(summaryCard, editorWrap, reviewActions);
+
+	let hasSpec = false;
+	let sourceVisible = false;
+	let specValid = false;
+	let compiling = false;
+
+	const syncCompileBtn = () => {
+		compileBtn.disabled = compiling || !specValid;
+	};
+
+	const updateVisibility = () => {
+		reviewArea.hidden = !hasSpec;
+		openManualBtn.hidden = hasSpec;
+		ideasRow.hidden = hasSpec;
+		draftBtn.className = hasSpec ? 'secondary' : '';
+		draftBtn.textContent = hasSpec ? 'Re-draft spec' : 'Draft spec';
+		editorWrap.hidden = !sourceVisible;
+	};
+
+	const renderSummary = (spec: Spec | undefined, surface: Surface) => {
+		if (!spec) {
+			summaryCard.hidden = true;
+			return;
+		}
+		summaryCard.hidden = false;
+		const head = el('div', undefined, 'spec-summary-head');
+		const info = el('div');
+		info.append(el('div', spec.title, 'spec-summary-title'));
+		const slotTitle = surface.slots[spec.manifest.mount.slot]?.title ?? spec.manifest.mount.slot;
+		info.append(el('div', `In ${slotTitle} · ${spec.manifest.id}`, 'muted'));
+		const toggleBtn = el('button', sourceVisible ? 'Hide spec source' : 'Edit spec source', 'tertiary');
+		toggleBtn.type = 'button';
+		toggleBtn.addEventListener('click', () => {
+			sourceVisible = !sourceVisible;
+			updateVisibility();
+			toggleBtn.textContent = sourceVisible ? 'Hide spec source' : 'Edit spec source';
+		});
+		head.append(info, toggleBtn);
+
+		const parts: HTMLElement[] = [head];
+		if (spec.manifest.permissions.length > 0) {
+			const perms = el('div', undefined, 'spec-summary-perms');
+			perms.append(el('span', 'Permissions:', 'muted'));
+			for (const scope of spec.manifest.permissions) {
+				perms.append(el('span', surface.scopes[scope]?.title ?? scope, 'pill'));
+			}
+			parts.push(perms);
+		}
+		if (spec.criteria.length > 0) {
+			const critWrap = el('div');
+			critWrap.append(el('div', 'What Graft will verify:', 'muted'));
+			const ul = el('ul');
+			for (const c of spec.criteria) {
+				ul.append(el('li', c.text));
+			}
+			critWrap.append(ul);
+			parts.push(critWrap);
+		}
+		summaryCard.replaceChildren(...parts);
+	};
 
 	const runValidation = async () => {
 		try {
 			const surface = await getChromeSurface();
 			const result = validateSpec(specInput.value, { surface });
+			const lineSeverity = new Map<number, 'error' | 'warning'>();
+			for (const d of result.diagnostics) {
+				if (d.line && (d.severity === 'error' || !lineSeverity.has(d.line))) {
+					lineSeverity.set(d.line, d.severity);
+				}
+			}
+			renderHighlightedSpec(specInput.value, pre, gutterInner, lineSeverity);
+			renderSummary(result.spec, surface);
+			const errorCount = result.diagnostics.filter((d) => d.severity === 'error').length;
+			specEditorBox.className = errorCount > 0 ? 'spec-editor has-error' : 'spec-editor';
+			specValid = result.ok;
+			syncCompileBtn();
+
 			if (result.ok) {
-				validationBox.replaceChildren(el('p', `Valid spec (${result.spec?.manifest.id ?? ''}).`, 'ok'));
+				editorBadge.className = 'pill ok';
+				editorBadge.textContent = 'Valid';
+				validationBox.className = 'diagnostics-panel ok';
+				validationBox.replaceChildren(el('span', `Valid spec (${result.spec?.manifest.id ?? ''}).`));
 			} else {
-				const list = el('ul', undefined, 'error');
+				editorBadge.className = 'pill error';
+				editorBadge.textContent = `${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`;
+				validationBox.className = 'diagnostics-panel error';
+				const list = el('ul');
 				for (const d of result.diagnostics) {
-					list.append(el('li', `${d.severity}: ${d.message}`));
+					list.append(el('li', `${d.line ? `Line ${d.line}: ` : ''}${d.message}`));
 				}
 				validationBox.replaceChildren(list);
 			}
 		} catch (error) {
-			validationBox.replaceChildren(el('p', error instanceof Error ? error.message : String(error), 'error'));
+			specValid = false;
+			syncCompileBtn();
+			validationBox.className = 'diagnostics-panel error';
+			validationBox.replaceChildren(el('span', error instanceof Error ? error.message : String(error)));
 		}
 	};
 
@@ -451,9 +649,30 @@ function setupAuthoring(): void {
 		void runValidation();
 	});
 
-	draftBtn.addEventListener('click', async () => {
+	openManualBtn.addEventListener('click', () => {
+		hasSpec = true;
+		sourceVisible = true;
+		updateVisibility();
+		void runValidation();
+		specInput.focus();
+	});
+
+	const doDraft = async () => {
+		if (!draftInput.value.trim()) {
+			return;
+		}
+		if (!(keyInput.value || currentConfig.apiKey).trim()) {
+			settings.open = true;
+			const msg = 'Set an AI provider API key above before drafting.';
+			compileStatus.className = 'status error';
+			compileStatus.textContent = msg;
+			showToast(msg, 'error');
+			keyInput.focus();
+			return;
+		}
 		compileStatus.className = 'status';
 		compileStatus.textContent = 'Drafting spec…';
+		draftBtn.disabled = true;
 		try {
 			const surface = await getChromeSurface();
 			const model = createBrowserModel({
@@ -463,20 +682,45 @@ function setupAuthoring(): void {
 			});
 			const markdown = await draftSpecFromDescription(draftInput.value, surface, model);
 			specInput.value = markdown;
+			const check = validateSpec(markdown, { surface });
+			hasSpec = true;
+			sourceVisible = !check.ok;
+			updateVisibility();
 			await runValidation();
 			compileStatus.className = 'status ok';
-			compileStatus.textContent = 'Drafted. Review the spec and criteria below, then click Compile & verify.';
+			compileStatus.textContent = 'Drafted. Review the summary below, then click Compile & verify.';
 		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
 			compileStatus.className = 'status error';
-			compileStatus.textContent = error instanceof Error ? error.message : String(error);
+			compileStatus.textContent = msg;
+			showToast(msg, 'error');
+		} finally {
+			draftBtn.disabled = false;
+		}
+	};
+
+	draftBtn.addEventListener('click', () => void doDraft());
+	draftInput.addEventListener('keydown', (event) => {
+		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !draftBtn.disabled) {
+			event.preventDefault();
+			void doDraft();
 		}
 	});
 
-	const compileBtn = el('button', 'Compile & verify');
-	compileBtn.type = 'button';
 	compileBtn.addEventListener('click', async () => {
+		if (!(keyInput.value || currentConfig.apiKey).trim()) {
+			settings.open = true;
+			const msg = 'Set an AI provider API key above before compiling.';
+			compileStatus.className = 'status error';
+			compileStatus.textContent = msg;
+			showToast(msg, 'error');
+			keyInput.focus();
+			return;
+		}
 		compileStatus.className = 'status';
 		compileStatus.textContent = 'Compiling and verifying in the in-memory Chrome sandbox…';
+		compiling = true;
+		syncCompileBtn();
 		try {
 			const surface = await getChromeSurface();
 			const model = createBrowserModel({
@@ -495,26 +739,34 @@ function setupAuthoring(): void {
 				},
 			});
 			if (!result.ok || !result.bundle) {
+				const msg = result.problems.join(' ');
 				compileStatus.className = 'status error';
-				compileStatus.textContent = result.problems.join(' ');
+				compileStatus.textContent = msg;
+				showToast(msg, 'error');
+				sourceVisible = true;
+				updateVisibility();
 				return;
 			}
 			const installed = await send<{ id: string; title: string }>({ type: 'install-bundle', bundle: result.bundle });
+			const msg = `Verified and installed "${installed.title}" (${installed.id}). Review its checks above and click Approve.`;
 			compileStatus.className = 'status ok';
-			compileStatus.textContent = `Verified and installed "${installed.title}" (${installed.id}). Review its checks above and click Approve.`;
+			compileStatus.textContent = msg;
+			showToast(msg, 'ok');
 			await draw();
 		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
 			compileStatus.className = 'status error';
-			compileStatus.textContent = error instanceof Error ? error.message : String(error);
+			compileStatus.textContent = msg;
+			showToast(msg, 'error');
+		} finally {
+			compiling = false;
+			syncCompileBtn();
 		}
 	});
 
-	const actions = el('div', undefined, 'row');
-	actions.append(draftBtn, compileBtn);
-
-	section.append(settings, draftField, specField, validationBox, actions, compileStatus);
+	section.append(settings, describeBox, compileStatus, reviewArea);
 	root.replaceChildren(section);
-	void runValidation();
+	updateVisibility();
 }
 
 /**

@@ -11,7 +11,21 @@ const element =
 	({ children, onClick, disabled, ...props }: { children?: ReactNode; onClick?: () => void; disabled?: boolean; [prop: string]: unknown }) =>
 		createElement(tag, { onClick, disabled, ...Object.fromEntries(Object.entries(props).filter(([key]) => key.startsWith('data-') || key.startsWith('aria-'))) }, children);
 export const Button = element('button');
-export const Notice = stub;
+export const Notice = ({ children, status }: { children?: ReactNode; status?: string }) =>
+	createElement('div', { className: 'components-notice', 'data-status': status }, children);
+export const SnackbarList = ({ notices }: { notices: Array<{ id: string; content: string }> }) =>
+	createElement(
+		'div',
+		{ className: 'components-snackbar-list' },
+		notices.map((n) => createElement('div', { key: n.id, className: 'components-snackbar' }, n.content)),
+	);
+export const CheckboxControl = ({ label, checked, onChange }: { label?: string; checked: boolean; onChange(checked: boolean): void }) =>
+	createElement(
+		'label',
+		null,
+		createElement('input', { type: 'checkbox', checked, onChange: (e: { target: { checked: boolean } }) => onChange(e.target.checked) }),
+		label,
+	);
 export const Card = element('div');
 export const CardHeader = element('div');
 export const CardBody = element('div');
