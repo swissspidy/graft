@@ -61,7 +61,8 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   handled, so a request cut short leaves the rest to the next one.
 - An upgraded build puts a version back only while it still owns the
   active slot. A version activated in the meantime is not superseded by
-  an older one that finishes upgrading later.
+  an older one that finishes upgrading later. **Check and upgrade** then
+  says that the build was saved but the version is not shown again.
 - Tools → Customizations lists those versions under **Check and upgrade**.
   The ladder runs in the browser and verifies each candidate in
   Playground. Where the policy allows writing customizations, its last
@@ -108,10 +109,13 @@ through the path they already use for new builds.
 - The WordPress plugin does not run the ladder on the server, so a site
   with no administrator visit keeps those customizations hidden. This is
   the same trade-off as for surface changes (ADR 0001).
-- Regeneration compiles the spec, as it always has. A build that was
-  re-anchored to another slot, or that needs scopes the spec does not
-  request, is not reproduced by it: without a rewrite, such a build fails
-  to upgrade and needs its spec edited and compiled again.
+- Regeneration compiles the spec, as it always has, so the rebuilt
+  customization goes where the spec puts it. A build that was
+  re-anchored to another slot moves back to the spec's slot when that
+  slot exists and the frozen checks pass there. Otherwise, without a
+  rewrite, it fails to upgrade and needs its spec edited and compiled
+  again. The same holds for a build that needs scopes the spec does not
+  request.
 - A hidden customization's triggers do not run either, and the events
   they missed are not replayed once it is back. The same holds after a
   surface change.

@@ -92,6 +92,8 @@ interface Outcome {
 	title: string;
 	result?: UpgradeResult;
 	error?: string;
+	/** The build was saved, but the version stayed hidden: another version took the slot, or the site changed again. */
+	notBack?: boolean;
 }
 
 const outcomeLabels: Record<string, string> = {
@@ -102,6 +104,8 @@ const outcomeLabels: Record<string, string> = {
 	needs_approval: 'works again once you approve new permissions',
 	failed: 'could not be upgraded; it needs a new build',
 };
+
+const notBack = 'was upgraded and saved, but is not shown again: another version of it is active now, or the site changed again';
 
 /**
  * Takes customizations to the site's current surface with the upgrade
@@ -158,7 +162,7 @@ export function Upgrades({
 			: null;
 	const lines = outcomes.map(
 		(o) =>
-			`${o.error ?? outcomeLabels[o.result!.outcome]}${o.result && o.result.outcome !== 'survived' ? ` (${o.result.path.map((step) => step.note).join('; ')})` : ''}`,
+			`${o.error ?? (o.notBack ? notBack : outcomeLabels[o.result!.outcome])}${o.result && o.result.outcome !== 'survived' ? ` (${o.result.path.map((step) => step.note).join('; ')})` : ''}`,
 	);
 	return (
 		<Notice status="warning" isDismissible={false} spokenMessage={[intro, ...outcomes.map((o, i) => `${o.title} ${lines[i]}`)].filter(Boolean).join(' ')}>
@@ -214,11 +218,15 @@ async function upgradeOne(
 				: {}),
 		});
 		if (result.build && result.verification) {
-			await apiFetch({
+			const attached = await apiFetch<{ state: string }>({
 				path: `/graft/v1/specs/${candidate.specId}/versions/${candidate.version}/builds`,
 				method: 'POST',
 				data: { build: result.build, verification: { ...result.verification, runner: 'browser-upgrade' } },
 			});
+			// The site puts a version back only while it still owns the active slot (ADR 0019).
+			if (attached.state === 'upgrading') {
+				return { title: candidate.title, result, notBack: true };
+			}
 		}
 		return { title: candidate.title, result };
 	} catch (e) {
