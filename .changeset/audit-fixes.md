@@ -8,7 +8,7 @@ Fixes from a full read of the code.
 `@swissspidy/graft-a2ui`:
 
 - What a viewer entered or set can no longer replace what the host loaded. `walkA2UI` refuses entered values under a data source or `/slot`, and validation refuses an input or a `set` that writes there (`a2ui-input-binding`, `a2ui-model-key`). Hosts that keep local state in the page (EmDash, the browser extension) trusted it to overwrite loaded rows before resolving an action.
-- `replace` is held to the same pattern rules as `regex`: an unsafe pattern is `a2ui-unsafe-pattern`, one that does not compile or is read from data is `a2ui-function-args`, and at run time such a pattern leaves the text unchanged instead of stalling or throwing. `TextField.validationRegexp` is checked too.
+- `replace` is held to the same pattern rules as `regex`: an unsafe pattern is `a2ui-unsafe-pattern`, one that does not compile or is read from data is `a2ui-function-args`, and at run time such a pattern leaves the text unchanged instead of stalling or throwing.
 - `can`'s scope must be written out (`a2ui-function-args`), and `can`, `regex`, `replace` and `set` cannot be called inside a `formatString` template (`a2ui-template-call`), where validation could not see them. `/slot/...` pointers inside templates now count as slot props the build reads.
 - The same holds however the pointer is spelled (`//slot`, the root `/`) and for a data source whose call failed. `refresh:` and `remove-row:` entries with extra `:` parts are refused, as `reload:` ones were.
 - Event, capability and scope names that every object has (`toString`, `constructor`) are no longer taken as bound or known.
