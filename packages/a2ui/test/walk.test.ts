@@ -160,5 +160,29 @@ describe('hidden containers and tables', () => {
 			expect.objectContaining({ id: 'close', available: false, row: { id: 2, title: 'Open B' } }),
 		]);
 	});
+
+	it('does not block a visible sibling Button when a hidden container references the same Button first', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', children: ['hidden_col', 'visible_col'] },
+				{ id: 'hidden_col', component: 'Column', visible: false, children: ['shared_btn'] },
+				{ id: 'visible_col', component: 'Column', visible: true, children: ['shared_btn'] },
+				{ id: 'shared_btn', component: 'Button', actionId: 'publish', child: 'btn_label', action: { event: { name: 'publish' } } },
+				{ id: 'btn_label', component: 'Text', text: 'Publish' },
+			],
+			{
+				publish: { call: 'items.close', input: { id: 1 } },
+			},
+		);
+
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.problems).toBeUndefined();
+		expect(snapshot.actions).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: 'publish', available: false }),
+				expect.objectContaining({ id: 'publish', available: true }),
+			]),
+		);
+	});
 });
 

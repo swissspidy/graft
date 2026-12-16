@@ -187,6 +187,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 	};
 
 	const seen = new Set<string>();
+	const seenHidden = new Set<string>();
 	const visit = (id: string, at: DataContext, row: unknown, hidden = false): void => {
 		const component = components.get(id);
 		if (!component) {
@@ -194,15 +195,20 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			return;
 		}
 		const key = `${id}@${at.path}`;
+		const isHidden = hidden || (component.visible !== undefined && !truthy(at.resolveDynamicValue(component.visible)));
+		if (isHidden) {
+			if (seenHidden.has(key)) {
+				return;
+			}
+			seenHidden.add(key);
+			visitHidden(component, at, row);
+			return;
+		}
 		if (seen.has(key)) {
 			drawer.problem(`The component "${id}" is drawn twice in the same place (a cycle?).`);
 			return;
 		}
 		seen.add(key);
-		if (hidden || (component.visible !== undefined && !truthy(at.resolveDynamicValue(component.visible)))) {
-			visitHidden(component, at, row);
-			return;
-		}
 		draw(component, at, row);
 	};
 

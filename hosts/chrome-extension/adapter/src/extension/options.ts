@@ -195,7 +195,12 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		// Every section has the same button labels: which customization it is for, and its state, describe it.
 		section.append(
 			status,
-			button(item.approved ? 'Revoke' : 'Approve', `${item.id}/approval`, () => send({ type: item.approved ? 'revoke' : 'approve', id: item.id }), { describedBy: `${heading.id} ${status.id}` }),
+			button(
+				item.approved ? 'Revoke' : 'Approve',
+				`${item.id}/approval`,
+				() => send(item.approved ? { type: 'revoke', id: item.id } : { type: 'approve', id: item.id, specHash: item.specHash }),
+				{ describedBy: `${heading.id} ${status.id}` },
+			),
 		);
 		if (item.from === 'user') {
 			section.append(

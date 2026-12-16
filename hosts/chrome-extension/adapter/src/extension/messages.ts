@@ -37,7 +37,7 @@ export type OptionsMessage =
 	| { type: 'remove'; id: string }
 	| { type: 'authoring-config' }
 	| { type: 'save-authoring-config'; config: Partial<AuthoringConfig> }
-	| { type: 'approve'; id: string }
+	| { type: 'approve'; id: string; specHash?: string }
 	| { type: 'revoke'; id: string }
 	| { type: 'activity' }
 	| { type: 'undo'; entry: string }
@@ -89,6 +89,8 @@ export interface ListedTrigger {
 /** A customization as the options page lists it. */
 export interface Listed {
 	id: string;
+	/** Hash of the spec version currently shown on the options page (binds Approve to what was reviewed). */
+	specHash: string;
 	title: string;
 	/** Where it came from. */
 	from: string;

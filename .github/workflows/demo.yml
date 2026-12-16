@@ -48,7 +48,7 @@ jobs:
         run: |
           base_url="https://${OWNER,,}.github.io/${REPOSITORY}/"
           base_ver="$(sed -n 's/^ \* Version:[[:space:]]*\([0-9]\+\.[0-9]\+\).*/\1/p' hosts/wordpress/plugin/graft.php)"
-          info="$(git log -1 --format='%ct %h' -- hosts/wordpress/plugin hosts/wordpress/adapter/src/client packages/core packages/a2ui packages/renderer-react)"
+          info="$(git log -1 --format='%ct %h' -- hosts/wordpress/plugin hosts/wordpress/adapter/src hosts/wordpress/adapter/scripts/build-client.ts packages/core packages/a2ui packages/renderer-react)"
           if [ -z "$info" ]; then
             info="$(git log -1 --format='%ct %h')"
           fi

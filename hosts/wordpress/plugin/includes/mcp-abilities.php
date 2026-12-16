@@ -216,6 +216,11 @@ function execute_save_spec( array $input ) {
 	if ( is_wp_error( $allowed ) ) {
 		return $allowed;
 	}
+	$manifest = (array) $input['manifest'];
+	$spec_id  = isset( $manifest['id'] ) ? (string) $manifest['id'] : '';
+	if ( '' !== $spec_id && null !== managed_by( $spec_id ) ) {
+		return new WP_Error( 'graft_managed', __( 'Managed customizations cannot be modified here.', 'graft' ), array( 'status' => 403 ) );
+	}
 	$scope = isset( $input['scope'] ) && is_array( $input['scope'] ) ? $input['scope'] : null;
 	if ( ! current_user_can( 'manage_options' ) ) {
 		if ( ! personal_authoring() ) {
@@ -226,7 +231,7 @@ function execute_save_spec( array $input ) {
 	$payload = array(
 		'source'   => (string) $input['source'],
 		'title'    => (string) $input['title'],
-		'manifest' => (array) $input['manifest'],
+		'manifest' => $manifest,
 	);
 	if ( null !== $scope ) {
 		$payload['scope'] = $scope;
@@ -243,9 +248,11 @@ function execute_save_spec( array $input ) {
 function execute_attach_build( array $input ) {
 	$spec_id = (string) $input['spec_id'];
 	$version = (int) $input['version'];
+	if ( null !== managed_by( $spec_id ) ) {
+		return new WP_Error( 'graft_managed', __( 'Managed customizations cannot be modified here.', 'graft' ), array( 'status' => 403 ) );
+	}
 	if ( ! current_user_can( 'manage_options' ) ) {
-		$spec = get_spec_post( $spec_id );
-		if ( ! $spec || (int) $spec->post_author !== get_current_user_id() ) {
+		if ( ! owns_personal( $spec_id ) ) {
 			return new WP_Error( 'graft_forbidden', __( 'You can only attach builds to your own customizations.', 'graft' ), array( 'status' => 403 ) );
 		}
 	}

@@ -155,36 +155,54 @@ function can_use_ai_capability(): bool {
 	return current_user_can( 'edit_posts' );
 }
 
+function ai_capability_budget_option( ?string $day = null ): string {
+	return 'graft_ai_capability_calls_' . ( $day ?? gmdate( 'Y-m-d' ) );
+}
+
 /**
- * Counts one bounded AI capability call against the site's daily limit.
+ * Atomically reserves one bounded AI capability call against the site's daily limit.
  *
  * @return true|WP_Error
  */
 function spend_ai_capability_call() {
+	global $wpdb;
+
 	/**
 	 * Filters the daily site-wide limit on bounded runtime AI capability calls.
 	 *
 	 * @param int $limit Default AI_CAPABILITY_DAILY_LIMIT.
 	 */
 	$limit = (int) apply_filters( 'graft_ai_capability_daily_limit', AI_CAPABILITY_DAILY_LIMIT );
-	$today = gmdate( 'Y-m-d' );
-	$spent = get_option( 'graft_ai_capability_calls', array() );
-	$count = is_array( $spent ) && ( $spent['day'] ?? '' ) === $today ? (int) $spent['count'] : 0;
-	if ( $count >= $limit ) {
+	if ( $limit <= 0 ) {
 		return new WP_Error(
 			'graft_ai_budget_exceeded',
 			__( 'The daily limit for Graft AI capability calls has been reached.', 'graft' ),
 			array( 'status' => 429 )
 		);
 	}
-	update_option(
-		'graft_ai_capability_calls',
-		array(
-			'day'   => $today,
-			'count' => $count + 1,
-		),
-		false
+
+	$option = ai_capability_budget_option();
+	$wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
+			$option
+		)
 	);
+	$reserved = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->options} SET option_value = CAST(option_value AS UNSIGNED) + 1 WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+			$option,
+			$limit
+		)
+	);
+	wp_cache_delete( $option, 'options' );
+	if ( 1 !== (int) $reserved ) {
+		return new WP_Error(
+			'graft_ai_budget_exceeded',
+			__( 'The daily limit for Graft AI capability calls has been reached.', 'graft' ),
+			array( 'status' => 429 )
+		);
+	}
 	return true;
 }
 

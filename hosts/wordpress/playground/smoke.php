@@ -1262,7 +1262,7 @@ $parsed_update = Graft\updater_parse_response(
 	$update_uri
 );
 check(
-	'updater_parse_response validates same-host HTTPS packages and rejects mismatched hosts or versions',
+	'updater_parse_response validates same-host HTTPS packages and rejects mismatched hosts, HTTP packages, or versions',
 	is_array( $parsed_update )
 		&& '0.1.0.20261216.120000-abc1234' === $parsed_update['version']
 		&& null === Graft\updater_parse_response(
@@ -1270,20 +1270,26 @@ check(
 			$update_uri
 		)
 		&& null === Graft\updater_parse_response(
+			wp_json_encode( array( 'slug' => 'graft', 'version' => '0.1.0.20261216.120000-abc1234', 'package' => 'http://swissspidy.github.io/graft/wordpress/graft-0.1.0.20261216.120000-abc1234.zip' ) ),
+			$update_uri
+		)
+		&& null === Graft\updater_parse_response(
 			wp_json_encode( array( 'slug' => 'graft', 'version' => '0.2.0', 'package' => 'https://swissspidy.github.io/graft/wordpress/graft-0.1.0.zip' ) ),
 			$update_uri
 		)
 		&& true === Graft\updater_check_package_version( '0.2.0', '0.2.0', '0.1.0' )
+		&& is_string( Graft\updater_check_package_version( '0.3.0', '0.2.0', '0.1.0' ) )
 		&& is_string( Graft\updater_check_package_version( '0.1.0', '0.1.0', '0.1.0' ) ),
 	$parsed_update
 );
 
 // MCP abilities: registered with meta.mcp.public = true, and approval is never exposed as an ability.
 wp_set_current_user( $admin );
-$mcp_surface = wp_get_ability( 'graft/describe-surface' );
-$mcp_list    = wp_get_ability( 'graft/list-customizations' );
-$mcp_save    = wp_get_ability( 'graft/save-spec' );
-$mcp_attach  = wp_get_ability( 'graft/attach-build' );
+$mcp_surface      = wp_get_ability( 'graft/describe-surface' );
+$mcp_list         = wp_get_ability( 'graft/list-customizations' );
+$mcp_save         = wp_get_ability( 'graft/save-spec' );
+$mcp_attach       = wp_get_ability( 'graft/attach-build' );
+$mapped_abilities = array_column( Graft\surface_capability_map(), 'ability' );
 check(
 	'MCP authoring abilities are registered with meta.mcp.public = true and approval is not exposed',
 	$mcp_surface && $mcp_list && $mcp_save && $mcp_attach
@@ -1292,8 +1298,26 @@ check(
 		&& true === ( $mcp_save->get_meta()['mcp']['public'] ?? false )
 		&& true === ( $mcp_attach->get_meta()['mcp']['public'] ?? false )
 		&& ! wp_has_ability( 'graft/approve-version' )
-		&& ! isset( Graft\surface_capability_map()['describe_surface'] ),
+		&& ! in_array( 'graft/describe-surface', $mapped_abilities, true )
+		&& ! in_array( 'graft/save-spec', $mapped_abilities, true )
+		&& ! in_array( 'graft/attach-build', $mapped_abilities, true ),
 	$mcp_surface ? $mcp_surface->get_meta() : null
+);
+// Original author cannot attach builds via MCP after a personal customization is promoted to site-wide.
+wp_set_current_user( $self );
+$mcp_promoted_attach = $mcp_attach->execute(
+	array(
+		'spec_id'      => 'my-zero-scope',
+		'version'      => 1,
+		'build'        => $zero_build_v1,
+		'verification' => array( 'passed' => true ),
+	)
+);
+wp_set_current_user( $admin );
+check(
+	'non-admin cannot attach builds via MCP to a customization promoted to site-wide',
+	is_wp_error( $mcp_promoted_attach ) && 'graft_forbidden' === $mcp_promoted_attach->get_error_code(),
+	$mcp_promoted_attach
 );
 $described_via_mcp = $mcp_surface->execute( array() );
 $listed_via_mcp    = $mcp_list->execute( array() );
@@ -1322,13 +1346,15 @@ $classified = $ai_classify_ability ? $ai_classify_ability->execute( array( 'text
 $extracted  = $ai_extract_ability ? $ai_extract_ability->execute( array( 'text' => 'Budget review', 'instruction' => 'Topic', 'fields' => array( 'topic' ) ) ) : null;
 remove_filter( 'graft_pre_ai_classify', $ai_classify_stub );
 remove_filter( 'graft_pre_ai_extract', $ai_extract_stub );
-delete_option( 'graft_ai_capability_calls' );
-$zero_budget = static fn() => 0;
-add_filter( 'graft_ai_capability_daily_limit', $zero_budget );
+$budget_opt     = Graft\ai_capability_budget_option();
+update_option( $budget_opt, '2', false );
+$positive_limit = static fn() => 2;
+add_filter( 'graft_ai_capability_daily_limit', $positive_limit );
 $over_budget = $ai_classify_ability ? $ai_classify_ability->execute( array( 'text' => 'Deadline tonight', 'instruction' => 'Urgency', 'labels' => array( 'urgent', 'normal' ) ) ) : null;
-remove_filter( 'graft_ai_capability_daily_limit', $zero_budget );
+remove_filter( 'graft_ai_capability_daily_limit', $positive_limit );
+delete_option( $budget_opt );
 check(
-	'ai.classify and ai.extract execute with strict schemas and enforce daily budget',
+	'ai.classify and ai.extract execute with strict schemas and enforce positive daily budget',
 	is_array( $classified ) && 'urgent' === ( $classified['label'] ?? null )
 		&& is_array( $extracted ) && 'budget' === ( $extracted['values']['topic'] ?? null )
 		&& is_wp_error( $over_budget ) && 'graft_ai_budget_exceeded' === $over_budget->get_error_code(),

@@ -376,7 +376,10 @@ async function tick(now: number = Date.now()): Promise<RunRecord[]> {
 	return records;
 }
 
-/** Runs approved, unpaused event triggers matching a Chrome tab event, respecting safe mode, pause and hourly bounds. */
+const pendingEvents = new Map<string, Array<{ eventName: 'tabs.on_created' | 'tabs.on_updated'; subject: Record<string, unknown>; now: number }>>();
+const MAX_PENDING_EVENTS = 20;
+
+/** Runs approved, unpaused event triggers matching a Chrome tab event, queueing events that arrive while a trigger is already running. */
 async function fireEvent(eventName: 'tabs.on_created' | 'tabs.on_updated', tab: chrome.tabs.Tab, now: number = Date.now()): Promise<RunRecord[]> {
 	await whenReady();
 	if ((await read('triggersPaused', false)) || (await safeMode())) {
@@ -388,13 +391,48 @@ async function fireEvent(eventName: 'tabs.on_created' | 'tabs.on_updated', tab: 
 	const subject = tabJson(toTab(tab));
 	const records: RunRecord[] = [];
 	for (const { installed, surface, trigger } of matching) {
-		try {
-			records.push(await runTrigger(installed, surface, trigger, 'event', now, subject));
-		} catch (error) {
-			console.warn(`Graft: "${trigger}" of ${installed.id} on ${eventName} not started:`, (error as Error).message);
+		const key = `${installed.id}/${trigger}`;
+		if (running.has(key)) {
+			const queued = pendingEvents.get(key) ?? [];
+			if (queued.length < MAX_PENDING_EVENTS) {
+				queued.push({ eventName, subject, now });
+				pendingEvents.set(key, queued);
+			}
+			continue;
 		}
+		await runEventAndDrain(installed, surface, trigger, eventName, now, subject, records);
 	}
 	return records;
+}
+
+async function runEventAndDrain(
+	installed: Installed,
+	surface: Surface,
+	trigger: string,
+	eventName: 'tabs.on_created' | 'tabs.on_updated',
+	now: number,
+	subject: Record<string, unknown>,
+	records: RunRecord[],
+): Promise<void> {
+	const key = `${installed.id}/${trigger}`;
+	let next: { eventName: 'tabs.on_created' | 'tabs.on_updated'; subject: Record<string, unknown>; now: number } | undefined = { eventName, subject, now };
+	while (next) {
+		try {
+			records.push(await runTrigger(installed, surface, trigger, 'event', next.now, next.subject));
+		} catch (error) {
+			console.warn(`Graft: "${trigger}" of ${installed.id} on ${next.eventName} not started:`, (error as Error).message);
+		}
+		const queued = pendingEvents.get(key);
+		if (!queued || queued.length === 0) {
+			pendingEvents.delete(key);
+			break;
+		}
+		if ((await read('triggersPaused', false)) || (await safeMode())) {
+			pendingEvents.delete(key);
+			break;
+		}
+		next = queued.shift();
+	}
 }
 
 chrome.alarms?.onAlarm.addListener((alarm) => {
@@ -507,6 +545,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 		}
 		result.push({
 			id: installed.id,
+			specHash: installed.specHash,
 			title: installed.title,
 			from: installed.from,
 			slot: surface?.slots[installed.build.mount.slot]?.title ?? installed.build.mount.slot,
@@ -702,6 +741,7 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 		throw new Error('Unknown message.');
 	}
 	// In the storage queue, on the map as it is then: two approvals at once must not drop each other.
+	let staleApproval = false;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
 		const current = latest[message.id];
 		if (!current) {
@@ -711,6 +751,10 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 			const { approvedAt: _approvedAt, triggerGrants: _triggerGrants, ...rest } = current;
 			return { ...latest, [message.id]: { ...rest, grant: null } };
 		}
+		if (typeof message.specHash === 'string' && message.specHash !== current.specHash) {
+			staleApproval = true;
+			return latest;
+		}
 		// The grants are what the spec asks for, as the person read it on the page: for its views, and for each trigger apart.
 		const triggerGrants = Object.fromEntries(Object.entries(current.manifest.triggers ?? {}).map(([id, trigger]) => [id, [...trigger.permissions]]));
 		return {
@@ -718,6 +762,9 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 			[message.id]: { ...current, grant: [...current.manifest.permissions], ...(Object.keys(triggerGrants).length > 0 ? { triggerGrants } : {}), approvedAt: new Date(now).toISOString() },
 		};
 	});
+	if (staleApproval) {
+		throw new Error('This customization changed while the page was open. Reload and review the updated permissions before approving.');
+	}
 	if (message.type === 'approve') {
 		// Approving ends its preview, once the approval is saved.
 		await update<Record<string, Preview>>('previews', {}, (previews) => {
