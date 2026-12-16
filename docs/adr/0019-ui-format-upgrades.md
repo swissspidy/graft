@@ -1,0 +1,80 @@
+# ADR 0019: Upgrading builds when their UI format moves on
+
+- Status: Accepted
+- Date: 2026-12-15
+- Builds on: [ADR 0001](0001-architecture.md) (section 7, the upgrade ladder), [ADR 0009](0009-a2ui.md)
+
+## Context
+
+The upgrade ladder takes a build from one surface to another when the
+host changes. A second kind of change makes a build stale without any
+host change: Graft's renderer starts drawing a new version of the UI
+format. The move from A2UI v0.9 to v1.0 was one. Every stored build had
+to be compiled again by hand, and a site that still held v0.9 builds
+would have served them to a renderer that could not draw them.
+
+Rewriting the build while the page renders is not an option. Viewers
+would then get something that was never verified. Graft rests on the
+rule that what is verified is what is served.
+
+## Decision
+
+### A format change runs the ladder
+
+A UI format can say that a build is in an earlier version of the format
+(`UiFormat.outdated`), and can offer a mechanical rewrite into the
+current one (`UiFormat.upgrade`). The ladder treats an outdated build
+like a build that needs a migration:
+
+- An outdated build never reaches `reverify`: it cannot be served as it
+  is, so the ladder starts at `migrate`, or later if the surface changed
+  in a way that starts it later.
+- In the `migrate` rung, the format's rewrite runs first, then the
+  surface's migrations. The candidate is validated and verified with the
+  frozen checks like any other. When it passes, the outcome is
+  `migrated`, which activates automatically.
+- Without a rewrite, or when the rewrite does not produce a valid
+  build, the ladder escalates as usual: to `reanchor` when the slot is
+  affected, then to `regenerate`. The compiler is told that the
+  previous build is in an earlier version of the format, so it keeps
+  what the build shows and does but writes it in the current syntax.
+- `from` and `to` may be the same surface.
+
+A rewrite is written once per version pair, in the format's package. It
+is worth writing when many builds would otherwise be regenerated. When
+there is none, regeneration is the general fallback: it needs a model,
+and its result must pass the same frozen checks.
+
+graft-a2ui reports builds in A2UI versions other than v1.0 as outdated.
+It has no rewrite from v0.9, so v0.9 builds are regenerated.
+
+### WordPress treats a protocol change like a surface change
+
+- The plugin records the UI protocol it draws (`graft_ui_protocol`) next
+  to the surface hash. When either changes, active versions without a
+  verified build for the current surface in the current protocol move to
+  `upgrading`, as after a WordPress update.
+- A build in another protocol is never served (`not_served_reason` gives
+  `outdated_ui`), even before that check runs.
+- Tools → Customizations lists those versions under **Check and upgrade**.
+  The ladder runs in the browser and verifies each candidate in
+  Playground. Where the policy allows writing customizations, its last
+  rung recompiles through the site's AI client.
+- Builds shipped ahead, by `graft canary --out` or in managed bundles,
+  avoid the gap entirely: the site finds a verified build in the current
+  protocol and never stops serving.
+
+## Consequences
+
+- An update of Graft that changes the UI format no longer requires every
+  customization to be compiled again by hand. Customizations disappear
+  only until an administrator runs **Check and upgrade**, or not at all
+  when upgraded builds were shipped with the update.
+- A format change that comes with a rewrite costs no model calls. One
+  without a rewrite costs one compile per customization.
+- The WordPress plugin does not run the ladder on the server, so a site
+  with no administrator visit keeps those customizations hidden. This is
+  the same trade-off as for surface changes (ADR 0001).
+- The EmDash host and the browser extension run the same ladder when
+  their own upgrades run (the canary, drift). Neither yet starts the
+  ladder for a protocol change on its own.

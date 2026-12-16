@@ -461,6 +461,27 @@ wp_set_current_user( $admin );
 $approved_c = Graft\approve_version( 'quick-approve', 1 );
 check( 'approval widens the grant to what the build needs', 'active' === ( $approved_c['state'] ?? null ) && in_array( 'posts.publish:write', $approved_c['grant']['scopes'] ?? array(), true ), $approved_c );
 
+// An update of Graft that draws another UI protocol (ADR 0019): the build stored by the earlier Graft is not served,
+// the version waits as upgrading, and a build in the current protocol puts it back.
+$qa_post               = Graft\get_version_post( 'quick-approve', 1 );
+$stored                = Graft\stored_builds( $qa_post->ID );
+$stored->{ $hash_c }->build->ui->protocol = 'a2ui/v0.9';
+Graft\set_json_meta( $qa_post->ID, '_graft_builds', $stored );
+update_option( 'graft_ui_protocol', 'a2ui/v0.9' );
+wp_set_current_user( user_named( 'editor', 'editor7' ) );
+check( 'a stored build in a UI protocol the site no longer draws is not served', ! isset( Graft\servable_specs()['quick-approve'] ) );
+$outdated_reason = Graft\not_served_reason( Graft\version_record( Graft\get_version_post( 'quick-approve', 1 ) ) );
+check( 'and says why', 'outdated_ui' === ( $outdated_reason['code'] ?? null ), $outdated_reason );
+wp_set_current_user( $admin );
+Graft\check_surface_change();
+check( 'on the protocol change the version goes to upgrading', 'upgrading' === $state(), $state() );
+check( 'and the protocol drawn now is remembered', Graft\UI_PROTOCOL === get_option( 'graft_ui_protocol' ) );
+$upgraded_c = Graft\attach_build( 'quick-approve', 1, $build_c, array( 'passed' => true ) );
+check( 'a verified build in the current protocol makes it active again', 'active' === ( $upgraded_c['state'] ?? null ), $upgraded_c['state'] ?? $upgraded_c );
+wp_set_current_user( user_named( 'editor', 'editor8' ) );
+check( 'and serves that build', Graft\UI_PROTOCOL === ( Graft\servable_specs()['quick-approve']['build']['ui']['protocol'] ?? null ) );
+wp_set_current_user( $admin );
+
 // ---------------------------------------------------------------------------
 // Security regressions (review findings).
 // ---------------------------------------------------------------------------

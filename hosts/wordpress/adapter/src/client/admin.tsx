@@ -2,14 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, Spinner } from '@wordpress/components';
-import { describeCheck, describeWhen, triggerLimit, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { describeCheck, describeWhen, triggerLimit, uiFormatOf, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { playgroundVersion } from '../playground-version.ts';
 import '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
 import { parseSpec } from '@swissspidy/graft-core/parse';
 import { describers } from '../describe.ts';
-import { Authoring } from './authoring.tsx';
+import { Authoring, restModel } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
@@ -359,6 +359,8 @@ function App({ config }: { config: AdminConfig }) {
 				<Upgrades
 					candidates={upgradeCandidates(specs, config.surface.hash)}
 					surface={config.surface}
+					// Rebuilding goes through the site's AI client, where the policy lets customizations be written here.
+					{...(config.policy.authoring ? { model: restModel } : {})}
 					startVerifier={async () => {
 						const verify = await startVerifier();
 						return (build, grant, spec, triggerGrant) => verify(build, spec, grant, triggerGrant);
@@ -559,14 +561,16 @@ function testable(spec: SpecRecord, version: VersionRecord): string | null {
 }
 
 /**
- * Active versions waiting for a build for this surface that have a verified
- * build for another one: what the upgrade ladder can try to carry over.
+ * Active versions waiting for a build for this surface, or for one in the
+ * UI protocol drawn now, that have a verified build for another surface or
+ * protocol: what the upgrade ladder can try to carry over.
  */
 function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[] {
 	const candidates: UpgradeCandidate[] = [];
 	for (const spec of specs) {
 		const version = spec.versions.find((v) => v.version === spec.active_version);
-		if (!version || version.state !== 'upgrading' || version.builds[hash]?.verification?.passed) {
+		const ready = version?.builds[hash];
+		if (!version || version.state !== 'upgrading' || (ready?.verification?.passed && !uiFormatOf(ready.build)?.outdated?.(ready.build))) {
 			continue;
 		}
 		const previous = Object.values(version.builds)

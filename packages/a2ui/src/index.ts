@@ -10,6 +10,7 @@ export {
 	catalogGuide,
 	createA2UIFormat,
 	migrateA2UI,
+	outdatedA2UI,
 	slotPropsUsedA2UI,
 	type A2UIFormatHost,
 } from './format.ts';

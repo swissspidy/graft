@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Notice, Spinner } from '@wordpress/components';
-import { hasErrors, upgradeBuild, validateSpec, validateSurface, type Build, type Surface, type UpgradeResult, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, hasErrors, upgradeBuild, validateSpec, validateSurface, type Build, type ModelClient, type Surface, type UpgradeResult, type Verification } from '@swissspidy/graft-core';
+import { hostGuide } from '../guide.ts';
 import { assembleSurface } from '../assemble.ts';
 import type { HostDump } from '../surface-types.ts';
 
@@ -105,18 +106,22 @@ const outcomeLabels: Record<string, string> = {
 /**
  * Takes customizations to the site's current surface with the upgrade
  * ladder, verified in Playground in this browser: after the site's content
- * model changed, or its surface was recorded for the first time. Builds
- * that pass are attached, which puts each version back (or asks for the
- * new permissions).
+ * model changed, its surface was recorded for the first time, or Graft
+ * started drawing another UI protocol. Builds that pass are attached, which
+ * puts each version back (or asks for the new permissions). With a model,
+ * the last rung recompiles a customization nothing mechanical could carry
+ * over, with its frozen checks (ADR 0019).
  */
 export function Upgrades({
 	candidates,
 	surface,
+	model,
 	startVerifier,
 	onDone,
 }: {
 	candidates: UpgradeCandidate[];
 	surface: Surface & { hash: string };
+	model?: ModelClient;
 	startVerifier: () => Promise<(build: Build, grant: string[], spec: NonNullable<ReturnType<typeof validateSpec>['spec']>, triggerGrant?: Record<string, string[]>) => Promise<Verification>>;
 	onDone(): void;
 }) {
@@ -132,7 +137,7 @@ export function Upgrades({
 		try {
 			const verify = await startVerifier();
 			for (const candidate of candidates) {
-				const outcome = await upgradeOne(candidate, surface, verify);
+				const outcome = await upgradeOne(candidate, surface, verify, model);
 				setOutcomes((current) => [...current, outcome]);
 			}
 		} catch (e) {
@@ -143,9 +148,13 @@ export function Upgrades({
 		}
 	};
 
+	// A candidate whose last build is for this very surface waits only because Graft draws another UI protocol now.
+	const siteChanged = candidates.some((c) => c.build.surface.hash !== surface.hash);
+	const graftUpdated = candidates.some((c) => c.build.surface.hash === surface.hash);
+	const cause = siteChanged && graftUpdated ? 'this site changed and Graft was updated' : siteChanged ? 'this site changed' : 'Graft was updated';
 	const intro =
 		candidates.length > 0
-			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because this site changed (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.`
+			? `${candidates.length === 1 ? 'One customization is' : `${candidates.length} customizations are`} not shown because ${cause} (${candidates.map((c) => c.title).join(', ')}). Graft can check ${candidates.length === 1 ? 'it' : 'them'} against the site as it is now, in a throwaway copy of WordPress in your browser.`
 			: null;
 	const lines = outcomes.map(
 		(o) =>
@@ -178,6 +187,7 @@ async function upgradeOne(
 	candidate: UpgradeCandidate,
 	to: Surface & { hash: string },
 	verify: (build: Build, grant: string[], spec: NonNullable<ReturnType<typeof validateSpec>['spec']>, triggerGrant?: Record<string, string[]>) => Promise<Verification>,
+	model?: ModelClient,
 ): Promise<Outcome> {
 	try {
 		const from = await apiFetch<Surface>({ path: `/graft/v1/surfaces/${candidate.build.surface.hash}` });
@@ -194,6 +204,14 @@ async function upgradeOne(
 			from,
 			to,
 			verify: (build, grant, triggerGrant) => verify(build, grant, spec, triggerGrant),
+			...(model
+				? {
+						regenerate: async ({ previous, checks, surface: target }: { previous: Build; checks: Build['checks']; surface: Surface }) => {
+							const compiled = await compileSpec({ spec, specHash: candidate.build.spec.hash, surface: target, model, host: hostGuide, previous, checks });
+							return compiled.ok ? compiled.build : undefined;
+						},
+					}
+				: {}),
 		});
 		if (result.build && result.verification) {
 			await apiFetch({

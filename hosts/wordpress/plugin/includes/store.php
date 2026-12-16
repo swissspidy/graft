@@ -941,19 +941,23 @@ function list_specs( bool $output = false, int $owner = 0 ): array {
 
 /**
  * Reacts to the host changing surface (a WordPress update, a plugin that
- * filters the surface). Active versions with a build prepared for the new
- * surface keep serving; those whose build needs a wider grant wait for
- * approval; the rest go to upgrading and are not served until a build for
- * the new surface is attached. Runs once per change.
+ * filters the surface) or the plugin drawing another UI protocol (an update
+ * of Graft). Active versions with a build prepared for the new surface, in
+ * the protocol drawn now, keep serving; those whose build needs a wider
+ * grant wait for approval; the rest go to upgrading and are not served
+ * until such a build is attached (ADR 0019). Runs once per change.
  */
 function check_surface_change(): void {
-	$current = current_surface();
-	$hash    = $current['hash'] ?? 'unknown';
-	$last    = get_option( 'graft_surface_hash' );
-	if ( $last === $hash ) {
+	$current       = current_surface();
+	$hash          = $current['hash'] ?? 'unknown';
+	$last          = get_option( 'graft_surface_hash' );
+	$last_protocol = get_option( 'graft_ui_protocol' );
+	if ( $last === $hash && UI_PROTOCOL === $last_protocol ) {
 		return;
 	}
 	update_option( 'graft_surface_hash', $hash );
+	update_option( 'graft_ui_protocol', UI_PROTOCOL );
+	// A new site has nothing to upgrade. (A site from before the protocol was recorded is checked once.)
 	if ( false === $last ) {
 		return;
 	}
@@ -967,7 +971,7 @@ function check_surface_change(): void {
 			continue;
 		}
 		$ready = $record['builds'][ $hash ] ?? null;
-		$ready = $ready && ! empty( $ready['verification']['passed'] ) ? $ready['build'] : null;
+		$ready = $ready && ! empty( $ready['verification']['passed'] ) && UI_PROTOCOL === ( $ready['build']['ui']['protocol'] ?? null ) ? $ready['build'] : null;
 		if ( 'active' === $record['state'] ) {
 			if ( $ready && grant_covers_build( $record['grant'], $ready ) ) {
 				continue;

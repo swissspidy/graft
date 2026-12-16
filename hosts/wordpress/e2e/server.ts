@@ -54,6 +54,11 @@ await writeFile(
 				path: '/wordpress/wp-content/mu-plugins/graft-e2e-model.php',
 				data: "<?php require '/graft-playground/e2e-model.php';",
 			},
+			{
+				step: 'writeFile',
+				path: '/wordpress/wp-content/mu-plugins/graft-e2e-outdate.php',
+				data: "<?php require '/graft-playground/e2e-outdate.php';",
+			},
 		],
 	}),
 );

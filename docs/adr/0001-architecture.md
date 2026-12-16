@@ -425,7 +425,9 @@ stateDiagram-v2
 - **reverify**: nothing the build uses changed, but behavior behind a
   capability might have. Run the checks.
 - **migrate**: apply the surface's declared migrations to the tree and the
-  checks. Deterministic, no model.
+  checks. Deterministic, no model. A build whose UI is in an earlier
+  version of its format is rewritten here too, when the format has a
+  rewrite, and is never re-verified as it is (ADR 0019).
 - **reanchor**: the tree is fine but its mount point moved. Use the slot's
   declared successor if there is one; otherwise ask the model to pick a slot
   from surface B, constrained to slots that accept the same inputs.

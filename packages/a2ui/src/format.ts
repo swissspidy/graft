@@ -28,6 +28,8 @@ export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 		snapshot: (build, ctx, entered) => snapshotA2UI(build as unknown as A2UIBuild, ctx, entered, host),
 		migrate: (build, migration) => migrateA2UI(build as unknown as A2UIBuild, migration) as unknown as Build | undefined,
 		slotPropsUsed: (build) => slotPropsUsedA2UI(build as unknown as A2UIBuild),
+		outdated: (build) => outdatedA2UI(build as unknown as A2UIBuild),
+		// No rewrite from an earlier version: v0.9 builds are regenerated (ADR 0019).
 		compiler: {
 			system: (spec, surface, notes) => a2uiSystem(spec, surface, host, notes),
 			prompt: (spec, checks, previous, feedback) => a2uiPrompt(spec, checks, previous as unknown as A2UIBuild | undefined, feedback),
@@ -39,6 +41,12 @@ export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 				`${base}\n\nThe customization's UI will be an A2UI surface:\n${catalogGuide(host)}\n\nIn checks, an action id is a button's action id or a table row action's id, and an input id is a text field's or checkbox's id.`,
 		},
 	};
+}
+
+/** Why a build's UI is in an earlier A2UI version than the one Graft draws, or undefined when it is current. */
+export function outdatedA2UI(build: A2UIBuild): string | undefined {
+	const protocol = build.ui?.protocol;
+	return typeof protocol === 'string' && protocol !== PROTOCOL ? `the UI is ${protocol}, and this version of Graft draws ${PROTOCOL}` : undefined;
 }
 
 /** What the UI calls (event bindings), the scopes its `can` checks name, and the catalog it uses. */
@@ -210,10 +218,12 @@ export function a2uiPrompt(spec: Spec, checks: Check[], previous: A2UIBuild | un
 		`Checks: ${JSON.stringify(checks)}`,
 	];
 	if (previous) {
+		const outdated = outdatedA2UI(previous);
 		lines.push(
 			'',
 			'This replaces an earlier build of the same spec that no longer fits the host. Keep its layout and wording where the parts still exist:',
 			JSON.stringify(previous.ui ? { ui: previous.ui, data: previous.data, events: previous.events } : previous),
+			...(outdated ? [`It is written in an earlier version of A2UI (${outdated}). Keep what it shows and does, but write every part in the current syntax described above.`] : []),
 		);
 	}
 	if (feedback.length > 0) {
