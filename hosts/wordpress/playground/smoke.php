@@ -463,10 +463,15 @@ check( 'approval widens the grant to what the build needs', 'active' === ( $appr
 
 // An update of Graft that draws another UI protocol (ADR 0019): the build stored by the earlier Graft is not served,
 // the version waits as upgrading, and a build in the current protocol puts it back.
-$qa_post               = Graft\get_version_post( 'quick-approve', 1 );
-$stored                = Graft\stored_builds( $qa_post->ID );
-$stored->{ $hash_c }->build->ui->protocol = 'a2ui/v0.9';
-Graft\set_json_meta( $qa_post->ID, '_graft_builds', $stored );
+$outdate = static function ( string $spec_id, int $version ): void {
+	$post   = Graft\get_version_post( $spec_id, $version );
+	$builds = Graft\stored_builds( $post->ID );
+	foreach ( get_object_vars( $builds ) as $entry ) {
+		$entry->build->ui->protocol = 'a2ui/v0.9';
+	}
+	Graft\set_json_meta( $post->ID, '_graft_builds', $builds );
+};
+$outdate( 'quick-approve', 1 );
 update_option( 'graft_ui_protocol', 'a2ui/v0.9' );
 wp_set_current_user( user_named( 'editor', 'editor7' ) );
 check( 'a stored build in a UI protocol the site no longer draws is not served', ! isset( Graft\servable_specs()['quick-approve'] ) );
@@ -481,6 +486,34 @@ check( 'a verified build in the current protocol makes it active again', 'active
 wp_set_current_user( user_named( 'editor', 'editor8' ) );
 check( 'and serves that build', Graft\UI_PROTOCOL === ( Graft\servable_specs()['quick-approve']['build']['ui']['protocol'] ?? null ) );
 wp_set_current_user( $admin );
+
+// The same, on a copy of the spec whose versions wait for approval.
+$qp_manifest = array_merge( $qa['manifest'], array( 'id' => 'qa-protocol' ) );
+$qp_build    = static function ( string $source ) use ( $qa, $hash_c ): array {
+	$build                    = $qa['build'];
+	$build['surface']['hash'] = $hash_c;
+	$build['spec']['id']   = 'qa-protocol';
+	$build['spec']['hash'] = Graft\hash_spec( $source );
+	return $build;
+};
+$qp_state = static function ( int $version ): string {
+	return Graft\version_record( Graft\get_version_post( 'qa-protocol', $version ) )['state'];
+};
+Graft\create_version( array( 'source' => $qa['source'], 'manifest' => $qp_manifest, 'title' => 'QA protocol' ) );
+Graft\attach_build( 'qa-protocol', 1, $qp_build( $qa['source'] ), array( 'passed' => true ) );
+check( 'a version waits for approval', 'needs_approval' === $qp_state( 1 ), $qp_state( 1 ) );
+$outdate( 'qa-protocol', 1 );
+Graft\approve_version( 'qa-protocol', 1 );
+check( 'approving a version whose build is in a protocol the site no longer draws leaves it upgrading', 'upgrading' === $qp_state( 1 ), $qp_state( 1 ) );
+
+$qp_source_2 = $qa['source'] . "\nA second version.\n";
+Graft\create_version( array( 'source' => $qp_source_2, 'manifest' => $qp_manifest, 'title' => 'QA protocol' ) );
+Graft\attach_build( 'qa-protocol', 2, $qp_build( $qp_source_2 ), array( 'passed' => true ) );
+Graft\approve_version( 'qa-protocol', 2 );
+check( 'a newer version activated meanwhile is active', 'active' === $qp_state( 2 ), $qp_state( 2 ) );
+Graft\attach_build( 'qa-protocol', 1, $qp_build( $qa['source'] ), array( 'passed' => true ) );
+$qp_active = (int) get_post_meta( Graft\get_spec_post( 'qa-protocol' )->ID, '_graft_active_version', true );
+check( 'and the older one upgraded later does not take its place', 2 === $qp_active && 'active' === $qp_state( 2 ) && 'upgrading' === $qp_state( 1 ), array( $qp_active, $qp_state( 1 ), $qp_state( 2 ) ) );
 
 // ---------------------------------------------------------------------------
 // Security regressions (review findings).
@@ -754,6 +787,29 @@ $installed         = Graft\version_record( Graft\get_version_post( 'stale-drafts
 check( 'a managed bundle is installed and active without an administrator', 'active' === $installed['state'] && 'policy' === ( $installed['grant']['approved_by'] ?? null ), $report );
 check( 'with its build in the UI protocol the site draws', Graft\UI_PROTOCOL === ( $installed['builds'][ $stale['build']['surface']['hash'] ]['build']['ui']['protocol'] ?? null ), $installed['builds'] ?? null );
 check( 'it is marked as managed', 'Acme Agency' === Graft\managed_by( 'stale-drafts' ) );
+// After an update of Graft, the maintainer's next bundle replaces the build in the earlier protocol.
+$here                       = Graft\current_surface( true )['hash'];
+$rebuilt                    = $stale['build'];
+$rebuilt['surface']['hash'] = $here;
+Graft\attach_build( 'stale-drafts', 1, $rebuilt, array( 'passed' => true ) );
+$outdate( 'stale-drafts', 1 );
+update_option( 'graft_ui_protocol', 'a2ui/v0.9' );
+Graft\check_surface_change();
+$waiting_managed = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['state'];
+check( 'a managed customization with a build in an earlier protocol waits as upgrading', 'upgrading' === $waiting_managed, $waiting_managed );
+$shipped                         = $bundle;
+$shipped['builds']               = array(
+	array(
+		'build'        => $rebuilt,
+		'verification' => array( 'passed' => true ),
+	),
+);
+file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $shipped ) );
+Graft\sync_managed( true );
+$resynced = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
+check( 'and its next bundle replaces that build and puts it back', 'active' === $resynced['state'] && Graft\UI_PROTOCOL === ( $resynced['builds'][ $here ]['build']['ui']['protocol'] ?? null ), array( $resynced['state'], $resynced['builds'][ $here ]['build']['ui'] ?? null ) );
+file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $bundle ) );
+Graft\sync_managed( true );
 $previous_user = get_current_user_id();
 wp_set_current_user( $admin );
 $managed_test = rest( 'POST', '/graft/v1/specs/stale-drafts/experiment', array( 'share' => 0.5, 'metric' => 'post.published' ) );

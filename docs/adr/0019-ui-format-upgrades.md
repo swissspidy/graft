@@ -55,14 +55,23 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   verified build for the current surface in the current protocol move to
   `upgrading`, as after a WordPress update.
 - A build in another protocol is never served (`not_served_reason` gives
-  `outdated_ui`), even before that check runs.
+  `outdated_ui`), even before that check runs. Approving a version whose
+  build is in another protocol leaves it `upgrading`, not active.
+- The protocol and surface are recorded only after every version was
+  handled, so a request cut short leaves the rest to the next one.
+- An upgraded build puts a version back only while it still owns the
+  active slot. A version activated in the meantime is not superseded by
+  an older one that finishes upgrading later.
 - Tools → Customizations lists those versions under **Check and upgrade**.
   The ladder runs in the browser and verifies each candidate in
   Playground. Where the policy allows writing customizations, its last
   rung recompiles through the site's AI client.
 - Builds shipped ahead, by `graft canary --out` or in managed bundles,
   avoid the gap entirely: the site finds a verified build in the current
-  protocol and never stops serving.
+  protocol and never stops serving. A managed bundle replaces a build in
+  an earlier protocol for the same surface; it keeps a current one.
+  **Check and upgrade** does not replace a build a maintainer shipped:
+  their next bundle does.
 
 ## Consequences
 
@@ -75,6 +84,13 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
 - The WordPress plugin does not run the ladder on the server, so a site
   with no administrator visit keeps those customizations hidden. This is
   the same trade-off as for surface changes (ADR 0001).
+- Regeneration compiles the spec, as it always has. A build that was
+  re-anchored to another slot, or that needs scopes the spec does not
+  request, is not reproduced by it: without a rewrite, such a build fails
+  to upgrade and needs its spec edited and compiled again.
+- A hidden customization's triggers do not run either, and the events
+  they missed are not replayed once it is back. The same holds after a
+  surface change.
 - The EmDash host and the browser extension run the same ladder when
   their own upgrades run (the canary, drift). Neither yet starts the
   ladder for a protocol change on its own.

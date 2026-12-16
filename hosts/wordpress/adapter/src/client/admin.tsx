@@ -573,6 +573,10 @@ function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[
 		if (!version || version.state !== 'upgrading' || (ready?.verification?.passed && !uiFormatOf(ready.build)?.outdated?.(ready.build))) {
 			continue;
 		}
+		// The build a maintainer shipped for this surface is replaced by their next bundle, not from here (the site refuses it).
+		if (spec.managed_by && ready) {
+			continue;
+		}
 		const previous = Object.values(version.builds)
 			.filter((entry) => entry.verification?.passed)
 			.sort((a, b) => b.attached.localeCompare(a.attached))[0];

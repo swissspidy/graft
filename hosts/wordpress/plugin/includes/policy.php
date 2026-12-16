@@ -457,8 +457,10 @@ function install_managed( array $bundle ) {
 		if ( ! is_array( $entry['build'] ?? null ) || empty( $entry['verification']['passed'] ) || ! surface_snapshot( (string) ( $entry['build']['surface']['hash'] ?? '' ) ) || UI_PROTOCOL !== ( $entry['build']['ui']['protocol'] ?? null ) ) {
 			continue;
 		}
-		$current = get_version_post( $spec_id, $record['version'] );
-		if ( isset( version_record( $current )['builds'][ $entry['build']['surface']['hash'] ] ) ) {
+		// A build already there stays, unless it is in a UI protocol the site no longer draws: the maintainer's replaces it.
+		$current  = get_version_post( $spec_id, $record['version'] );
+		$occupant = version_record( $current )['builds'][ $entry['build']['surface']['hash'] ]['build'] ?? null;
+		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) ) {
 			continue;
 		}
 		$raw      = $bundle['raw_builds'][ $i ]->build ?? $entry['build'];

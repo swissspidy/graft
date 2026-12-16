@@ -690,7 +690,9 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 
 	if ( 'upgrading' === $record['state'] ) {
 		$current = current_surface();
-		if ( $current && $current['hash'] === $surface_hash ) {
+		// Only the version that still owns the active slot comes back: one activated meanwhile is not superseded by it.
+		$owner = (int) get_post_meta( (int) $post->post_parent, '_graft_active_version', true );
+		if ( $current && $current['hash'] === $surface_hash && $owner === $version ) {
 			return transition( $post, grant_covers_build( $record['grant'], $build ) ? 'upgraded' : 'upgrade_needs_grant' );
 		}
 		return version_record( get_post( $post->ID ) );
@@ -747,7 +749,12 @@ function approve_version( string $spec_id, int $version, $approver = null ) {
 		$grant['triggers'][ (string) $id ] = array_values( array_unique( array_merge( (array) $trigger['permissions'], $uses ) ) );
 	}
 	set_json_meta( $post->ID, '_graft_grant', $grant );
-	return transition( $post, 'approve' );
+	$approved = transition( $post, 'approve' );
+	// A build in a UI protocol this Graft no longer draws is not served: the version waits for an upgrade (ADR 0019).
+	if ( ! is_wp_error( $approved ) && is_array( $build ) && UI_PROTOCOL !== ( $build['ui']['protocol'] ?? null ) ) {
+		return transition( $post, 'host_changed' );
+	}
+	return $approved;
 }
 
 /**
@@ -955,10 +962,10 @@ function check_surface_change(): void {
 	if ( $last === $hash && UI_PROTOCOL === $last_protocol ) {
 		return;
 	}
-	update_option( 'graft_surface_hash', $hash );
-	update_option( 'graft_ui_protocol', UI_PROTOCOL );
 	// A new site has nothing to upgrade. (A site from before the protocol was recorded is checked once.)
 	if ( false === $last ) {
+		update_option( 'graft_surface_hash', $hash );
+		update_option( 'graft_ui_protocol', UI_PROTOCOL );
 		return;
 	}
 	foreach ( list_specs() as $spec ) {
@@ -984,4 +991,7 @@ function check_surface_change(): void {
 			transition( $post, grant_covers_build( $record['grant'], $ready ) ? 'upgraded' : 'upgrade_needs_grant' );
 		}
 	}
+	// Remembered once every version was handled, so a request cut short leaves the rest to the next one.
+	update_option( 'graft_surface_hash', $hash );
+	update_option( 'graft_ui_protocol', UI_PROTOCOL );
 }
