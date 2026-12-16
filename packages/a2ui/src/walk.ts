@@ -187,41 +187,96 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 	};
 
 	const seen = new Set<string>();
-	const visit = (id: string, at: DataContext, row: unknown): void => {
+	const seenHidden = new Set<string>();
+	const visit = (id: string, at: DataContext, row: unknown, hidden = false): void => {
 		const component = components.get(id);
 		if (!component) {
 			drawer.problem(`The surface has no component "${id}".`);
 			return;
 		}
 		const key = `${id}@${at.path}`;
+		const isHidden = hidden || (component.visible !== undefined && !truthy(at.resolveDynamicValue(component.visible)));
+		if (isHidden) {
+			if (seenHidden.has(key)) {
+				return;
+			}
+			seenHidden.add(key);
+			visitHidden(component, at, row);
+			return;
+		}
 		if (seen.has(key)) {
 			drawer.problem(`The component "${id}" is drawn twice in the same place (a cycle?).`);
 			return;
 		}
 		seen.add(key);
-		if (component.visible !== undefined && !truthy(at.resolveDynamicValue(component.visible))) {
-			// A hidden button is there but not available, as a hidden row action is: a direct call can still name it.
-			if (component.component === 'Button') {
-				drawer.button(buttonOf(component, at, row, false));
-			}
-			return;
-		}
 		draw(component, at, row);
 	};
 
-	const children = (list: unknown, at: DataContext, row: unknown) => {
+	/**
+	 * A hidden subtree emits no visible UI, but any Button or Table rowAction inside
+	 * it is still emitted as unavailable so a `direct: true` refusal check can name it.
+	 */
+	const visitHidden = (component: A2UIComponent, at: DataContext, row: unknown): void => {
+		switch (component.component) {
+			case 'Button':
+				drawer.button(buttonOf(component, at, row, false));
+				return;
+			case 'Table': {
+				const scope = at.nested(pathOf(component.rows) ?? '');
+				const rows = dataModel.get(scope.path);
+				const records = Array.isArray(rows) ? (rows as unknown[]) : [];
+				const rowActions = (component.rowActions as Array<{ id: string; label: string; variant?: string; visible?: unknown; action: never }> | undefined) ?? [];
+				records.forEach((record, i) => {
+					const rowScope = scope.nested(String(i));
+					for (const rowAction of rowActions) {
+						const base = { id: rowAction.id, label: rowAction.label, ...(rowAction.variant ? { variant: rowAction.variant } : {}), row: record };
+						drawer.button(press(`${component.id}/${rowAction.id}`, rowAction.action, rowScope, record, base, false));
+					}
+				});
+				return;
+			}
+			case 'Column':
+			case 'Row':
+			case 'List':
+				children(component.children, at, row, true);
+				return;
+			case 'Card':
+				if (component.child !== undefined) {
+					children([component.child], at, row, true);
+				}
+				return;
+			case 'Tabs':
+				if (Array.isArray(component.tabItems)) {
+					for (const item of component.tabItems as Array<{ child?: unknown }>) {
+						if (typeof item?.child === 'string') {
+							visit(item.child, at, row, true);
+						}
+					}
+				}
+				return;
+			case 'Modal':
+				for (const key of ['entryPointChild', 'contentChild', 'trigger', 'content', 'child']) {
+					if (typeof component[key] === 'string') {
+						visit(component[key], at, row, true);
+					}
+				}
+				return;
+		}
+	};
+
+	const children = (list: unknown, at: DataContext, row: unknown, hidden = false) => {
 		if (Array.isArray(list)) {
-			list.forEach((id) => visit(String(id), at, row));
+			list.forEach((id) => visit(String(id), at, row, hidden));
 		} else if (list && typeof list === 'object') {
 			// A template: one child per item of the list at `path`.
 			const { componentId, path } = list as { componentId: string; path: string };
 			const scope = at.nested(path);
 			const items = dataModel.get(scope.path);
 			const entries = Array.isArray(items) ? items : [];
-			if (components.get(componentId)?.component === 'Card') {
+			if (!hidden && components.get(componentId)?.component === 'Card') {
 				drawer.table(cardRows(componentId, entries.map((item, i) => ({ item, at: scope.nested(String(i)) }))));
 			} else {
-				entries.forEach((item, i) => visit(componentId, scope.nested(String(i)), item));
+				entries.forEach((item, i) => visit(componentId, scope.nested(String(i)), item, hidden));
 			}
 		}
 	};
@@ -258,6 +313,10 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			}
 			if (drawn) {
 				rows.push({ label: texts.find((value) => value.trim() !== '') ?? '', record: item, cells, actions });
+			} else {
+				for (const button of actions) {
+					outer.button(button);
+				}
 			}
 		}
 		// Its Texts as the fields, for hosts that draw any list as a table.

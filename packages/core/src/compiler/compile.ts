@@ -8,6 +8,7 @@ import type { Build, Check } from '../build/types.ts';
 import { validateBuild } from '../build/validate.ts';
 import { buildHash } from '../build/hash.ts';
 import { hashSurface, sha256 } from '../surface/hash.ts';
+import { expectationProblem } from '../verifier/run.ts';
 import { assembleChecks, assembleUnverifiable } from './assemble.ts';
 import { checksPrompt, checksSystem, describeTriggers, TRIGGER_VOCABULARY } from './prompt.ts';
 import { checksOutputSchema } from './schemas.ts';
@@ -215,6 +216,21 @@ function checkProblems(checks: Check[], criteria: string[]): string[] {
 			const aliases = Array.isArray(users) ? users.map((user) => (user as { as?: unknown } | null)?.as) : [];
 			if (!aliases.includes(check.view_as)) {
 				problems.push(`Check ${i + 1} (${check.criterion}) views as "${check.view_as}", who is not in its fixtures' users; add that user or view as one of them.`);
+			}
+		}
+		for (const expectation of check.expect) {
+			const problem = expectationProblem(expectation);
+			if (problem) {
+				problems.push(`Check ${i + 1} (${check.criterion}) has a malformed expectation: ${problem}`);
+				continue;
+			}
+			if ('refused' in expectation && typeof expectation.refused === 'string') {
+				const hasDirect = (check.steps ?? []).some(
+					(step) => 'action' in step && step.action === expectation.refused && step.direct === true,
+				);
+				if (!hasDirect) {
+					problems.push(`Check ${i + 1} (${check.criterion}) expects "${expectation.refused}" to be refused, but has no step {"action": "${expectation.refused}", "direct": true}.`);
+				}
 			}
 		}
 	});

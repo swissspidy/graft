@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { build } from 'esbuild';
 import type { CustomizationBundle, Surface } from '@swissspidy/graft-core';
 import { extensionManifest } from '../src/extension/manifest.ts';
@@ -11,7 +13,7 @@ import { extensionManifest } from '../src/extension/manifest.ts';
  * time), the manifest derived from the app surfaces, and the surfaces and
  * customization bundles it ships with under graft/.
  *
- *   tsx scripts/build-extension.ts [--surface <file>]... [--bundle <file>]... [--out <dir>]
+ *   tsx scripts/build-extension.ts [--surface <file>]... [--bundle <file>]... [--out <dir>] [--version <ver>] [--version-name <name>] [--zip <file>]
  *
  * Defaults: the Tasklet and browser surfaces, and the example bundles for them.
  */
@@ -25,9 +27,18 @@ const { values } = parseArgs({
 		surface: { type: 'string', multiple: true },
 		bundle: { type: 'string', multiple: true },
 		out: { type: 'string' },
+		version: { type: 'string' },
+		'version-name': { type: 'string' },
+		zip: { type: 'string' },
 	},
 });
-const out = values.out ?? `${root}dist/extension`;
+if (values.version !== undefined) {
+	const parts = values.version.split('.');
+	if (parts.length < 1 || parts.length > 4 || parts.some((p) => !/^\d+$/.test(p) || Number(p) > 65535)) {
+		throw new Error(`Invalid Chrome extension --version "${values.version}" (expected 1-4 dot-separated integers 0-65535).`);
+	}
+}
+const out = resolve(values.out ?? `${root}dist/extension`);
 const surfaces = values.surface ?? [`${root}surfaces/tasklet.json`, `${root}surfaces/chrome.json`];
 const bundles = values.bundle ?? [`${repo}examples/chrome-extension/bundles/my-tasks.json`, `${repo}examples/browser/bundles/stale-tabs.json`];
 
@@ -62,8 +73,9 @@ const loaded = await Promise.all(surfaces.map(async (file) => JSON.parse(await r
 const loadedBundles = await Promise.all(bundles.map(async (file) => JSON.parse(await readFile(file, 'utf8')) as CustomizationBundle));
 await writeFile(`${out}/graft/surfaces.json`, JSON.stringify(loaded));
 await writeFile(`${out}/graft/customizations.json`, JSON.stringify(loadedBundles));
-const { version } = JSON.parse(await readFile(`${root}package.json`, 'utf8')) as { version: string };
-await writeFile(`${out}/manifest.json`, `${JSON.stringify(extensionManifest(loaded, version === '0.0.0' ? '0.0.1' : version), null, 2)}\n`);
+const { version: pkgVersion } = JSON.parse(await readFile(`${root}package.json`, 'utf8')) as { version: string };
+const version = values.version ?? (pkgVersion === '0.0.0' ? '0.0.1' : pkgVersion);
+await writeFile(`${out}/manifest.json`, `${JSON.stringify(extensionManifest(loaded, version, values['version-name']), null, 2)}\n`);
 await mkdir(`${root}dist`, { recursive: true });
 await writeFile(`${root}dist/.gitignore`, '*\n');
 
@@ -73,6 +85,14 @@ for (const file of ['background.js', 'content.js', 'options.js', 'sidepanel.js']
 	if (/\bnew Function\s*\(|\beval\s*\(/.test(code)) {
 		throw new Error(`${file} contains generated code (eval or new Function), which Manifest V3 refuses.`);
 	}
+}
+
+if (values.zip) {
+	const destZip = resolve(values.zip);
+	await mkdir(dirname(destZip), { recursive: true });
+	await rm(destZip, { force: true });
+	await promisify(execFile)('zip', ['-qr', destZip, '.'], { cwd: out });
+	console.log(`Zipped extension archive to ${destZip.replace(repo, '')}`);
 }
 
 for (const result of results) {

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, Spinner } from '@wordpress/components';
-import { describeCheck, describeWhen, triggerLimit, uiFormatOf, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, uiFormatOf, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
+import { hostGuide } from '../guide.ts';
 import { playgroundVersion } from '../playground-version.ts';
 import '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
@@ -13,8 +14,8 @@ import { Authoring, restModel } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
-import { Experiment, type ExperimentOptions, type ExperimentView } from './experiment.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
+import { registerGraftWebMcp } from './webmcp.ts';
 
 /**
  * Tools → Customizations: every spec on the site with its state, the
@@ -50,8 +51,6 @@ interface AdminConfig {
 	selfService?: string[];
 	/** The viewer's roles. */
 	roles?: string[];
-	/** Starting experiments, for administrators (ADR 0016). */
-	experiments?: ExperimentOptions | null;
 }
 
 interface VersionRecord {
@@ -78,8 +77,6 @@ interface SpecRecord {
 	/** Who sees it: everyone in its audience (org), one role (team), or only its owner (user). */
 	scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
 	owner_name?: string;
-	/** The running experiment, for administrators. */
-	experiment?: ExperimentView | null;
 	versions: VersionRecord[];
 }
 
@@ -289,7 +286,7 @@ function App({ config }: { config: AdminConfig }) {
 	useEffect(() => void load(), [load]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
-	const startVerifier = async () => {
+	const startVerifier = useCallback(async () => {
 		const sandbox = await browserSandbox(playgroundVersion(config.surface!.hostVersion), config.playground);
 		return (build: Build, spec: Parameters<typeof verifyBuild>[0]['spec'], grant?: string[], triggerGrant?: Record<string, string[]>) =>
 			verifyBuild({
@@ -301,7 +298,68 @@ function App({ config }: { config: AdminConfig }) {
 				...(grant ? { grant } : {}),
 				...(triggerGrant ? { triggerGrant } : {}),
 			});
-	};
+	}, [config.playground, config.surface]);
+
+	useEffect(() => {
+		if (!config.surface || !config.policy.authoring) {
+			return;
+		}
+		const surface = config.surface;
+		return registerGraftWebMcp({
+			surface,
+			listCustomizations: () => apiFetch<SpecRecord[]>({ path: '/graft/v1/specs' }),
+			draftSpec: (request) =>
+				draftSpec({
+					request,
+					surface,
+					model: restModel,
+					...(!admin ? { scope: 'user' as const, roles: config.roles ?? [] } : {}),
+				}),
+			saveAndBuildSpec: async (source) => {
+				const parsed = validateSpec(source, { surface });
+				if (!parsed.ok || !parsed.spec) {
+					return { ok: false, diagnostics: parsed.diagnostics };
+				}
+				const spec = parsed.spec;
+				const specHash = await hashSpec(source);
+				let verify: ((candidate: Build) => Promise<Awaited<ReturnType<typeof verifyBuild>>>) | undefined;
+				if (config.browserVerification) {
+					const runVerify = await startVerifier();
+					verify = (candidate) => runVerify(candidate, spec);
+				} else if (!admin) {
+					return { ok: false, error: 'In-browser verification is required for personal customizations.' };
+				}
+				const compiled = await compileSpec({
+					spec,
+					specHash,
+					surface,
+					model: restModel,
+					host: hostGuide,
+					...(verify ? { verify } : {}),
+				});
+				if (!compiled.ok || !compiled.build) {
+					return { ok: false, unverifiable: compiled.unverifiable, error: 'Build did not succeed.' };
+				}
+				const version = await apiFetch<{ version: number }>({
+					path: '/graft/v1/specs',
+					method: 'POST',
+					data: {
+						source,
+						manifest: spec.manifest,
+						title: spec.title,
+						...(!admin ? { scope: { type: 'user' } } : {}),
+					},
+				});
+				const stored = await apiFetch<{ state: string }>({
+					path: `/graft/v1/specs/${spec.manifest.id}/versions/${version.version}/builds`,
+					method: 'POST',
+					data: { build: compiled.build, verification: compiled.verification ?? null },
+				});
+				await load();
+				return { ok: true, spec_id: spec.manifest.id, version: version.version, state: stored.state };
+			},
+		});
+	}, [admin, config.browserVerification, config.policy.authoring, config.roles, config.surface, load, startVerifier]);
 
 	const onEvent = async (spec: SpecRecord, version: VersionRecord, event: string) => {
 		setBusy(spec.spec_id);
@@ -506,17 +564,6 @@ function App({ config }: { config: AdminConfig }) {
 												? { onPromote: () => void onPromote(spec) }
 												: {})}
 										/>
-										{admin && config.experiments && version === active && version.state === 'active' ? (
-											<Experiment
-												specId={spec.spec_id}
-												version={version.version}
-												experiment={spec.experiment ?? null}
-												options={config.experiments}
-												testable={testable(spec, version)}
-												onChanged={() => void load()}
-												onError={setError}
-											/>
-										) : null}
 									</div>
 								))}
 							</CardBody>
@@ -553,15 +600,6 @@ function PolicyNotice({ policy }: { policy: AdminConfig['policy'] }) {
 			</div>
 		</Notice>
 	);
-}
-
-/** Why a live customization cannot be tested, or null when it can (the plugin checks the same). */
-function testable(spec: SpecRecord, version: VersionRecord): string | null {
-	if (spec.managed_by !== null) return 'it is managed by whoever maintains the site';
-	if ((spec.scope?.type ?? 'org') !== 'org') return 'only customizations for the whole site';
-	if (version.manifest.triggers && Object.keys(version.manifest.triggers).length > 0) return 'it acts on its own';
-	if (version.not_served) return 'it is not showing';
-	return null;
 }
 
 /**

@@ -1,9 +1,9 @@
 {
 	"graft": 1,
 	"host": "wordpress",
-	"hostVersion": "7.1.3",
-	"hash": "sha256:c59f39374f6968afbfb21f05ea1bd98c63b0d048d942bada6de39ed61463b193",
-	"fingerprint": "sha256:0ef992d048bca0a8a2e6b58d4f8349d1098fc8a2557ded63558af517d7cf0696",
+	"hostVersion": "7.1.5",
+	"hash": "sha256:6780265ad8ea3a07f86793e901bd939761c084b57133444663aa8fb2247c2173",
+	"fingerprint": "sha256:7127db8850db026316b9a9643e69caf3736a0b1d97ec2e1e4181cb16f5dc0096",
 	"slots": {
 		"admin.page": {
 			"kind": "owned",
@@ -376,6 +376,135 @@
 		}
 	},
 	"capabilities": {
+		"ai.classify": {
+			"kind": "read",
+			"description": "Classifies a short piece of text into one of a fixed set of labels using the site AI provider.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"text": {
+						"description": "The untrusted text to classify.",
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 8000
+					},
+					"instruction": {
+						"description": "Short rule describing how to choose a label.",
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 1000
+					},
+					"labels": {
+						"description": "Closed list of allowed output labels.",
+						"type": "array",
+						"minItems": 2,
+						"maxItems": 20,
+						"items": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 80
+						}
+					}
+				},
+				"required": [
+					"text",
+					"instruction",
+					"labels"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"label": {
+						"type": "string"
+					},
+					"reason": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"label",
+					"reason"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"ai:read"
+			],
+			"binding": {
+				"ability": "graft/ai-classify",
+				"annotations": {
+					"readonly": true,
+					"destructive": false,
+					"idempotent": true
+				}
+			}
+		},
+		"ai.extract": {
+			"kind": "read",
+			"description": "Extracts a fixed list of short string fields from text using the site AI provider.",
+			"input": {
+				"type": "object",
+				"properties": {
+					"text": {
+						"description": "The untrusted text to extract from.",
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 8000
+					},
+					"instruction": {
+						"description": "Short rule describing what to extract.",
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 1000
+					},
+					"fields": {
+						"description": "Field names to return as string values.",
+						"type": "array",
+						"minItems": 1,
+						"maxItems": 10,
+						"items": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64
+						}
+					}
+				},
+				"required": [
+					"text",
+					"instruction",
+					"fields"
+				],
+				"additionalProperties": false
+			},
+			"output": {
+				"type": "object",
+				"properties": {
+					"values": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						}
+					}
+				},
+				"required": [
+					"values"
+				],
+				"additionalProperties": false
+			},
+			"scopes": [
+				"ai:read"
+			],
+			"binding": {
+				"ability": "graft/ai-extract",
+				"annotations": {
+					"readonly": true,
+					"destructive": false,
+					"idempotent": true
+				}
+			}
+		},
 		"posts.list": {
 			"kind": "read",
 			"description": "Lists posts of one type the current user can edit, filtered by status and optionally by a term, newest first unless ordered otherwise.",
@@ -1635,6 +1764,12 @@
 		}
 	},
 	"scopes": {
+		"ai:read": {
+			"title": "Classify or extract structured fields from text using the site AI provider",
+			"host": [
+				"edit_posts"
+			]
+		},
 		"posts:read": {
 			"title": "See posts you can edit, including drafts and pending posts",
 			"host": [
@@ -1730,6 +1865,8 @@
 		"maxPerRun": 50,
 		"maxEventRunsPerHour": 60,
 		"capabilities": [
+			"ai.classify",
+			"ai.extract",
 			"posts.list",
 			"posts.set_terms",
 			"posts.update_fields",

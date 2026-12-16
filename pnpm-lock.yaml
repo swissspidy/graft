@@ -17,6 +17,9 @@ importers:
       '@playwright/test':
         specifier: 1.65.2
         version: 1.65.2
+      '@swissspidy/webmcp-lint':
+        specifier: ^0.6.0
+        version: 0.6.0
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -1964,6 +1967,11 @@ packages:
       '@wordpress/icons': ^17.0.0 || ^18.0.0 || ^19.0.0 || ^20.0.0 || ^21.0.0
       react: ^18.0.0 || ^19.0.0
       react-dom: ^18.0.0 || ^19.0.0
+
+  '@swissspidy/webmcp-lint@0.6.0':
+    resolution: {integrity: sha512-sQ0B7mCkuQFh7olznNEOJYgZp6cpVG4jbcrYy+/a8L+D4xzvwTn0VfKKMJWS1r50U8ppfNtJB3fna4pP9ySRjA==}
+    engines: {node: '>=24'}
+    hasBin: true
 
   '@tabby_ai/hijri-converter@1.0.5':
     resolution: {integrity: sha512-r5bClKrcIusDoo049dSL8CawnHR6mRdDwhlQuIgZRNty68q0x8k3Lf1BtPAMxRf/GgnHBnIO4ujd3+GQdLWzxQ==}
@@ -6788,6 +6796,8 @@ snapshots:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
       zod: 3.25.76
+
+  '@swissspidy/webmcp-lint@0.6.0': {}
 
   '@tabby_ai/hijri-converter@1.0.5': {}
 

@@ -23,6 +23,25 @@ export interface Tab {
 	lastAccessed?: number;
 }
 
+/** A Chrome tab group color. */
+export type TabGroupColor = 'grey' | 'blue' | 'red' | 'yellow' | 'green' | 'pink' | 'purple' | 'cyan' | 'orange';
+
+/** A tab group, as the API reports it. */
+export interface TabGroup {
+	id: number;
+	title: string;
+	color: TabGroupColor;
+	collapsed: boolean;
+}
+
+/** A bookmark, as the API reports it. */
+export interface Bookmark {
+	id: string;
+	title: string;
+	url: string;
+	parentId: string | null;
+}
+
 export interface Tabs {
 	query(): Promise<Tab[]>;
 	get(id: number): Promise<Tab | undefined>;
@@ -30,9 +49,22 @@ export interface Tabs {
 	/** Opens a tab in the background. */
 	create(url: string): Promise<Tab>;
 	focus(id: number): Promise<Tab>;
+	/** Lists all open tab groups. */
+	listGroups(): Promise<TabGroup[]>;
+	/** Groups tab IDs into a group with optional title and color. */
+	groupTabs(tabIds: number[], options?: { title?: string; color?: TabGroupColor }): Promise<{ groupId: number; title: string; color: TabGroupColor }>;
+	/** Ungroups tab IDs. */
+	ungroupTabs(tabIds: number[]): Promise<void>;
+	/** Lists or searches bookmarks (URL nodes only). */
+	listBookmarks(options?: { query?: string; limit?: number }): Promise<Bookmark[]>;
+	/** Creates a bookmark with title and url. */
+	createBookmark(title: string, url: string): Promise<{ id: string; title: string; url: string }>;
+	/** Removes a bookmark by id, returning the removed bookmark, or undefined when missing. */
+	removeBookmark(id: string): Promise<{ id: string; title: string; url: string } | undefined>;
 }
 
 const DAY = 24 * 60 * 60 * 1000;
+const GROUP_COLORS = new Set<string>(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -66,6 +98,18 @@ async function existing(tabs: Tabs, id: unknown): Promise<Tab> {
 	return tab;
 }
 
+async function existingTabIds(tabs: Tabs, raw: unknown): Promise<number[]> {
+	if (!Array.isArray(raw) || raw.length === 0 || !raw.every((id) => typeof id === 'number' && Number.isInteger(id) && id >= 0)) {
+		throw new CallError('graft_invalid_input', 'tabIds must be a non-empty list of tab ids.');
+	}
+	const ids: number[] = [];
+	for (const id of raw as number[]) {
+		await existing(tabs, id);
+		ids.push(id);
+	}
+	return ids;
+}
+
 async function run(tabs: Tabs, capability: Capability, input: Record<string, unknown>, now: number): Promise<unknown> {
 	const { api } = tabsBinding(capability);
 	switch (api) {
@@ -86,8 +130,51 @@ async function run(tabs: Tabs, capability: Capability, input: Record<string, unk
 		}
 		case 'tabs.focus':
 			return tabJson(await tabs.focus((await existing(tabs, input.id)).id));
+		case 'tab-groups.list': {
+			const groups = await tabs.listGroups();
+			return { groups: groups.map((g) => ({ id: g.id, title: g.title, color: g.color, collapsed: g.collapsed })) };
+		}
+		case 'tab-groups.group': {
+			const tabIds = await existingTabIds(tabs, input.tabIds);
+			const title = typeof input.title === 'string' ? input.title : undefined;
+			const color = typeof input.color === 'string' && GROUP_COLORS.has(input.color) ? (input.color as TabGroupColor) : undefined;
+			return tabs.groupTabs(tabIds, { ...(title !== undefined ? { title } : {}), ...(color !== undefined ? { color } : {}) });
+		}
+		case 'tab-groups.ungroup': {
+			const tabIds = await existingTabIds(tabs, input.tabIds);
+			await tabs.ungroupTabs(tabIds);
+			return { tabIds };
+		}
+		case 'bookmarks.list': {
+			const query = typeof input.query === 'string' ? input.query : undefined;
+			const limit = typeof input.limit === 'number' && Number.isInteger(input.limit) && input.limit >= 1 ? input.limit : undefined;
+			const bookmarks = await tabs.listBookmarks({ ...(query !== undefined ? { query } : {}), ...(limit !== undefined ? { limit } : {}) });
+			return { bookmarks: bookmarks.map((b) => ({ id: b.id, title: b.title, url: b.url, parentId: b.parentId })) };
+		}
+		case 'bookmarks.create': {
+			const title = typeof input.title === 'string' ? input.title : '';
+			const url = typeof input.url === 'string' ? input.url : '';
+			if (!title) {
+				throw new CallError('graft_invalid_input', 'A bookmark needs a title.');
+			}
+			if (!/^https?:\/\//.test(url)) {
+				throw new CallError('graft_invalid_input', 'Only web pages (http or https) can be bookmarked.');
+			}
+			return tabs.createBookmark(title, url);
+		}
+		case 'bookmarks.remove': {
+			const id = typeof input.id === 'string' ? input.id : '';
+			if (!id) {
+				throw new CallError('graft_invalid_input', 'A bookmark id is required.');
+			}
+			const removed = await tabs.removeBookmark(id);
+			if (!removed) {
+				throw new CallError('host_not_found', 'That bookmark does not exist any more.');
+			}
+			return removed;
+		}
 		default:
-			throw new CallError('graft_invalid_binding', `Unknown tab function "${String(api)}".`);
+			throw new CallError('graft_invalid_binding', `Unknown browser function "${String(api)}".`);
 	}
 }
 

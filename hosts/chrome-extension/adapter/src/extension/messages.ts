@@ -22,9 +22,22 @@ export type PanelMessage =
 	| { type: 'panel-render'; id: string; state?: Record<string, unknown> }
 	| { type: 'panel-act'; id: string; key: string; state?: Record<string, unknown> };
 
+export type AuthoringProvider = 'gemini' | 'anthropic' | 'openai';
+
+export interface AuthoringConfig {
+	provider: AuthoringProvider;
+	model: string;
+	apiKey: string;
+}
+
 export type OptionsMessage =
 	| { type: 'list' }
-	| { type: 'approve'; id: string }
+	| { type: 'surfaces' }
+	| { type: 'install-bundle'; bundle: unknown }
+	| { type: 'remove'; id: string }
+	| { type: 'authoring-config' }
+	| { type: 'save-authoring-config'; config: Partial<AuthoringConfig> }
+	| { type: 'approve'; id: string; specHash?: string }
 	| { type: 'revoke'; id: string }
 	| { type: 'activity' }
 	| { type: 'undo'; entry: string }
@@ -76,6 +89,8 @@ export interface ListedTrigger {
 /** A customization as the options page lists it. */
 export interface Listed {
 	id: string;
+	/** Hash of the spec version currently shown on the options page (binds Approve to what was reviewed). */
+	specHash: string;
 	title: string;
 	/** Where it came from. */
 	from: string;
@@ -98,7 +113,7 @@ export interface RunRecord {
 	customization: string;
 	title: string;
 	trigger: string;
-	how: 'schedule' | 'manual' | 'dry-run';
+	how: 'schedule' | 'event' | 'manual' | 'dry-run';
 	run: TriggerRun;
 }
 

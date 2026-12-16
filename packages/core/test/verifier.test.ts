@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildHash, extractRefs, FixtureError, hashSurface, matchesRecord, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
+import { buildHash, expectationProblem, extractRefs, FixtureError, hashSurface, matchesRecord, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
 import { createCan, fakeSandbox, fixtures, pageBuild, spec, specSource, surface } from './fixtures/acme.ts';
 
 describe('verifyBuild', () => {
@@ -260,3 +260,46 @@ describe('matchesRecord', () => {
 		expect(result.results[0]!.failures).toEqual([]);
 	});
 });
+
+describe('expectationProblem', () => {
+	it('accepts valid expectations for every built-in kind', () => {
+		expect(expectationProblem({ rows: ['Open A'] })).toBeUndefined();
+		expect(expectationProblem({ rows: [], in: 'todo' })).toBeUndefined();
+		expect(expectationProblem({ columns: ['Title', 'Status'] })).toBeUndefined();
+		expect(expectationProblem({ text: 'All done' })).toBeUndefined();
+		expect(expectationProblem({ cell: { column: 'Status', text: 'Open', row: { title: 'Open A' } } })).toBeUndefined();
+		expect(expectationProblem({ cell: { column: 'Status', tone: 'warning' } })).toBeUndefined();
+		expect(expectationProblem({ action: 'close', available: false, row: { title: 'Open A' } })).toBeUndefined();
+		expect(expectationProblem({ input: 'note', value: 'hello', row: { title: 'Open A' } })).toBeUndefined();
+		expect(expectationProblem({ refused: 'close', row: { title: 'Open A' } })).toBeUndefined();
+		expect(expectationProblem({ run: { trigger: 'stale', calls: 1, failed: 0, skipped: 0, matched: 1, status: 'ok' } })).toBeUndefined();
+		// Host assertion passes through.
+		expect(expectationProblem({ item: { title: 'Open A', status: 'done' } })).toBeUndefined();
+	});
+
+	it('rejects malformed expectations with specific messages', () => {
+		expect(expectationProblem({ rows: ['Open A'], in: 42 })).toMatch(/"in"/);
+		expect(expectationProblem({ columns: 'Title' })).toMatch(/"columns"/);
+		expect(expectationProblem({ text: 123 })).toMatch(/"text"/);
+		expect(expectationProblem({ cell: { text: 'Open' } })).toMatch(/"column"/);
+		expect(expectationProblem({ cell: { column: '' , text: 'Open' } })).toMatch(/"column"/);
+		expect(expectationProblem({ cell: { column: 'Status' } })).toMatch(/at least one of "text" or "tone"/);
+		expect(expectationProblem({ cell: { column: 'Status', text: 5 } })).toMatch(/"cell\.text"/);
+		expect(expectationProblem({ cell: { column: 'Status', tone: true } })).toMatch(/"cell\.tone"/);
+		expect(expectationProblem({ cell: { column: 'Status', text: 'Open', row: 'Open A' } })).toMatch(/"cell\.row"/);
+		expect(expectationProblem({ action: '' })).toMatch(/"action"/);
+		expect(expectationProblem({ action: 'close', available: 'yes' })).toMatch(/"available"/);
+		expect(expectationProblem({ action: 'close', row: ['Open A'] })).toMatch(/"row"/);
+		expect(expectationProblem({ input: '' , value: 'x' })).toMatch(/"input"/);
+		expect(expectationProblem({ input: 'note' })).toMatch(/"value"/);
+		expect(expectationProblem({ input: 'note', value: 'x', row: null })).toMatch(/"row"/);
+		expect(expectationProblem({ refused: '' })).toMatch(/"refused"/);
+		expect(expectationProblem({ refused: 'close', row: 'Open A' })).toMatch(/"row"/);
+		expect(expectationProblem({ run: null })).toMatch(/"run"/);
+		expect(expectationProblem({ run: {} })).toMatch(/at least one of/);
+		expect(expectationProblem({ run: { trigger: 1, calls: 1 } })).toMatch(/"run\.trigger"/);
+		expect(expectationProblem({ run: { calls: '1' } })).toMatch(/"run\.calls"/);
+		expect(expectationProblem({ run: { status: 200 } })).toMatch(/"run\.status"/);
+	});
+});
+

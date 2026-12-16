@@ -161,11 +161,16 @@ describe('stopping a run while it goes on', () => {
 			// The person saves the control while the first tab is being closed: queued behind that call.
 			let saved: Promise<void> | undefined;
 			const watched: Tabs = {
-				...tabs,
 				query: () => tabs.query(),
 				get: (id) => tabs.get(id),
 				create: (url) => tabs.create(url),
 				focus: (id) => tabs.focus(id),
+				listGroups: () => tabs.listGroups(),
+				groupTabs: (tabIds, opts) => tabs.groupTabs(tabIds, opts),
+				ungroupTabs: (tabIds) => tabs.ungroupTabs(tabIds),
+				listBookmarks: (opts) => tabs.listBookmarks(opts),
+				createBookmark: (title, url) => tabs.createBookmark(title, url),
+				removeBookmark: (id) => tabs.removeBookmark(id),
 				remove: async (id) => {
 					await tabs.remove(id);
 					saved ??= Promise.all(Object.entries(change(data)).map(([key, value]) => queue.update(key, null, () => value))).then(() => {});

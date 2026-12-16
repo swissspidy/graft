@@ -178,6 +178,7 @@ function register_abilities(): void {
 					'idempotent'  => true,
 				),
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);
@@ -219,6 +220,7 @@ function register_abilities(): void {
 					'idempotent'  => true,
 				),
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);
@@ -254,6 +256,7 @@ function register_abilities(): void {
 					'idempotent'  => true,
 				),
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);
@@ -289,11 +292,14 @@ function register_abilities(): void {
 					'idempotent'  => true,
 				),
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);
 
 	register_content_abilities( $post_item );
+	register_ai_abilities();
+	register_mcp_abilities();
 }
 
 /**
@@ -338,6 +344,7 @@ function register_content_abilities( array $post_item ): void {
 				'meta'                => array(
 					'annotations'  => $writable,
 					'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 				),
 			)
 		);
@@ -387,6 +394,7 @@ function register_content_abilities( array $post_item ): void {
 			'meta'                => array(
 				'annotations'  => $writable,
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);
@@ -431,6 +439,7 @@ function register_content_abilities( array $post_item ): void {
 					'idempotent'  => true,
 				),
 				'show_in_rest' => true,
+				'mcp'          => array( 'public' => true ),
 			),
 		)
 	);

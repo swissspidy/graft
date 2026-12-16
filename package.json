@@ -59,6 +59,7 @@
     "@changesets/changelog-github": "^2.0.1",
     "@changesets/cli": "^3.1.0",
     "@playwright/test": "1.65.2",
+    "@swissspidy/webmcp-lint": "^0.6.0",
     "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",

@@ -33,8 +33,8 @@
 				},
 				"surface": {
 					"host": "wordpress",
-					"hostVersion": "7.1.3",
-					"hash": "sha256:e9d83d1f7acd2e3327eab924517c67a9a3ed894b05aa36837458120f1cd036b7"
+					"hostVersion": "7.1.5",
+					"hash": "sha256:4e9ce5120e1915d49ef82aa1779fed59519bd92b6540e8fe4f3cdf7c38f9d1ac"
 				},
 				"mount": {
 					"slot": "dashboard.widget",
@@ -444,15 +444,15 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:38ebd4051ca6f663698792293bd5b7dafc4c95b18ecf11c2b2f24c9d1d9f3e32",
+				"build": "sha256:2ab822764c9f647625d325b295487baeb3b10639019aca8d78beb088ffcd7734",
 				"spec": {
 					"id": "upcoming-events",
 					"hash": "sha256:c8323508e979adb469d1ce701c1204c55995305f6222118f2cbacd7fe9375135"
 				},
 				"surface": {
 					"host": "wordpress",
-					"hostVersion": "7.1.3",
-					"hash": "sha256:e9d83d1f7acd2e3327eab924517c67a9a3ed894b05aa36837458120f1cd036b7"
+					"hostVersion": "7.1.5",
+					"hash": "sha256:4e9ce5120e1915d49ef82aa1779fed59519bd92b6540e8fe4f3cdf7c38f9d1ac"
 				},
 				"results": [
 					{
@@ -481,7 +481,7 @@
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2026-12-15T20:47:20.858Z"
+				"verifiedAt": "2026-12-16T12:41:16.879Z"
 			}
 		}
 	]

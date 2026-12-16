@@ -13,7 +13,7 @@ import { appModel, HOST } from '../host/surface.ts';
  * DOM without parsing markup, so Trusted Types is enforced with no policy
  * allowed: any string written to an HTML or script sink throws.
  */
-export function extensionManifest(surfaces: Surface[], version: string): Record<string, unknown> {
+export function extensionManifest(surfaces: Surface[], version: string, versionName?: string): Record<string, unknown> {
 	const origins = new Set<string>();
 	const pages = new Set<string>();
 	const permissions = new Set<string>(['storage']);
@@ -38,6 +38,7 @@ export function extensionManifest(surfaces: Surface[], version: string): Record<
 		manifest_version: 3,
 		name: 'Graft',
 		version,
+		...(versionName ? { version_name: versionName } : {}),
 		description: 'Customizations for web apps you use and for your browser, verified against their acceptance criteria.',
 		minimum_chrome_version: browser ? MINIMUM_CHROME : '120',
 		permissions: [...permissions].sort(),

@@ -1,13 +1,20 @@
-import type { ActivityReply, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
+import { setSchemaEngine, validateSpec, type Surface } from '@swissspidy/graft-core';
+import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
+import { CHROME } from '../browser/surface.ts';
+import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, draftSpecFromDescription, STARTER_SPEC } from './authoring.ts';
+import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
+import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
 /**
  * The options page: every customization the extension has, what it may do
  * in plain language (its permissions, and each check next to its
  * criterion), what it does on its own and when, and approving or revoking
  * it. Nothing is served or run before someone approves it here. Below,
- * the activity log: every change customizations made, with an Undo button
- * where the change can be put back, every refusal, and every trigger run.
+ * installing verified bundles, writing and compiling new `host: chrome`
+ * specs in-browser, and the activity log.
  */
+
+setSchemaEngine(cfworkerEngine());
 
 async function send<T>(message: OptionsMessage): Promise<T> {
 	const reply = (await chrome.runtime.sendMessage(message)) as Reply<T>;
@@ -54,6 +61,7 @@ function button(label: string, key: string, onClick: () => Promise<unknown>, opt
 		} catch (error) {
 			message.textContent = (error as Error).message;
 		}
+		busy = false;
 		await draw(key);
 	});
 	return node;
@@ -63,7 +71,7 @@ const time = (iso: string) => new Date(iso).toLocaleString();
 
 function runText(record: RunRecord): string {
 	const { run } = record;
-	const how = record.how === 'dry-run' ? 'Dry run' : record.how === 'manual' ? 'Run by you' : 'Ran on schedule';
+	const how = record.how === 'dry-run' ? 'Dry run' : record.how === 'manual' ? 'Run by you' : record.how === 'event' ? 'Ran on event' : 'Ran on schedule';
 	if (run.error) {
 		return `${how}: ${run.error}`;
 	}
@@ -154,7 +162,8 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		section.dataset.id = item.id;
 		const heading = el('h2', item.title);
 		heading.id = `customization-${index}`;
-		section.append(heading, el('p', `In ${item.slot}. From: ${item.from === 'packaged' ? 'shipped with the extension' : item.from}.`));
+		const fromLabel = item.from === 'packaged' ? 'shipped with the extension' : item.from === 'user' ? 'installed by you' : item.from;
+		section.append(heading, el('p', `In ${item.slot}. From: ${fromLabel}.`));
 		section.append(el('h3', 'It may'));
 		const permissions = el('ul');
 		item.permissions.forEach((p) => permissions.append(el('li', p.title)));
@@ -186,8 +195,18 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		// Every section has the same button labels: which customization it is for, and its state, describe it.
 		section.append(
 			status,
-			button(item.approved ? 'Revoke' : 'Approve', `${item.id}/approval`, () => send({ type: item.approved ? 'revoke' : 'approve', id: item.id }), { describedBy: `${heading.id} ${status.id}` }),
+			button(
+				item.approved ? 'Revoke' : 'Approve',
+				`${item.id}/approval`,
+				() => send(item.approved ? { type: 'revoke', id: item.id } : { type: 'approve', id: item.id, specHash: item.specHash }),
+				{ describedBy: `${heading.id} ${status.id}` },
+			),
 		);
+		if (item.from === 'user') {
+			section.append(
+				button('Remove', `${item.id}/remove`, () => send({ type: 'remove', id: item.id }), { secondary: true, describedBy: heading.id }),
+			);
+		}
 		root.append(section);
 	});
 }
@@ -241,6 +260,263 @@ function drawActivity(loaded: ActivityReply | Error): void {
 	root.append(runList);
 }
 
+// Install bundle & In-extension authoring --------------------------------------------------------
+
+let cachedChromeSurface: Promise<Surface> | undefined;
+
+function getChromeSurface(): Promise<Surface> {
+	cachedChromeSurface ??= (async () => {
+		const surfaces = await send<Surface[]>({ type: 'surfaces' });
+		const found = surfaces.find((s) => s.host === CHROME);
+		if (!found) {
+			throw new Error('This extension has no Chrome browser surface.');
+		}
+		return found;
+	})();
+	return cachedChromeSurface;
+}
+
+function setupInstallBundle(): void {
+	const root = document.getElementById('install-bundle');
+	if (!root) {
+		return;
+	}
+	const section = el('section');
+	section.append(
+		el('h2', 'Install bundle'),
+		el('p', 'Paste a verified customization bundle (JSON). It is checked against the extension’s surfaces and waits for your approval above.', 'muted'),
+	);
+	const field = el('div', undefined, 'field');
+	const label = el('label', 'CustomizationBundle JSON');
+	label.htmlFor = 'bundle-json';
+	const input = el('textarea');
+	input.id = 'bundle-json';
+	input.rows = 6;
+	input.placeholder = '{"graft": 1, "kind": "customization", ...}';
+	field.append(label, input);
+
+	const feedback = el('p', '', 'status');
+	feedback.setAttribute('role', 'status');
+
+	const installBtn = el('button', 'Install bundle');
+	installBtn.type = 'button';
+	installBtn.addEventListener('click', async () => {
+		feedback.className = 'status';
+		feedback.textContent = 'Checking bundle…';
+		try {
+			const installed = await send<{ id: string; title: string }>({ type: 'install-bundle', bundle: input.value });
+			input.value = '';
+			feedback.className = 'status ok';
+			feedback.textContent = `Installed "${installed.title}" (${installed.id}). Review its permissions above and approve it to enable it.`;
+			await draw();
+		} catch (error) {
+			feedback.className = 'status error';
+			feedback.textContent = error instanceof Error ? error.message : String(error);
+		}
+	});
+
+	section.append(field, installBtn, feedback);
+	root.replaceChildren(section);
+}
+
+function setupAuthoring(): void {
+	const root = document.getElementById('authoring');
+	if (!root) {
+		return;
+	}
+	const section = el('section');
+	section.append(
+		el('h2', 'Write a customization'),
+		el('p', 'Write a Markdown spec for your browser (host: chrome), validate it live, or configure an AI provider key to draft and compile it in-browser.', 'muted'),
+	);
+
+	// Provider settings (stored in chrome.storage.local, never exposed to web pages).
+	const settings = el('details');
+	settings.append(el('summary', 'Provider settings (API key stays in local extension storage)'));
+	const providerSelect = el('select');
+	providerSelect.id = 'authoring-provider';
+	for (const p of ['gemini', 'anthropic', 'openai'] as const) {
+		const opt = el('option', p);
+		opt.value = p;
+		providerSelect.append(opt);
+	}
+	const modelInput = el('input');
+	modelInput.id = 'authoring-model';
+	modelInput.type = 'text';
+	modelInput.placeholder = DEFAULT_MODELS.gemini;
+	const keyInput = el('input');
+	keyInput.id = 'authoring-key';
+	keyInput.type = 'password';
+	keyInput.placeholder = 'API key';
+	keyInput.autocomplete = 'off';
+
+	const configStatus = el('span', '', 'muted');
+	const saveConfigBtn = el('button', 'Save provider', 'secondary');
+	saveConfigBtn.type = 'button';
+	const clearKeyBtn = el('button', 'Clear key', 'secondary');
+	clearKeyBtn.type = 'button';
+
+	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
+
+	providerSelect.addEventListener('change', () => {
+		const p = providerSelect.value as AuthoringProvider;
+		modelInput.placeholder = DEFAULT_MODELS[p];
+		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
+			modelInput.value = DEFAULT_MODELS[p];
+		}
+	});
+
+	saveConfigBtn.addEventListener('click', async () => {
+		try {
+			currentConfig = await send<AuthoringConfig>({
+				type: 'save-authoring-config',
+				config: {
+					provider: providerSelect.value as AuthoringProvider,
+					model: modelInput.value,
+					apiKey: keyInput.value,
+				},
+			});
+			configStatus.textContent = currentConfig.apiKey ? 'Saved.' : 'Saved (no API key set).';
+		} catch (error) {
+			configStatus.textContent = error instanceof Error ? error.message : String(error);
+		}
+	});
+
+	clearKeyBtn.addEventListener('click', async () => {
+		keyInput.value = '';
+		currentConfig = await send<AuthoringConfig>({ type: 'save-authoring-config', config: { apiKey: '' } });
+		configStatus.textContent = 'API key cleared.';
+	});
+
+	const providerRow = el('div', undefined, 'row');
+	providerRow.append(providerSelect, modelInput, keyInput, saveConfigBtn, clearKeyBtn, configStatus);
+	settings.append(providerRow);
+
+	// Load saved provider config.
+	void send<AuthoringConfig>({ type: 'authoring-config' })
+		.then((loaded) => {
+			currentConfig = loaded;
+			providerSelect.value = loaded.provider;
+			modelInput.value = loaded.model;
+			keyInput.value = loaded.apiKey;
+		})
+		.catch(() => {});
+
+	// Plain-English drafting.
+	const draftField = el('div', undefined, 'field');
+	const draftLabel = el('label', 'Describe what you want');
+	draftLabel.htmlFor = 'authoring-prompt';
+	const draftInput = el('textarea');
+	draftInput.id = 'authoring-prompt';
+	draftInput.rows = 2;
+	draftInput.placeholder = 'Example: Group open tabs by site or list my bookmarks matching a search query in the side panel.';
+	draftField.append(draftLabel, draftInput);
+
+	const draftBtn = el('button', 'Draft from plain English', 'secondary');
+	draftBtn.type = 'button';
+
+	// Spec Markdown editor + live validation.
+	const specField = el('div', undefined, 'field');
+	const specLabel = el('label', 'Spec Markdown (host: chrome)');
+	specLabel.htmlFor = 'authoring-spec';
+	const specInput = el('textarea');
+	specInput.id = 'authoring-spec';
+	specInput.rows = 12;
+	specInput.value = STARTER_SPEC;
+	specField.append(specLabel, specInput);
+
+	const validationBox = el('div');
+	const compileStatus = el('p', '', 'status');
+	compileStatus.setAttribute('role', 'status');
+
+	const runValidation = async () => {
+		try {
+			const surface = await getChromeSurface();
+			const result = validateSpec(specInput.value, { surface });
+			if (result.ok) {
+				validationBox.replaceChildren(el('p', `Valid spec (${result.spec?.manifest.id ?? ''}).`, 'ok'));
+			} else {
+				const list = el('ul', undefined, 'error');
+				for (const d of result.diagnostics) {
+					list.append(el('li', `${d.severity}: ${d.message}`));
+				}
+				validationBox.replaceChildren(list);
+			}
+		} catch (error) {
+			validationBox.replaceChildren(el('p', error instanceof Error ? error.message : String(error), 'error'));
+		}
+	};
+
+	specInput.addEventListener('input', () => {
+		void runValidation();
+	});
+
+	draftBtn.addEventListener('click', async () => {
+		compileStatus.className = 'status';
+		compileStatus.textContent = 'Drafting spec…';
+		try {
+			const surface = await getChromeSurface();
+			const model = createBrowserModel({
+				provider: providerSelect.value as AuthoringProvider,
+				model: modelInput.value || currentConfig.model,
+				apiKey: keyInput.value || currentConfig.apiKey,
+			});
+			const markdown = await draftSpecFromDescription(draftInput.value, surface, model);
+			specInput.value = markdown;
+			await runValidation();
+			compileStatus.className = 'status ok';
+			compileStatus.textContent = 'Drafted. Review the spec and criteria below, then click Compile & verify.';
+		} catch (error) {
+			compileStatus.className = 'status error';
+			compileStatus.textContent = error instanceof Error ? error.message : String(error);
+		}
+	});
+
+	const compileBtn = el('button', 'Compile & verify');
+	compileBtn.type = 'button';
+	compileBtn.addEventListener('click', async () => {
+		compileStatus.className = 'status';
+		compileStatus.textContent = 'Compiling and verifying in the in-memory Chrome sandbox…';
+		try {
+			const surface = await getChromeSurface();
+			const model = createBrowserModel({
+				provider: providerSelect.value as AuthoringProvider,
+				model: modelInput.value || currentConfig.model,
+				apiKey: keyInput.value || currentConfig.apiKey,
+			});
+			const result = await compileAndVerifyChromeSpec({
+				source: specInput.value,
+				surface,
+				model,
+				onEvent: (event) => {
+					if (event.type === 'request') {
+						compileStatus.textContent = `Attempt ${event.attempt}: generating ${event.purpose}…`;
+					}
+				},
+			});
+			if (!result.ok || !result.bundle) {
+				compileStatus.className = 'status error';
+				compileStatus.textContent = result.problems.join(' ');
+				return;
+			}
+			const installed = await send<{ id: string; title: string }>({ type: 'install-bundle', bundle: result.bundle });
+			compileStatus.className = 'status ok';
+			compileStatus.textContent = `Verified and installed "${installed.title}" (${installed.id}). Review its checks above and click Approve.`;
+			await draw();
+		} catch (error) {
+			compileStatus.className = 'status error';
+			compileStatus.textContent = error instanceof Error ? error.message : String(error);
+		}
+	});
+
+	const actions = el('div', undefined, 'row');
+	actions.append(draftBtn, compileBtn);
+
+	section.append(settings, draftField, specField, validationBox, actions, compileStatus);
+	root.replaceChildren(section);
+	void runValidation();
+}
+
 /**
  * Redraws the page. Focus stays on whichever button has it when the
  * controls are replaced (read then, not before the replies came: it may have
@@ -264,4 +540,17 @@ async function draw(fallback?: string): Promise<void> {
 	}
 }
 
+// Register WebMCP tools when document.modelContext (or navigator.modelContext) is available.
+const modelContext =
+	(document as unknown as { modelContext?: ModelContext }).modelContext ??
+	(navigator as unknown as { modelContext?: ModelContext }).modelContext;
+registerWebMcpTools(modelContext, {
+	getChromeSurface,
+	listCustomizations: () => send<Listed[]>({ type: 'list' }),
+	installBundle: (bundle) => send<{ id: string; title: string }>({ type: 'install-bundle', bundle }),
+	onChanged: () => draw(),
+});
+
+setupInstallBundle();
+setupAuthoring();
 void draw();

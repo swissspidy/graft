@@ -5,10 +5,13 @@ import type { Spec } from '../spec/types.ts';
 import type { Surface } from '../surface/types.ts';
 import type { Verification } from '../verifier/run.ts';
 
+/** Which compiler or authoring step is asking the model. */
+export type ModelPurpose = 'checks' | 'ui' | 'draft';
+
 /** One structured-output request to a model. */
 export interface ModelRequest {
 	/** Which compiler phase is asking. */
-	purpose: 'checks' | 'ui';
+	purpose: ModelPurpose;
 	/** Stable per surface and spec: suitable for prompt caching. */
 	system: string;
 	prompt: string;
@@ -65,12 +68,12 @@ export interface CompileOptions {
 }
 
 export type CompileEvent =
-	| { type: 'request'; purpose: ModelRequest['purpose']; attempt: number }
-	| { type: 'rejected'; purpose: ModelRequest['purpose']; attempt: number; problems: string[] }
+	| { type: 'request'; purpose: 'checks' | 'ui'; attempt: number }
+	| { type: 'rejected'; purpose: 'checks' | 'ui'; attempt: number; problems: string[] }
 	| { type: 'verified'; attempt: number; passed: boolean };
 
 export interface CompileAttempt {
-	phase: ModelRequest['purpose'];
+	phase: 'checks' | 'ui';
 	/** Problems that sent this attempt back; empty for the accepted one. */
 	problems: string[];
 	diagnostics: Diagnostic[];

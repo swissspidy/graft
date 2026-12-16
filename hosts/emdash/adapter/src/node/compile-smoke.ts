@@ -14,7 +14,7 @@ import { startSandbox, verifyInEmDash } from './sandbox.ts';
 const example = (await loadExamples()).find((e) => e.name === 'publish-queue')!;
 const { source, spec, build: handwritten, surface } = example;
 
-const answers = {
+const answers: Record<'checks' | 'ui', unknown[]> = {
 	checks: [modelAnswers(handwritten).checks],
 	ui: [modelAnswers(handwritten, { queue: { collection: 'posts', order: 'asc' } }).ui, modelAnswers(handwritten).ui],
 };
@@ -22,7 +22,8 @@ const prompts: string[] = [];
 const model: ModelClient = {
 	async generate(request) {
 		prompts.push(request.prompt);
-		return { output: answers[request.purpose].shift(), model: 'scripted' };
+		const queue = request.purpose === 'checks' || request.purpose === 'ui' ? answers[request.purpose] : [];
+		return { output: queue.shift(), model: 'scripted' };
 	},
 };
 

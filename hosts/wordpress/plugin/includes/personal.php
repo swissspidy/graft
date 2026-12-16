@@ -66,7 +66,7 @@ function self_service_scopes(): array {
 	$scopes = array_values(
 		array_filter(
 			array_map( 'strval', array_keys( surface_scopes() ) ),
-			static fn( string $scope ): bool => ':read' === substr( $scope, -5 ) && true === policy_allows_scopes( array( $scope ) )
+			static fn( string $scope ): bool => ':read' === substr( $scope, -5 ) && 'ai:read' !== $scope && true === policy_allows_scopes( array( $scope ) )
 		)
 	);
 	/**

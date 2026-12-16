@@ -252,6 +252,10 @@ function surface_scopes(): array {
 			'title' => __( 'See your own profile', 'graft' ),
 			'host'  => array( 'read' ),
 		),
+		'ai:read'             => array(
+			'title' => __( 'Classify or extract structured fields from text using the site AI provider', 'graft' ),
+			'host'  => array( 'edit_posts' ),
+		),
 	);
 
 	/**
@@ -308,6 +312,14 @@ function surface_capability_map(): array {
 		'users.current'              => array(
 			'ability' => 'core/get-user-info',
 			'scopes'  => array( 'users.current:read' ),
+		),
+		'ai.classify'                => array(
+			'ability' => 'graft/ai-classify',
+			'scopes'  => array( 'ai:read' ),
+		),
+		'ai.extract'                 => array(
+			'ability' => 'graft/ai-extract',
+			'scopes'  => array( 'ai:read' ),
 		),
 	);
 

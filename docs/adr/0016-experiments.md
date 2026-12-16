@@ -1,6 +1,6 @@
 # ADR 0016: Experiments: a customization for a share of its audience
 
-- Status: Accepted (WordPress)
+- Status: Removed (trimmed after [the lab](https://github.com/swissspidy/lab) was archived)
 - Date: 2026-11-15
 - Builds on: [ADR 0010](0010-scheduled-actions.md), [ADR 0013](0013-operating-and-recovering.md), [ADR 0015](0015-website-host.md)
 

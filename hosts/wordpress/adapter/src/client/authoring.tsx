@@ -1,14 +1,15 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostGuide } from '../guide.ts';
 
 /**
- * Writing a customization in wp-admin: a spec editor that validates against
- * this site's surface as you type, and compiles in the browser. Model
- * requests go through the site (POST /graft/v1/generate → the WordPress AI
- * client), so no provider key reaches the browser.
+ * Writing a customization in wp-admin: describe what you want in plain
+ * English to draft a spec, or edit the spec IR directly with live validation
+ * against this site's surface, and compile in the browser. Model requests go
+ * through the site (POST /graft/v1/generate → the WordPress AI client), so
+ * no provider key reaches the browser.
  */
 
 export const TEMPLATE = `---
@@ -87,6 +88,9 @@ export function Authoring({
 	initialPersonal = false,
 	imported = false,
 }: AuthoringProps) {
+	const [request, setRequest] = useState('');
+	const [drafting, setDrafting] = useState(false);
+	const [questions, setQuestions] = useState<string[]>([]);
 	const [source, setSource] = useState(initialSource ?? TEMPLATE);
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
@@ -105,6 +109,38 @@ export function Authoring({
 	// A customization for oneself is shown to its author as one of the roles its spec names: its checks ran as those.
 	const audience = validation.spec?.manifest.audience ?? [];
 	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
+
+	const draft = async () => {
+		const trimmed = request.trim();
+		if (!trimmed) {
+			return;
+		}
+		setDrafting(true);
+		setError(null);
+		setQuestions([]);
+		try {
+			const drafted = await draftSpec({
+				request: trimmed,
+				surface,
+				model: restModel,
+				...(personal ? { scope: 'user' as const, roles } : {}),
+			});
+			if (drafted.spec) {
+				setSource(drafted.spec);
+				setDebounced(drafted.spec);
+			}
+			if (drafted.questions && drafted.questions.length > 0) {
+				setQuestions(drafted.questions);
+			}
+			if (!drafted.ok) {
+				setError(drafted.errors.join(' ') || 'Could not draft a valid spec from that description. Try adding more specific details.');
+			}
+		} catch (e) {
+			setError((e as { message?: string }).message ?? 'Drafting failed.');
+		} finally {
+			setDrafting(false);
+		}
+	};
 
 	const build = async () => {
 		const parsed = validateSpec(source, { surface });
@@ -194,8 +230,46 @@ export function Authoring({
 
 	const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 	const warnings = validation.diagnostics.filter((d) => d.severity === 'warning');
+	const working = busy || drafting;
 	return (
 		<div className="graft-authoring" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+			<div data-graft-describe-box="" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+				<div>
+					<label htmlFor="graft-spec-request">
+						<strong>Describe what you want</strong>
+					</label>{' '}
+					<span id="graft-spec-request-hint" className="description">
+						Plain English; Graft drafts a spec with objective acceptance criteria you can review below.
+					</span>
+				</div>
+				<div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+					<textarea
+						id="graft-spec-request"
+						value={request}
+						onChange={(event) => setRequest(event.target.value)}
+						rows={3}
+						placeholder="e.g. A dashboard widget listing pending posts older than 3 days with a quick approve button for editors."
+						aria-describedby="graft-spec-request-hint"
+						style={{ flex: 1 }}
+						disabled={working}
+					/>
+					<Button variant="secondary" isBusy={drafting} disabled={working || request.trim().length === 0} onClick={() => void draft()}>
+						Draft spec
+					</Button>
+				</div>
+				{questions.length > 0 ? (
+					<Notice status="info" isDismissible={false}>
+						<div data-graft-draft-questions="">
+							<strong>Clarifying questions:</strong>
+							<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
+								{questions.map((q, i) => (
+									<li key={i}>{q}</li>
+								))}
+							</ul>
+						</div>
+					</Notice>
+				) : null}
+			</div>
 			<div>
 				<label htmlFor="graft-spec-source">
 					<strong>Spec</strong>
@@ -215,7 +289,7 @@ export function Authoring({
 				aria-describedby="graft-spec-source-hint graft-spec-diagnostics"
 				aria-invalid={current && errors.length > 0 ? true : undefined}
 				style={{ fontFamily: 'Menlo, Consolas, monospace', width: '100%' }}
-				disabled={busy}
+				disabled={working}
 			/>
 			<ul id="graft-spec-diagnostics" className="graft-diagnostics" aria-live="polite">
 				{current && validation.ok && errors.length === 0 ? <li>Valid for this site.</li> : null}

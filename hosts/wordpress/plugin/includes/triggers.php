@@ -64,7 +64,7 @@ function trigger_events(): array {
  * @return array<string, mixed>|null
  */
 function surface_triggers(): ?array {
-	$unattended = array( 'posts.list', 'terms.list', 'posts.set_terms', 'posts.update_fields', 'posts.update_meta', 'posts.update_status' );
+	$unattended = array( 'posts.list', 'terms.list', 'posts.set_terms', 'posts.update_fields', 'posts.update_meta', 'posts.update_status', 'ai.classify', 'ai.extract' );
 	$map        = surface_capability_map();
 	$triggers   = array(
 		'minInterval'         => HOUR_IN_SECONDS,

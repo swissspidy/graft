@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { headingOf, slotPropsUsedA2UI, type A2UIBuild } from '../src/index.ts';
+import { headingOf, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
+
+const host: A2UIHost = { catalogId: 'graft:acme' };
+
+const makeBuild = (components: A2UIBuild['ui']['components'], events: A2UIBuild['events'] = {}): A2UIBuild =>
+	({
+		data: {},
+		ui: { protocol: 'a2ui/v1.0', catalogId: 'graft:acme', components },
+		events,
+	}) as unknown as A2UIBuild;
 
 describe('headings in Text', () => {
 	it('read one Markdown heading line, with or without closing hashes', () => {
@@ -36,3 +45,144 @@ describe('slot props a surface reads', () => {
 		expect(slotPropsUsedA2UI(build)).toEqual(['posts']);
 	});
 });
+
+describe('hidden containers and tables', () => {
+	const ctx = {
+		data: {
+			items: {
+				items: [
+					{ id: 1, title: 'Open A' },
+					{ id: 2, title: 'Open B' },
+				],
+			},
+		},
+		slot: {},
+		can: () => false,
+	};
+
+	it('emits buttons inside hidden Column, Row and Card as unavailable without leaking texts or inputs', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', children: ['visible_text', 'hidden_col', 'hidden_row', 'hidden_card'] },
+				{ id: 'visible_text', component: 'Text', text: 'Visible heading' },
+				{ id: 'hidden_col', component: 'Column', visible: false, children: ['secret_text', 'secret_input', 'col_btn'] },
+				{ id: 'secret_text', component: 'Text', text: 'Secret text' },
+				{ id: 'secret_input', component: 'TextField', label: 'Secret note', value: { '@path': '/note' } },
+				{ id: 'col_btn', component: 'Button', actionId: 'publish', child: 'col_btn_label', action: { event: { name: 'publish', context: { id: 1 } } } },
+				{ id: 'col_btn_label', component: 'Text', text: 'Publish' },
+				{ id: 'hidden_row', component: 'Row', visible: false, children: ['row_btn'] },
+				{ id: 'row_btn', component: 'Button', actionId: 'archive', child: 'row_btn_label', action: { event: { name: 'archive', context: { id: 2 } } } },
+				{ id: 'row_btn_label', component: 'Text', text: 'Archive' },
+				{ id: 'hidden_card', component: 'Card', visible: false, child: 'card_inner' },
+				{ id: 'card_inner', component: 'Column', children: ['card_text', 'card_btn'] },
+				{ id: 'card_text', component: 'Text', text: 'Hidden card text' },
+				{ id: 'card_btn', component: 'Button', actionId: 'delete', child: 'card_btn_label', action: { event: { name: 'delete', context: { id: 3 } } } },
+				{ id: 'card_btn_label', component: 'Text', text: 'Delete' },
+			],
+			{
+				publish: { call: 'items.publish', input: { id: { $context: 'id' } } },
+				archive: { call: 'items.archive', input: { id: { $context: 'id' } } },
+				delete: { call: 'items.delete', input: { id: { $context: 'id' } } },
+			},
+		);
+
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.texts).toEqual(['Visible heading']);
+		expect(snapshot.inputs).toBeUndefined();
+		expect(snapshot.tables).toEqual([]);
+		expect(snapshot.actions).toEqual([
+			expect.objectContaining({ id: 'publish', available: false, action: expect.objectContaining({ capability: 'items.publish', input: { id: 1 } }) }),
+			expect.objectContaining({ id: 'archive', available: false, action: expect.objectContaining({ capability: 'items.archive', input: { id: 2 } }) }),
+			expect.objectContaining({ id: 'delete', available: false, action: expect.objectContaining({ capability: 'items.delete', input: { id: 3 } }) }),
+		]);
+	});
+
+	it('emits rowActions of a hidden Table as unavailable with each row record preserved, without leaking the table', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', children: ['hidden_table'] },
+				{
+					id: 'hidden_table',
+					component: 'Table',
+					visible: false,
+					rows: { '@path': '/items/items' },
+					fields: [{ id: 'title', label: 'Title', primary: true }],
+					rowActions: [
+						{ id: 'close', label: 'Close', action: { event: { name: 'close', context: { id: { '@path': 'id' } } } } },
+					],
+					empty: 'No items',
+				},
+			],
+			{
+				close: { call: 'items.close', input: { id: { $context: 'id' } } },
+			},
+		);
+
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.tables).toEqual([]);
+		expect(snapshot.texts).toEqual([]);
+		expect(snapshot.actions).toEqual([
+			expect.objectContaining({
+				id: 'close',
+				available: false,
+				row: { id: 1, title: 'Open A' },
+				action: expect.objectContaining({ capability: 'items.close', input: { id: 1 } }),
+			}),
+			expect.objectContaining({
+				id: 'close',
+				available: false,
+				row: { id: 2, title: 'Open B' },
+				action: expect.objectContaining({ capability: 'items.close', input: { id: 2 } }),
+			}),
+		]);
+	});
+
+	it('emits buttons inside a hidden Card template without leaking a table', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', visible: false, children: { componentId: 'item_card', path: '/items/items' } },
+				{ id: 'item_card', component: 'Card', child: 'item_col' },
+				{ id: 'item_col', component: 'Column', children: ['item_title', 'item_btn'] },
+				{ id: 'item_title', component: 'Text', text: { '@path': 'title' } },
+				{ id: 'item_btn', component: 'Button', actionId: 'close', child: 'item_btn_label', action: { event: { name: 'close', context: { id: { '@path': 'id' } } } } },
+				{ id: 'item_btn_label', component: 'Text', text: 'Close' },
+			],
+			{
+				close: { call: 'items.close', input: { id: { $context: 'id' } } },
+			},
+		);
+
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.tables).toEqual([]);
+		expect(snapshot.texts).toEqual([]);
+		expect(snapshot.actions).toEqual([
+			expect.objectContaining({ id: 'close', available: false, row: { id: 1, title: 'Open A' } }),
+			expect.objectContaining({ id: 'close', available: false, row: { id: 2, title: 'Open B' } }),
+		]);
+	});
+
+	it('does not block a visible sibling Button when a hidden container references the same Button first', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', children: ['hidden_col', 'visible_col'] },
+				{ id: 'hidden_col', component: 'Column', visible: false, children: ['shared_btn'] },
+				{ id: 'visible_col', component: 'Column', visible: true, children: ['shared_btn'] },
+				{ id: 'shared_btn', component: 'Button', actionId: 'publish', child: 'btn_label', action: { event: { name: 'publish' } } },
+				{ id: 'btn_label', component: 'Text', text: 'Publish' },
+			],
+			{
+				publish: { call: 'items.close', input: { id: 1 } },
+			},
+		);
+
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.problems).toBeUndefined();
+		expect(snapshot.actions).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: 'publish', available: false }),
+				expect.objectContaining({ id: 'publish', available: true }),
+			]),
+		);
+	});
+});
+

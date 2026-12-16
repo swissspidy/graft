@@ -47,8 +47,9 @@ export {
 	type SnapshotInput,
 	type SnapshotTable,
 } from './verifier/snapshot.ts';
-export { matchesRecord, verificationProblem, verifyBuild, type CheckResult, type Verification, type VerifyOptions } from './verifier/run.ts';
+export { expectationProblem, matchesRecord, verificationProblem, verifyBuild, type CheckResult, type Verification, type VerifyOptions } from './verifier/run.ts';
 export { buildHash, compileSpec, COMPILER_VERSION } from './compiler/compile.ts';
+export { describeSurfaceForDraft, draftSpec, type DraftSpecOptions, type DraftSpecResult } from './compiler/draft.ts';
 export { modelAnswers } from './compiler/answers.ts';
 export { assembleChecks, assembleUnverifiable } from './compiler/assemble.ts';
 export { checksOutputSchema, usableCapabilities } from './compiler/schemas.ts';
@@ -60,6 +61,7 @@ export type {
 	CompileResult,
 	HostGuide,
 	ModelClient,
+	ModelPurpose,
 	ModelRequest,
 	ModelResponse,
 } from './compiler/types.ts';
