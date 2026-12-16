@@ -73,6 +73,30 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   **Check and upgrade** does not replace a build a maintainer shipped:
   their next bundle does.
 
+### EmDash and the extension hold outdated builds back
+
+Neither host runs the ladder on its own after an update. Both stop
+serving a build in an earlier protocol, say why, and take a replacement
+through the path they already use for new builds.
+
+- EmDash serves an active version only when its build is in the current
+  protocol, as it already requires the current surface. The Manage tab
+  says that the version was built for an earlier version of Graft. To
+  upgrade, export the site with `graft site pull`, run
+  `graft canary --regenerate --out <dir>` with the site's surface as
+  both `--from` and `--to`, and install each upgraded build with
+  `graft site install`. Its verified build goes live at once when it
+  needs no scope beyond the grant. The canary report names the outdated
+  builds, with or without `--regenerate`.
+- The extension treats such a build like one for another surface: it is
+  not served, previewed or triggered, and the options page says why.
+  Its builds come only from the bundles it ships, and every update of
+  the extension installs them again. A bundle compiled for the new
+  version replaces the build and keeps the grant while the spec version
+  is the same. To make one, compile the spec again and write the bundle
+  (`bundle:extension`). `drift:extension --spec` lists an outdated build
+  as a failed upgrade: it has no model to regenerate with.
+
 ## Consequences
 
 - An update of Graft that changes the UI format no longer requires every
@@ -91,6 +115,6 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
 - A hidden customization's triggers do not run either, and the events
   they missed are not replayed once it is back. The same holds after a
   surface change.
-- The EmDash host and the browser extension run the same ladder when
-  their own upgrades run (the canary, drift). Neither yet starts the
-  ladder for a protocol change on its own.
+- On EmDash and in the extension, an outdated customization stays
+  hidden until someone runs the canary or ships a new bundle. Neither
+  host compiles on its own.

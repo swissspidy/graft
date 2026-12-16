@@ -1,5 +1,5 @@
 import { hasPermission } from '../host/permissions.ts';
-import { compileSchema, evaluate, extractRefs, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
+import { compileSchema, evaluate, extractRefs, uiFormatOf, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
 import { findAction, readValue, withState, type Block, type Rendered } from '../host/blocks.ts';
 import { nextA2UIState, renderA2UI } from '../host/a2ui.ts';
 import { createCan } from '../host/can.ts';
@@ -37,12 +37,15 @@ export interface Served {
 
 export type Call = (capability: string, input: unknown) => Promise<unknown>;
 
-/** Active customizations whose build targets the current surface. */
+/**
+ * Active customizations whose build targets the current surface, in the
+ * version of its UI format this Graft draws (ADR 0019).
+ */
 export async function servable(store: Store, surface: Surface): Promise<Served[]> {
 	const served: Served[] = [];
 	for (const record of await store.list()) {
 		const version = activeVersion(record);
-		if (!version?.build || version.build.surface.hash !== surface.hash) {
+		if (!version?.build || version.build.surface.hash !== surface.hash || uiFormatOf(version.build)?.outdated?.(version.build)) {
 			continue;
 		}
 		const manifest = validateSpec(version.source).spec?.manifest;

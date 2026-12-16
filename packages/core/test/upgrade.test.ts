@@ -367,6 +367,24 @@ describe('upgrading a build whose UI format moved on', () => {
 		]);
 	});
 
+	it('is caught by a canary between two copies of the same surface, which says why', async () => {
+		const { runCanary, formatCanaryReport } = await import('../src/index.ts');
+		const report = await runCanary({
+			corpus: [
+				{ tenant: 'north', source: specSource, build: await outdatedBuild(), grant },
+				{ tenant: 'south', source: specSource, build: await pageBuild(), grant },
+			],
+			from: surface,
+			to: surface,
+			verify: (candidate, s, g) => verifyBuild({ build: candidate, spec: s, surface, sandbox: fakeSandbox(), createCan, grant: g }),
+		});
+		expect(report.entries.map((e) => [e.tenant, e.outcome, e.outdated])).toEqual([
+			['north', 'failed', 'the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0'],
+			['south', 'survived', undefined],
+		]);
+		expect(formatCanaryReport(report)).toContain('failed          the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0');
+	});
+
 	it('rewrites it mechanically, verifies it with the frozen checks, and serves it as migrated', async () => {
 		const original = await outdatedBuild();
 		const result = await withRewrite(

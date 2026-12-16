@@ -1,3 +1,4 @@
+import { uiFormatOf } from '../build/format.ts';
 import type { Build, Check } from '../build/types.ts';
 import { hashSpec } from '../spec/hash.ts';
 import type { Spec } from '../spec/types.ts';
@@ -32,6 +33,8 @@ export interface CanaryEntry {
 	specHash: string;
 	outcome: UpgradeOutcome;
 	changes: string[];
+	/** Why the build's UI had to be rewritten: it is in a format this version of Graft no longer draws (ADR 0019). */
+	outdated?: string;
 	path: UpgradeStep[];
 	extraScopes?: string[];
 	/** Scopes its triggers need beyond their grants, by trigger (needs_approval). */
@@ -84,6 +87,10 @@ export async function runCanary(options: CanaryOptions): Promise<CanaryReport> {
 			path: result.path,
 			shared,
 		};
+		const outdated = uiFormatOf(item.build)?.outdated?.(item.build);
+		if (outdated) {
+			entry.outdated = outdated;
+		}
 		if (result.build) {
 			entry.build = result.build;
 		}
@@ -149,7 +156,7 @@ export function formatCanaryReport(report: CanaryReport): string {
 	const lines = [`Canary: ${report.from.hostVersion} → ${report.to.hostVersion}`, ''];
 	const width = Math.max(...report.entries.map((e) => `${e.tenant} / ${e.spec}`.length), 10);
 	for (const entry of report.entries) {
-		let detail = entry.changes.join('; ') || 'nothing it uses changed';
+		let detail = [...entry.changes, ...(entry.outdated ? [entry.outdated] : [])].join('; ') || 'nothing it uses changed';
 		if (entry.outcome === 'reanchored' && entry.build) {
 			detail = `moved to ${entry.build.mount.slot}`;
 		} else if (entry.outcome === 'needs_approval') {
