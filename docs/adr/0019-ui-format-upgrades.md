@@ -84,7 +84,13 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   A build made on the site for a managed customization, for a surface
   the bundle has none for, is the site's: **Check and upgrade** and the
   REST route replace it. Only the bundle installer marks a build as the
-  maintainer's (`runner: managed`).
+  maintainer's (`runner: managed`), whatever runner the bundle carries,
+  and a sync marks a build it kept from an earlier install the same way
+  when it is the one the bundle ships. The installer approves a version
+  only when the build for the live surface is the maintainer's: a build
+  made on the site that needs more than the grant waits, until the
+  maintainer's next bundle ships a build for that surface and replaces
+  it.
 - **Check and upgrade** says before it starts when rebuilding would send
   a customization's spec, checks and earlier build to the site's AI
   service.

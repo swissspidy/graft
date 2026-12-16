@@ -774,9 +774,13 @@ $bundle                  = array(
 			'build'        => $old_ui,
 			'verification' => array( 'passed' => true ),
 		),
+		// A bundle exported after an import on another site carries that site's runner.
 		array(
 			'build'        => $stale['build'],
-			'verification' => array( 'passed' => true ),
+			'verification' => array(
+				'passed' => true,
+				'runner' => 'browser-import',
+			),
 		),
 	),
 );
@@ -787,6 +791,8 @@ $installed         = Graft\version_record( Graft\get_version_post( 'stale-drafts
 check( 'a managed bundle is installed and active without an administrator', 'active' === $installed['state'] && 'policy' === ( $installed['grant']['approved_by'] ?? null ), $report );
 check( 'with its build in the UI protocol the site draws', Graft\UI_PROTOCOL === ( $installed['builds'][ $stale['build']['surface']['hash'] ]['build']['ui']['protocol'] ?? null ), $installed['builds'] ?? null );
 check( 'it is marked as managed', 'Acme Agency' === Graft\managed_by( 'stale-drafts' ) );
+$shipped_hash = $stale['build']['surface']['hash'];
+check( 'and its build as the maintainer\'s, whatever runner the bundle carried', 'managed' === ( $installed['builds'][ $shipped_hash ]['verification']['runner'] ?? null ), $installed['builds'][ $shipped_hash ]['verification'] ?? null );
 // After an update of Graft, the maintainer's next bundle replaces the build in the earlier protocol.
 $here                       = Graft\current_surface( true )['hash'];
 $rebuilt                    = $stale['build'];
@@ -846,6 +852,41 @@ $site_made = rest(
 );
 $runner    = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['builds'][ $here ]['verification']['runner'] ?? null;
 check( 'but a build made on this site can be replaced, and not passed off as the maintainer\'s', 200 === $site_made['status'] && 'managed' !== $runner, array( $site_made['status'], $site_made['code'] ?? null, $runner ) );
+// A build an earlier install kept the bundle's runner for is marked as the maintainer's on the next sync.
+$managed_post                                  = Graft\get_version_post( 'stale-drafts', 1 );
+$managed_builds                                = Graft\stored_builds( $managed_post->ID );
+$managed_builds->{ $shipped_hash }->verification->runner = 'browser-import';
+Graft\set_json_meta( $managed_post->ID, '_graft_builds', $managed_builds );
+Graft\sync_managed( true );
+$reconciled = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['builds'][ $shipped_hash ]['verification']['runner'] ?? null;
+check( 'a sync marks the build it ships as the maintainer\'s again', 'managed' === $reconciled, $reconciled );
+// A build made on this site that needs more than the grant waits: the policy approves only what the maintainer shipped.
+Graft\transition( Graft\get_version_post( 'stale-drafts', 1 ), 'host_changed' );
+$wider                       = $rebuilt;
+$wider['refs']['scopes'][]   = 'posts.publish:write';
+$site_wider = rest(
+	'POST',
+	'/graft/v1/specs/stale-drafts/versions/1/builds',
+	array(
+		'build'        => $wider,
+		'verification' => array( 'passed' => true, 'runner' => 'browser-upgrade' ),
+	)
+);
+Graft\sync_managed( true );
+$site_waits = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
+check(
+	'a wider build made on this site is not approved by the next sync',
+	'needs_approval' === ( $site_wider['data']['state'] ?? null ) && 'needs_approval' === $site_waits['state'] && ! in_array( 'posts.publish:write', (array) ( $site_waits['grant']['scopes'] ?? array() ), true ),
+	array( $site_wider['status'], $site_wider['data']['state'] ?? $site_wider['code'] ?? null, $site_waits['state'], $site_waits['grant'] )
+);
+file_put_contents( "$dir/stale-drafts.json", wp_json_encode( $shipped ) );
+Graft\sync_managed( true );
+$replaced = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) );
+check(
+	'until the maintainer\'s next bundle replaces it and puts the customization back',
+	'active' === $replaced['state'] && 'managed' === ( $replaced['builds'][ $here ]['verification']['runner'] ?? null ) && ! in_array( 'posts.publish:write', (array) ( $replaced['grant']['scopes'] ?? array() ), true ),
+	array( $replaced['state'], $replaced['builds'][ $here ]['verification'] ?? null, $replaced['grant'] )
+);
 unlink( "$dir/stale-drafts.json" );
 Graft\sync_managed( true );
 check( 'a managed customization whose bundle is gone is archived', 'archived' === Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['state'] && null === Graft\managed_by( 'stale-drafts' ) );

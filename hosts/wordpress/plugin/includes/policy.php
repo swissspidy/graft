@@ -458,25 +458,41 @@ function install_managed( array $bundle ) {
 		if ( ! is_array( $entry['build'] ?? null ) || empty( $entry['verification']['passed'] ) || ! surface_snapshot( (string) ( $entry['build']['surface']['hash'] ?? '' ) ) || UI_PROTOCOL !== ( $entry['build']['ui']['protocol'] ?? null ) ) {
 			continue;
 		}
-		// A build already there stays, unless it is in a UI protocol the site no longer draws: the maintainer's replaces it.
-		// A version still upgrading takes the build for the live surface again, so a sync cut short after saving
-		// it finishes the job. Builds for other surfaces stay.
+		// A build the maintainer shipped stays, unless it is in a UI protocol the site no longer draws: their next
+		// one replaces it. A version still upgrading takes the build for the live surface again, so a sync cut short
+		// after saving it finishes the job. A build made on this site for a surface the bundle ships is replaced
+		// (ADR 0019). Builds for other surfaces stay.
 		$current  = version_record( get_version_post( $spec_id, $record['version'] ) );
 		$hash     = (string) $entry['build']['surface']['hash'];
 		$occupant = $current['builds'][ $hash ]['build'] ?? null;
 		$retry    = 'upgrading' === $current['state'] && ( current_surface()['hash'] ?? null ) === $hash;
-		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) && ! $retry ) {
-			continue;
-		}
 		$raw      = $bundle['raw_builds'][ $i ]->build ?? $entry['build'];
-		$attached = attach_build( $spec_id, $record['version'], $raw, $entry['verification'] + array( 'runner' => 'managed' ) );
+		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) && ! $retry ) {
+			if ( 'managed' === ( $current['builds'][ $hash ]['verification']['runner'] ?? null ) ) {
+				continue;
+			}
+			// The build there is the one this bundle ships, kept with the runner the bundle carried by an install
+			// before ADR 0019: it is marked as the maintainer's.
+			if ( wp_json_encode( $occupant ) === wp_json_encode( json_decode( (string) wp_json_encode( $raw ), true ) ) ) {
+				$post   = get_version_post( $spec_id, $record['version'] );
+				$stored = stored_builds( $post->ID );
+				$stored->{ $hash }->verification = (object) array_merge( (array) ( $stored->{ $hash }->verification ?? array() ), array( 'runner' => 'managed' ) );
+				set_json_meta( $post->ID, '_graft_builds', $stored );
+				continue;
+			}
+		}
+		// Only the installer marks a build as the maintainer's, and it always does: a bundle may carry another runner.
+		$attached = attach_build( $spec_id, $record['version'], $raw, array_merge( (array) $entry['verification'], array( 'runner' => 'managed' ) ) );
 		if ( is_wp_error( $attached ) ) {
 			return $attached;
 		}
 	}
 
 	$record = version_record( get_version_post( $spec_id, $record['version'] ) );
-	if ( 'needs_approval' === $record['state'] ) {
+	// The policy approves what the maintainer shipped. Approval grants what the build for the live surface needs,
+	// so a build made on this site there (ADR 0019) waits for the maintainer's next bundle instead.
+	$live = $record['builds'][ current_surface()['hash'] ?? '' ] ?? null;
+	if ( 'needs_approval' === $record['state'] && ( null === $live || 'managed' === ( $live['verification']['runner'] ?? null ) ) ) {
 		$record = approve_version( $spec_id, $record['version'], 'policy' );
 		if ( is_wp_error( $record ) ) {
 			return $record;
