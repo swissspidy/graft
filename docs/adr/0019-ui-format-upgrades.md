@@ -81,6 +81,10 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   a current one. A sync cut short after saving the build finishes it on
   the next run. **Check and upgrade** does not replace a build a
   maintainer shipped, and the version says that their next bundle does.
+  A build made on the site for a managed customization, for a surface
+  the bundle has none for, is the site's: **Check and upgrade** and the
+  REST route replace it. Only the bundle installer marks a build as the
+  maintainer's (`runner: managed`).
 - **Check and upgrade** says before it starts when rebuilding would send
   a customization's spec, checks and earlier build to the site's AI
   service.

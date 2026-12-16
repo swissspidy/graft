@@ -833,6 +833,19 @@ $swap = rest(
 	)
 );
 check( 'nor replace the build its maintainer shipped', 403 === $swap['status'] && 'graft_managed' === $swap['code'], $swap );
+// A build made on this site for a managed customization is the site's to replace, and only the bundle installer
+// marks a build as the maintainer's.
+Graft\attach_build( 'stale-drafts', 1, $rebuilt, array( 'passed' => true, 'runner' => 'browser-upgrade' ) );
+$site_made = rest(
+	'POST',
+	'/graft/v1/specs/stale-drafts/versions/1/builds',
+	array(
+		'build'        => $rebuilt,
+		'verification' => array( 'passed' => true, 'runner' => 'managed' ),
+	)
+);
+$runner    = Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['builds'][ $here ]['verification']['runner'] ?? null;
+check( 'but a build made on this site can be replaced, and not passed off as the maintainer\'s', 200 === $site_made['status'] && 'managed' !== $runner, array( $site_made['status'], $site_made['code'] ?? null, $runner ) );
 unlink( "$dir/stale-drafts.json" );
 Graft\sync_managed( true );
 check( 'a managed customization whose bundle is gone is archived', 'archived' === Graft\version_record( Graft\get_version_post( 'stale-drafts', 1 ) )['state'] && null === Graft\managed_by( 'stale-drafts' ) );

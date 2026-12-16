@@ -66,7 +66,7 @@ interface VersionRecord {
 	manifest: { permissions: string[]; audience?: string[]; mount: { slot: string }; triggers?: Record<string, SpecTrigger> };
 	grant: { scopes: string[]; triggers?: Record<string, string[]> } | null;
 	hash: string;
-	builds: Record<string, { build: Build; verification: { passed: boolean } | null; attached: string }>;
+	builds: Record<string, { build: Build; verification: { passed: boolean; runner?: string } | null; attached: string }>;
 }
 
 interface SpecRecord {
@@ -162,8 +162,8 @@ function Version({
 					<strong>Not showing.</strong> {version.not_served.message}
 				</p>
 			) : null}
-			{/* Check and upgrade does not replace a build a maintainer shipped (ADR 0019). */}
-			{managed && version.state === 'upgrading' && current ? (
+			{/* Check and upgrade does not replace a build a maintainer shipped; one made on this site it does (ADR 0019). */}
+			{managed && version.state === 'upgrading' && current?.verification?.runner === 'managed' ? (
 				<p data-graft-managed-upgrade="">Its maintainer replaces this build with their next bundle.</p>
 			) : null}
 
@@ -579,7 +579,7 @@ function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[
 			continue;
 		}
 		// The build a maintainer shipped for this surface is replaced by their next bundle, not from here (the site refuses it).
-		if (spec.managed_by && ready) {
+		if (spec.managed_by && ready?.verification?.runner === 'managed') {
 			continue;
 		}
 		// A verified build for this surface in the protocol drawn now is checked again as it is; otherwise the latest verified one is carried over.
