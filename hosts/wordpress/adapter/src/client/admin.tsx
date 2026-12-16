@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, Spinner } from '@wordpress/components';
-import { describeCheck, describeWhen, triggerLimit, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { describeCheck, describeWhen, triggerLimit, uiFormatOf, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { playgroundVersion } from '../playground-version.ts';
 import '../a2ui.ts';
@@ -582,9 +582,13 @@ function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[
 		if (spec.managed_by && ready) {
 			continue;
 		}
-		const previous = Object.values(version.builds)
-			.filter((entry) => entry.verification?.passed)
-			.sort((a, b) => b.attached.localeCompare(a.attached))[0];
+		// A verified build for this surface in the protocol drawn now is checked again as it is; otherwise the latest verified one is carried over.
+		const current = ready?.verification?.passed && !uiFormatOf(ready.build)?.outdated?.(ready.build) ? ready : undefined;
+		const previous =
+			current ??
+			Object.values(version.builds)
+				.filter((entry) => entry.verification?.passed)
+				.sort((a, b) => b.attached.localeCompare(a.attached))[0];
 		if (previous) {
 			candidates.push({ specId: spec.spec_id, title: spec.title, version: version.version, source: version.source, grant: version.grant?.scopes ?? [], ...(version.grant?.triggers ? { triggerGrant: version.grant.triggers } : {}), build: previous.build });
 		}
