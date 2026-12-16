@@ -246,16 +246,35 @@ function execute_save_spec( array $input ) {
  * @return array<string, mixed>|WP_Error
  */
 function execute_attach_build( array $input ) {
-	$spec_id = (string) $input['spec_id'];
-	$version = (int) $input['version'];
-	if ( null !== managed_by( $spec_id ) ) {
-		return new WP_Error( 'graft_managed', __( 'Managed customizations cannot be modified here.', 'graft' ), array( 'status' => 403 ) );
-	}
+	$spec_id      = (string) $input['spec_id'];
+	$version      = (int) $input['version'];
+	$build        = (array) $input['build'];
+	$verification = isset( $input['verification'] ) && is_array( $input['verification'] ) ? $input['verification'] : null;
+
 	if ( ! current_user_can( 'manage_options' ) ) {
 		if ( ! owns_personal( $spec_id ) ) {
 			return new WP_Error( 'graft_forbidden', __( 'You can only attach builds to your own customizations.', 'graft' ), array( 'status' => 403 ) );
 		}
+		if ( ! is_array( $verification ) || empty( $verification['passed'] ) ) {
+			return new WP_Error( 'graft_unverified', __( 'Your customization can only be saved once its checks pass.', 'graft' ), array( 'status' => 400 ) );
+		}
+		$verification['runner'] = 'author';
 	}
-	$verification = isset( $input['verification'] ) && is_array( $input['verification'] ) ? $input['verification'] : null;
-	return attach_build( $spec_id, $version, (array) $input['build'], $verification );
+	// Only the bundle installer marks a build as its maintainer's.
+	if ( is_array( $verification ) && 'managed' === ( $verification['runner'] ?? null ) ) {
+		unset( $verification['runner'] );
+	}
+	// A managed customization can be carried over to a surface it has no build for (an upgrade
+	// on this site), and a build made on this site can be replaced. The build its maintainer
+	// shipped for a surface is not replaced from here (ADR 0019).
+	$hash         = (string) ( $build['surface']['hash'] ?? '' );
+	$version_post = get_version_post( $spec_id, $version );
+	$occupant     = $version_post ? ( version_record( $version_post )['builds'][ $hash ] ?? null ) : null;
+	if ( null !== $occupant && 'managed' === ( $occupant['verification']['runner'] ?? null ) ) {
+		$allowed = policy_allows_changing( $spec_id );
+		if ( is_wp_error( $allowed ) ) {
+			return $allowed;
+		}
+	}
+	return attach_build( $spec_id, $version, $build, $verification );
 }
