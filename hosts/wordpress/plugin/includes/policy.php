@@ -459,10 +459,13 @@ function install_managed( array $bundle ) {
 			continue;
 		}
 		// A build already there stays, unless it is in a UI protocol the site no longer draws: the maintainer's replaces it.
-		// A version still upgrading takes it again, so a sync cut short after saving the build finishes the job.
+		// A version still upgrading takes the build for the live surface again, so a sync cut short after saving
+		// it finishes the job. Builds for other surfaces stay.
 		$current  = version_record( get_version_post( $spec_id, $record['version'] ) );
-		$occupant = $current['builds'][ $entry['build']['surface']['hash'] ]['build'] ?? null;
-		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) && 'upgrading' !== $current['state'] ) {
+		$hash     = (string) $entry['build']['surface']['hash'];
+		$occupant = $current['builds'][ $hash ]['build'] ?? null;
+		$retry    = 'upgrading' === $current['state'] && ( current_surface()['hash'] ?? null ) === $hash;
+		if ( null !== $occupant && UI_PROTOCOL === ( $occupant['ui']['protocol'] ?? null ) && ! $retry ) {
 			continue;
 		}
 		$raw      = $bundle['raw_builds'][ $i ]->build ?? $entry['build'];

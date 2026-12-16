@@ -69,11 +69,11 @@ It has no rewrite from v0.9, so v0.9 builds are regenerated.
   rung recompiles through the site's AI client. A version that is still
   upgrading with a verified build already saved, because a request was
   cut short, is listed too: its build is checked again and attached.
-- A site keeps one build per surface, and takes only builds in the
-  protocol it draws. A build can be shipped ahead only for a surface the
-  site does not have yet, so only an update that also changes the
-  surface can avoid the gap. When only the protocol changes, the gap
-  lasts until the new build is installed.
+- A site takes only builds in the protocol it draws: before the update
+  it refuses a build in the new protocol, and after it a build in the
+  earlier one is not ready, whatever its surface. A protocol change
+  therefore always leaves a gap, with or without a surface change, that
+  lasts until a build in the new protocol is installed.
 - Managed bundles keep that gap short. A bundle in a protocol ahead of
   the site is skipped, and the protocol is part of the sync digest, so
   the first admin or REST request after the update installs it. It
@@ -128,8 +128,9 @@ through the path they already use for new builds.
   again. The same holds for a build that needs scopes the spec does not
   request.
 - A hidden customization's triggers do not run either, and the events
-  they missed are not replayed once it is back. The same holds after a
-  surface change.
+  they missed are not replayed once it is back. A run that was queued
+  before the update and comes due during the gap is dropped, not
+  deferred. The same holds after a surface change.
 - On EmDash and in the extension, an outdated customization stays
   hidden until someone runs the canary or ships a new bundle. Neither
   host compiles on its own.
