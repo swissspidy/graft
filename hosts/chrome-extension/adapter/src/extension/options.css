@@ -86,7 +86,7 @@ details{margin:10px 0}summary{cursor:pointer;font-weight:600;display:flex;align-
 .a2ui-choice legend{font-weight:600;font-size:13px;padding:0;margin-bottom:4px}
 .a2ui-chips{display:flex;gap:6px;flex-wrap:wrap}
 .a2ui-chip{font-size:13px;padding:4px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer}
-.a2ui-chip:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.a2ui-chip:not(.selected):hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
 .a2ui-chip.selected{background:var(--accent);border-color:var(--accent);color:#fff}
 .a2ui-choice-list{display:flex;flex-direction:column;gap:4px}
 .a2ui-choice-option{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}

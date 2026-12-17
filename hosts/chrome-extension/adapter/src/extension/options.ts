@@ -475,6 +475,7 @@ function setupAuthoring(): void {
 		chip.type = 'button';
 		chip.addEventListener('click', () => {
 			draftInput.value = idea.prompt;
+			draftInput.dispatchEvent(new Event('input'));
 			draftInput.focus();
 		});
 		ideasRow.append(chip);
@@ -553,25 +554,31 @@ function setupAuthoring(): void {
 	let specValid = false;
 	let compiling = false;
 	let drafting = false;
+	let draftGeneration = 0;
+	let questionContext: { request: string; spec?: string } | null = null;
 	let clarifyHandle: ClarifyingQuestionsHandle | null = null;
 
 	const syncActionButtons = () => {
 		const working = compiling || drafting;
 		compileBtn.disabled = working || !specValid;
 		draftBtn.disabled = working;
+		draftInput.disabled = working;
+		specInput.disabled = working;
 		clarifyHandle?.setDisabled(working);
 	};
 
 	const clearQuestions = () => {
 		clarifyHandle?.unmount();
 		clarifyHandle = null;
+		questionContext = null;
 	};
 
-	const showQuestions = (questions: ClarifyingQuestion[]) => {
+	const showQuestions = (questions: ClarifyingQuestion[], context: { request: string; spec?: string }) => {
 		clearQuestions();
 		if (questions.length === 0) {
 			return;
 		}
+		questionContext = context;
 		clarifyHandle = mountClarifyingQuestions(clarifyHost, questions, {
 			onSubmit: (answers) => void doDraft(answers),
 			onDismiss: () => clearQuestions(),
@@ -671,10 +678,12 @@ function setupAuthoring(): void {
 	};
 
 	draftInput.addEventListener('input', () => {
+		draftGeneration++;
 		clearQuestions();
 	});
 
 	specInput.addEventListener('input', () => {
+		draftGeneration++;
 		clearQuestions();
 		void runValidation();
 	});
@@ -689,7 +698,9 @@ function setupAuthoring(): void {
 
 	const doDraft = async (answers?: DraftAnswer[]) => {
 		const isRefinement = Boolean(answers && answers.length > 0);
-		if (!draftInput.value.trim() && !isRefinement) {
+		const bound = isRefinement ? questionContext : null;
+		const activeRequest = (bound?.request ?? draftInput.value).trim();
+		if (!activeRequest && !isRefinement) {
 			return;
 		}
 		if (!(keyInput.value || currentConfig.apiKey).trim()) {
@@ -701,7 +712,8 @@ function setupAuthoring(): void {
 			keyInput.focus();
 			return;
 		}
-		const previousSource = specInput.value;
+		const myGen = ++draftGeneration;
+		const previousSource = bound?.spec;
 		compileStatus.className = 'status';
 		compileStatus.textContent = isRefinement ? 'Refining spec with your answers…' : 'Drafting spec…';
 		drafting = true;
@@ -717,11 +729,15 @@ function setupAuthoring(): void {
 				apiKey: keyInput.value || currentConfig.apiKey,
 			});
 			const drafted = await draftSpec({
-				request: draftInput.value.trim() || 'Refine the customization spec based on the clarifying answers.',
+				request: activeRequest || 'Refine the customization spec based on the clarifying answers.',
 				surface,
 				model,
-				...(isRefinement ? { answers, ...(hasSpec ? { previousSpec: previousSource } : {}) } : {}),
+				...(isRefinement ? { answers, ...(previousSource ? { previousSpec: previousSource } : {}) } : {}),
 			});
+			// Discard stale responses if the author edited inputs or started another draft while waiting.
+			if (myGen !== draftGeneration) {
+				return;
+			}
 			if (!drafted.ok) {
 				const msg = drafted.errors.join(' ') || 'Could not draft a valid spec from that description.';
 				if (!isRefinement) {
@@ -732,35 +748,41 @@ function setupAuthoring(): void {
 						updateVisibility();
 						await runValidation();
 					}
-					showQuestions(drafted.clarifyingQuestions ?? []);
+					showQuestions(drafted.clarifyingQuestions ?? [], {
+						request: activeRequest,
+						...(drafted.spec ? { spec: drafted.spec } : {}),
+					});
 				}
 				compileStatus.className = 'status error';
 				compileStatus.textContent = msg;
 				showToast(msg, 'error');
 				return;
 			}
-			const unchanged = isRefinement && drafted.spec.trim() === previousSource.trim();
+			const unchanged = isRefinement && Boolean(previousSource) && drafted.spec.trim() === previousSource!.trim();
 			specInput.value = drafted.spec;
 			hasSpec = true;
 			sourceVisible = unchanged;
 			updateVisibility();
 			await runValidation();
-			showQuestions(drafted.clarifyingQuestions);
+			showQuestions(drafted.clarifyingQuestions, { request: activeRequest, spec: drafted.spec });
 			if (unchanged) {
 				const msg = 'The model returned the same spec unchanged. Review the spec source or edit your description if your answers were not applied.';
 				compileStatus.className = 'status error';
 				compileStatus.textContent = msg;
 				showToast(msg, 'info');
 			} else if (isRefinement) {
-				const msg = 'Updated the spec with your answers. Review the summary below, then click Compile & verify.';
+				const msg = 'Revised spec ready — review the summary below to confirm your answers before compiling.';
 				compileStatus.className = 'status ok';
 				compileStatus.textContent = msg;
-				showToast('Updated the spec with your answers.', 'ok');
+				showToast(msg, 'ok');
 			} else {
 				compileStatus.className = 'status ok';
 				compileStatus.textContent = 'Drafted. Review the summary below, then click Compile & verify.';
 			}
 		} catch (error) {
+			if (myGen !== draftGeneration) {
+				return;
+			}
 			const msg = error instanceof Error ? error.message : String(error);
 			compileStatus.className = 'status error';
 			compileStatus.textContent = msg;
