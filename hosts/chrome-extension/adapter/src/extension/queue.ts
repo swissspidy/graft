@@ -13,8 +13,8 @@ export interface Storage {
 }
 
 export interface Queue {
-	/** Changes one stored value, after every step queued before. */
-	update<T>(key: string, fallback: T, change: (value: T) => T): Promise<void>;
+	/** Changes one stored value, after every step queued before, and resolves with the saved value. */
+	update<T>(key: string, fallback: T, change: (value: T) => T): Promise<T>;
 	/** Reads a stored value once every step queued before is done. */
 	read<T>(key: string, fallback: T): Promise<T>;
 	/** Runs `step` as one step of the queue; it reads with `peek`, since `read` would wait for the step itself. */
@@ -30,7 +30,12 @@ export function createQueue(storage: Storage): Queue {
 		return next;
 	};
 	return {
-		update: (key, fallback, change) => enqueue(async () => storage.set({ [key]: change(await peek(key, fallback)) })),
+		update: (key, fallback, change) =>
+			enqueue(async () => {
+				const next = change(await peek(key, fallback));
+				await storage.set({ [key]: next });
+				return next;
+			}),
 		read: async (key, fallback) => {
 			await tail;
 			return peek(key, fallback);

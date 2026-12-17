@@ -3,7 +3,7 @@ import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME } from '../browser/surface.ts';
 import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './a2ui-clarify.ts';
 import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, STARTER_SPEC } from './authoring.ts';
-import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
+import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, OptionsReplies, Reply, RunRecord } from './messages.ts';
 import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
@@ -18,8 +18,8 @@ import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
 setSchemaEngine(cfworkerEngine());
 
-async function send<T>(message: OptionsMessage): Promise<T> {
-	const reply = (await browser.runtime.sendMessage(message)) as Reply<T>;
+async function send<M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['type']]> {
+	const reply = (await browser.runtime.sendMessage(message)) as Reply<OptionsReplies[M['type']]>;
 	if (!reply.ok) {
 		throw new Error(reply.error);
 	}
@@ -268,7 +268,7 @@ let cachedChromeSurface: Promise<Surface> | undefined;
 
 function getChromeSurface(): Promise<Surface> {
 	cachedChromeSurface ??= (async () => {
-		const surfaces = await send<Surface[]>({ type: 'surfaces' });
+		const surfaces = await send({ type: 'surfaces' });
 		const found = surfaces.find((s) => s.host === CHROME);
 		if (!found) {
 			throw new Error('This extension has no Chrome browser surface.');
@@ -306,7 +306,7 @@ function setupInstallBundle(): void {
 		feedback.className = 'status';
 		feedback.textContent = 'Checking bundle…';
 		try {
-			const installed = await send<{ id: string; title: string }>({ type: 'install-bundle', bundle: input.value });
+			const installed = await send({ type: 'install-bundle', bundle: input.value });
 			input.value = '';
 			feedback.className = 'status ok';
 			feedback.textContent = `Installed "${installed.title}" (${installed.id}). Review its permissions above and approve it to enable it.`;
@@ -412,7 +412,7 @@ function setupAuthoring(): void {
 
 	saveConfigBtn.addEventListener('click', async () => {
 		try {
-			currentConfig = await send<AuthoringConfig>({
+			currentConfig = await send({
 				type: 'save-authoring-config',
 				config: {
 					provider: providerSelect.value as AuthoringProvider,
@@ -435,7 +435,7 @@ function setupAuthoring(): void {
 
 	clearKeyBtn.addEventListener('click', async () => {
 		keyInput.value = '';
-		currentConfig = await send<AuthoringConfig>({ type: 'save-authoring-config', config: { apiKey: '' } });
+		currentConfig = await send({ type: 'save-authoring-config', config: { apiKey: '' } });
 		configStatus.textContent = 'API key cleared.';
 		refreshProviderBadge();
 	});
@@ -445,7 +445,7 @@ function setupAuthoring(): void {
 	settings.append(providerRow);
 
 	// Load saved provider config.
-	void send<AuthoringConfig>({ type: 'authoring-config' })
+	void send({ type: 'authoring-config' })
 		.then((loaded) => {
 			currentConfig = loaded;
 			providerSelect.value = loaded.provider;
@@ -854,7 +854,7 @@ function setupAuthoring(): void {
 				updateVisibility();
 				return;
 			}
-			const installed = await send<{ id: string; title: string }>({ type: 'install-bundle', bundle: result.bundle });
+			const installed = await send({ type: 'install-bundle', bundle: result.bundle });
 			const msg = `Verified and installed "${installed.title}" (${installed.id}). Review its checks above and click Approve.`;
 			compileStatus.className = 'status ok';
 			compileStatus.textContent = msg;
@@ -882,10 +882,11 @@ function setupAuthoring(): void {
  * moved meanwhile); `fallback` is the button that was pressed, focused again
  * only if focus fell to the page itself.
  */
-const load = <T>(message: OptionsMessage): Promise<T | Error> => send<T>(message).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+const load = <M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['type']] | Error> =>
+	send(message).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
 
 async function draw(fallback?: string): Promise<void> {
-	const [list, activity] = await Promise.all([load<Listed[]>({ type: 'list' }), load<ActivityReply>({ type: 'activity' })]);
+	const [list, activity] = await Promise.all([load({ type: 'list' }), load({ type: 'activity' })]);
 	// Read focus just before the controls are replaced, not before the replies were asked for: the person may have
 	// moved it meanwhile. It stays on whichever button has it now; the pressed one gets it back only if focus is on
 	// the page itself.
@@ -905,8 +906,8 @@ const modelContext =
 	(navigator as unknown as { modelContext?: ModelContext }).modelContext;
 registerWebMcpTools(modelContext, {
 	getChromeSurface,
-	listCustomizations: () => send<Listed[]>({ type: 'list' }),
-	installBundle: (bundle) => send<{ id: string; title: string }>({ type: 'install-bundle', bundle }),
+	listCustomizations: () => send({ type: 'list' }),
+	installBundle: (bundle) => send({ type: 'install-bundle', bundle }),
 	onChanged: () => draw(),
 });
 

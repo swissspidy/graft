@@ -62,10 +62,15 @@ describe('the storage queue', () => {
 		expect(calls).toEqual([]);
 	});
 
-	it('keeps two changes made at once', async () => {
+	it('keeps two changes made at once and returns each saved value', async () => {
 		const storage = memory();
 		const queue = createQueue(storage);
-		await Promise.all([queue.update<string[]>('log', [], (log) => [...log, 'a']), queue.update<string[]>('log', [], (log) => [...log, 'b'])]);
+		const [first, second] = await Promise.all([
+			queue.update<string[]>('log', [], (log) => [...log, 'a']),
+			queue.update<string[]>('log', [], (log) => [...log, 'b']),
+		]);
+		expect(first).toEqual(['a']);
+		expect(second).toEqual(['a', 'b']);
 		expect(storage.data.log).toEqual(['a', 'b']);
 		expect(await queue.read('log', [])).toEqual(['a', 'b']);
 	});
