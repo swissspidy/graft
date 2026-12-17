@@ -133,4 +133,102 @@ describe('draftSpec', () => {
 		expect(result.spec).toBe(invalidSpec);
 		expect(result.questions).toEqual(['Which permission?']);
 	});
+
+	it('normalizes structured clarifying questions with suggested options and passes follow-up answers into the prompt', async () => {
+		const model = scripted([
+			{
+				spec: validSpec,
+				questions: [
+					{
+						id: 'limit',
+						question: 'How many items should be shown?',
+						options: ['5', '10', '25', '10'],
+						multiple: false,
+						allowFreeform: true,
+						placeholder: 'Or enter a custom number',
+					},
+					{
+						id: 'columns',
+						question: 'Which columns should appear?',
+						options: ['Title', 'Author', 'Status'],
+						multiple: true,
+						allowFreeform: null,
+						placeholder: null,
+					},
+					{
+						id: 'notes',
+						question: 'Any custom empty message?',
+						options: null,
+						multiple: null,
+						allowFreeform: null,
+						placeholder: null,
+					},
+				],
+			},
+			{ spec: validSpec, questions: [] },
+		]);
+
+		const first = await draftSpec({ request: 'Show open items.', surface, model });
+		expect(first.ok).toBe(true);
+		if (!first.ok) {
+			return;
+		}
+		expect(first.questions).toEqual(['How many items should be shown?', 'Which columns should appear?', 'Any custom empty message?']);
+		expect(first.clarifyingQuestions).toEqual([
+			{
+				id: 'limit',
+				question: 'How many items should be shown?',
+				options: ['5', '10', '25'],
+				multiple: false,
+				allowFreeform: true,
+				placeholder: 'Or enter a custom number',
+			},
+			{
+				id: 'columns',
+				question: 'Which columns should appear?',
+				options: ['Title', 'Author', 'Status'],
+				multiple: true,
+				allowFreeform: true,
+			},
+			{
+				id: 'notes',
+				question: 'Any custom empty message?',
+				allowFreeform: true,
+			},
+		]);
+
+		const second = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			previousSpec: first.spec,
+			answers: [
+				{ question: 'How many items should be shown?', answer: '10' },
+				{ question: 'Which columns should appear?', answer: 'Title, Status' },
+			],
+		});
+		expect(second.ok).toBe(true);
+		expect(model.requests[1]!.prompt).toContain('Previous draft spec to refine:');
+		expect(model.requests[1]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
+		expect(model.requests[1]!.prompt).toContain('How many items should be shown?: 10');
+		expect(model.requests[1]!.prompt).toContain('Which columns should appear?: Title, Status');
+	});
+
+	it('retries when a refinement changes the originating customization id', async () => {
+		const renamedSpec = validSpec.replace('id: open-items', 'id: other-items');
+		const model = scripted([
+			{ spec: renamedSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const result = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			previousSpec: validSpec,
+			answers: [{ question: 'Limit?', answer: '10' }],
+		});
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
+	});
 });

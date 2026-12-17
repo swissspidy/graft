@@ -3,6 +3,28 @@ import type { Spec } from '../spec/types.ts';
 import type { Surface } from '../surface/types.ts';
 import type { ModelClient } from './types.ts';
 
+/** A structured clarifying question with optional suggested answers and freeform support. */
+export interface ClarifyingQuestion {
+	/** Short stable kebab-case identifier (e.g. "status-filter", "limit"). */
+	id: string;
+	/** The clarifying question shown to the author. */
+	question: string;
+	/** Concrete suggested answers the author can pick from. */
+	options?: string[];
+	/** Whether the author may select more than one option. Defaults to false (single choice). */
+	multiple?: boolean;
+	/** Whether a freeform text input is also offered. Defaults to true. */
+	allowFreeform?: boolean;
+	/** Optional placeholder text for the freeform input. */
+	placeholder?: string;
+}
+
+/** An author's answer to a clarifying question, fed back into a follow-up draft. */
+export interface DraftAnswer {
+	question: string;
+	answer: string;
+}
+
 export interface DraftSpecOptions {
 	/** Plain-language description of the customization the author wants. */
 	request: string;
@@ -12,6 +34,10 @@ export interface DraftSpecOptions {
 	scope?: 'org' | 'user';
 	/** The author's roles on the host (checked when scope is 'user' so the audience includes them). */
 	roles?: string[];
+	/** Answers to clarifying questions from a previous draft turn. */
+	answers?: DraftAnswer[];
+	/** The previously drafted spec source, when refining it with clarifying answers. */
+	previousSpec?: string;
 	/** Maximum generation attempts. Default 2. */
 	maxAttempts?: number;
 }
@@ -21,7 +47,10 @@ export type DraftSpecResult =
 			ok: true;
 			spec: string;
 			parsed: Spec;
+			/** Plain question strings (kept for compatibility). */
 			questions: string[];
+			/** Structured clarifying questions with suggested options for interactive UI controls. */
+			clarifyingQuestions: ClarifyingQuestion[];
 			model: string;
 	  }
 	| {
@@ -29,6 +58,7 @@ export type DraftSpecResult =
 			errors: string[];
 			spec?: string;
 			questions?: string[];
+			clarifyingQuestions?: ClarifyingQuestion[];
 			model?: string;
 	  };
 
@@ -43,8 +73,39 @@ const DRAFT_SCHEMA: Record<string, unknown> = {
 		},
 		questions: {
 			type: 'array',
-			items: { type: 'string' },
-			description: 'Clarifying questions if the request is ambiguous or has subjective requirements; empty array when clear.',
+			description: 'Clarifying questions if the request is ambiguous or has subjective requirements; empty array when clear. Include concrete suggested options whenever helpful.',
+			items: {
+				type: 'object',
+				required: ['id', 'question', 'options', 'multiple', 'allowFreeform', 'placeholder'],
+				additionalProperties: false,
+				properties: {
+					id: {
+						type: 'string',
+						description: 'Short kebab-case identifier (e.g. "limit", "columns", "audience").',
+					},
+					question: {
+						type: 'string',
+						description: 'Short, specific clarifying question.',
+					},
+					options: {
+						type: ['array', 'null'],
+						items: { type: 'string' },
+						description: '2 to 5 concrete suggested answers the author can pick from, or null for purely open-ended questions.',
+					},
+					multiple: {
+						type: ['boolean', 'null'],
+						description: 'True when the author may select more than one option, false for a single choice, or null when not applicable.',
+					},
+					allowFreeform: {
+						type: ['boolean', 'null'],
+						description: 'Whether to also show a freeform text field (null defaults to true).',
+					},
+					placeholder: {
+						type: ['string', 'null'],
+						description: 'Optional short placeholder for the freeform input, or null.',
+					},
+				},
+			},
 		},
 	},
 };
@@ -104,7 +165,7 @@ function draftSystem(surface: Surface, scope?: 'org' | 'user', roles?: string[])
 		'You draft Graft customization specs from a plain-language request.',
 		`Output a JSON object with:
 - "spec": a complete Graft Markdown spec with YAML frontmatter between --- lines and a Markdown body.
-- "questions": an array of short clarifying questions if the request is ambiguous or asks for subjective things ("looks clean", "feels fast"); use [] when the request is clear.`,
+- "questions": an array of short clarifying question objects if the request is ambiguous or asks for subjective things ("looks clean", "feels fast"); use [] when the request is clear. Whenever there are sensible choices (e.g. which roles, how many items, which columns, which actions), provide 2-5 concise strings in "options" so the UI can render selectable controls alongside a freeform input.`,
 		`Spec format:
 - YAML frontmatter keys (and no others):
   - graft: 1
@@ -135,20 +196,89 @@ function draftSystem(surface: Surface, scope?: 'org' | 'user', roles?: string[])
 	return rules.join('\n\n');
 }
 
-function draftPrompt(request: string, feedback: string[]): string {
+function draftPrompt(request: string, feedback: string[], answers?: DraftAnswer[], previousSpec?: string, previousId?: string): string {
 	const lines = ['Draft a valid Graft spec for this request:', '', request.trim()];
+	if (previousSpec && previousSpec.trim()) {
+		lines.push('', 'Previous draft spec to refine:', '', previousSpec.trim());
+	}
+	if (answers && answers.length > 0) {
+		lines.push(
+			'',
+			'The author answered your clarifying questions:',
+			...answers.map((entry) => `- ${entry.question}: ${entry.answer}`),
+			previousId
+				? `Update the spec to incorporate every answer. Keep the same frontmatter id ("${previousId}"). Only return new questions if something important is still ambiguous.`
+				: 'Update the spec to incorporate every answer. Only return new questions if something important is still ambiguous.',
+		);
+	}
 	if (feedback.length > 0) {
 		lines.push('', 'Your previous draft had validation errors:', ...feedback.map((error) => `- ${error}`), 'Fix every error and return a valid spec.');
 	}
 	return lines.join('\n');
 }
 
-function extractQuestions(output: unknown): string[] {
+function sanitizeId(raw: string, index: number, used: Set<string>): string {
+	const base =
+		raw
+			.toLowerCase()
+			.replace(/[^a-z0-9-]+/g, '-')
+			.replace(/^-+|-+$/g, '') || `q-${index + 1}`;
+	let id = base;
+	let suffix = 2;
+	while (used.has(id)) {
+		id = `${base}-${suffix++}`;
+	}
+	used.add(id);
+	return id;
+}
+
+function extractQuestions(output: unknown): { questions: string[]; clarifyingQuestions: ClarifyingQuestion[] } {
 	const raw = (output as { questions?: unknown } | null)?.questions;
 	if (!Array.isArray(raw)) {
-		return [];
+		return { questions: [], clarifyingQuestions: [] };
 	}
-	return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+	const used = new Set<string>();
+	const clarifyingQuestions: ClarifyingQuestion[] = [];
+
+	raw.forEach((item, index) => {
+		if (typeof item === 'string') {
+			const text = item.trim();
+			if (text) {
+				clarifyingQuestions.push({
+					id: sanitizeId(`q-${index + 1}`, index, used),
+					question: text,
+					allowFreeform: true,
+				});
+			}
+			return;
+		}
+		if (!item || typeof item !== 'object') {
+			return;
+		}
+		const obj = item as Record<string, unknown>;
+		const question = typeof obj.question === 'string' ? obj.question.trim() : '';
+		if (!question) {
+			return;
+		}
+		const id = sanitizeId(typeof obj.id === 'string' ? obj.id : `q-${index + 1}`, index, used);
+		const options = Array.isArray(obj.options)
+			? [...new Set(obj.options.filter((opt): opt is string => typeof opt === 'string' && opt.trim().length > 0).map((opt) => opt.trim()))]
+			: undefined;
+		const entry: ClarifyingQuestion = {
+			id,
+			question,
+			...(options && options.length > 0 ? { options } : {}),
+			...(typeof obj.multiple === 'boolean' ? { multiple: obj.multiple } : {}),
+			allowFreeform: typeof obj.allowFreeform === 'boolean' ? obj.allowFreeform : true,
+			...(typeof obj.placeholder === 'string' && obj.placeholder.trim() ? { placeholder: obj.placeholder.trim() } : {}),
+		};
+		clarifyingQuestions.push(entry);
+	});
+
+	return {
+		questions: clarifyingQuestions.map((q) => q.question),
+		clarifyingQuestions,
+	};
 }
 
 /**
@@ -157,27 +287,30 @@ function extractQuestions(output: unknown): string[] {
  * feeding the diagnostics back to the model.
  */
 export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecResult> {
-	const { request, surface, model, scope, roles } = options;
+	const { request, surface, model, scope, roles, answers, previousSpec } = options;
 	const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
 	const system = draftSystem(surface, scope, roles);
+	const previousId = previousSpec ? validateSpec(previousSpec, { surface }).spec?.manifest.id : undefined;
 
 	let feedback: string[] = [];
 	let lastErrors: string[] = [];
 	let lastSpec: string | undefined;
 	let lastQuestions: string[] | undefined;
+	let lastClarifyingQuestions: ClarifyingQuestion[] | undefined;
 	let lastModel: string | undefined;
 
 	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 		const response = await model.generate({
 			purpose: 'draft',
 			system,
-			prompt: draftPrompt(request, feedback),
+			prompt: draftPrompt(request, feedback, answers, previousSpec, previousId),
 			schema: DRAFT_SCHEMA,
 		});
 		lastModel = response.model;
 		const output = response.output;
-		const questions = extractQuestions(output);
-		lastQuestions = questions;
+		const extracted = extractQuestions(output);
+		lastQuestions = extracted.questions;
+		lastClarifyingQuestions = extracted.clarifyingQuestions;
 
 		const spec = typeof (output as { spec?: unknown } | null)?.spec === 'string' ? (output as { spec: string }).spec : undefined;
 		if (!spec || spec.trim() === '') {
@@ -191,6 +324,10 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 		const errors = validation.diagnostics
 			.filter((d) => d.severity === 'error')
 			.map((d) => (d.path ? `${d.path}: ${d.message}` : d.message));
+
+		if (validation.ok && validation.spec && previousId && validation.spec.manifest.id !== previousId) {
+			errors.push(`Refinement must keep the existing customization id "${previousId}" (got "${validation.spec.manifest.id}").`);
+		}
 
 		if (validation.ok && validation.spec && scope === 'user' && roles && roles.length > 0) {
 			const audience = validation.spec.manifest.audience ?? [];
@@ -206,7 +343,8 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 				ok: true,
 				spec,
 				parsed: validation.spec,
-				questions,
+				questions: extracted.questions,
+				clarifyingQuestions: extracted.clarifyingQuestions,
 				model: response.model,
 			};
 		}
@@ -220,6 +358,7 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 		errors: lastErrors,
 		...(lastSpec !== undefined ? { spec: lastSpec } : {}),
 		...(lastQuestions !== undefined ? { questions: lastQuestions } : {}),
+		...(lastClarifyingQuestions !== undefined ? { clarifyingQuestions: lastClarifyingQuestions } : {}),
 		...(lastModel !== undefined ? { model: lastModel } : {}),
 	};
 }

@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type CompileEvent, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostGuide } from '../guide.ts';
+import { ClarifyingQuestions } from './clarifying-questions.tsx';
 import { SpecEditor } from './spec-editor.tsx';
 
 /**
@@ -349,7 +350,7 @@ export function Authoring({
 }: AuthoringProps) {
 	const [request, setRequest] = useState('');
 	const [drafting, setDrafting] = useState(false);
-	const [questions, setQuestions] = useState<string[]>([]);
+	const [questions, setQuestions] = useState<ClarifyingQuestion[]>([]);
 	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
 	const [sourceVisible, setSourceVisible] = useState(Boolean(initialSource));
 	const [source, setSource] = useState(initialSource ?? TEMPLATE);
@@ -390,34 +391,52 @@ export function Authoring({
 	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
 	const ideas = useMemo(() => WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots), [surface.slots]);
 
-	const draft = async () => {
+	const draft = async (answers?: DraftAnswer[]) => {
+		const isRefinement = Boolean(answers && answers.length > 0);
 		const trimmed = request.trim();
-		if (!trimmed) {
+		if (!trimmed && !isRefinement) {
 			return;
 		}
+		const previousSource = source;
 		setDrafting(true);
 		setError(null);
-		setQuestions([]);
+		if (!isRefinement) {
+			setQuestions([]);
+		}
 		try {
 			const drafted = await draftSpec({
-				request: trimmed,
+				request: trimmed || 'Refine the customization spec based on the clarifying answers.',
 				surface,
 				model: restModel,
 				...(personal ? { scope: 'user' as const, roles } : {}),
+				...(isRefinement ? { answers, ...(hasSpec ? { previousSpec: previousSource } : {}) } : {}),
 			});
 			markAiReady();
-			if (drafted.spec) {
-				setSource(drafted.spec);
-				setDebounced(drafted.spec);
-				setHasSpec(true);
-				// Keep raw source tucked behind "Edit spec source" when the draft is already valid.
-				setSourceVisible(!drafted.ok);
-			}
-			if (drafted.questions && drafted.questions.length > 0) {
-				setQuestions(drafted.questions);
-			}
 			if (!drafted.ok) {
+				if (!isRefinement) {
+					if (drafted.spec) {
+						setSource(drafted.spec);
+						setDebounced(drafted.spec);
+						setHasSpec(true);
+						setSourceVisible(true);
+					}
+					setQuestions(drafted.clarifyingQuestions ?? []);
+				}
 				reportError(drafted.errors.join(' ') || 'Could not draft a valid spec from that description. Try adding more specific details.');
+				return;
+			}
+			const unchanged = isRefinement && drafted.spec.trim() === previousSource.trim();
+			setSource(drafted.spec);
+			setDebounced(drafted.spec);
+			setHasSpec(true);
+			setSourceVisible(unchanged);
+			setQuestions(drafted.clarifyingQuestions ?? []);
+			if (unchanged) {
+				const notice = 'The model returned the same spec unchanged. Review the spec source or edit your description if your answers were not applied.';
+				setError(notice);
+				onNotify?.(notice, 'info');
+			} else if (isRefinement) {
+				onNotify?.('Updated the spec with your answers.', 'success');
 			}
 		} catch (e) {
 			reportError(await extractRestError(e, 'Drafting failed.'));
@@ -427,6 +446,9 @@ export function Authoring({
 	};
 
 	const build = async () => {
+		if (busy || drafting) {
+			return;
+		}
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
 			return;
@@ -620,7 +642,12 @@ export function Authoring({
 					ref={requestRef}
 					id="graft-spec-request"
 					value={request}
-					onChange={(event) => setRequest(event.target.value)}
+					onChange={(event) => {
+						setRequest(event.target.value);
+						if (questions.length > 0) {
+							setQuestions([]);
+						}
+					}}
 					onKeyDown={(event) => {
 						if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !working && request.trim().length > 0) {
 							event.preventDefault();
@@ -676,16 +703,12 @@ export function Authoring({
 					</span>
 				</div>
 				{questions.length > 0 ? (
-					<Notice status="info" isDismissible={false}>
-						<div data-graft-draft-questions="">
-							<strong>Clarifying questions:</strong>
-							<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
-								{questions.map((q, i) => (
-									<li key={i}>{q}</li>
-								))}
-							</ul>
-						</div>
-					</Notice>
+					<ClarifyingQuestions
+						questions={questions}
+						disabled={working}
+						onSubmit={(answers) => void draft(answers)}
+						onDismiss={() => setQuestions([])}
+					/>
 				) : null}
 			</div>
 			{error ? (
@@ -711,7 +734,12 @@ export function Authoring({
 							<SpecEditor
 								id="graft-spec-source"
 								value={source}
-								onChange={setSource}
+								onChange={(next) => {
+									setSource(next);
+									if (questions.length > 0) {
+										setQuestions([]);
+									}
+								}}
 								disabled={working}
 								diagnostics={validation.diagnostics}
 								validating={!current}
@@ -782,10 +810,10 @@ export function Authoring({
 					) : null}
 					{personalSection}
 					<div style={{ display: 'flex', gap: 8 }}>
-						<Button variant="primary" isBusy={busy} disabled={busy || !validation.ok || !current || notForMe} onClick={() => void build()}>
+						<Button variant="primary" isBusy={busy} disabled={working || !validation.ok || !current || notForMe} onClick={() => void build()}>
 							Build it
 						</Button>
-						<Button variant="tertiary" disabled={busy} onClick={onCancel}>
+						<Button variant="tertiary" disabled={working} onClick={onCancel}>
 							Cancel
 						</Button>
 					</div>
