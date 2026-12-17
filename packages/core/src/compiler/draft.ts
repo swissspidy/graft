@@ -196,7 +196,7 @@ function draftSystem(surface: Surface, scope?: 'org' | 'user', roles?: string[])
 	return rules.join('\n\n');
 }
 
-function draftPrompt(request: string, feedback: string[], answers?: DraftAnswer[], previousSpec?: string): string {
+function draftPrompt(request: string, feedback: string[], answers?: DraftAnswer[], previousSpec?: string, previousId?: string): string {
 	const lines = ['Draft a valid Graft spec for this request:', '', request.trim()];
 	if (previousSpec && previousSpec.trim()) {
 		lines.push('', 'Previous draft spec to refine:', '', previousSpec.trim());
@@ -206,7 +206,9 @@ function draftPrompt(request: string, feedback: string[], answers?: DraftAnswer[
 			'',
 			'The author answered your clarifying questions:',
 			...answers.map((entry) => `- ${entry.question}: ${entry.answer}`),
-			'Update the spec to incorporate every answer. Only return new questions if something important is still ambiguous.',
+			previousId
+				? `Update the spec to incorporate every answer. Keep the same frontmatter id ("${previousId}"). Only return new questions if something important is still ambiguous.`
+				: 'Update the spec to incorporate every answer. Only return new questions if something important is still ambiguous.',
 		);
 	}
 	if (feedback.length > 0) {
@@ -288,6 +290,7 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 	const { request, surface, model, scope, roles, answers, previousSpec } = options;
 	const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
 	const system = draftSystem(surface, scope, roles);
+	const previousId = previousSpec ? validateSpec(previousSpec, { surface }).spec?.manifest.id : undefined;
 
 	let feedback: string[] = [];
 	let lastErrors: string[] = [];
@@ -300,7 +303,7 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 		const response = await model.generate({
 			purpose: 'draft',
 			system,
-			prompt: draftPrompt(request, feedback, answers, previousSpec),
+			prompt: draftPrompt(request, feedback, answers, previousSpec, previousId),
 			schema: DRAFT_SCHEMA,
 		});
 		lastModel = response.model;
@@ -321,6 +324,10 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 		const errors = validation.diagnostics
 			.filter((d) => d.severity === 'error')
 			.map((d) => (d.path ? `${d.path}: ${d.message}` : d.message));
+
+		if (validation.ok && validation.spec && previousId && validation.spec.manifest.id !== previousId) {
+			errors.push(`Refinement must keep the existing customization id "${previousId}" (got "${validation.spec.manifest.id}").`);
+		}
 
 		if (validation.ok && validation.spec && scope === 'user' && roles && roles.length > 0) {
 			const audience = validation.spec.manifest.audience ?? [];

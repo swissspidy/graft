@@ -209,7 +209,26 @@ describe('draftSpec', () => {
 		});
 		expect(second.ok).toBe(true);
 		expect(model.requests[1]!.prompt).toContain('Previous draft spec to refine:');
+		expect(model.requests[1]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
 		expect(model.requests[1]!.prompt).toContain('How many items should be shown?: 10');
 		expect(model.requests[1]!.prompt).toContain('Which columns should appear?: Title, Status');
+	});
+
+	it('retries when a refinement changes the originating customization id', async () => {
+		const renamedSpec = validSpec.replace('id: open-items', 'id: other-items');
+		const model = scripted([
+			{ spec: renamedSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const result = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			previousSpec: validSpec,
+			answers: [{ question: 'Limit?', answer: '10' }],
+		});
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
 	});
 });
