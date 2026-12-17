@@ -23,12 +23,17 @@ never touch a real site.
 
 ```sh
 pnpm install
-pnpm build:extension      # the unpacked extension in hosts/chrome-extension/adapter/dist/extension
-pnpm serve:extension      # Tasklet on http://127.0.0.1:4490 (--version 2 or 3 for a changed app)
+pnpm build:extension           # the unpacked Chrome extension in hosts/chrome-extension/adapter/dist/extension
+pnpm build:extension:firefox   # the unpacked Firefox extension in hosts/chrome-extension/adapter/dist/firefox-extension
+pnpm serve:extension           # Tasklet on http://127.0.0.1:4490 (--version 2 or 3 for a changed app)
 ```
 
 1. In Chrome, open `chrome://extensions`, turn on Developer mode, and
    **Load unpacked** `hosts/chrome-extension/adapter/dist/extension`.
+   In Firefox (140+), open `about:debugging#/runtime/this-firefox`, click
+   **Load Temporary Add-on…**, and pick `hosts/chrome-extension/adapter/dist/firefox-extension/manifest.json`
+   (or install the nightly `.xpi` from GitHub Pages in Firefox Developer
+   Edition / Nightly with `xpinstall.signatures.required` set to `false`).
 2. Open the extension's options: **My open tasks** waits for approval,
    with what it may do and the checks it passed. **Preview** shows it
    in Tasklet with your data for ten minutes, without its buttons.
@@ -39,9 +44,9 @@ pnpm serve:extension      # Tasklet on http://127.0.0.1:4490 (--version 2 or 3 f
 4. Mark a task **Done**, then find it under **Activity** on the options
    page: **Undo** opens it again in Tasklet.
 5. Approve **Stale tabs** too and click the extension's toolbar button:
-   the side panel lists tabs you have not used for more than a week.
-   Under **Runs on its own**, try a dry run, pause it, or run it now.
-   Whatever it closes can be opened again from **Activity**.
+   the side panel (sidebar in Firefox) lists tabs you have not used for
+   more than a week. Under **Runs on its own**, try a dry run, pause it,
+   or run it now. Whatever it closes can be opened again from **Activity**.
 6. **Turn on safe mode** at the top of the options page: nothing is
    shown or run until you turn it off, and the options page still works.
 
@@ -59,7 +64,7 @@ no longer matches, rather than showing anything wrong.
 | `adapter/src/host` | The browser host: surface model, URL patterns, HTTP bindings and output projection, anchor resolution, the `graft:browser` catalog and view renderer, the gateway |
 | `adapter/src/host/undo.ts`, `activity.ts`, `runner.ts` | Undo declared next to a write's binding, the activity log, and running triggers through the gateway |
 | `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, and tab capabilities over a small tab API |
-| `adapter/src/extension` | The MV3 service worker (gateway, store, activity, undo, triggers on `chrome.alarms`), content script, side panel, options page, generated manifest |
+| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, store, activity, undo, triggers on `alarms`), content script, side panel/sidebar, options page, generated manifest |
 | `adapter/src/node` | The sandbox, the drift probe, upgrading after drift, and the CLI |
 | `adapter/surfaces/tasklet.json` | The Tasklet surface, fingerprinted against Tasklet 1 |
 | `adapter/surfaces/chrome.json` | The browser surface, generated from `src/browser` |
@@ -78,7 +83,8 @@ pnpm drift:extension [--app-version 2] [--url <app>] [--out observed.json] \
   [--spec examples/chrome-extension/specs [--sandbox <copy url>]] examples/chrome-extension/builds/my-tasks.json
 pnpm verify:extension                      # the example builds' checks: against a Tasklet copy, and in an in-memory browser
 pnpm bundle:extension                      # verify them and write their bundles
-pnpm build:extension [--surface <file>]... [--bundle <file>]...
+pnpm build:extension [--target chrome|firefox] [--surface <file>]... [--bundle <file>]...
+pnpm build:extension:firefox               # shorthand for --target firefox
 pnpm test:e2e:extension                    # build, then Playwright in Chromium
 ```
 

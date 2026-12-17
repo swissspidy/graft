@@ -112,7 +112,35 @@ describe('the extension manifest with the browser surface', () => {
 		expect(manifest.permissions).toEqual(['alarms', 'bookmarks', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
 		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(manifest.side_panel).toEqual({ default_path: 'sidepanel.html' });
-		expect(manifest.minimum_chrome_version).toBe('121');
+		expect(manifest.background).toEqual({ service_worker: 'background.js', type: 'module' });
+		expect(manifest.minimum_chrome_version).toBe('148');
+		expect(manifest).not.toHaveProperty('browser_specific_settings');
+		expect(manifest).not.toHaveProperty('sidebar_action');
 		expect(extensionManifest([tasklet], '0.0.1').permissions).toEqual(['storage']);
+	});
+
+	it('produces a Firefox MV3 manifest with background.scripts, sidebar_action, and gecko settings', () => {
+		const manifest = extensionManifest([tasklet, surface], '0.1.350.100', {
+			target: 'firefox',
+			versionName: '0.1.0.20261217-abc',
+			updateUrl: 'https://swissspidy.github.io/graft/firefox-extension/updates.json',
+		});
+		expect(manifest.permissions).toEqual(['alarms', 'bookmarks', 'storage', 'tabGroups', 'tabs']);
+		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
+		expect(manifest.background).toEqual({ scripts: ['background.js'], type: 'module' });
+		expect(manifest.sidebar_action).toEqual({ default_panel: 'sidepanel.html', default_title: 'Graft' });
+		expect(manifest.action).toEqual({ default_title: 'Graft' });
+		expect(manifest.browser_specific_settings).toEqual({
+			gecko: {
+				id: 'graft@swissspidy.github.io',
+				strict_min_version: '140.0',
+				update_url: 'https://swissspidy.github.io/graft/firefox-extension/updates.json',
+				data_collection_permissions: { required: ['none'] },
+			},
+		});
+		expect(manifest).not.toHaveProperty('side_panel');
+		expect(manifest).not.toHaveProperty('minimum_chrome_version');
+		expect(manifest).not.toHaveProperty('version_name');
+		expect(() => extensionManifest([tasklet], '0.0.1', { target: 'firefox', updateUrl: 'http://example.com/updates.json' })).toThrow('https://');
 	});
 });

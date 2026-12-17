@@ -3,14 +3,14 @@ import { reconcile } from './reconcile.ts';
 import { CustomizationView, el } from './view.ts';
 
 /**
- * The side panel: the slot the browser surface owns. It draws every
- * approved customization for it, as the content script does in an app's
- * page, and draws them again when tabs change, since what they show is
+ * The side panel (sidebar in Firefox): the slot the browser surface owns. It
+ * draws every approved customization for it, as the content script does in an
+ * app's page, and draws them again when tabs change, since what they show is
  * the person's tabs.
  */
 
 async function send<T>(message: PanelMessage): Promise<T> {
-	const reply = (await chrome.runtime.sendMessage(message)) as Reply<T>;
+	const reply = (await browser.runtime.sendMessage(message)) as Reply<T>;
 	if (!reply.ok) {
 		throw new Error(reply.error);
 	}
@@ -23,7 +23,7 @@ const views = new Map<string, CustomizationView>();
 let drawing = 0;
 
 /**
- * Draws the side panel's customizations as the service worker lists them
+ * Draws the side panel's customizations as the background script lists them
  * now: one approved, revoked, previewed or stopped by safe mode since the
  * last time appears or goes, and the others draw again.
  */
@@ -50,7 +50,7 @@ async function draw(): Promise<void> {
 		const empty = el('p', undefined, 'Nothing here yet. Customizations for the side panel show up here once you approve them. ');
 		const link = el('button', undefined, 'Open the customizations');
 		link.type = 'button';
-		link.addEventListener('click', () => void chrome.runtime.openOptionsPage());
+		link.addEventListener('click', () => void browser.runtime.openOptionsPage());
 		empty.append(link);
 		root.replaceChildren(empty);
 		return;
@@ -80,18 +80,18 @@ function refresh(): void {
 }
 
 // What is shown changes with approvals, previews and safe mode, as well as with the tabs.
-chrome.storage.onChanged.addListener((changes, area) => {
+browser.storage.onChanged.addListener((changes, area) => {
 	if (area === 'local' && ['customizations', 'previews', 'safeMode'].some((key) => key in changes)) {
 		refresh();
 	}
 });
-chrome.tabs.onCreated.addListener(refresh);
-chrome.tabs.onRemoved.addListener(refresh);
-chrome.tabs.onUpdated.addListener((_id, change) => {
+browser.tabs.onCreated.addListener(refresh);
+browser.tabs.onRemoved.addListener(refresh);
+browser.tabs.onUpdated.addListener((_id, change) => {
 	if (change.title !== undefined || change.url !== undefined || change.pinned !== undefined) {
 		refresh();
 	}
 });
-chrome.tabs.onActivated.addListener(refresh);
+browser.tabs.onActivated.addListener(refresh);
 
 void draw();

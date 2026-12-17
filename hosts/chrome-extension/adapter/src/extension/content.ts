@@ -3,20 +3,20 @@ import type { ContentMessage, MountInfo, RenderReply, Reply } from './messages.t
 import { CustomizationView } from './view.ts';
 
 /**
- * The content script: runs in the app's pages, in Chrome's isolated world.
+ * The content script: runs in the app's pages, in the extension's isolated world.
  * It finds each customization's anchor, inserts an element of its own
  * there with a shadow root (so the app's styles and the customization's
- * do not mix) and draws the view the service worker renders (./view.ts).
+ * do not mix) and draws the view the background script renders (./view.ts).
  *
  * It holds no data and no capabilities. When an anchor does not appear,
- * or is only found again by its landmark, it tells the service worker,
+ * or is only found again by its landmark, it tells the background script,
  * which records it as drift.
  */
 
 const ANCHOR_TIMEOUT = 5_000;
 
 async function send<T>(message: ContentMessage): Promise<T> {
-	const reply = (await chrome.runtime.sendMessage(message)) as Reply<T> | undefined;
+	const reply = (await browser.runtime.sendMessage(message)) as Reply<T> | undefined;
 	if (!reply) {
 		throw new Error('The extension did not answer.');
 	}

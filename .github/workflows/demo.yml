@@ -61,10 +61,11 @@ jobs:
             nightly+=(--retain-from "${base_url}wordpress/")
           fi
           pnpm demo:build --out _site --base-url "$base_url" --verifications "$RUNNER_TEMP/verifications" "${nightly[@]}"
-      - name: Build the nightly Chrome extension archive
+      - name: Build the nightly Chrome and Firefox extension archives
         env:
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.event.repository.name }}
+          RETAIN_ARCHIVES: ${{ inputs.retain_archives }}
         run: |
           base_url="https://${OWNER,,}.github.io/${REPOSITORY}/"
           info="$(git log -1 --format='%ct %h' -- hosts/chrome-extension examples/browser examples/chrome-extension packages/core packages/a2ui)"
@@ -74,22 +75,133 @@ jobs:
           ts="${info%% *}"
           sha="${info#* }"
           stamp="$(date -u -d "@$ts" +%Y%m%d.%H%M%S)"
-          # Chrome MV3 manifest.version requires 1-4 dot-separated integers (0-65535).
+          # MV3 manifest.version requires 1-4 dot-separated integers (0-65535).
           epoch_2026="$(date -u -d '2026-01-01 00:00:00' +%s)"
           days="$(( (ts - epoch_2026) / 86400 ))"
           if [ "$days" -lt 0 ]; then days=0; fi
           mins="$(( ((ts % 86400) + 86400) % 86400 / 60 ))"
           ext_version="0.1.${days}.${mins}"
           ext_version_name="0.1.0.${stamp}-${sha}"
+
+          # Chrome (.zip)
           mkdir -p _site/chrome-extension
-          versioned="graft-chrome-extension-${ext_version_name}.zip"
-          pnpm build:extension --version "$ext_version" --version-name "$ext_version_name" --zip "_site/chrome-extension/${versioned}"
-          cp "_site/chrome-extension/${versioned}" "_site/chrome-extension/graft-chrome-extension.zip"
+          chrome_versioned="graft-chrome-extension-${ext_version_name}.zip"
+          pnpm build:extension --version "$ext_version" --version-name "$ext_version_name" --zip "_site/chrome-extension/${chrome_versioned}"
+          cp "_site/chrome-extension/${chrome_versioned}" "_site/chrome-extension/graft-chrome-extension.zip"
           node -e '
             const fs = require("node:fs");
             const [version, version_name, sha, pkg, url] = process.argv.slice(1);
             fs.writeFileSync("_site/chrome-extension/latest.json", JSON.stringify({ version, version_name, sha, package: pkg, url }, null, "\t") + "\n");
-          ' "$ext_version" "$ext_version_name" "$sha" "${base_url}chrome-extension/${versioned}" "https://github.com/${OWNER}/${REPOSITORY}"
+          ' "$ext_version" "$ext_version_name" "$sha" "${base_url}chrome-extension/${chrome_versioned}" "https://github.com/${OWNER}/${REPOSITORY}"
+
+          # Firefox (.xpi + self-hosted updates.json + retained previous XPIs)
+          mkdir -p _site/firefox-extension
+          gecko_id="graft@${OWNER,,}.github.io"
+          updates_url="${base_url}firefox-extension/updates.json"
+          pnpm build:extension --target firefox --version "$ext_version" --gecko-id "$gecko_id" --update-url "$updates_url" --zip "_site/firefox-extension/graft-firefox-extension.xpi"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const [geckoId, version, version_name, sha, baseUrl, retainFlag, url] = process.argv.slice(1);
+            const outDir = "_site/firefox-extension";
+            const stablePath = path.join(outDir, "graft-firefox-extension.xpi");
+            const xpiBytes = fs.readFileSync(stablePath);
+            const hash = crypto.createHash("sha256").update(xpiBytes).digest("hex");
+            // Content-derived filename keeps every published versioned XPI URL immutable across rebuilds.
+            const xpiFile = `graft-firefox-extension-${version_name}-${hash.slice(0, 8)}.xpi`;
+            fs.writeFileSync(path.join(outDir, xpiFile), xpiBytes);
+            const pkg = `${baseUrl}firefox-extension/${xpiFile}`;
+            const updatesUrl = `${baseUrl}firefox-extension/updates.json`;
+            const updateManifest = {
+              addons: {
+                [geckoId]: {
+                  updates: [
+                    {
+                      version,
+                      update_link: pkg,
+                      update_hash: `sha256:${hash}`,
+                      applications: { gecko: { strict_min_version: "140.0" } },
+                    },
+                  ],
+                },
+              },
+            };
+            fs.writeFileSync(path.join(outDir, "updates.json"), JSON.stringify(updateManifest, null, "\t") + "\n");
+            fs.writeFileSync(path.join(outDir, "latest.json"), JSON.stringify({ version, version_name, sha, package: pkg, updates: updatesUrl, url }, null, "\t") + "\n");
+
+            async function fetchBytesWithRetry(targetUrl, expectedOrigin, attempts = 3) {
+              let lastError;
+              for (let i = 0; i < attempts; i++) {
+                try {
+                  const res = await fetch(targetUrl, { signal: AbortSignal.timeout(15_000) });
+                  if (res.status === 404) return null;
+                  if (new URL(res.url).origin !== expectedOrigin) {
+                    throw new Error(`Unexpected redirect origin for ${targetUrl}: ${res.url}`);
+                  }
+                  if (!res.ok) {
+                    throw new Error(`HTTP ${res.status} fetching ${targetUrl}`);
+                  }
+                  return Buffer.from(await res.arrayBuffer());
+                } catch (err) {
+                  lastError = err;
+                  if (i + 1 < attempts) {
+                    await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+                  }
+                }
+              }
+              throw lastError;
+            }
+
+            async function fetchJsonWithRetry(targetUrl, expectedOrigin) {
+              const bytes = await fetchBytesWithRetry(targetUrl, expectedOrigin);
+              if (bytes === null) return null;
+              return JSON.parse(bytes.toString("utf8"));
+            }
+
+            (async () => {
+              const retained = [];
+              const safeName = /^graft-firefox-extension-[0-9A-Za-z._-]+\.xpi$/;
+              if (retainFlag !== "false") {
+                const retainBase = new URL("firefox-extension/", baseUrl);
+                const seen = new Set([xpiFile]);
+                const candidates = [];
+                const [prevArchives, prevLatest] = await Promise.all([
+                  fetchJsonWithRetry(new URL("archives.json", retainBase), retainBase.origin),
+                  fetchJsonWithRetry(new URL("latest.json", retainBase), retainBase.origin),
+                ]);
+                for (const entry of prevArchives?.archives ?? []) {
+                  if (typeof entry?.file === "string" && typeof entry?.version === "string") {
+                    candidates.push({ version: entry.version, file: entry.file });
+                  }
+                }
+                if (typeof prevLatest?.package === "string" && typeof prevLatest?.version === "string") {
+                  candidates.push({ version: prevLatest.version, file: path.basename(new URL(prevLatest.package).pathname) });
+                }
+                for (const candidate of candidates) {
+                  if (retained.length >= 10) break;
+                  if (!safeName.test(candidate.file) || seen.has(candidate.file)) continue;
+                  seen.add(candidate.file);
+                  const fileUrl = new URL(candidate.file, retainBase);
+                  if (fileUrl.origin !== retainBase.origin) continue;
+                  const bytes = await fetchBytesWithRetry(fileUrl, retainBase.origin);
+                  if (bytes === null) {
+                    console.error(`warning: skipping retained Firefox archive ${candidate.file} (HTTP 404)`);
+                    continue;
+                  }
+                  if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
+                    console.error(`warning: skipping retained Firefox archive ${candidate.file} (unexpected size ${bytes.length})`);
+                    continue;
+                  }
+                  fs.writeFileSync(path.join(outDir, candidate.file), bytes);
+                  retained.push(candidate);
+                }
+              }
+              const archives = [{ version, file: xpiFile }, ...retained];
+              fs.writeFileSync(path.join(outDir, "archives.json"), JSON.stringify({ archives }, null, "\t") + "\n");
+              console.log(`Firefox nightly XPI written (${version}, ${retained.length} retained)`);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          ' "$gecko_id" "$ext_version" "$ext_version_name" "$sha" "$base_url" "$RETAIN_ARCHIVES" "https://github.com/${OWNER}/${REPOSITORY}"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
@@ -106,6 +218,12 @@ jobs:
         with:
           name: graft-chrome-extension
           path: _site/chrome-extension/graft-chrome-extension.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: graft-firefox-extension
+          path: _site/firefox-extension/graft-firefox-extension.xpi
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

@@ -43,6 +43,7 @@
     "verify:extension": "tsx packages/cli/src/main.ts verify --surface hosts/chrome-extension/adapter/surfaces/tasklet.json --spec examples/chrome-extension/specs examples/chrome-extension/builds/my-tasks.json && tsx packages/cli/src/main.ts verify --surface hosts/chrome-extension/adapter/surfaces/chrome.json --spec examples/browser/specs examples/browser/builds/stale-tabs.json",
     "bundle:extension": "tsx packages/cli/src/main.ts bundle --spec examples/chrome-extension/specs/my-tasks.md --surface hosts/chrome-extension/adapter/surfaces/tasklet.json --out examples/chrome-extension/bundles/my-tasks.json examples/chrome-extension/builds/my-tasks.json && tsx packages/cli/src/main.ts bundle --spec examples/browser/specs/stale-tabs.md --surface hosts/chrome-extension/adapter/surfaces/chrome.json --out examples/browser/bundles/stale-tabs.json examples/browser/builds/stale-tabs.json",
     "build:extension": "tsx hosts/chrome-extension/adapter/scripts/build-extension.ts",
+    "build:extension:firefox": "tsx hosts/chrome-extension/adapter/scripts/build-extension.ts --target firefox",
     "serve:extension": "tsx hosts/chrome-extension/fixtures/tasklet/server.ts",
     "test:e2e:extension": "pnpm build:extension && playwright test -c hosts/chrome-extension/e2e/playwright.config.ts",
     "build:packages": "tsx scripts/build-packages.ts",
