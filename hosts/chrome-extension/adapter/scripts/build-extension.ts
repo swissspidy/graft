@@ -57,7 +57,7 @@ await mkdir(`${out}/graft`, { recursive: true });
 const common = {
 	bundle: true,
 	platform: 'browser' as const,
-	target: target === 'firefox' ? 'firefox140' : 'chrome120',
+	target: target === 'firefox' ? 'firefox140' : 'chrome148',
 	mainFields: ['module', 'main'],
 	conditions: ['worker', 'browser', 'import'],
 	// Manifest V3 forbids generated code: Ajv is left out, the background script validates with the cfworker engine.

@@ -1,7 +1,6 @@
 import type { PanelInfo, PanelMessage, RenderReply, Reply } from './messages.ts';
 import { reconcile } from './reconcile.ts';
 import { CustomizationView, el } from './view.ts';
-import { webext } from './webext.ts';
 
 /**
  * The side panel (sidebar in Firefox): the slot the browser surface owns. It
@@ -11,7 +10,7 @@ import { webext } from './webext.ts';
  */
 
 async function send<T>(message: PanelMessage): Promise<T> {
-	const reply = (await webext.runtime.sendMessage(message)) as Reply<T>;
+	const reply = (await browser.runtime.sendMessage(message)) as Reply<T>;
 	if (!reply.ok) {
 		throw new Error(reply.error);
 	}
@@ -51,7 +50,7 @@ async function draw(): Promise<void> {
 		const empty = el('p', undefined, 'Nothing here yet. Customizations for the side panel show up here once you approve them. ');
 		const link = el('button', undefined, 'Open the customizations');
 		link.type = 'button';
-		link.addEventListener('click', () => void webext.runtime.openOptionsPage());
+		link.addEventListener('click', () => void browser.runtime.openOptionsPage());
 		empty.append(link);
 		root.replaceChildren(empty);
 		return;
@@ -81,18 +80,18 @@ function refresh(): void {
 }
 
 // What is shown changes with approvals, previews and safe mode, as well as with the tabs.
-webext.storage.onChanged.addListener((changes, area) => {
+browser.storage.onChanged.addListener((changes, area) => {
 	if (area === 'local' && ['customizations', 'previews', 'safeMode'].some((key) => key in changes)) {
 		refresh();
 	}
 });
-webext.tabs.onCreated.addListener(refresh);
-webext.tabs.onRemoved.addListener(refresh);
-webext.tabs.onUpdated.addListener((_id, change) => {
+browser.tabs.onCreated.addListener(refresh);
+browser.tabs.onRemoved.addListener(refresh);
+browser.tabs.onUpdated.addListener((_id, change) => {
 	if (change.title !== undefined || change.url !== undefined || change.pinned !== undefined) {
 		refresh();
 	}
 });
-webext.tabs.onActivated.addListener(refresh);
+browser.tabs.onActivated.addListener(refresh);
 
 void draw();

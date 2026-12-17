@@ -1,7 +1,6 @@
 import { resolveAnchor } from '../host/anchor.ts';
 import type { ContentMessage, MountInfo, RenderReply, Reply } from './messages.ts';
 import { CustomizationView } from './view.ts';
-import { webext } from './webext.ts';
 
 /**
  * The content script: runs in the app's pages, in the extension's isolated world.
@@ -17,7 +16,7 @@ import { webext } from './webext.ts';
 const ANCHOR_TIMEOUT = 5_000;
 
 async function send<T>(message: ContentMessage): Promise<T> {
-	const reply = (await webext.runtime.sendMessage(message)) as Reply<T> | undefined;
+	const reply = (await browser.runtime.sendMessage(message)) as Reply<T> | undefined;
 	if (!reply) {
 		throw new Error('The extension did not answer.');
 	}

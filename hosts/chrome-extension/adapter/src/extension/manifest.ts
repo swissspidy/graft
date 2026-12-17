@@ -1,5 +1,5 @@
 import type { Surface } from '@swissspidy/graft-core';
-import { browserModel, CHROME, MINIMUM_CHROME } from '../browser/surface.ts';
+import { browserModel, CHROME } from '../browser/surface.ts';
 import { pageMatchPattern } from '../host/pages.ts';
 import { appModel, HOST } from '../host/surface.ts';
 
@@ -15,6 +15,8 @@ export interface ManifestOptions {
 }
 
 export const DEFAULT_FIREFOX_ID = 'graft@swissspidy.github.io';
+/** Minimum Chrome version supporting the standard `browser.*` WebExtension namespace. */
+export const MINIMUM_CHROME_EXTENSION = '148';
 /** Minimum Firefox version supporting `tabGroups` (139+) and `data_collection_permissions` (140+). */
 export const MINIMUM_FIREFOX = '140.0';
 
@@ -38,7 +40,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 	const origins = new Set<string>();
 	const pages = new Set<string>();
 	const permissions = new Set<string>(['storage']);
-	const browser = surfaces.find((surface) => surface.host === CHROME);
+	const browserSurface = surfaces.find((surface) => surface.host === CHROME);
 	for (const surface of surfaces.filter((s) => s.host === HOST)) {
 		const model = appModel(surface);
 		for (const origin of model.app.origins) {
@@ -48,8 +50,8 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 			}
 		}
 	}
-	if (browser) {
-		Object.values(browserModel(browser).permissions).flat().forEach((permission) => permissions.add(permission));
+	if (browserSurface) {
+		Object.values(browserModel(browserSurface).permissions).flat().forEach((permission) => permissions.add(permission));
 		if (target === 'chrome') {
 			permissions.add('sidePanel');
 		}
@@ -64,7 +66,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		...(target === 'chrome' && opts.versionName ? { version_name: opts.versionName } : {}),
 		description: 'Customizations for web apps you use and for your browser, verified against their acceptance criteria.',
 		...(target === 'chrome'
-			? { minimum_chrome_version: browser ? MINIMUM_CHROME : '120' }
+			? { minimum_chrome_version: MINIMUM_CHROME_EXTENSION }
 			: {
 					browser_specific_settings: {
 						gecko: {
@@ -80,7 +82,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		background: target === 'firefox' ? { scripts: ['background.js'], type: 'module' } : { service_worker: 'background.js', type: 'module' },
 		...(pages.size > 0 ? { content_scripts: [{ matches: [...pages].sort(), js: ['content.js'], run_at: 'document_idle', all_frames: false }] } : {}),
 		options_ui: { page: 'options.html', open_in_tab: true },
-		...(browser
+		...(browserSurface
 			? target === 'firefox'
 				? { sidebar_action: { default_panel: 'sidepanel.html', default_title: 'Graft' }, action: { default_title: 'Graft' } }
 				: { side_panel: { default_path: 'sidepanel.html' }, action: { default_title: 'Graft' } }

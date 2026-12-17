@@ -12,7 +12,6 @@ import { HOST, appModel } from '../host/surface.ts';
 import type { ActivityReply, AuthoringConfig, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
 import { createQueue } from './queue.ts';
 import { chromeTabs, toTab } from './tabs.ts';
-import { webext } from './webext.ts';
 import '../host/a2ui.ts';
 
 /**
@@ -47,22 +46,22 @@ let packaged: Promise<Packaged> | undefined;
 /** The surfaces and bundles shipped in the extension package (written by scripts/build-extension.ts). */
 function loadPackaged(): Promise<Packaged> {
 	packaged ??= (async () => {
-		const read = async <T>(file: string) => (await (await fetch(webext.runtime.getURL(file))).json()) as T;
+		const read = async <T>(file: string) => (await (await fetch(browser.runtime.getURL(file))).json()) as T;
 		return { surfaces: await read<Surface[]>('graft/surfaces.json'), bundles: await read<CustomizationBundle[]>('graft/customizations.json') };
 	})();
 	return packaged;
 }
 
 async function stored(): Promise<Record<string, Installed>> {
-	return ((await webext.storage.local.get('customizations')).customizations as Record<string, Installed> | undefined) ?? {};
+	return ((await browser.storage.local.get('customizations')).customizations as Record<string, Installed> | undefined) ?? {};
 }
 
 async function store(customizations: Record<string, Installed>): Promise<void> {
-	await webext.storage.local.set({ customizations });
+	await browser.storage.local.set({ customizations });
 }
 
 // Storage in order (./queue.ts): two changes at once never drop each other.
-const queue = createQueue({ get: (key) => webext.storage.local.get(key), set: (items) => webext.storage.local.set(items) });
+const queue = createQueue({ get: (key) => browser.storage.local.get(key), set: (items) => browser.storage.local.set(items) });
 const { update, read } = queue;
 
 /**
@@ -119,8 +118,8 @@ async function installPackaged(): Promise<void> {
 /** The alarm that starts due triggers; retried on the next start of the service worker if setting it failed. */
 async function scheduleTriggers(): Promise<void> {
 	try {
-		if (!(await webext.alarms.get(ALARM))) {
-			await webext.alarms.create(ALARM, { periodInMinutes: 15 });
+		if (!(await browser.alarms.get(ALARM))) {
+			await browser.alarms.create(ALARM, { periodInMinutes: 15 });
 		}
 	} catch (error) {
 		console.error('Graft: triggers cannot be scheduled:', error);
@@ -130,7 +129,7 @@ async function scheduleTriggers(): Promise<void> {
 let ready: Promise<void> | undefined;
 const whenReady = () => (ready ??= installPackaged());
 
-webext.runtime.onInstalled.addListener(() => {
+browser.runtime.onInstalled.addListener(() => {
 	ready = installPackaged();
 });
 
@@ -436,19 +435,19 @@ async function runEventAndDrain(
 	}
 }
 
-webext.alarms?.onAlarm.addListener((alarm) => {
+browser.alarms?.onAlarm.addListener((alarm) => {
 	if (alarm.name === ALARM) {
 		void tick();
 	}
 });
 
-webext.tabs?.onCreated?.addListener((tab) => {
+browser.tabs?.onCreated?.addListener((tab) => {
 	if (typeof tab.id === 'number') {
 		void fireEvent('tabs.on_created', tab);
 	}
 });
 
-webext.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+browser.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
 	if (typeof tab.id === 'number' && (changeInfo.status === 'complete' || changeInfo.title !== undefined || changeInfo.url !== undefined || changeInfo.pinned !== undefined)) {
 		void fireEvent('tabs.on_updated', tab);
 	}
@@ -780,10 +779,10 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 async function handle(message: unknown, sender: chrome.runtime.MessageSender): Promise<Reply<unknown>> {
 	try {
 		await whenReady();
-		if (sender.id !== webext.runtime.id || typeof message !== 'object' || message === null) {
+		if (sender.id !== browser.runtime.id || typeof message !== 'object' || message === null) {
 			throw new Error('Refused.');
 		}
-		const own = webext.runtime.getURL('');
+		const own = browser.runtime.getURL('');
 		if (sender.url?.startsWith(own) && !sender.frameId) {
 			const type = String((message as { type?: unknown }).type);
 			if (type.startsWith('panel-')) {
@@ -801,17 +800,17 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 	}
 }
 
-webext.runtime.onMessage.addListener((message, sender, reply) => {
+browser.runtime.onMessage.addListener((message, sender, reply) => {
 	void handle(message, sender).then(reply);
 	return true;
 });
 
 // The toolbar button opens the side panel (Chrome) or toggles the sidebar (Firefox).
-if (webext.sidePanel?.setPanelBehavior) {
-	void webext.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
-} else if (webext.sidebarAction?.toggle) {
-	webext.action?.onClicked.addListener(() => {
-		void webext.sidebarAction?.toggle().catch(() => {});
+if (browser.sidePanel?.setPanelBehavior) {
+	void browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+} else if (browser.sidebarAction?.toggle) {
+	browser.action?.onClicked.addListener(() => {
+		void browser.sidebarAction?.toggle().catch(() => {});
 	});
 }
 

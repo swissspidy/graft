@@ -85,11 +85,13 @@ Three gaps stood between Graft's prototype and daily use:
     (Manifest V3 with `background.scripts`, `sidebar_action`, and
     `browser_specific_settings.gecko` pointing `update_url` at
     `https://swissspidy.github.io/graft/firefox-extension/updates.json`
-    with SHA-256 `update_hash`, plus `latest.json` and a
-    `graft-firefox-extension` workflow artifact). Because the `.xpi` is
-    unsigned, install it in Firefox Developer Edition or Nightly with
-    `xpinstall.signatures.required` disabled, or load the unpacked build
-    temporarily via `about:debugging`.
+    with SHA-256 `update_hash`, `latest.json`, `archives.json` carrying
+    forward up to 10 previous versioned `.xpi` files so cached update
+    checks do not 404, and a `graft-firefox-extension` workflow
+    artifact). Because the `.xpi` is unsigned, install it in Firefox
+    Developer Edition or Nightly with `xpinstall.signatures.required`
+    disabled, or load the unpacked build temporarily via
+    `about:debugging`.
 
 ## Consequences
 

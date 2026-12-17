@@ -113,7 +113,7 @@ describe('the extension manifest with the browser surface', () => {
 		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(manifest.side_panel).toEqual({ default_path: 'sidepanel.html' });
 		expect(manifest.background).toEqual({ service_worker: 'background.js', type: 'module' });
-		expect(manifest.minimum_chrome_version).toBe('121');
+		expect(manifest.minimum_chrome_version).toBe('148');
 		expect(manifest).not.toHaveProperty('browser_specific_settings');
 		expect(manifest).not.toHaveProperty('sidebar_action');
 		expect(extensionManifest([tasklet], '0.0.1').permissions).toEqual(['storage']);
