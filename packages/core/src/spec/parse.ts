@@ -54,6 +54,7 @@ export function parseSpec(source: string): ParsedSpec {
 	}
 
 	let criteria: Criterion[] = [];
+	let seenCriteria = false;
 	let outOfScope: string[] = [];
 	let notes: string | undefined;
 	const sections: Section[] = [];
@@ -61,7 +62,7 @@ export function parseSpec(source: string): ParsedSpec {
 	for (const block of blocks.sections) {
 		const key = block.heading.toLowerCase();
 		if (key === 'acceptance criteria') {
-			if (criteria.length > 0) {
+			if (seenCriteria) {
 				diagnostics.push({
 					severity: 'error',
 					code: 'criteria-duplicate-section',
@@ -70,6 +71,7 @@ export function parseSpec(source: string): ParsedSpec {
 				});
 				continue;
 			}
+			seenCriteria = true;
 			criteria = parseCriteria(block, diagnostics);
 		} else if (key === 'out of scope') {
 			outOfScope = listItems(block.lines).map((item) => item.text);
@@ -80,7 +82,7 @@ export function parseSpec(source: string): ParsedSpec {
 		}
 	}
 
-	if (!blocks.sections.some((s) => s.heading.toLowerCase() === 'acceptance criteria')) {
+	if (!seenCriteria) {
 		diagnostics.push({
 			severity: 'error',
 			code: 'criteria-missing',

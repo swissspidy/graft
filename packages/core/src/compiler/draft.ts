@@ -1,3 +1,4 @@
+import { parseSpec } from '../spec/parse.ts';
 import { validateSpec } from '../spec/validate.ts';
 import type { Spec } from '../spec/types.ts';
 import type { Surface } from '../surface/types.ts';
@@ -281,6 +282,18 @@ function extractQuestions(output: unknown): { questions: string[]; clarifyingQue
 	};
 }
 
+const SPEC_ID = /^[a-z0-9][a-z0-9-]{1,62}$/;
+
+function extractPreviousId(previousSpec: string, surface: Surface): string | undefined {
+	const validated = validateSpec(previousSpec, { surface }).spec?.manifest.id;
+	if (validated) {
+		return validated;
+	}
+	const frontmatter = parseSpec(previousSpec).frontmatter;
+	const id = frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter) ? (frontmatter as { id?: unknown }).id : undefined;
+	return typeof id === 'string' && SPEC_ID.test(id) ? id : undefined;
+}
+
 /**
  * Turns a plain-language request into a validated Graft Markdown spec using
  * the target host's surface. Retries when the draft fails spec validation,
@@ -290,7 +303,7 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 	const { request, surface, model, scope, roles, answers, previousSpec } = options;
 	const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
 	const system = draftSystem(surface, scope, roles);
-	const previousId = previousSpec ? validateSpec(previousSpec, { surface }).spec?.manifest.id : undefined;
+	const previousId = previousSpec ? extractPreviousId(previousSpec, surface) : undefined;
 
 	let feedback: string[] = [];
 	let lastErrors: string[] = [];

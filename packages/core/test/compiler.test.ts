@@ -204,6 +204,22 @@ describe('compileSpec', () => {
 		expect(model.requests[1]!.prompt).toContain('no step {"action": "close", "direct": true}');
 		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
 	});
+
+	it('rejects checks referencing unknown criterion ids in phase 1 and retries', async () => {
+		const unknownCriterion = check('made-up-criterion', [{ rows: ['Open A'] }]);
+		const model = scripted({
+			checks: [{ unverifiable: [], checks: [unknownCriterion, ...goodChecks.checks] }, goodChecks],
+			ui: [ui({ status: 'open' })],
+		});
+		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		expect(result.ok).toBe(true);
+		expect(result.attempts[0]!.phase).toBe('checks');
+		expect(result.attempts[0]!.problems).toEqual([
+			expect.stringContaining('unknown criterion "made-up-criterion"'),
+		]);
+		expect(model.requests[1]!.prompt).toContain('unknown criterion "made-up-criterion"');
+		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
+	});
 });
 
 describe('describeSurface', () => {

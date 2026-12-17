@@ -7,9 +7,9 @@ import { slotPropsUsed } from './static-check.ts';
 /** Slots in `to` that could host this build instead of its current one. */
 export function reanchorCandidates(build: Build, from: Surface, to: Surface): string[] {
 	const current = build.mount.slot;
-	const before = from.slots[current];
-	const successor = to.slots[current]?.successor;
-	if (successor && to.slots[successor]) {
+	const before = Object.hasOwn(from.slots, current) ? from.slots[current] : undefined;
+	const successor = Object.hasOwn(to.slots, current) ? to.slots[current]?.successor : undefined;
+	if (successor && Object.hasOwn(to.slots, successor)) {
 		return [successor];
 	}
 	const needed = slotPropsUsed(build);
@@ -25,7 +25,7 @@ function fits(slot: Slot, before: Slot | undefined, needed: string[], options: R
 		return false;
 	}
 	const provides = typeof slot.provides === 'object' ? ((slot.provides.properties as Record<string, unknown> | undefined) ?? {}) : {};
-	if (!needed.every((prop) => prop in provides)) {
+	if (!needed.every((prop) => Object.hasOwn(provides, prop))) {
 		return false;
 	}
 	return slot.options === undefined || compileSchema(slot.options)(options) === true;

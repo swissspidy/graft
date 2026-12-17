@@ -114,10 +114,19 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 				path.push({ state: rung, note: `no rewrite of the UI into the current ${format!.name}` });
 				continue;
 			}
-			candidate = applyMigrations(rewritten ?? build, target.migrations ?? []);
+			const source = rewritten ?? build;
+			if (!uiFormatOf(source)) {
+				path.push({ state: rung, note: `unsupported UI format (${source.ui?.protocol ?? 'unknown'})` });
+				continue;
+			}
+			candidate = applyMigrations(source, target.migrations ?? []);
 		} else if (rung === 'reanchor') {
 			if (!base) {
 				path.push({ state: rung, note: 'does not apply' });
+				continue;
+			}
+			if (!uiFormatOf(base)) {
+				path.push({ state: rung, note: `unsupported UI format (${base.ui?.protocol ?? 'unknown'})` });
 				continue;
 			}
 			const anchored = base;
@@ -133,6 +142,10 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		}
 		if (canonicalJson(candidate.checks) !== frozenChecks) {
 			path.push({ state: rung, note: 'checks changed; frozen checks must stay unchanged' });
+			continue;
+		}
+		if (!uiFormatOf(candidate)) {
+			path.push({ state: rung, note: `unsupported UI format (${candidate.ui?.protocol ?? 'unknown'})` });
 			continue;
 		}
 
@@ -159,7 +172,10 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		const triggerGrant: Record<string, string[]> = {};
 		const extraTriggerScopes: Record<string, string[]> = {};
 		for (const [id, trigger] of Object.entries(candidate.triggers ?? {})) {
-			const granted = options.triggerGrant?.[id] ?? spec.manifest.triggers?.[id]?.permissions ?? [];
+			const granted =
+				(options.triggerGrant && Object.hasOwn(options.triggerGrant, id) ? options.triggerGrant[id] : undefined) ??
+				(spec.manifest.triggers && Object.hasOwn(spec.manifest.triggers, id) ? spec.manifest.triggers[id]?.permissions : undefined) ??
+				[];
 			const extra = triggerScopes(trigger, target).filter((scope) => !granted.includes(scope));
 			triggerGrant[id] = [...granted, ...extra];
 			if (extra.length > 0) {

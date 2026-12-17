@@ -4,6 +4,7 @@ import {
 	compatibleSchema,
 	extractRefs,
 	hashSpec,
+	reanchorCandidates,
 	registerUiFormat,
 	staticCheck,
 	upgradeBuild,
@@ -138,6 +139,32 @@ describe('compatibleSchema', () => {
 		expect(compatibleSchema(post, change((s) => (s.properties.status.enum = ['draft'])), 'accepts')).toBe(false);
 		expect(compatibleSchema(post, change((s) => (s.properties.id = { type: 'integer', minimum: 5 } as never)), 'accepts')).toBe(false);
 		expect(compatibleSchema({ type: 'object' }, { type: 'object', additionalProperties: false }, 'accepts')).toBe(false);
+	});
+
+	it('compares schema-valued additionalProperties conservatively in both modes', () => {
+		const strMap = { type: 'object', additionalProperties: { type: 'string' } };
+		const numMap = { type: 'object', additionalProperties: { type: 'number' } };
+		const unionMap = { type: 'object', additionalProperties: { type: ['string', 'number'] } };
+		const open = { type: 'object' };
+		const closed = { type: 'object', additionalProperties: false };
+
+		// accepts: may widen, never narrow or swap incompatible types.
+		expect(compatibleSchema(open, strMap, 'accepts')).toBe(false);
+		expect(compatibleSchema(strMap, closed, 'accepts')).toBe(false);
+		expect(compatibleSchema(strMap, numMap, 'accepts')).toBe(false);
+		expect(compatibleSchema(unionMap, strMap, 'accepts')).toBe(false);
+		expect(compatibleSchema(strMap, unionMap, 'accepts')).toBe(true);
+		expect(compatibleSchema(strMap, open, 'accepts')).toBe(true);
+		expect(compatibleSchema(closed, strMap, 'accepts')).toBe(true);
+
+		// provides: may narrow, never widen or swap incompatible types.
+		expect(compatibleSchema(strMap, open, 'provides')).toBe(false);
+		expect(compatibleSchema(strMap, numMap, 'provides')).toBe(false);
+		expect(compatibleSchema(strMap, unionMap, 'provides')).toBe(false);
+		expect(compatibleSchema(closed, strMap, 'provides')).toBe(false);
+		expect(compatibleSchema(unionMap, strMap, 'provides')).toBe(true);
+		expect(compatibleSchema(open, strMap, 'provides')).toBe(true);
+		expect(compatibleSchema(strMap, closed, 'provides')).toBe(true);
 	});
 });
 
@@ -466,5 +493,45 @@ describe('upgrading a build whose UI format moved on', () => {
 		});
 		expect(result.outcome).toBe('regenerated');
 		expect(prompt).toContain('written in an earlier version of A2UI (the UI is a2ui/v0.9');
+	});
+
+	it('fails cleanly when the build or regenerated candidate uses an unregistered UI format', async () => {
+		const unknown: Build = { ...(await pageBuild()), ui: { protocol: 'unknown/1.0', catalogId: 'acme:unknown' } };
+		const result = await upgrade(unknown, surfaceB(() => {}));
+		expect(result.outcome).toBe('failed');
+		expect(result.path.some((step) => step.note.includes('unsupported UI format (unknown/1.0)'))).toBe(true);
+
+		const badRegen = await upgrade(
+			await pageBuild(),
+			surfaceB((s) => {
+				delete s.capabilities['items.close'];
+			}),
+			{},
+			{
+				regenerate: async ({ previous, checks }) => ({
+					...structuredClone(previous),
+					ui: { protocol: 'unknown/1.0', catalogId: 'acme:unknown' },
+					checks,
+				}),
+			},
+		);
+		expect(badRegen.outcome).toBe('failed');
+		expect(badRegen.path.some((step) => step.state === 'regenerate' && step.note.includes('unsupported UI format (unknown/1.0)'))).toBe(true);
+	});
+
+	it('ignores prototype property names in reanchorCandidates', async () => {
+		const build = await pageBuild();
+		const to = surfaceB((s) => {
+			s.slots.page!.deprecated = true;
+			s.slots.page!.successor = 'constructor';
+		});
+		expect(reanchorCandidates(build, surface, to)).not.toContain('constructor');
+
+		const propBuild = await pageBuild();
+		propBuild.data.open!.input = { status: { $slot: 'toString' } };
+		const withOtherSlot = surfaceB((s) => {
+			s.slots.alt = { kind: 'owned', title: 'Alt', provides: { type: 'object', properties: {} } };
+		});
+		expect(reanchorCandidates(propBuild, surface, withOtherSlot)).toEqual([]);
 	});
 });

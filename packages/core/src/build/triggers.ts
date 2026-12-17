@@ -24,22 +24,31 @@ export function intervalSeconds(schedule: Schedule): number {
 
 /** Capabilities a trigger calls: its targets' read and its action. */
 export function triggerCapabilities(trigger: Trigger): string[] {
-	return [...new Set([...(trigger.targets ? [trigger.targets.call] : []), trigger.call])].sort();
+	if (!trigger || typeof trigger !== 'object') {
+		return [];
+	}
+	const targetCall = trigger.targets && typeof trigger.targets === 'object' && typeof trigger.targets.call === 'string' ? [trigger.targets.call] : [];
+	const call = typeof trigger.call === 'string' ? [trigger.call] : [];
+	return [...new Set([...targetCall, ...call])].sort();
 }
 
 /** Scopes a trigger's calls need, from the surface's capabilities. */
 export function triggerScopes(trigger: Trigger, surface: Surface): string[] {
-	return [...new Set(triggerCapabilities(trigger).flatMap((name) => surface.capabilities[name]?.scopes ?? []))].sort();
+	return [
+		...new Set(
+			triggerCapabilities(trigger).flatMap((name) => (Object.hasOwn(surface.capabilities, name) ? (surface.capabilities[name]?.scopes ?? []) : [])),
+		),
+	].sort();
 }
 
 /** What a build's triggers use, or undefined when it has none. */
 export function triggerRefs(build: Build, surface: Surface): TriggerRefs | undefined {
-	const triggers = Object.values(build.triggers ?? {});
+	const triggers = Object.values(build.triggers ?? {}).filter((t): t is Trigger => Boolean(t && typeof t === 'object'));
 	if (triggers.length === 0) {
 		return undefined;
 	}
 	return {
-		events: [...new Set(triggers.flatMap((t) => (t.event ? [t.event] : [])))].sort(),
+		events: [...new Set(triggers.flatMap((t) => (typeof t.event === 'string' && t.event ? [t.event] : [])))].sort(),
 		capabilities: [...new Set(triggers.flatMap(triggerCapabilities))].sort(),
 		scopes: [...new Set(triggers.flatMap((t) => triggerScopes(t, surface)))].sort(),
 	};
@@ -61,7 +70,7 @@ export function triggerCallRefusal(trigger: Trigger, capability: string, surface
 	if (!triggerCapabilities(trigger).includes(capability)) {
 		return 'graft_capability_not_in_trigger';
 	}
-	const declared = surface.capabilities[capability];
+	const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
 	if (!declared || !surface.triggers?.capabilities.includes(capability)) {
 		return 'graft_capability_not_unattended';
 	}
@@ -74,7 +83,8 @@ export function triggerCallRefusal(trigger: Trigger, capability: string, surface
 /** When a trigger runs, in plain language: "every day at 09:00", "when a post is published". */
 export function describeWhen(trigger: Pick<Trigger, 'schedule' | 'event'>, surface?: Surface): string {
 	if (trigger.event) {
-		const title = surface?.triggers?.events[trigger.event]?.title;
+		const events = surface?.triggers?.events;
+		const title = events && Object.hasOwn(events, trigger.event) ? events[trigger.event]?.title : undefined;
 		return title ? `when ${title.charAt(0).toLowerCase()}${title.slice(1)}` : `on "${trigger.event}"`;
 	}
 	const schedule = trigger.schedule;
