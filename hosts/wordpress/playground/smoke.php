@@ -1366,13 +1366,16 @@ $custom_timeout = static fn() => 180.0;
 add_filter( 'graft_ai_request_timeout', $custom_timeout );
 $filtered_timeout = Graft\ai_request_timeout( array( 'purpose' => 'ui' ) );
 remove_filter( 'graft_ai_request_timeout', $custom_timeout );
+$inf_timeout = static fn() => '1e309';
+add_filter( 'graft_ai_request_timeout', $inf_timeout );
+$clamped_timeout = Graft\ai_request_timeout();
+remove_filter( 'graft_ai_request_timeout', $inf_timeout );
 $timeout_err = Graft\normalize_ai_error(
 	new WP_Error(
 		'prompt_network_error',
 		'Network error occurred while sending POST request: cURL error 28: Operation timed out after 30001 milliseconds with 0 bytes received',
 		array( 'status' => 503 )
-	),
-	300.0
+	)
 );
 $network_err = Graft\normalize_ai_error(
 	new WP_Error(
@@ -1382,15 +1385,16 @@ $network_err = Graft\normalize_ai_error(
 	)
 );
 check(
-	'ai_request_timeout defaults to 300s, is filterable, and normalize_ai_error maps timeout and network errors cleanly',
+	'ai_request_timeout defaults to 300s, rejects non-finite values, and normalize_ai_error maps timeout and network errors cleanly',
 	300.0 === Graft\ai_request_timeout()
 		&& 180.0 === $filtered_timeout
+		&& 300.0 === $clamped_timeout
 		&& 'graft_ai_timeout' === $timeout_err->get_error_code()
 		&& 504 === ( $timeout_err->get_error_data()['status'] ?? null )
-		&& false !== strpos( $timeout_err->get_error_message(), '300 seconds' )
+		&& false !== strpos( $timeout_err->get_error_message(), 'timed out' )
 		&& 'graft_ai_network_error' === $network_err->get_error_code()
 		&& 503 === ( $network_err->get_error_data()['status'] ?? null ),
-	array( $filtered_timeout, $timeout_err->get_error_code(), $timeout_err->get_error_data(), $network_err->get_error_code() )
+	array( $filtered_timeout, $clamped_timeout, $timeout_err->get_error_code(), $timeout_err->get_error_data(), $network_err->get_error_code() )
 );
 
 // Google models API response filtering by modelStage and admin AI model preference setting.

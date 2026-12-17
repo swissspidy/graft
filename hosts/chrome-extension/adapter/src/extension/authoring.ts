@@ -119,7 +119,10 @@ async function fetchJson<T>(provider: AuthoringProvider, url: string, init: Requ
 	}
 	try {
 		return (await response.json()) as T;
-	} catch {
+	} catch (error) {
+		if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+			throw formatProviderFetchError(provider, error, timeoutMs);
+		}
 		throw new Error(`${PROVIDER_LABELS[provider]} returned an unexpected response (HTTP ${response.status}).`);
 	}
 }

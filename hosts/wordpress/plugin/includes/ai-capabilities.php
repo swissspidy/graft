@@ -272,10 +272,10 @@ function execute_ai_classify( array $input ) {
 			array( 'status' => 501 )
 		);
 	}
-	$timeout = apply_ai_request_timeout( $ai_prompt, array( 'purpose' => 'ai.classify' ) );
-	$result  = $ai_prompt->generate_text_result();
+	apply_ai_request_timeout( $ai_prompt, array( 'purpose' => 'ai.classify' ) );
+	$result = $ai_prompt->generate_text_result();
 	if ( is_wp_error( $result ) ) {
-		return normalize_ai_error( $result, $timeout );
+		return normalize_ai_error( $result );
 	}
 
 	$output = json_decode( $result->toText(), true );
@@ -357,10 +357,10 @@ function execute_ai_extract( array $input ) {
 			array( 'status' => 501 )
 		);
 	}
-	$timeout = apply_ai_request_timeout( $ai_prompt, array( 'purpose' => 'ai.extract' ) );
-	$result  = $ai_prompt->generate_text_result();
+	apply_ai_request_timeout( $ai_prompt, array( 'purpose' => 'ai.extract' ) );
+	$result = $ai_prompt->generate_text_result();
 	if ( is_wp_error( $result ) ) {
-		return normalize_ai_error( $result, $timeout );
+		return normalize_ai_error( $result );
 	}
 
 	$output = json_decode( $result->toText(), true );

@@ -295,6 +295,22 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 			async () => new Response('', { status: 401 }),
 		);
 		await expect(unauthorized.generate(req)).rejects.toThrow(/rejected the API key \(HTTP 401\)/);
+
+		const bodyTimedOut = createBrowserModel(
+			{ provider: 'gemini', model: 'gemini-4-neon', apiKey: 'k' },
+			async () =>
+				({
+					ok: true,
+					status: 200,
+					json: async () => {
+						const err = new Error('body timed out');
+						err.name = 'TimeoutError';
+						throw err;
+					},
+				}) as unknown as Response,
+			60_000,
+		);
+		await expect(bodyTimedOut.generate(req)).rejects.toThrow(/Gemini timed out after 60s/);
 	});
 
 	it('lists provider models and filters Gemini LEGACY/RETIRED stages and non-generateContent models', async () => {

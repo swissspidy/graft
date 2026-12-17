@@ -252,5 +252,38 @@ describe('AdvancedSettings', () => {
 		const select = el.querySelector<HTMLSelectElement>('[data-graft-ai-model]');
 		expect(Array.from(select!.options).map((o) => o.textContent)).toContain('openai/gpt-5.4 (currently unavailable)');
 	});
+
+	it('preserves a valid pending selection on refresh and displays per-provider discovery errors', async () => {
+		const fetchSettings = vi
+			.fn()
+			.mockResolvedValueOnce({
+				model: 'google/gemini-4-carbon',
+				models: [
+					{ key: 'google/gemini-4-carbon', id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', provider: 'google', provider_name: 'Google' },
+					{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+				],
+			})
+			.mockResolvedValueOnce({
+				model: 'google/gemini-4-carbon',
+				models: [
+					{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+				],
+				discovery_errors: [{ provider: 'google', provider_name: 'Google', message: 'Network error' }],
+			});
+		const el = render(<AdvancedSettings fetchSettings={fetchSettings} saveSettings={vi.fn()} />);
+		await act(async () => {
+			el.querySelector<HTMLButtonElement>('[data-graft-advanced-toggle]')!.click();
+		});
+		const select = el.querySelector<HTMLSelectElement>('[data-graft-ai-model]')!;
+		act(() => {
+			select.value = 'anthropic/claude-sonnet-4-6';
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+		});
+		await act(async () => {
+			el.querySelector<HTMLButtonElement>('[data-graft-refresh-ai-models]')!.click();
+		});
+		expect(el.querySelector<HTMLSelectElement>('[data-graft-ai-model]')?.value).toBe('anthropic/claude-sonnet-4-6');
+		expect(el.querySelector('[data-graft-discovery-errors]')?.textContent).toContain('Google');
+	});
 });
 

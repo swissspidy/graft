@@ -399,6 +399,7 @@ function setupAuthoring(): void {
 
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
 	let loadedModelsForProvider: AuthoringProvider | null = null;
+	let modelLoadToken = 0;
 
 	const populateModelList = (models: Array<{ id: string; name: string }>) => {
 		modelList.replaceChildren();
@@ -421,25 +422,34 @@ function setupAuthoring(): void {
 			}
 			return;
 		}
+		const token = ++modelLoadToken;
 		loadModelsBtn.disabled = true;
 		if (!silent) {
 			configStatus.textContent = 'Loading models…';
 		}
 		try {
 			const models = await listProviderModels(provider, apiKey);
+			if (token !== modelLoadToken || providerSelect.value !== provider) {
+				return;
+			}
 			populateModelList(models);
 			loadedModelsForProvider = provider;
 			if (!silent) {
 				configStatus.textContent = models.length > 0 ? `Loaded ${models.length} models.` : 'No models returned.';
 			}
 		} catch (error) {
+			if (token !== modelLoadToken || providerSelect.value !== provider) {
+				return;
+			}
 			if (!silent) {
 				const msg = error instanceof Error ? error.message : String(error);
 				configStatus.textContent = msg;
 				showToast(msg, 'error');
 			}
 		} finally {
-			loadModelsBtn.disabled = false;
+			if (token === modelLoadToken) {
+				loadModelsBtn.disabled = false;
+			}
 		}
 	};
 
@@ -457,6 +467,8 @@ function setupAuthoring(): void {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
 		if (loadedModelsForProvider !== p) {
+			modelLoadToken++;
+			loadModelsBtn.disabled = false;
 			loadedModelsForProvider = null;
 			populateModelList([]);
 		}

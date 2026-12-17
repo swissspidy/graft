@@ -89,16 +89,26 @@ function configured_ai_model(): string {
  * Saves or clears the configured AI model preference.
  *
  * @param string $model Model key (`provider/model` or `model`), or empty string for automatic.
- * @return string Saved value.
+ * @return string|WP_Error Saved value, or WP_Error if persistence failed.
  */
-function save_ai_model( string $model ): string {
+function save_ai_model( string $model ) {
 	$clean = preg_replace( '/[\x00-\x20\x7F]+/', '', trim( $model ) );
 	$clean = is_string( $clean ) ? $clean : '';
+	if ( configured_ai_model() === $clean ) {
+		return $clean;
+	}
 	if ( '' === $clean ) {
 		delete_option( AI_MODEL_OPTION );
-		return '';
+	} else {
+		update_option( AI_MODEL_OPTION, $clean, false );
 	}
-	update_option( AI_MODEL_OPTION, $clean, false );
+	if ( configured_ai_model() !== $clean ) {
+		return new WP_Error(
+			'graft_ai_settings_save_failed',
+			__( 'Could not save the AI model setting.', 'graft' ),
+			array( 'status' => 500 )
+		);
+	}
 	return $clean;
 }
 
@@ -159,13 +169,17 @@ function filter_google_models_response( $response, array $parsed_args, string $u
 }
 
 /**
- * Discovers available text-generation models from configured WordPress AI
- * providers in each provider's own ordering.
+ * Discovers available structured-output text-generation models per configured
+ * WordPress AI provider, retaining working providers when another fails.
  *
- * @return array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}>
+ * @return array{
+ *     models: array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}>,
+ *     errors: array<int, array{provider: string, provider_name: string, message: string}>
+ * }
  */
-function available_ai_models(): array {
+function discover_ai_models(): array {
 	$models = array();
+	$errors = array();
 	if (
 		function_exists( 'wp_supports_ai' )
 		&& wp_supports_ai()
@@ -173,17 +187,39 @@ function available_ai_models(): array {
 		&& class_exists( '\WordPress\AiClient\Providers\Models\DTO\ModelRequirements' )
 		&& class_exists( '\WordPress\AiClient\Providers\Models\Enums\CapabilityEnum' )
 	) {
-		try {
-			$requirements = new \WordPress\AiClient\Providers\Models\DTO\ModelRequirements(
-				array( \WordPress\AiClient\Providers\Models\Enums\CapabilityEnum::textGeneration() ),
-				array()
+		$required_options = array();
+		if (
+			class_exists( '\WordPress\AiClient\Providers\Models\DTO\RequiredOption' )
+			&& class_exists( '\WordPress\AiClient\Providers\Models\Enums\OptionEnum' )
+		) {
+			$required_options[] = new \WordPress\AiClient\Providers\Models\DTO\RequiredOption(
+				\WordPress\AiClient\Providers\Models\Enums\OptionEnum::outputMimeType(),
+				'application/json'
 			);
-			$by_provider  = \WordPress\AiClient\AiClient::defaultRegistry()->findModelsMetadataForSupport( $requirements );
-			foreach ( $by_provider as $provider_models ) {
-				$provider      = $provider_models->getProvider();
-				$provider_id   = (string) $provider->getId();
-				$provider_name = (string) $provider->getName();
-				foreach ( $provider_models->getModels() as $model ) {
+			$required_options[] = new \WordPress\AiClient\Providers\Models\DTO\RequiredOption(
+				\WordPress\AiClient\Providers\Models\Enums\OptionEnum::outputSchema(),
+				array( 'type' => 'object' )
+			);
+		}
+		$requirements = new \WordPress\AiClient\Providers\Models\DTO\ModelRequirements(
+			array( \WordPress\AiClient\Providers\Models\Enums\CapabilityEnum::textGeneration() ),
+			$required_options
+		);
+		$registry     = \WordPress\AiClient\AiClient::defaultRegistry();
+		foreach ( $registry->getRegisteredProviderIds() as $provider_id ) {
+			$provider_id   = (string) $provider_id;
+			$provider_name = $provider_id;
+			try {
+				$provider_class = $registry->getProviderClassName( $provider_id );
+				if ( method_exists( $provider_class, 'metadata' ) ) {
+					$meta          = $provider_class::metadata();
+					$provider_name = (string) $meta->getName() ?: $provider_id;
+				}
+				if ( ! $registry->isProviderConfigured( $provider_id ) ) {
+					continue;
+				}
+				$provider_models = $registry->findProviderModelsMetadataForSupport( $provider_id, $requirements );
+				foreach ( $provider_models as $model ) {
 					$id   = (string) $model->getId();
 					$name = (string) $model->getName();
 					if ( '' === $id ) {
@@ -194,13 +230,16 @@ function available_ai_models(): array {
 						'id'            => $id,
 						'name'          => '' !== $name ? $name : $id,
 						'provider'      => $provider_id,
-						'provider_name' => '' !== $provider_name ? $provider_name : $provider_id,
+						'provider_name' => $provider_name,
 					);
 				}
+			} catch ( \Throwable $e ) {
+				$errors[] = array(
+					'provider'      => $provider_id,
+					'provider_name' => $provider_name,
+					'message'       => $e->getMessage() ?: __( 'Could not list models from this provider.', 'graft' ),
+				);
 			}
-		} catch ( \Throwable $e ) {
-			// No configured providers or provider listing failed; return empty list.
-			$models = array();
 		}
 	}
 
@@ -210,27 +249,39 @@ function available_ai_models(): array {
 	 * @param array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}> $models Discovered models.
 	 */
 	$filtered = apply_filters( 'graft_available_ai_models', $models );
-	if ( ! is_array( $filtered ) ) {
-		return array();
-	}
-	$result = array();
-	foreach ( $filtered as $entry ) {
-		if ( ! is_array( $entry ) || empty( $entry['id'] ) ) {
-			continue;
+	$result   = array();
+	if ( is_array( $filtered ) ) {
+		foreach ( $filtered as $entry ) {
+			if ( ! is_array( $entry ) || empty( $entry['id'] ) ) {
+				continue;
+			}
+			$id            = (string) $entry['id'];
+			$name          = isset( $entry['name'] ) && '' !== (string) $entry['name'] ? (string) $entry['name'] : $id;
+			$provider      = isset( $entry['provider'] ) ? (string) $entry['provider'] : '';
+			$provider_name = isset( $entry['provider_name'] ) && '' !== (string) $entry['provider_name'] ? (string) $entry['provider_name'] : $provider;
+			$result[]      = array(
+				'key'           => '' !== $provider ? $provider . '/' . $id : $id,
+				'id'            => $id,
+				'name'          => $name,
+				'provider'      => $provider,
+				'provider_name' => $provider_name,
+			);
 		}
-		$id            = (string) $entry['id'];
-		$name          = isset( $entry['name'] ) && '' !== (string) $entry['name'] ? (string) $entry['name'] : $id;
-		$provider      = isset( $entry['provider'] ) ? (string) $entry['provider'] : '';
-		$provider_name = isset( $entry['provider_name'] ) && '' !== (string) $entry['provider_name'] ? (string) $entry['provider_name'] : $provider;
-		$result[]      = array(
-			'key'           => '' !== $provider ? $provider . '/' . $id : $id,
-			'id'            => $id,
-			'name'          => $name,
-			'provider'      => $provider,
-			'provider_name' => $provider_name,
-		);
 	}
-	return $result;
+	return array(
+		'models' => $result,
+		'errors' => $errors,
+	);
+}
+
+/**
+ * Discovers available structured-output text-generation models from configured
+ * WordPress AI providers in each provider's own ordering.
+ *
+ * @return array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}>
+ */
+function available_ai_models(): array {
+	return discover_ai_models()['models'];
 }
 
 /**
@@ -278,15 +329,17 @@ function model_preference( array $context = array() ): array {
 }
 
 /**
- * Returns the current AI model setting and available non-legacy models.
+ * Returns the current AI model setting, available models, and any per-provider discovery errors.
  *
  * @return WP_REST_Response
  */
 function rest_get_ai_settings(): WP_REST_Response {
+	$discovered = discover_ai_models();
 	return new WP_REST_Response(
 		array(
-			'model'  => configured_ai_model(),
-			'models' => available_ai_models(),
+			'model'            => configured_ai_model(),
+			'models'           => $discovered['models'],
+			'discovery_errors' => $discovered['errors'],
 		)
 	);
 }
@@ -295,14 +348,19 @@ function rest_get_ai_settings(): WP_REST_Response {
  * Saves the preferred AI model setting.
  *
  * @param WP_REST_Request $request Request.
- * @return WP_REST_Response
+ * @return WP_REST_Response|WP_Error
  */
-function rest_save_ai_settings( WP_REST_Request $request ): WP_REST_Response {
+function rest_save_ai_settings( WP_REST_Request $request ) {
 	$saved = save_ai_model( (string) $request['model'] );
+	if ( is_wp_error( $saved ) ) {
+		return $saved;
+	}
+	$discovered = discover_ai_models();
 	return new WP_REST_Response(
 		array(
-			'model'  => $saved,
-			'models' => available_ai_models(),
+			'model'            => $saved,
+			'models'           => $discovered['models'],
+			'discovery_errors' => $discovered['errors'],
 		)
 	);
 }
@@ -325,7 +383,14 @@ function ai_request_timeout( array $context = array() ): float {
 	 * @param array<string, mixed> $context Request context (e.g. purpose).
 	 */
 	$timeout = apply_filters( 'graft_ai_request_timeout', $default, $context );
-	return is_numeric( $timeout ) && (float) $timeout > 0.0 ? (float) $timeout : $default;
+	if ( ! is_numeric( $timeout ) ) {
+		return $default;
+	}
+	$value = (float) $timeout;
+	if ( ! is_finite( $value ) || $value <= 0.0 || $value > 86400.0 ) {
+		return $default;
+	}
+	return $value;
 }
 
 /**
@@ -375,11 +440,10 @@ function ai_available(): bool {
 /**
  * Normalizes a WP_Error from wp_ai_client_prompt() into a REST-friendly error.
  *
- * @param WP_Error   $error   Error returned by the AI client.
- * @param float|null $timeout Request timeout in seconds, if known.
+ * @param WP_Error $error Error returned by the AI client.
  * @return WP_Error
  */
-function normalize_ai_error( WP_Error $error, ?float $timeout = null ): WP_Error {
+function normalize_ai_error( WP_Error $error ): WP_Error {
 	$code    = (string) $error->get_error_code();
 	$message = (string) $error->get_error_message();
 	if (
@@ -393,15 +457,11 @@ function normalize_ai_error( WP_Error $error, ?float $timeout = null ): WP_Error
 		);
 	}
 	if ( 1 === preg_match( '/\b(?:timed?\s*out|cURL error 28|operation timed out)\b/i', $message ) ) {
-		$seconds = null !== $timeout ? (int) round( $timeout ) : null;
-		$text    = null !== $seconds
-			? sprintf(
-				/* translators: %d: timeout in seconds */
-				__( 'The AI provider timed out after %d seconds. Try again, or increase the timeout with the graft_ai_request_timeout filter.', 'graft' ),
-				$seconds
-			)
-			: __( 'The AI provider timed out before responding. Try again, or increase the timeout with the graft_ai_request_timeout filter.', 'graft' );
-		return new WP_Error( 'graft_ai_timeout', $text, array( 'status' => 504 ) );
+		return new WP_Error(
+			'graft_ai_timeout',
+			__( 'The AI provider timed out before responding. Try again, or pick a different model in Advanced settings.', 'graft' ),
+			array( 'status' => 504 )
+		);
 	}
 	if ( 'prompt_network_error' === $code ) {
 		return new WP_Error(
@@ -469,10 +529,10 @@ function rest_generate( WP_REST_Request $request ) {
 			array( 'status' => 501 )
 		);
 	}
-	$timeout = apply_ai_request_timeout( $prompt, $args );
-	$result  = $prompt->generate_text_result();
+	apply_ai_request_timeout( $prompt, $args );
+	$result = $prompt->generate_text_result();
 	if ( is_wp_error( $result ) ) {
-		return normalize_ai_error( $result, $timeout );
+		return normalize_ai_error( $result );
 	}
 	$output = json_decode( $result->toText(), true );
 	if ( null === $output ) {

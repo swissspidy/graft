@@ -11,9 +11,16 @@ export interface AiModelOption {
 	provider_name: string;
 }
 
+export interface AiDiscoveryError {
+	provider: string;
+	provider_name: string;
+	message: string;
+}
+
 export interface AiSettingsResponse {
 	model: string;
 	models: AiModelOption[];
+	discovery_errors?: AiDiscoveryError[];
 }
 
 export interface AdvancedSettingsProps {
@@ -42,19 +49,38 @@ export function AdvancedSettings({
 	const [loading, setLoading] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [warning, setWarning] = useState<string | null>(null);
 	const [savedModel, setSavedModel] = useState<string>('');
 	const [selectedModel, setSelectedModel] = useState<string>('');
 	const [models, setModels] = useState<AiModelOption[] | null>(null);
+	const [discoveryErrors, setDiscoveryErrors] = useState<AiDiscoveryError[]>([]);
 
-	const load = async () => {
+	const load = async (preservePendingSelection = false) => {
+		if (saving) {
+			return;
+		}
+		const pendingSelection = preservePendingSelection && selectedModel !== savedModel ? selectedModel : null;
 		setOpen(true);
 		setLoading(true);
 		setError(null);
+		setWarning(null);
 		try {
 			const data = await fetchSettings();
-			setSavedModel(data.model ?? '');
-			setSelectedModel(data.model ?? '');
-			setModels(Array.isArray(data.models) ? data.models : []);
+			const nextSaved = data.model ?? '';
+			const nextModels = Array.isArray(data.models) ? data.models : [];
+			setSavedModel(nextSaved);
+			setModels(nextModels);
+			setDiscoveryErrors(Array.isArray(data.discovery_errors) ? data.discovery_errors : []);
+			if (pendingSelection !== null) {
+				if (pendingSelection === '' || nextModels.some((m) => m.key === pendingSelection)) {
+					setSelectedModel(pendingSelection);
+				} else {
+					setSelectedModel(nextSaved);
+					setWarning(`Your unsaved selection (${pendingSelection}) is no longer available and was reset.`);
+				}
+			} else {
+				setSelectedModel(nextSaved);
+			}
 		} catch (e) {
 			setError(await extractRestError(e, 'Could not load AI settings.'));
 		} finally {
@@ -65,11 +91,13 @@ export function AdvancedSettings({
 	const save = async () => {
 		setSaving(true);
 		setError(null);
+		setWarning(null);
 		try {
 			const data = await saveSettings(selectedModel);
 			setSavedModel(data.model ?? '');
 			setSelectedModel(data.model ?? '');
 			setModels(Array.isArray(data.models) ? data.models : []);
+			setDiscoveryErrors(Array.isArray(data.discovery_errors) ? data.discovery_errors : []);
 			onNotify?.(data.model ? `AI model set to ${data.model}.` : 'AI model reset to automatic selection.', 'success');
 		} catch (e) {
 			const message = await extractRestError(e, 'Could not save AI settings.');
@@ -100,8 +128,8 @@ export function AdvancedSettings({
 				<Button
 					variant="secondary"
 					data-graft-advanced-toggle=""
-					onClick={() => (open ? setOpen(false) : void load())}
-					disabled={loading}
+					onClick={() => (open ? setOpen(false) : void load(false))}
+					disabled={loading || saving}
 				>
 					{open ? 'Hide' : 'Configure'}
 				</Button>
@@ -112,6 +140,19 @@ export function AdvancedSettings({
 						{error ? (
 							<Notice status="error" onRemove={() => setError(null)}>
 								{error}
+							</Notice>
+						) : null}
+						{warning ? (
+							<Notice status="warning" onRemove={() => setWarning(null)}>
+								{warning}
+							</Notice>
+						) : null}
+						{discoveryErrors.length > 0 ? (
+							<Notice status="warning" isDismissible={false}>
+								<span data-graft-discovery-errors="">
+									Could not load models from{' '}
+									{discoveryErrors.map((entry) => entry.provider_name || entry.provider).join(', ')}. Other configured connectors remain available below.
+								</span>
 							</Notice>
 						) : null}
 						{loading ? <Spinner /> : null}
@@ -128,7 +169,7 @@ export function AdvancedSettings({
 									__nextHasNoMarginBottom
 									__next40pxDefaultSize
 								/>
-								{models.length === 0 ? (
+								{models.length === 0 && discoveryErrors.length === 0 ? (
 									<p className="description" style={{ margin: 0 }}>
 										No active text-generation models were discovered.{' '}
 										{connectorsUrl ? (
@@ -150,7 +191,12 @@ export function AdvancedSettings({
 									>
 										Save
 									</Button>
-									<Button variant="secondary" disabled={saving || loading} onClick={() => void load()}>
+									<Button
+										variant="secondary"
+										data-graft-refresh-ai-models=""
+										disabled={saving || loading}
+										onClick={() => void load(true)}
+									>
 										Refresh models
 									</Button>
 								</div>
