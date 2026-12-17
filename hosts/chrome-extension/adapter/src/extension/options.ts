@@ -1,7 +1,8 @@
-import { setSchemaEngine, validateSpec, type Spec, type Surface } from '@swissspidy/graft-core';
+import { draftSpec, setSchemaEngine, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
 import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME } from '../browser/surface.ts';
-import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, draftSpecFromDescription, STARTER_SPEC } from './authoring.ts';
+import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './a2ui-clarify.ts';
+import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, STARTER_SPEC } from './authoring.ts';
 import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
 import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
@@ -470,13 +471,16 @@ function setupAuthoring(): void {
 	draftInput.id = 'authoring-prompt';
 	draftInput.rows = 3;
 	draftInput.placeholder = 'Example: Group open tabs by site or list my bookmarks matching a search query in the side panel.';
+	const ideaChips: HTMLButtonElement[] = [];
 	for (const idea of BROWSER_IDEAS) {
 		const chip = el('button', idea.label, 'idea-chip');
 		chip.type = 'button';
 		chip.addEventListener('click', () => {
 			draftInput.value = idea.prompt;
+			draftInput.dispatchEvent(new Event('input'));
 			draftInput.focus();
 		});
+		ideaChips.push(chip);
 		ideasRow.append(chip);
 	}
 
@@ -497,6 +501,8 @@ function setupAuthoring(): void {
 
 	const compileStatus = el('p', '', 'status');
 	compileStatus.setAttribute('role', 'status');
+
+	const clarifyHost = el('div');
 
 	// Review area: hidden until drafted or opened manually.
 	const reviewArea = el('div');
@@ -550,9 +556,41 @@ function setupAuthoring(): void {
 	let sourceVisible = false;
 	let specValid = false;
 	let compiling = false;
+	let drafting = false;
+	let draftGeneration = 0;
+	let questionContext: { request: string; spec?: string } | null = null;
+	let clarifyHandle: ClarifyingQuestionsHandle | null = null;
 
-	const syncCompileBtn = () => {
-		compileBtn.disabled = compiling || !specValid;
+	const syncActionButtons = () => {
+		const working = compiling || drafting;
+		compileBtn.disabled = working || !specValid;
+		draftBtn.disabled = working;
+		openManualBtn.disabled = working;
+		draftInput.disabled = working;
+		specInput.disabled = working;
+		for (const chip of ideaChips) {
+			chip.disabled = working;
+		}
+		clarifyHandle?.setDisabled(working);
+	};
+
+	const clearQuestions = () => {
+		clarifyHandle?.unmount();
+		clarifyHandle = null;
+		questionContext = null;
+	};
+
+	const showQuestions = (questions: ClarifyingQuestion[], context: { request: string; spec?: string }) => {
+		clearQuestions();
+		if (questions.length === 0) {
+			return;
+		}
+		questionContext = context;
+		clarifyHandle = mountClarifyingQuestions(clarifyHost, questions, {
+			onSubmit: (answers) => void doDraft(answers),
+			onDismiss: () => clearQuestions(),
+		});
+		clarifyHandle.setDisabled(compiling || drafting);
 	};
 
 	const updateVisibility = () => {
@@ -621,7 +659,7 @@ function setupAuthoring(): void {
 			const errorCount = result.diagnostics.filter((d) => d.severity === 'error').length;
 			specEditorBox.className = errorCount > 0 ? 'spec-editor has-error' : 'spec-editor';
 			specValid = result.ok;
-			syncCompileBtn();
+			syncActionButtons();
 
 			if (result.ok) {
 				editorBadge.className = 'pill ok';
@@ -640,13 +678,20 @@ function setupAuthoring(): void {
 			}
 		} catch (error) {
 			specValid = false;
-			syncCompileBtn();
+			syncActionButtons();
 			validationBox.className = 'diagnostics-panel error';
 			validationBox.replaceChildren(el('span', error instanceof Error ? error.message : String(error)));
 		}
 	};
 
+	draftInput.addEventListener('input', () => {
+		draftGeneration++;
+		clearQuestions();
+	});
+
 	specInput.addEventListener('input', () => {
+		draftGeneration++;
+		clearQuestions();
 		void runValidation();
 	});
 
@@ -658,8 +703,11 @@ function setupAuthoring(): void {
 		specInput.focus();
 	});
 
-	const doDraft = async () => {
-		if (!draftInput.value.trim()) {
+	const doDraft = async (answers?: DraftAnswer[]) => {
+		const isRefinement = Boolean(answers && answers.length > 0);
+		const bound = isRefinement ? questionContext : null;
+		const activeRequest = (bound?.request ?? draftInput.value).trim();
+		if (!activeRequest && !isRefinement) {
 			return;
 		}
 		if (!(keyInput.value || currentConfig.apiKey).trim()) {
@@ -671,9 +719,15 @@ function setupAuthoring(): void {
 			keyInput.focus();
 			return;
 		}
+		const myGen = ++draftGeneration;
+		const previousSource = bound?.spec;
 		compileStatus.className = 'status';
-		compileStatus.textContent = 'Drafting spec…';
-		draftBtn.disabled = true;
+		compileStatus.textContent = isRefinement ? 'Refining spec with your answers…' : 'Drafting spec…';
+		drafting = true;
+		if (!isRefinement) {
+			clearQuestions();
+		}
+		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
 			const model = createBrowserModel({
@@ -681,22 +735,72 @@ function setupAuthoring(): void {
 				model: modelInput.value || currentConfig.model,
 				apiKey: keyInput.value || currentConfig.apiKey,
 			});
-			const markdown = await draftSpecFromDescription(draftInput.value, surface, model);
-			specInput.value = markdown;
-			const check = validateSpec(markdown, { surface });
+			const drafted = await draftSpec({
+				request: activeRequest || 'Refine the customization spec based on the clarifying answers.',
+				surface,
+				model,
+				...(isRefinement ? { answers, ...(previousSource ? { previousSpec: previousSource } : {}) } : {}),
+			});
+			// Discard stale responses if the author edited inputs or started another draft while waiting.
+			if (myGen !== draftGeneration) {
+				compileStatus.className = 'status';
+				compileStatus.textContent = '';
+				return;
+			}
+			if (!drafted.ok) {
+				const msg = drafted.errors.join(' ') || 'Could not draft a valid spec from that description.';
+				if (!isRefinement) {
+					if (drafted.spec) {
+						specInput.value = drafted.spec;
+						hasSpec = true;
+						sourceVisible = true;
+						updateVisibility();
+						await runValidation();
+					}
+					showQuestions(drafted.clarifyingQuestions ?? [], {
+						request: activeRequest,
+						...(drafted.spec ? { spec: drafted.spec } : {}),
+					});
+				}
+				compileStatus.className = 'status error';
+				compileStatus.textContent = msg;
+				showToast(msg, 'error');
+				return;
+			}
+			const unchanged = isRefinement && Boolean(previousSource) && drafted.spec.trim() === previousSource!.trim();
+			specInput.value = drafted.spec;
 			hasSpec = true;
-			sourceVisible = !check.ok;
+			sourceVisible = unchanged;
 			updateVisibility();
 			await runValidation();
-			compileStatus.className = 'status ok';
-			compileStatus.textContent = 'Drafted. Review the summary below, then click Compile & verify.';
+			showQuestions(drafted.clarifyingQuestions, { request: activeRequest, spec: drafted.spec });
+			if (unchanged) {
+				const msg = 'The model returned the same spec unchanged. Review the spec source or edit your description if your answers were not applied.';
+				compileStatus.className = 'status error';
+				compileStatus.textContent = msg;
+				showToast(msg, 'info');
+			} else if (isRefinement) {
+				const msg = 'Revised spec ready — review the summary below to confirm your answers before compiling.';
+				compileStatus.className = 'status ok';
+				compileStatus.textContent = msg;
+				showToast(msg, 'ok');
+			} else {
+				compileStatus.className = 'status ok';
+				compileStatus.textContent = 'Drafted. Review the summary below, then click Compile & verify.';
+			}
 		} catch (error) {
+			if (myGen !== draftGeneration) {
+				compileStatus.className = 'status';
+				compileStatus.textContent = '';
+				return;
+			}
 			const msg = error instanceof Error ? error.message : String(error);
 			compileStatus.className = 'status error';
 			compileStatus.textContent = msg;
 			showToast(msg, 'error');
 		} finally {
-			draftBtn.disabled = false;
+			drafting = false;
+			syncActionButtons();
 		}
 	};
 
@@ -709,6 +813,9 @@ function setupAuthoring(): void {
 	});
 
 	compileBtn.addEventListener('click', async () => {
+		if (compiling || drafting) {
+			return;
+		}
 		if (!(keyInput.value || currentConfig.apiKey).trim()) {
 			settings.open = true;
 			const msg = 'Set an AI provider API key above before compiling.';
@@ -721,7 +828,7 @@ function setupAuthoring(): void {
 		compileStatus.className = 'status';
 		compileStatus.textContent = 'Compiling and verifying in the in-memory Chrome sandbox…';
 		compiling = true;
-		syncCompileBtn();
+		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
 			const model = createBrowserModel({
@@ -761,11 +868,11 @@ function setupAuthoring(): void {
 			showToast(msg, 'error');
 		} finally {
 			compiling = false;
-			syncCompileBtn();
+			syncActionButtons();
 		}
 	});
 
-	section.append(settings, describeBox, compileStatus, reviewArea);
+	section.append(settings, describeBox, clarifyHost, compileStatus, reviewArea);
 	root.replaceChildren(section);
 	updateVisibility();
 }
