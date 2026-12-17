@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { lintTools } from '@swissspidy/webmcp-lint';
 import { buildHash, hashSpec, validateSpec, type Build, type CustomizationBundle, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { tabJson, tabsPerform } from '../src/browser/tabs.ts';
-import { createBrowserModel, draftSpecFromDescription, STARTER_SPEC } from '../src/extension/authoring.ts';
+import { createBrowserModel, draftSpecFromDescription, listProviderModels, STARTER_SPEC } from '../src/extension/authoring.ts';
 import { registerWebMcpTools, type WebMcpTool } from '../src/extension/webmcp.ts';
 import { fromBundle, type Installed } from '../src/host/gateway.ts';
 import { eventTriggers, runInstalledTrigger, stateFor, stopReason, unrunnable } from '../src/host/runner.ts';
@@ -262,6 +262,102 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		const drafted = await draftSpecFromDescription('Show my open tabs', surface, model);
 		expect(validateSpec(drafted, { surface }).ok).toBe(true);
 		expect(() => createBrowserModel({ provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' })).toThrow(/API key/);
+	});
+
+	it('formats 503, 504, 429, 401, and timeout errors cleanly in createBrowserModel', async () => {
+		const req = { purpose: 'draft' as const, system: 's', prompt: 'p', schema: { type: 'object' } };
+
+		const overloaded = createBrowserModel(
+			{ provider: 'gemini', model: 'gemini-4-neon', apiKey: 'k' },
+			async () => new Response(JSON.stringify({ error: { message: 'The model is overloaded.' } }), { status: 503 }),
+		);
+		await expect(overloaded.generate(req)).rejects.toThrow(/Gemini is temporarily overloaded or unavailable \(HTTP 503\)/);
+
+		const timedOut = createBrowserModel(
+			{ provider: 'anthropic', model: 'claude-sonnet-4-6', apiKey: 'k' },
+			async () => {
+				const err = new Error('signal timed out');
+				err.name = 'TimeoutError';
+				throw err;
+			},
+			120_000,
+		);
+		await expect(timedOut.generate(req)).rejects.toThrow(/Anthropic timed out after 120s/);
+
+		const rateLimited = createBrowserModel(
+			{ provider: 'openai', model: 'gpt-4o', apiKey: 'k' },
+			async () => new Response('', { status: 429 }),
+		);
+		await expect(rateLimited.generate(req)).rejects.toThrow(/OpenAI rate limit reached \(HTTP 429\)/);
+
+		const unauthorized = createBrowserModel(
+			{ provider: 'gemini', model: 'gemini-2.5-pro', apiKey: 'bad' },
+			async () => new Response('', { status: 401 }),
+		);
+		await expect(unauthorized.generate(req)).rejects.toThrow(/rejected the API key \(HTTP 401\)/);
+
+		const bodyTimedOut = createBrowserModel(
+			{ provider: 'gemini', model: 'gemini-4-neon', apiKey: 'k' },
+			async () =>
+				({
+					ok: true,
+					status: 200,
+					json: async () => {
+						const err = new Error('body timed out');
+						err.name = 'TimeoutError';
+						throw err;
+					},
+				}) as unknown as Response,
+			60_000,
+		);
+		await expect(bodyTimedOut.generate(req)).rejects.toThrow(/Gemini timed out after 60s/);
+	});
+
+	it('lists provider models and filters Gemini LEGACY/RETIRED stages and non-generateContent models', async () => {
+		const geminiModels = await listProviderModels(
+			'gemini',
+			'k',
+			async () =>
+				new Response(
+					JSON.stringify({
+						models: [
+							{ name: 'models/gemini-4-argon', displayName: 'Gemini 4 Argon', modelStage: 'RETIRED', supportedGenerationMethods: ['generateContent'] },
+							{ name: 'models/gemini-old', displayName: 'Gemini Old', modelStage: 'LEGACY', supportedGenerationMethods: ['generateContent'] },
+							{ name: 'models/text-embedding-004', displayName: 'Embedding', modelStage: 'STABLE', supportedGenerationMethods: ['embedContent'] },
+							{ name: 'models/gemini-4-carbon', displayName: 'Gemini 4 Carbon', modelStage: 'STABLE', supportedGenerationMethods: ['generateContent'] },
+							{ name: 'models/gemini-4-neon', displayName: 'Gemini 4 Neon', modelStage: 'PREVIEW', supportedGenerationMethods: ['generateContent'] },
+							{ name: 'models/gemini-custom', supportedGenerationMethods: ['generateContent'] },
+						],
+					}),
+					{ status: 200 },
+				),
+		);
+		expect(geminiModels).toEqual([
+			{ id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+			{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+			{ id: 'gemini-custom', name: 'gemini-custom' },
+		]);
+
+		const anthropicModels = await listProviderModels(
+			'anthropic',
+			'k',
+			async () =>
+				new Response(
+					JSON.stringify({ data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }] }),
+					{ status: 200 },
+				),
+		);
+		expect(anthropicModels).toEqual([{ id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }]);
+
+		const openaiModels = await listProviderModels(
+			'openai',
+			'k',
+			async () => new Response(JSON.stringify({ data: [{ id: 'gpt-5.4' }, { id: 'gpt-4o' }] }), { status: 200 }),
+		);
+		expect(openaiModels).toEqual([
+			{ id: 'gpt-4o', name: 'gpt-4o' },
+			{ id: 'gpt-5.4', name: 'gpt-5.4' },
+		]);
 	});
 
 	it('sends max_tokens 65536 for Gemini and reports finish_reason=length clearly', async () => {

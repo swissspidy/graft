@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Surface } from '@swissspidy/graft-core';
 import surfaceJson from '../../plugin/surfaces/7.1.json' with { type: 'json' };
 import { Authoring, extractRestError, TEMPLATE } from '../src/client/authoring.tsx';
+import { AdvancedSettings } from '../src/client/advanced-settings.tsx';
 import { SpecEditor, tokenizeSpecLines } from '../src/client/spec-editor.tsx';
 
 const minimalSurface = surfaceJson as unknown as Surface;
@@ -77,6 +78,46 @@ describe('extractRestError', () => {
 	it('falls back to status code when Response body is not JSON', async () => {
 		const res = new Response('<html>502 Bad Gateway</html>', { status: 502 });
 		expect(await extractRestError(res, 'AI request failed')).toBe('AI request failed (HTTP 502)');
+	});
+
+	it('turns a 503 prompt_network_error timeout into a readable timeout message', async () => {
+		const res = new Response(
+			JSON.stringify({
+				code: 'prompt_network_error',
+				message:
+					'Network error occurred while sending POST request to https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent: cURL error 28: Operation timed out after 30001 milliseconds with 0 bytes received',
+				data: {
+					status: 503,
+					exception_class: 'WordPress\\AiClient\\Providers\\Http\\Exception\\NetworkException',
+				},
+			}),
+			{ status: 503, headers: { 'Content-Type': 'application/json' } },
+		);
+		const message = await extractRestError(res, 'AI request failed');
+		expect(message).toContain('timed out');
+		expect(message).toContain('graft_ai_request_timeout');
+	});
+
+	it('turns a non-timeout prompt_network_error into a readable connection error', async () => {
+		const err = {
+			code: 'prompt_network_error',
+			message: 'Network error occurred: Could not resolve host',
+			data: { status: 503 },
+		};
+		expect(await extractRestError(err, 'AI request failed')).toBe(
+			"Could not reach the AI provider. Check the site's network connection and AI connector settings, then try again.",
+		);
+	});
+
+	it('produces clear messages for non-JSON 503 and 504 responses and response-like objects', async () => {
+		const res504 = new Response('<html>504 Gateway Time-out</html>', { status: 504 });
+		expect(await extractRestError(res504, 'AI request failed')).toBe('The AI request timed out (HTTP 504). Try again.');
+
+		const responseLike = {
+			status: 503,
+			text: async () => '<html>Service Unavailable</html>',
+		};
+		expect(await extractRestError(responseLike, 'AI request failed')).toBe('The AI service is temporarily unavailable (HTTP 503). Try again.');
 	});
 });
 
@@ -151,3 +192,98 @@ describe('SpecEditor', () => {
 		expect(errorLine?.textContent).toBe('10');
 	});
 });
+
+describe('AdvancedSettings', () => {
+	it('loads non-legacy models on expand and saves a selected model', async () => {
+		const fetchSettings = vi.fn().mockResolvedValue({
+			model: '',
+			models: [
+				{ key: 'google/gemini-4-carbon', id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', provider: 'google', provider_name: 'Google' },
+				{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+			],
+		});
+		const saveSettings = vi.fn().mockResolvedValue({
+			model: 'anthropic/claude-sonnet-4-6',
+			models: [
+				{ key: 'google/gemini-4-carbon', id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', provider: 'google', provider_name: 'Google' },
+				{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+			],
+		});
+		const onNotify = vi.fn();
+
+		const el = render(<AdvancedSettings fetchSettings={fetchSettings} saveSettings={saveSettings} onNotify={onNotify} />);
+		expect(el.querySelector('[data-graft-ai-model]')).toBeNull();
+
+		const toggle = el.querySelector<HTMLButtonElement>('[data-graft-advanced-toggle]');
+		await act(async () => {
+			toggle!.click();
+		});
+		expect(fetchSettings).toHaveBeenCalledTimes(1);
+
+		const select = el.querySelector<HTMLSelectElement>('[data-graft-ai-model]');
+		expect(select).not.toBeNull();
+		expect(Array.from(select!.options).map((o) => o.value)).toEqual(['', 'google/gemini-4-carbon', 'anthropic/claude-sonnet-4-6']);
+
+		const saveBtn = el.querySelector<HTMLButtonElement>('[data-graft-save-ai-settings]');
+		expect(saveBtn?.disabled).toBe(true);
+
+		act(() => {
+			select!.value = 'anthropic/claude-sonnet-4-6';
+			select!.dispatchEvent(new Event('change', { bubbles: true }));
+		});
+		expect(saveBtn?.disabled).toBe(false);
+
+		await act(async () => {
+			saveBtn!.click();
+		});
+		expect(saveSettings).toHaveBeenCalledWith('anthropic/claude-sonnet-4-6');
+		expect(onNotify).toHaveBeenCalledWith('AI model set to anthropic/claude-sonnet-4-6.', 'success');
+	});
+
+	it('preserves a previously saved model as unavailable if it is no longer returned', async () => {
+		const fetchSettings = vi.fn().mockResolvedValue({
+			model: 'openai/gpt-5.4',
+			models: [{ key: 'google/gemini-4-carbon', id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', provider: 'google', provider_name: 'Google' }],
+		});
+		const el = render(<AdvancedSettings fetchSettings={fetchSettings} saveSettings={vi.fn()} />);
+		await act(async () => {
+			el.querySelector<HTMLButtonElement>('[data-graft-advanced-toggle]')!.click();
+		});
+		const select = el.querySelector<HTMLSelectElement>('[data-graft-ai-model]');
+		expect(Array.from(select!.options).map((o) => o.textContent)).toContain('openai/gpt-5.4 (currently unavailable)');
+	});
+
+	it('preserves a valid pending selection on refresh and displays per-provider discovery errors', async () => {
+		const fetchSettings = vi
+			.fn()
+			.mockResolvedValueOnce({
+				model: 'google/gemini-4-carbon',
+				models: [
+					{ key: 'google/gemini-4-carbon', id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', provider: 'google', provider_name: 'Google' },
+					{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+				],
+			})
+			.mockResolvedValueOnce({
+				model: 'google/gemini-4-carbon',
+				models: [
+					{ key: 'anthropic/claude-sonnet-4-6', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic', provider_name: 'Anthropic' },
+				],
+				discovery_errors: [{ provider: 'google', provider_name: 'Google', message: 'Network error' }],
+			});
+		const el = render(<AdvancedSettings fetchSettings={fetchSettings} saveSettings={vi.fn()} />);
+		await act(async () => {
+			el.querySelector<HTMLButtonElement>('[data-graft-advanced-toggle]')!.click();
+		});
+		const select = el.querySelector<HTMLSelectElement>('[data-graft-ai-model]')!;
+		act(() => {
+			select.value = 'anthropic/claude-sonnet-4-6';
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+		});
+		await act(async () => {
+			el.querySelector<HTMLButtonElement>('[data-graft-refresh-ai-models]')!.click();
+		});
+		expect(el.querySelector<HTMLSelectElement>('[data-graft-ai-model]')?.value).toBe('anthropic/claude-sonnet-4-6');
+		expect(el.querySelector('[data-graft-discovery-errors]')?.textContent).toContain('Google');
+	});
+});
+

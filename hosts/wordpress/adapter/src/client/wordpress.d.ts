@@ -32,13 +32,14 @@ declare module '@wordpress/components' {
 		className?: string;
 		onRemove: (id: string) => void;
 	}>;
-	export const Card: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
+	export const Card: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode; [data: `data-${string}`]: string | undefined }>;
 	export const CardHeader: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
 	export const CardBody: ComponentType<{ size?: 'xSmall' | 'small' | 'medium' | 'large'; children?: ReactNode }>;
 	export const Spinner: ComponentType<Record<string, never>>;
 	interface ControlProps {
 		label?: string;
 		help?: string;
+		disabled?: boolean;
 		__nextHasNoMarginBottom?: boolean;
 		__next40pxDefaultSize?: boolean;
 		[data: `data-${string}`]: string | undefined;

@@ -2,7 +2,7 @@ import { draftSpec, setSchemaEngine, validateSpec, type ClarifyingQuestion, type
 import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME } from '../browser/surface.ts';
 import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './a2ui-clarify.ts';
-import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, STARTER_SPEC } from './authoring.ts';
+import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, listProviderModels, STARTER_SPEC } from './authoring.ts';
 import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, OptionsReplies, Reply, RunRecord } from './messages.ts';
 import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
@@ -376,9 +376,12 @@ function setupAuthoring(): void {
 		opt.value = p;
 		providerSelect.append(opt);
 	}
+	const modelList = document.createElement('datalist');
+	modelList.id = 'authoring-models';
 	const modelInput = el('input');
 	modelInput.id = 'authoring-model';
 	modelInput.type = 'text';
+	modelInput.setAttribute('list', modelList.id);
 	modelInput.placeholder = DEFAULT_MODELS.gemini;
 	const keyInput = el('input');
 	keyInput.id = 'authoring-key';
@@ -387,12 +390,68 @@ function setupAuthoring(): void {
 	keyInput.autocomplete = 'off';
 
 	const configStatus = el('span', '', 'muted');
+	const loadModelsBtn = el('button', 'Load models', 'secondary');
+	loadModelsBtn.type = 'button';
 	const saveConfigBtn = el('button', 'Save provider', 'secondary');
 	saveConfigBtn.type = 'button';
 	const clearKeyBtn = el('button', 'Clear key', 'secondary');
 	clearKeyBtn.type = 'button';
 
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
+	let loadedModelsForProvider: AuthoringProvider | null = null;
+	let modelLoadToken = 0;
+
+	const populateModelList = (models: Array<{ id: string; name: string }>) => {
+		modelList.replaceChildren();
+		for (const m of models) {
+			const opt = document.createElement('option');
+			opt.value = m.id;
+			if (m.name && m.name !== m.id) {
+				opt.label = m.name;
+			}
+			modelList.append(opt);
+		}
+	};
+
+	const loadModels = async (silent: boolean) => {
+		const provider = providerSelect.value as AuthoringProvider;
+		const apiKey = (keyInput.value || currentConfig.apiKey).trim();
+		if (!apiKey) {
+			if (!silent) {
+				configStatus.textContent = 'Enter an API key first to load models.';
+			}
+			return;
+		}
+		const token = ++modelLoadToken;
+		loadModelsBtn.disabled = true;
+		if (!silent) {
+			configStatus.textContent = 'Loading models…';
+		}
+		try {
+			const models = await listProviderModels(provider, apiKey);
+			if (token !== modelLoadToken || providerSelect.value !== provider) {
+				return;
+			}
+			populateModelList(models);
+			loadedModelsForProvider = provider;
+			if (!silent) {
+				configStatus.textContent = models.length > 0 ? `Loaded ${models.length} models.` : 'No models returned.';
+			}
+		} catch (error) {
+			if (token !== modelLoadToken || providerSelect.value !== provider) {
+				return;
+			}
+			if (!silent) {
+				const msg = error instanceof Error ? error.message : String(error);
+				configStatus.textContent = msg;
+				showToast(msg, 'error');
+			}
+		} finally {
+			if (token === modelLoadToken && providerSelect.value === provider) {
+				loadModelsBtn.disabled = false;
+			}
+		}
+	};
 
 	const refreshProviderBadge = () => {
 		const hasKey = Boolean((keyInput.value || currentConfig.apiKey).trim());
@@ -403,12 +462,28 @@ function setupAuthoring(): void {
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
+		modelLoadToken++;
+		loadModelsBtn.disabled = false;
+		configStatus.textContent = '';
 		modelInput.placeholder = DEFAULT_MODELS[p];
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
+		if (loadedModelsForProvider !== p) {
+			loadedModelsForProvider = null;
+			populateModelList([]);
+		}
 		refreshProviderBadge();
 	});
+
+	settings.addEventListener('toggle', () => {
+		const p = providerSelect.value as AuthoringProvider;
+		if (settings.open && loadedModelsForProvider !== p && (keyInput.value || currentConfig.apiKey).trim()) {
+			void loadModels(true);
+		}
+	});
+
+	loadModelsBtn.addEventListener('click', () => void loadModels(false));
 
 	saveConfigBtn.addEventListener('click', async () => {
 		try {
@@ -441,7 +516,7 @@ function setupAuthoring(): void {
 	});
 
 	const providerRow = el('div', undefined, 'row');
-	providerRow.append(providerSelect, modelInput, keyInput, saveConfigBtn, clearKeyBtn, configStatus);
+	providerRow.append(providerSelect, modelInput, modelList, keyInput, loadModelsBtn, saveConfigBtn, clearKeyBtn, configStatus);
 	settings.append(providerRow);
 
 	// Load saved provider config.
@@ -452,6 +527,9 @@ function setupAuthoring(): void {
 			modelInput.value = loaded.model;
 			keyInput.value = loaded.apiKey;
 			refreshProviderBadge();
+			if (settings.open && loaded.apiKey.trim()) {
+				void loadModels(true);
+			}
 		})
 		.catch(() => {
 			refreshProviderBadge();

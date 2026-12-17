@@ -14,6 +14,7 @@ import { Authoring, restModel } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
+import { AdvancedSettings } from './advanced-settings.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
 import { registerGraftWebMcp } from './webmcp.ts';
 
@@ -616,6 +617,7 @@ function App({ config }: { config: AdminConfig }) {
 				);
 			})}
 			{admin ? <History scopes={config.scopes} /> : null}
+			{admin ? <AdvancedSettings connectorsUrl={connectorsUrl} onNotify={notify} /> : null}
 			{SnackbarList && snackbars.length > 0 ? (
 				<div
 					className="graft-snackbars"
