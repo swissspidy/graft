@@ -152,6 +152,16 @@ describe('draftSpec', () => {
 						question: 'Which columns should appear?',
 						options: ['Title', 'Author', 'Status'],
 						multiple: true,
+						allowFreeform: null,
+						placeholder: null,
+					},
+					{
+						id: 'notes',
+						question: 'Any custom empty message?',
+						options: null,
+						multiple: null,
+						allowFreeform: null,
+						placeholder: null,
 					},
 				],
 			},
@@ -163,7 +173,7 @@ describe('draftSpec', () => {
 		if (!first.ok) {
 			return;
 		}
-		expect(first.questions).toEqual(['How many items should be shown?', 'Which columns should appear?']);
+		expect(first.questions).toEqual(['How many items should be shown?', 'Which columns should appear?', 'Any custom empty message?']);
 		expect(first.clarifyingQuestions).toEqual([
 			{
 				id: 'limit',
@@ -178,6 +188,11 @@ describe('draftSpec', () => {
 				question: 'Which columns should appear?',
 				options: ['Title', 'Author', 'Status'],
 				multiple: true,
+				allowFreeform: true,
+			},
+			{
+				id: 'notes',
+				question: 'Any custom empty message?',
 				allowFreeform: true,
 			},
 		]);

@@ -76,7 +76,7 @@ const DRAFT_SCHEMA: Record<string, unknown> = {
 			description: 'Clarifying questions if the request is ambiguous or has subjective requirements; empty array when clear. Include concrete suggested options whenever helpful.',
 			items: {
 				type: 'object',
-				required: ['id', 'question'],
+				required: ['id', 'question', 'options', 'multiple', 'allowFreeform', 'placeholder'],
 				additionalProperties: false,
 				properties: {
 					id: {
@@ -88,21 +88,21 @@ const DRAFT_SCHEMA: Record<string, unknown> = {
 						description: 'Short, specific clarifying question.',
 					},
 					options: {
-						type: 'array',
+						type: ['array', 'null'],
 						items: { type: 'string' },
-						description: '2 to 5 concrete suggested answers the author can pick from. Omit for purely open-ended questions.',
+						description: '2 to 5 concrete suggested answers the author can pick from, or null for purely open-ended questions.',
 					},
 					multiple: {
-						type: 'boolean',
-						description: 'True when the author may select more than one option; false for a single choice.',
+						type: ['boolean', 'null'],
+						description: 'True when the author may select more than one option, false for a single choice, or null when not applicable.',
 					},
 					allowFreeform: {
-						type: 'boolean',
-						description: 'Whether to also show a freeform text field (defaults to true).',
+						type: ['boolean', 'null'],
+						description: 'Whether to also show a freeform text field (null defaults to true).',
 					},
 					placeholder: {
-						type: 'string',
-						description: 'Optional short placeholder for the freeform input.',
+						type: ['string', 'null'],
+						description: 'Optional short placeholder for the freeform input, or null.',
 					},
 				},
 			},

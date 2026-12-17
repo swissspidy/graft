@@ -72,20 +72,39 @@ describe('buildClarifyingQuestionsMessages', () => {
 		const limitChoice = updateComponents.components.find((c) => c.id === 'q_0_choice');
 		expect(limitChoice?.variant).toBe('mutuallyExclusive');
 		expect(limitChoice?.displayStyle).toBe('chips');
-		expect(limitChoice?.value).toEqual({ '@path': '/answers/limit/selected' });
+		expect(limitChoice?.value).toEqual({ '@path': '/answers/q_limit/selected' });
 
 		const columnsChoice = updateComponents.components.find((c) => c.id === 'q_1_choice');
 		expect(columnsChoice?.variant).toBe('multipleSelection');
 		expect(updateComponents.components.find((c) => c.id === 'q_1_other')).toBeUndefined();
+	});
+
+	it('prefixes prototype and constructor question IDs safely', () => {
+		const edgeQuestions: ClarifyingQuestion[] = [
+			{ id: 'prototype', question: 'Prototype question?', options: ['Yes', 'No'] },
+			{ id: 'constructor', question: 'Constructor question?' },
+		];
+		const messages = buildClarifyingQuestionsMessages(edgeQuestions) as Array<Record<string, unknown>>;
+		const dataModel = messages[2]!.updateDataModel as { value: Record<string, unknown> };
+		expect(Object.keys(dataModel.value)).toEqual(['q_prototype', 'q_constructor']);
+		expect(
+			collectClarifyingAnswers(edgeQuestions, {
+				q_prototype: { selected: ['Yes'], other: '' },
+				q_constructor: { selected: [], other: 'Custom' },
+			}),
+		).toEqual([
+			{ question: 'Prototype question?', answer: 'Yes' },
+			{ question: 'Constructor question?', answer: 'Custom' },
+		]);
 	});
 });
 
 describe('collectClarifyingAnswers', () => {
 	it('combines selected options and freeform text and skips unanswered questions', () => {
 		const answers = collectClarifyingAnswers(sampleQuestions, {
-			limit: { selected: ['10'], other: 'only drafts' },
-			columns: { selected: ['Title', 'Author'], other: '' },
-			'empty-text': { selected: [], other: '   ' },
+			q_limit: { selected: ['10'], other: 'only drafts' },
+			q_columns: { selected: ['Title', 'Author'], other: '' },
+			'q_empty-text': { selected: [], other: '   ' },
 		});
 		expect(answers).toEqual([
 			{ question: 'How many posts should appear?', answer: '10 (only drafts)' },

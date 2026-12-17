@@ -25,6 +25,9 @@ const SAFE_VIEWS: Record<string, View> = Object.fromEntries(
 	Object.entries(wordPressViews).filter(([name]) => !MEDIA_VIEWS.has(name)),
 );
 
+/** Prefixes question ids so keys like "prototype" or "constructor" never collide with Object.prototype. */
+export const answerKey = (id: string): string => `q_${id}`;
+
 /** Builds the A2UI v1.0 messages for a set of clarifying questions. */
 export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]): object[] {
 	const components: Array<Record<string, unknown>> = [
@@ -46,11 +49,12 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 
 	questions.forEach((q, index) => {
 		const groupId = `q_${index}`;
+		const key = answerKey(q.id);
 		const groupChildren: string[] = [];
 		const hasOptions = Array.isArray(q.options) && q.options.length > 0;
 		const allowFreeform = q.allowFreeform !== false || !hasOptions;
 
-		initialAnswers[q.id] = { selected: [], other: '' };
+		initialAnswers[key] = { selected: [], other: '' };
 
 		if (hasOptions) {
 			const choiceId = `q_${index}_choice`;
@@ -61,7 +65,7 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 				variant: q.multiple ? 'multipleSelection' : 'mutuallyExclusive',
 				displayStyle: q.options!.length <= 4 ? 'chips' : 'checkbox',
 				options: q.options!.map((opt) => ({ label: opt, value: opt })),
-				value: { '@path': `/answers/${q.id}/selected` },
+				value: { '@path': `/answers/${key}/selected` },
 			});
 			groupChildren.push(choiceId);
 		}
@@ -74,7 +78,7 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 				label: hasOptions ? 'Or write your own answer' : q.question,
 				placeholder: q.placeholder ?? (hasOptions ? 'Custom answer or extra detail…' : 'Your answer…'),
 				variant: 'shortText',
-				value: { '@path': `/answers/${q.id}/other` },
+				value: { '@path': `/answers/${key}/other` },
 			});
 			groupChildren.push(otherId);
 		}
@@ -141,7 +145,8 @@ export function collectClarifyingAnswers(questions: ClarifyingQuestion[], data: 
 	const answers: DraftAnswer[] = [];
 
 	for (const q of questions) {
-		const entry = map[q.id];
+		const key = answerKey(q.id);
+		const entry = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 		if (!entry) {
 			continue;
 		}
