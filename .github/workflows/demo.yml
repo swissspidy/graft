@@ -97,20 +97,22 @@ jobs:
           # Firefox (.xpi + self-hosted updates.json + retained previous XPIs)
           mkdir -p _site/firefox-extension
           gecko_id="graft@${OWNER,,}.github.io"
-          firefox_versioned="graft-firefox-extension-${ext_version_name}.xpi"
           updates_url="${base_url}firefox-extension/updates.json"
-          pnpm build:extension --target firefox --version "$ext_version" --gecko-id "$gecko_id" --update-url "$updates_url" --zip "_site/firefox-extension/${firefox_versioned}"
-          cp "_site/firefox-extension/${firefox_versioned}" "_site/firefox-extension/graft-firefox-extension.xpi"
+          pnpm build:extension --target firefox --version "$ext_version" --gecko-id "$gecko_id" --update-url "$updates_url" --zip "_site/firefox-extension/graft-firefox-extension.xpi"
           node -e '
             const crypto = require("node:crypto");
             const fs = require("node:fs");
             const path = require("node:path");
-            const [geckoId, version, version_name, sha, xpiFile, baseUrl, retainFlag, url] = process.argv.slice(1);
+            const [geckoId, version, version_name, sha, baseUrl, retainFlag, url] = process.argv.slice(1);
             const outDir = "_site/firefox-extension";
-            const xpiPath = path.join(outDir, xpiFile);
+            const stablePath = path.join(outDir, "graft-firefox-extension.xpi");
+            const xpiBytes = fs.readFileSync(stablePath);
+            const hash = crypto.createHash("sha256").update(xpiBytes).digest("hex");
+            // Content-derived filename keeps every published versioned XPI URL immutable across rebuilds.
+            const xpiFile = `graft-firefox-extension-${version_name}-${hash.slice(0, 8)}.xpi`;
+            fs.writeFileSync(path.join(outDir, xpiFile), xpiBytes);
             const pkg = `${baseUrl}firefox-extension/${xpiFile}`;
             const updatesUrl = `${baseUrl}firefox-extension/updates.json`;
-            const hash = crypto.createHash("sha256").update(fs.readFileSync(xpiPath)).digest("hex");
             const updateManifest = {
               addons: {
                 [geckoId]: {
@@ -128,6 +130,35 @@ jobs:
             fs.writeFileSync(path.join(outDir, "updates.json"), JSON.stringify(updateManifest, null, "\t") + "\n");
             fs.writeFileSync(path.join(outDir, "latest.json"), JSON.stringify({ version, version_name, sha, package: pkg, updates: updatesUrl, url }, null, "\t") + "\n");
 
+            async function fetchBytesWithRetry(targetUrl, expectedOrigin, attempts = 3) {
+              let lastError;
+              for (let i = 0; i < attempts; i++) {
+                try {
+                  const res = await fetch(targetUrl, { signal: AbortSignal.timeout(15_000) });
+                  if (res.status === 404) return null;
+                  if (new URL(res.url).origin !== expectedOrigin) {
+                    throw new Error(`Unexpected redirect origin for ${targetUrl}: ${res.url}`);
+                  }
+                  if (!res.ok) {
+                    throw new Error(`HTTP ${res.status} fetching ${targetUrl}`);
+                  }
+                  return Buffer.from(await res.arrayBuffer());
+                } catch (err) {
+                  lastError = err;
+                  if (i + 1 < attempts) {
+                    await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+                  }
+                }
+              }
+              throw lastError;
+            }
+
+            async function fetchJsonWithRetry(targetUrl, expectedOrigin) {
+              const bytes = await fetchBytesWithRetry(targetUrl, expectedOrigin);
+              if (bytes === null) return null;
+              return JSON.parse(bytes.toString("utf8"));
+            }
+
             (async () => {
               const retained = [];
               const safeName = /^graft-firefox-extension-[0-9A-Za-z._-]+\.xpi$/;
@@ -135,47 +166,42 @@ jobs:
                 const retainBase = new URL("firefox-extension/", baseUrl);
                 const seen = new Set([xpiFile]);
                 const candidates = [];
-                try {
-                  const res = await fetch(new URL("archives.json", retainBase));
-                  if (res.ok) {
-                    const data = await res.json();
-                    for (const entry of data.archives ?? []) {
-                      if (typeof entry?.file === "string" && typeof entry?.version === "string") {
-                        candidates.push({ version: entry.version, file: entry.file });
-                      }
-                    }
+                const [prevArchives, prevLatest] = await Promise.all([
+                  fetchJsonWithRetry(new URL("archives.json", retainBase), retainBase.origin),
+                  fetchJsonWithRetry(new URL("latest.json", retainBase), retainBase.origin),
+                ]);
+                for (const entry of prevArchives?.archives ?? []) {
+                  if (typeof entry?.file === "string" && typeof entry?.version === "string") {
+                    candidates.push({ version: entry.version, file: entry.file });
                   }
-                } catch {}
-                try {
-                  const res = await fetch(new URL("latest.json", retainBase));
-                  if (res.ok) {
-                    const data = await res.json();
-                    if (typeof data?.package === "string" && typeof data?.version === "string") {
-                      candidates.push({ version: data.version, file: path.basename(new URL(data.package).pathname) });
-                    }
-                  }
-                } catch {}
+                }
+                if (typeof prevLatest?.package === "string" && typeof prevLatest?.version === "string") {
+                  candidates.push({ version: prevLatest.version, file: path.basename(new URL(prevLatest.package).pathname) });
+                }
                 for (const candidate of candidates) {
                   if (retained.length >= 10) break;
                   if (!safeName.test(candidate.file) || seen.has(candidate.file)) continue;
                   seen.add(candidate.file);
-                  try {
-                    const fileUrl = new URL(candidate.file, retainBase);
-                    if (fileUrl.origin !== retainBase.origin) continue;
-                    const res = await fetch(fileUrl);
-                    if (!res.ok) continue;
-                    const bytes = Buffer.from(await res.arrayBuffer());
-                    if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) continue;
-                    fs.writeFileSync(path.join(outDir, candidate.file), bytes);
-                    retained.push(candidate);
-                  } catch {}
+                  const fileUrl = new URL(candidate.file, retainBase);
+                  if (fileUrl.origin !== retainBase.origin) continue;
+                  const bytes = await fetchBytesWithRetry(fileUrl, retainBase.origin);
+                  if (bytes === null) {
+                    console.error(`warning: skipping retained Firefox archive ${candidate.file} (HTTP 404)`);
+                    continue;
+                  }
+                  if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
+                    console.error(`warning: skipping retained Firefox archive ${candidate.file} (unexpected size ${bytes.length})`);
+                    continue;
+                  }
+                  fs.writeFileSync(path.join(outDir, candidate.file), bytes);
+                  retained.push(candidate);
                 }
               }
               const archives = [{ version, file: xpiFile }, ...retained];
               fs.writeFileSync(path.join(outDir, "archives.json"), JSON.stringify({ archives }, null, "\t") + "\n");
               console.log(`Firefox nightly XPI written (${version}, ${retained.length} retained)`);
             })().catch((err) => { console.error(err); process.exit(1); });
-          ' "$gecko_id" "$ext_version" "$ext_version_name" "$sha" "$firefox_versioned" "$base_url" "$RETAIN_ARCHIVES" "https://github.com/${OWNER}/${REPOSITORY}"
+          ' "$gecko_id" "$ext_version" "$ext_version_name" "$sha" "$base_url" "$RETAIN_ARCHIVES" "https://github.com/${OWNER}/${REPOSITORY}"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
