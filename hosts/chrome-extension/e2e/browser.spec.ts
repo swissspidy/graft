@@ -159,6 +159,8 @@ test('a revoked trigger does not run, and a resume keeps what a run saved', asyn
 
 test('the options page saves, persists, and clears AI provider settings', async ({ context, extensionId }) => {
 	const options = await tab(context, `chrome-extension://${extensionId}/options.html`);
+	// Wait for the initial authoring-config load to finish before editing fields.
+	await expect(options.getByText('API key needed for AI drafting')).toBeVisible();
 	await options.locator('summary', { hasText: 'AI provider' }).click();
 	await options.locator('#authoring-provider').selectOption('anthropic');
 	await options.locator('#authoring-model').fill('claude-sonnet-4-5');
