@@ -9,7 +9,7 @@ import { CallError } from '../host/http.ts';
 import { originMatches } from '../host/pages.ts';
 import { afterRun, describeTrigger, dueTriggers, eventTriggers, nextRun, pauseOrResume, runInstalledTrigger, SAFE_MODE_REASON, stateFor, stopReason, stoppable, triggerKey, unrunnable, type TriggerState } from '../host/runner.ts';
 import { HOST, appModel } from '../host/surface.ts';
-import type { ActivityReply, AuthoringConfig, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
+import type { ActivityReply, AuthoringConfig, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, OptionsReplies, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
 import { createQueue } from './queue.ts';
 import { chromeTabs, toTab } from './tabs.ts';
 import '../host/a2ui.ts';
@@ -647,99 +647,20 @@ async function removeUserCustomization(id: string): Promise<void> {
 	);
 }
 
-async function fromOptions(message: OptionsMessage, now: number = Date.now()): Promise<unknown> {
-	if (message.type === 'list') {
-		return listed();
-	}
-	if (message.type === 'surfaces') {
-		return (await loadPackaged()).surfaces;
-	}
-	if (message.type === 'install-bundle') {
-		return installUserBundle(message.bundle);
-	}
-	if (message.type === 'remove') {
-		await removeUserCustomization(String(message.id));
-		return null;
-	}
-	if (message.type === 'authoring-config') {
-		return read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING);
-	}
-	if (message.type === 'save-authoring-config') {
-		const patch = message.config ?? {};
-		const saved = await update<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING, (current) => ({
-			provider: patch.provider === 'anthropic' || patch.provider === 'openai' || patch.provider === 'gemini' ? patch.provider : current.provider,
-			model: typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : current.model,
-			apiKey: typeof patch.apiKey === 'string' ? patch.apiKey.trim() : current.apiKey,
-		}));
-		return saved;
-	}
-	if (message.type === 'activity') {
-		return activity();
-	}
-	if (message.type === 'undo') {
-		// The page redraws from the log; the entry itself, with the reverse call's input, stays here.
-		await undo(String(message.entry));
-		return null;
-	}
-	if (message.type === 'safe-mode') {
-		await update('safeMode', false, () => message.on === true);
-		return null;
-	}
-	if (message.type === 'pause-all') {
-		await update('triggersPaused', false, () => message.paused === true);
-		return null;
-	}
-	const customizations = await stored();
-	const installed = customizations[message.id];
+type OptionsHandlers = {
+	[K in OptionsMessage['type']]: (message: Extract<OptionsMessage, { type: K }>, now: number) => Promise<OptionsReplies[K]>;
+};
+
+async function requireInstalled(id: string): Promise<Installed> {
+	const installed = (await stored())[id];
 	if (!installed) {
 		throw new Error('No such customization.');
 	}
-	if (message.type === 'trigger') {
-		const surface = await surfaceOf(installed);
-		const trigger = String(message.trigger);
-		if (!surface || !installed.build.triggers?.[trigger]) {
-			throw new Error(`It has no trigger "${trigger}".`);
-		}
-		const state = stateFor(installed, trigger, await triggerStates());
-		// Pause and resume change the state as it is stored when their turn in the queue comes, never a copy read
-		// before: a run that saved meanwhile keeps its schedule and the targets it handled.
-		if (message.op === 'pause' || message.op === 'resume') {
-			const op = message.op;
-			await update<Record<string, TriggerState>>('triggers', {}, (states) => pauseOrResume(states, installed, trigger, op, now));
-			return null;
-		}
-		const why = await unrunnable(installed, surface, trigger);
-		if (why) {
-			throw new Error(why);
-		}
-		if (message.op === 'run' && (await safeMode())) {
-			throw new Error(SAFE_MODE_REASON);
-		}
-		if (message.op === 'run' && state.paused) {
-			throw new Error('It is paused: resume it first, or try a dry run.');
-		}
-		if (message.op === 'run' || message.op === 'dry-run') {
-			return runTrigger(installed, surface, trigger, message.op === 'run' ? 'manual' : 'dry-run', now);
-		}
-		throw new Error('Unknown message.');
-	}
-	if (message.type === 'preview') {
-		if (message.on === true) {
-			const surface = await surfaceOf(installed);
-			const why = installed.grant ? 'It is approved already.' : (await safeMode()) ? SAFE_MODE_REASON : surface ? await unverified(installed, surface) : 'The extension does not know this version of the app.';
-			if (why) {
-				throw new Error(why);
-			}
-		}
-		await update<Record<string, Preview>>('previews', {}, (previews) => {
-			const { [installed.id]: _previous, ...rest } = previews;
-			return message.on === true ? { ...rest, [installed.id]: { until: now + PREVIEW_MINUTES * 60_000, specHash: installed.specHash } } : rest;
-		});
-		return null;
-	}
-	if (message.type !== 'approve' && message.type !== 'revoke') {
-		throw new Error('Unknown message.');
-	}
+	return installed;
+}
+
+async function approveOrRevoke(message: Extract<OptionsMessage, { type: 'approve' | 'revoke' }>, now: number): Promise<null> {
+	const installed = await requireInstalled(message.id);
 	// In the storage queue, on the map as it is then: two approvals at once must not drop each other.
 	let staleApproval = false;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
@@ -773,6 +694,94 @@ async function fromOptions(message: OptionsMessage, now: number = Date.now()): P
 		});
 	}
 	return null;
+}
+
+const optionsHandlers: OptionsHandlers = {
+	list: () => listed(),
+	surfaces: async () => (await loadPackaged()).surfaces,
+	'install-bundle': (message) => installUserBundle(message.bundle),
+	remove: async (message) => {
+		await removeUserCustomization(String(message.id));
+		return null;
+	},
+	'authoring-config': () => read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING),
+	'save-authoring-config': (message) => {
+		const patch = message.config ?? {};
+		return update<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING, (current) => ({
+			provider: patch.provider === 'anthropic' || patch.provider === 'openai' || patch.provider === 'gemini' ? patch.provider : current.provider,
+			model: typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : current.model,
+			apiKey: typeof patch.apiKey === 'string' ? patch.apiKey.trim() : current.apiKey,
+		}));
+	},
+	activity: () => activity(),
+	undo: async (message) => {
+		// The page redraws from the log; the entry itself, with the reverse call's input, stays here.
+		await undo(String(message.entry));
+		return null;
+	},
+	'safe-mode': async (message) => {
+		await update('safeMode', false, () => message.on === true);
+		return null;
+	},
+	'pause-all': async (message) => {
+		await update('triggersPaused', false, () => message.paused === true);
+		return null;
+	},
+	trigger: async (message, now) => {
+		const installed = await requireInstalled(message.id);
+		const surface = await surfaceOf(installed);
+		const trigger = String(message.trigger);
+		if (!surface || !installed.build.triggers?.[trigger]) {
+			throw new Error(`It has no trigger "${trigger}".`);
+		}
+		const state = stateFor(installed, trigger, await triggerStates());
+		// Pause and resume change the state as it is stored when their turn in the queue comes, never a copy read
+		// before: a run that saved meanwhile keeps its schedule and the targets it handled.
+		if (message.op === 'pause' || message.op === 'resume') {
+			const op = message.op;
+			await update<Record<string, TriggerState>>('triggers', {}, (states) => pauseOrResume(states, installed, trigger, op, now));
+			return null;
+		}
+		const why = await unrunnable(installed, surface, trigger);
+		if (why) {
+			throw new Error(why);
+		}
+		if (message.op === 'run' && (await safeMode())) {
+			throw new Error(SAFE_MODE_REASON);
+		}
+		if (message.op === 'run' && state.paused) {
+			throw new Error('It is paused: resume it first, or try a dry run.');
+		}
+		if (message.op === 'run' || message.op === 'dry-run') {
+			return runTrigger(installed, surface, trigger, message.op === 'run' ? 'manual' : 'dry-run', now);
+		}
+		throw new Error('Unknown message.');
+	},
+	preview: async (message, now) => {
+		const installed = await requireInstalled(message.id);
+		if (message.on === true) {
+			const surface = await surfaceOf(installed);
+			const why = installed.grant ? 'It is approved already.' : (await safeMode()) ? SAFE_MODE_REASON : surface ? await unverified(installed, surface) : 'The extension does not know this version of the app.';
+			if (why) {
+				throw new Error(why);
+			}
+		}
+		await update<Record<string, Preview>>('previews', {}, (previews) => {
+			const { [installed.id]: _previous, ...rest } = previews;
+			return message.on === true ? { ...rest, [installed.id]: { until: now + PREVIEW_MINUTES * 60_000, specHash: installed.specHash } } : rest;
+		});
+		return null;
+	},
+	approve: approveOrRevoke,
+	revoke: approveOrRevoke,
+};
+
+async function fromOptions<M extends OptionsMessage>(message: M, now: number = Date.now()): Promise<OptionsReplies[M['type']]> {
+	if (!Object.hasOwn(optionsHandlers, message.type)) {
+		throw new Error('Unknown message.');
+	}
+	const handler = optionsHandlers[message.type] as unknown as (msg: M, now: number) => Promise<OptionsReplies[M['type']]>;
+	return handler(message, now);
 }
 
 /** Answers a message from the extension's own content scripts and pages; anything else is refused. */
