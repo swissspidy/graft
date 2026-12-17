@@ -447,7 +447,7 @@ function setupAuthoring(): void {
 				showToast(msg, 'error');
 			}
 		} finally {
-			if (token === modelLoadToken) {
+			if (token === modelLoadToken && providerSelect.value === provider) {
 				loadModelsBtn.disabled = false;
 			}
 		}
@@ -462,13 +462,14 @@ function setupAuthoring(): void {
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
+		modelLoadToken++;
+		loadModelsBtn.disabled = false;
+		configStatus.textContent = '';
 		modelInput.placeholder = DEFAULT_MODELS[p];
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
 		if (loadedModelsForProvider !== p) {
-			modelLoadToken++;
-			loadModelsBtn.disabled = false;
 			loadedModelsForProvider = null;
 			populateModelList([]);
 		}
