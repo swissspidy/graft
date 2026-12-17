@@ -264,6 +264,24 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		expect(() => createBrowserModel({ provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' })).toThrow(/API key/);
 	});
 
+	it('sends max_tokens 65536 for Gemini and reports finish_reason=length clearly', async () => {
+		let sentBody: Record<string, unknown> | undefined;
+		const fakeFetch: typeof globalThis.fetch = async (_input, init) => {
+			sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return new Response(
+				JSON.stringify({
+					model: 'gemini-4-neon',
+					choices: [{ finish_reason: 'length', index: 0, message: { role: 'assistant' } }],
+					usage: { prompt_tokens: 5326, completion_tokens: 0, total_tokens: 21710 },
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } },
+			);
+		};
+		const model = createBrowserModel({ provider: 'gemini', model: 'gemini-4-neon', apiKey: 'test-key' }, fakeFetch);
+		await expect(model.generate({ purpose: 'checks', system: 'sys', prompt: 'p', schema: {} })).rejects.toThrow('ran out of output tokens');
+		expect(sentBody?.max_tokens).toBe(65536);
+	});
+
 	it('registers all four WebMCP tools when navigator.modelContext is present, and never auto-approves', async () => {
 		const registered = new Map<string, WebMcpTool>();
 		const mockModelContext = {
