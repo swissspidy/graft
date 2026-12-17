@@ -81,7 +81,7 @@ export function AdvancedSettings({
 	};
 
 	const options: Array<{ value: string; label: string }> = [
-		{ value: '', label: 'Automatic (first available non-legacy model)' },
+		{ value: '', label: 'Automatic (provider default)' },
 		...(models ?? []).map((m) => ({
 			value: m.key,
 			label: m.provider_name ? `${m.name} (${m.provider_name})` : m.name,
@@ -124,7 +124,7 @@ export function AdvancedSettings({
 									options={options}
 									disabled={saving}
 									onChange={setSelectedModel}
-									help="Choose which model Graft uses for drafting, building, and AI capabilities. Legacy and deprecated models are excluded automatically."
+									help="Choose which model Graft uses for drafting, building, and AI capabilities."
 									__nextHasNoMarginBottom
 									__next40pxDefaultSize
 								/>

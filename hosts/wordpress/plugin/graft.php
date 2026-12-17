@@ -50,6 +50,7 @@ add_action( 'wp_abilities_api_init', __NAMESPACE__ . '\register_abilities' );
 add_action( 'init', __NAMESPACE__ . '\register_post_types' );
 add_action( 'rest_api_init', __NAMESPACE__ . '\register_routes' );
 add_action( 'rest_api_init', __NAMESPACE__ . '\register_generate_route' );
+add_filter( 'http_response', __NAMESPACE__ . '\filter_google_models_response', 10, 3 );
 add_action( 'rest_api_init', __NAMESPACE__ . '\register_sandbox_package_route' );
 add_action( 'admin_menu', __NAMESPACE__ . '\mount_admin_pages' );
 add_action( 'wp_dashboard_setup', __NAMESPACE__ . '\mount_dashboard_widgets' );

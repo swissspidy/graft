@@ -103,61 +103,64 @@ function save_ai_model( string $model ): string {
 }
 
 /**
- * Whether a discovered model ID or display name belongs to a retired, legacy,
- * deprecated, or non-general-text model family that should be excluded from
- * automatic selection and the model picker.
+ * Filters responses from Google's Generative Language models list endpoint to
+ * discard models whose `modelStage` is `LEGACY` or `RETIRED` before the
+ * WordPress AI client parses and caches them.
  *
- * @param string $model_id   Model identifier (e.g. `gemini-4-argon`).
- * @param string $model_name Optional human-readable model name.
- * @return bool
+ * Workaround for WordPress/ai-provider-for-google#64 without hardcoding model IDs.
+ *
+ * @param array<string, mixed> $response    HTTP response array.
+ * @param array<string, mixed> $parsed_args HTTP request arguments.
+ * @param string               $url         Request URL.
+ * @return array<string, mixed>
  */
-function is_legacy_or_deprecated_model( string $model_id, string $model_name = '' ): bool {
-	$id      = strtolower( trim( $model_id ) );
-	$name    = strtolower( trim( $model_name ) );
-	$legacy  = false;
-	$markers = '/\b(?:deprecated|legacy|retired)\b/i';
-	if ( 1 === preg_match( $markers, $id ) || ( '' !== $name && 1 === preg_match( $markers, $name ) ) ) {
-		$legacy = true;
+function filter_google_models_response( $response, array $parsed_args, string $url ) {
+	if ( ! is_array( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+		return $response;
 	}
-
-	if ( ! $legacy ) {
-		$patterns = array(
-			// Google Gemini retired, legacy, experimental, and specialized models.
-			'/^gemini-4-argon(?:-|$)/',
-			'/^gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)/',
-			'/^gemini-(?:pro|ultra)(?:-|$)/',
-			'/(?:^|-)exp(?:-|$)/',
-			'/(?:^|-)(?:tts|audio|robotics|computer-use|image|veo|imagen|lyria)(?:-|$)/',
-			'/^(?:gemma-|learnlm-|aqa$|text-bison|chat-bison)/',
-			// OpenAI legacy, deprecated, and specialized models.
-			'/^(?:gpt-3\.5|text-davinci|davinci|babbage|curie|ada|o1-preview|o1-mini|chatgpt-4o-latest)(?:-|$)/',
-			'/^gpt-4-(?:0314|0613|32k|vision|turbo-preview)(?:-|$)/',
-			'/(?:^|-)(?:realtime|transcribe|search-preview|search-api)(?:-|$)/',
-			// Anthropic legacy and deprecated models.
-			'/^claude-(?:2|instant|3-(?:opus|sonnet|haiku)|3-5-sonnet-2024)(?:-|$)/',
-		);
-		foreach ( $patterns as $pattern ) {
-			if ( 1 === preg_match( $pattern, $id ) ) {
-				$legacy = true;
-				break;
+	$method = strtoupper( (string) ( $parsed_args['method'] ?? 'GET' ) );
+	if ( 'GET' !== $method ) {
+		return $response;
+	}
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+	if ( 'generativelanguage.googleapis.com' !== $host || 1 !== preg_match( '#^/v[^/]+/models$#', $path ) ) {
+		return $response;
+	}
+	$body = wp_remote_retrieve_body( $response );
+	if ( '' === $body ) {
+		return $response;
+	}
+	$data = json_decode( $body, true );
+	if ( ! is_array( $data ) || ! isset( $data['models'] ) || ! is_array( $data['models'] ) ) {
+		return $response;
+	}
+	$discard_stages = array( 'LEGACY', 'RETIRED' );
+	$filtered       = array_values(
+		array_filter(
+			$data['models'],
+			static function ( $model ) use ( $discard_stages ): bool {
+				if ( ! is_array( $model ) || empty( $model['modelStage'] ) ) {
+					return true;
+				}
+				return ! in_array( strtoupper( (string) $model['modelStage'] ), $discard_stages, true );
 			}
-		}
+		)
+	);
+	if ( count( $filtered ) === count( $data['models'] ) ) {
+		return $response;
 	}
-
-	/**
-	 * Filters whether a model is treated as legacy or deprecated by Graft.
-	 *
-	 * @param bool   $legacy     Whether the model should be excluded.
-	 * @param string $model_id   Model identifier.
-	 * @param string $model_name Human-readable model name.
-	 */
-	return (bool) apply_filters( 'graft_is_legacy_model', $legacy, $model_id, $model_name );
+	$data['models'] = $filtered;
+	$encoded        = wp_json_encode( $data );
+	if ( is_string( $encoded ) ) {
+		$response['body'] = $encoded;
+	}
+	return $response;
 }
 
 /**
  * Discovers available text-generation models from configured WordPress AI
- * providers, discarding legacy and deprecated models while preserving each
- * provider's own ordering.
+ * providers in each provider's own ordering.
  *
  * @return array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}>
  */
@@ -183,7 +186,7 @@ function available_ai_models(): array {
 				foreach ( $provider_models->getModels() as $model ) {
 					$id   = (string) $model->getId();
 					$name = (string) $model->getName();
-					if ( '' === $id || is_legacy_or_deprecated_model( $id, $name ) ) {
+					if ( '' === $id ) {
 						continue;
 					}
 					$models[] = array(
@@ -202,7 +205,7 @@ function available_ai_models(): array {
 	}
 
 	/**
-	 * Filters the list of active (non-legacy) AI models discovered for Graft.
+	 * Filters the list of AI models discovered for Graft's model picker.
 	 *
 	 * @param array<int, array{key: string, id: string, name: string, provider: string, provider_name: string}> $models Discovered models.
 	 */
@@ -219,10 +222,7 @@ function available_ai_models(): array {
 		$name          = isset( $entry['name'] ) && '' !== (string) $entry['name'] ? (string) $entry['name'] : $id;
 		$provider      = isset( $entry['provider'] ) ? (string) $entry['provider'] : '';
 		$provider_name = isset( $entry['provider_name'] ) && '' !== (string) $entry['provider_name'] ? (string) $entry['provider_name'] : $provider;
-		if ( is_legacy_or_deprecated_model( $id, $name ) ) {
-			continue;
-		}
-		$result[] = array(
+		$result[]      = array(
 			'key'           => '' !== $provider ? $provider . '/' . $id : $id,
 			'id'            => $id,
 			'name'          => $name,
@@ -253,28 +253,17 @@ function parse_model_preference_key( string $key ) {
 /**
  * Preferred AI models passed to wp_ai_client_prompt()->using_model_preference().
  *
- * Puts the administrator's selected model (if any) first, followed by all
- * discovered non-legacy text-generation models in provider-sorted order so
- * retired models are skipped automatically without hardcoding a specific model.
+ * Returns the administrator's selected model (if any) and leaves automatic
+ * selection to the WordPress AI client's provider ordering.
  *
  * @param array<string, mixed> $context Request context (e.g. purpose).
  * @return array<int, string|array{0: string, 1: string}>
  */
 function model_preference( array $context = array() ): array {
 	$preferences = array();
-	$seen        = array();
 	$selected    = configured_ai_model();
 	if ( '' !== $selected ) {
-		$preferences[]     = parse_model_preference_key( $selected );
-		$seen[ $selected ] = true;
-	}
-	foreach ( available_ai_models() as $entry ) {
-		$key = $entry['key'];
-		if ( isset( $seen[ $key ] ) || isset( $seen[ $entry['id'] ] ) ) {
-			continue;
-		}
-		$seen[ $key ]  = true;
-		$preferences[] = '' !== $entry['provider'] ? array( $entry['provider'], $entry['id'] ) : $entry['id'];
+		$preferences[] = parse_model_preference_key( $selected );
 	}
 
 	/**

@@ -1393,24 +1393,43 @@ check(
 	array( $filtered_timeout, $timeout_err->get_error_code(), $timeout_err->get_error_data(), $network_err->get_error_code() )
 );
 
-// Dynamic legacy/deprecated model filtering and admin AI model preference setting.
+// Google models API response filtering by modelStage and admin AI model preference setting.
+$google_models_response = Graft\filter_google_models_response(
+	array(
+		'response' => array( 'code' => 200 ),
+		'body'     => wp_json_encode(
+			array(
+				'models' => array(
+					array( 'name' => 'models/gemini-4-argon', 'modelStage' => 'RETIRED' ),
+					array( 'name' => 'models/gemini-old', 'modelStage' => 'LEGACY' ),
+					array( 'name' => 'models/gemini-4-carbon', 'modelStage' => 'STABLE' ),
+					array( 'name' => 'models/gemini-4-neon', 'modelStage' => 'PREVIEW' ),
+					array( 'name' => 'models/gemini-no-stage' ),
+				),
+			)
+		),
+	),
+	array( 'method' => 'GET' ),
+	'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000'
+);
+$google_models_decoded  = json_decode( (string) ( $google_models_response['body'] ?? '' ), true );
+$google_models_names    = array_column( $google_models_decoded['models'] ?? array(), 'name' );
+$other_host_response    = Graft\filter_google_models_response(
+	array(
+		'response' => array( 'code' => 200 ),
+		'body'     => wp_json_encode( array( 'models' => array( array( 'name' => 'models/x', 'modelStage' => 'RETIRED' ) ) ) ),
+	),
+	array( 'method' => 'GET' ),
+	'https://example.com/v1beta/models'
+);
 check(
-	'is_legacy_or_deprecated_model discards retired, legacy, and specialized models while keeping active ones',
-	Graft\is_legacy_or_deprecated_model( 'gemini-4-argon' )
-		&& Graft\is_legacy_or_deprecated_model( 'gemini-1.5-pro' )
-		&& Graft\is_legacy_or_deprecated_model( 'gemini-2.0-flash' )
-		&& Graft\is_legacy_or_deprecated_model( 'gemini-2.5-flash-tts' )
-		&& Graft\is_legacy_or_deprecated_model( 'gpt-3.5-turbo' )
-		&& Graft\is_legacy_or_deprecated_model( 'claude-3-opus-20240229' )
-		&& Graft\is_legacy_or_deprecated_model( 'custom-model', 'Custom Model (Deprecated)' )
-		&& ! Graft\is_legacy_or_deprecated_model( 'gemini-4-carbon', 'Gemini 4 Carbon' )
-		&& ! Graft\is_legacy_or_deprecated_model( 'gemini-4-neon', 'Gemini 4 Neon' )
-		&& ! Graft\is_legacy_or_deprecated_model( 'claude-sonnet-4-6', 'Claude Sonnet 4.6' )
-		&& ! Graft\is_legacy_or_deprecated_model( 'gpt-5.4', 'GPT-5.4' )
+	'filter_google_models_response discards LEGACY and RETIRED stages from Google models API and leaves other hosts untouched',
+	array( 'models/gemini-4-carbon', 'models/gemini-4-neon', 'models/gemini-no-stage' ) === $google_models_names
+		&& 1 === count( json_decode( (string) $other_host_response['body'], true )['models'] ?? array() ),
+	array( $google_models_names, $other_host_response['body'] )
 );
 
 $fake_models = static fn(): array => array(
-	array( 'id' => 'gemini-4-argon', 'name' => 'Gemini 4 Argon', 'provider' => 'google', 'provider_name' => 'Google' ),
 	array( 'id' => 'gemini-4-carbon', 'name' => 'Gemini 4 Carbon', 'provider' => 'google', 'provider_name' => 'Google' ),
 	array( 'id' => 'claude-sonnet-4-6', 'name' => 'Claude Sonnet 4.6', 'provider' => 'anthropic', 'provider_name' => 'Anthropic' ),
 );
@@ -1425,15 +1444,15 @@ $pinned_prefs       = Graft\model_preference();
 $ai_settings_reset  = rest( 'POST', '/graft/v1/ai-settings', array( 'model' => '' ) );
 remove_filter( 'graft_available_ai_models', $fake_models );
 check(
-	'available_ai_models strips legacy models and /graft/v1/ai-settings lets admins pin or reset the preferred model',
-	array( array( 'google', 'gemini-4-carbon' ), array( 'anthropic', 'claude-sonnet-4-6' ) ) === $auto_prefs
+	'/graft/v1/ai-settings lets admins pin or reset the preferred model while automatic selection delegates to the AI client',
+	array() === $auto_prefs
 		&& 403 === $ai_settings_denied
 		&& 200 === $ai_settings_before['status']
 		&& '' === ( $ai_settings_before['data']['model'] ?? null )
 		&& 2 === count( $ai_settings_before['data']['models'] ?? array() )
 		&& 200 === $ai_settings_saved['status']
 		&& 'anthropic/claude-sonnet-4-6' === ( $ai_settings_saved['data']['model'] ?? null )
-		&& array( array( 'anthropic', 'claude-sonnet-4-6' ), array( 'google', 'gemini-4-carbon' ) ) === $pinned_prefs
+		&& array( array( 'anthropic', 'claude-sonnet-4-6' ) ) === $pinned_prefs
 		&& '' === ( $ai_settings_reset['data']['model'] ?? null ),
 	array( $auto_prefs, $ai_settings_denied, $ai_settings_saved, $pinned_prefs )
 );
