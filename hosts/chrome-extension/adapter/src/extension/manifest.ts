@@ -3,17 +3,38 @@ import { browserModel, CHROME, MINIMUM_CHROME } from '../browser/surface.ts';
 import { pageMatchPattern } from '../host/pages.ts';
 import { appModel, HOST } from '../host/surface.ts';
 
+export type ExtensionTarget = 'chrome' | 'firefox';
+
+export interface ManifestOptions {
+	target?: ExtensionTarget;
+	versionName?: string;
+	/** Firefox add-on ID (`browser_specific_settings.gecko.id`). Defaults to `DEFAULT_FIREFOX_ID`. */
+	geckoId?: string;
+	/** Firefox self-hosted update manifest URL (`browser_specific_settings.gecko.update_url`). Must be HTTPS. */
+	updateUrl?: string;
+}
+
+export const DEFAULT_FIREFOX_ID = 'graft@swissspidy.github.io';
+/** Minimum Firefox version supporting `tabGroups` (139+) and `data_collection_permissions` (140+). */
+export const MINIMUM_FIREFOX = '140.0';
+
 /**
  * The extension's manifest, derived from the surfaces it ships: host
  * permissions for exactly the apps' origins, the content script only on
  * the pages that have slots, and nothing else. With the browser's own
- * surface, also the Chrome permissions its scopes map to, the side panel
- * it owns, and `alarms` when it runs triggers. No externally_connectable,
- * no web-accessible resources, no remote code. Extension pages build their
- * DOM without parsing markup, so Trusted Types is enforced with no policy
- * allowed: any string written to an HTML or script sink throws.
+ * surface, also the permissions its scopes map to, the side panel (Chrome)
+ * or sidebar (Firefox) it owns, and `alarms` when it runs triggers. No
+ * externally_connectable, no web-accessible resources, no remote code.
+ * Extension pages build their DOM without parsing markup, so Trusted Types
+ * is enforced with no policy allowed: any string written to an HTML or
+ * script sink throws.
  */
-export function extensionManifest(surfaces: Surface[], version: string, versionName?: string): Record<string, unknown> {
+export function extensionManifest(surfaces: Surface[], version: string, options?: string | ManifestOptions): Record<string, unknown> {
+	const opts: ManifestOptions = typeof options === 'string' ? { versionName: options } : (options ?? {});
+	const target: ExtensionTarget = opts.target ?? 'chrome';
+	if (opts.updateUrl !== undefined && !opts.updateUrl.startsWith('https://')) {
+		throw new Error(`Invalid Firefox update URL "${opts.updateUrl}" (must start with https://).`);
+	}
 	const origins = new Set<string>();
 	const pages = new Set<string>();
 	const permissions = new Set<string>(['storage']);
@@ -29,24 +50,42 @@ export function extensionManifest(surfaces: Surface[], version: string, versionN
 	}
 	if (browser) {
 		Object.values(browserModel(browser).permissions).flat().forEach((permission) => permissions.add(permission));
-		permissions.add('sidePanel');
+		if (target === 'chrome') {
+			permissions.add('sidePanel');
+		}
 	}
 	if (surfaces.some((surface) => surface.triggers)) {
 		permissions.add('alarms');
 	}
-	return {
+	const base = {
 		manifest_version: 3,
 		name: 'Graft',
 		version,
-		...(versionName ? { version_name: versionName } : {}),
+		...(target === 'chrome' && opts.versionName ? { version_name: opts.versionName } : {}),
 		description: 'Customizations for web apps you use and for your browser, verified against their acceptance criteria.',
-		minimum_chrome_version: browser ? MINIMUM_CHROME : '120',
+		...(target === 'chrome'
+			? { minimum_chrome_version: browser ? MINIMUM_CHROME : '120' }
+			: {
+					browser_specific_settings: {
+						gecko: {
+							id: opts.geckoId ?? DEFAULT_FIREFOX_ID,
+							strict_min_version: MINIMUM_FIREFOX,
+							...(opts.updateUrl ? { update_url: opts.updateUrl } : {}),
+							data_collection_permissions: { required: ['none'] },
+						},
+					},
+				}),
 		permissions: [...permissions].sort(),
 		host_permissions: [...origins].sort(),
-		background: { service_worker: 'background.js', type: 'module' },
+		background: target === 'firefox' ? { scripts: ['background.js'], type: 'module' } : { service_worker: 'background.js', type: 'module' },
 		...(pages.size > 0 ? { content_scripts: [{ matches: [...pages].sort(), js: ['content.js'], run_at: 'document_idle', all_frames: false }] } : {}),
 		options_ui: { page: 'options.html', open_in_tab: true },
-		...(browser ? { side_panel: { default_path: 'sidepanel.html' }, action: { default_title: 'Graft' } } : {}),
+		...(browser
+			? target === 'firefox'
+				? { sidebar_action: { default_panel: 'sidepanel.html', default_title: 'Graft' }, action: { default_title: 'Graft' } }
+				: { side_panel: { default_path: 'sidepanel.html' }, action: { default_title: 'Graft' } }
+			: {}),
 		content_security_policy: { extension_pages: "script-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'" },
 	};
+	return base;
 }

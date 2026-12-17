@@ -61,7 +61,7 @@ jobs:
             nightly+=(--retain-from "${base_url}wordpress/")
           fi
           pnpm demo:build --out _site --base-url "$base_url" --verifications "$RUNNER_TEMP/verifications" "${nightly[@]}"
-      - name: Build the nightly Chrome extension archive
+      - name: Build the nightly Chrome and Firefox extension archives
         env:
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.event.repository.name }}
@@ -74,22 +74,54 @@ jobs:
           ts="${info%% *}"
           sha="${info#* }"
           stamp="$(date -u -d "@$ts" +%Y%m%d.%H%M%S)"
-          # Chrome MV3 manifest.version requires 1-4 dot-separated integers (0-65535).
+          # MV3 manifest.version requires 1-4 dot-separated integers (0-65535).
           epoch_2026="$(date -u -d '2026-01-01 00:00:00' +%s)"
           days="$(( (ts - epoch_2026) / 86400 ))"
           if [ "$days" -lt 0 ]; then days=0; fi
           mins="$(( ((ts % 86400) + 86400) % 86400 / 60 ))"
           ext_version="0.1.${days}.${mins}"
           ext_version_name="0.1.0.${stamp}-${sha}"
+
+          # Chrome (.zip)
           mkdir -p _site/chrome-extension
-          versioned="graft-chrome-extension-${ext_version_name}.zip"
-          pnpm build:extension --version "$ext_version" --version-name "$ext_version_name" --zip "_site/chrome-extension/${versioned}"
-          cp "_site/chrome-extension/${versioned}" "_site/chrome-extension/graft-chrome-extension.zip"
+          chrome_versioned="graft-chrome-extension-${ext_version_name}.zip"
+          pnpm build:extension --version "$ext_version" --version-name "$ext_version_name" --zip "_site/chrome-extension/${chrome_versioned}"
+          cp "_site/chrome-extension/${chrome_versioned}" "_site/chrome-extension/graft-chrome-extension.zip"
           node -e '
             const fs = require("node:fs");
             const [version, version_name, sha, pkg, url] = process.argv.slice(1);
             fs.writeFileSync("_site/chrome-extension/latest.json", JSON.stringify({ version, version_name, sha, package: pkg, url }, null, "\t") + "\n");
-          ' "$ext_version" "$ext_version_name" "$sha" "${base_url}chrome-extension/${versioned}" "https://github.com/${OWNER}/${REPOSITORY}"
+          ' "$ext_version" "$ext_version_name" "$sha" "${base_url}chrome-extension/${chrome_versioned}" "https://github.com/${OWNER}/${REPOSITORY}"
+
+          # Firefox (.xpi + self-hosted updates.json)
+          mkdir -p _site/firefox-extension
+          gecko_id="graft@${OWNER,,}.github.io"
+          firefox_versioned="graft-firefox-extension-${ext_version_name}.xpi"
+          updates_url="${base_url}firefox-extension/updates.json"
+          pnpm build:extension --target firefox --version "$ext_version" --gecko-id "$gecko_id" --update-url "$updates_url" --zip "_site/firefox-extension/${firefox_versioned}"
+          cp "_site/firefox-extension/${firefox_versioned}" "_site/firefox-extension/graft-firefox-extension.xpi"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const [geckoId, version, version_name, sha, xpiPath, pkg, updatesUrl, url] = process.argv.slice(1);
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(xpiPath)).digest("hex");
+            const updateManifest = {
+              addons: {
+                [geckoId]: {
+                  updates: [
+                    {
+                      version,
+                      update_link: pkg,
+                      update_hash: `sha256:${hash}`,
+                      applications: { gecko: { strict_min_version: "140.0" } },
+                    },
+                  ],
+                },
+              },
+            };
+            fs.writeFileSync("_site/firefox-extension/updates.json", JSON.stringify(updateManifest, null, "\t") + "\n");
+            fs.writeFileSync("_site/firefox-extension/latest.json", JSON.stringify({ version, version_name, sha, package: pkg, updates: updatesUrl, url }, null, "\t") + "\n");
+          ' "$gecko_id" "$ext_version" "$ext_version_name" "$sha" "_site/firefox-extension/${firefox_versioned}" "${base_url}firefox-extension/${firefox_versioned}" "$updates_url" "https://github.com/${OWNER}/${REPOSITORY}"
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
@@ -106,6 +138,12 @@ jobs:
         with:
           name: graft-chrome-extension
           path: _site/chrome-extension/graft-chrome-extension.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: graft-firefox-extension
+          path: _site/firefox-extension/graft-firefox-extension.xpi
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

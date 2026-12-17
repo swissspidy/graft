@@ -5,6 +5,7 @@ import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, draftSp
 import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, Reply, RunRecord } from './messages.ts';
 import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
+import { webext } from './webext.ts';
 
 /**
  * The options page: every customization the extension has, what it may do
@@ -18,7 +19,7 @@ import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 setSchemaEngine(cfworkerEngine());
 
 async function send<T>(message: OptionsMessage): Promise<T> {
-	const reply = (await chrome.runtime.sendMessage(message)) as Reply<T>;
+	const reply = (await webext.runtime.sendMessage(message)) as Reply<T>;
 	if (!reply.ok) {
 		throw new Error(reply.error);
 	}

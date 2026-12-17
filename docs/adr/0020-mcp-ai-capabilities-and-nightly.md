@@ -64,7 +64,7 @@ Three gaps stood between Graft's prototype and daily use:
   let the verification sandbox answer deterministically from check
   fixtures without calling a live model.
 
-### 4. Nightly WordPress plugin and Chrome extension release channel
+### 4. Nightly WordPress plugin and browser extension release channels
 
 - `.github/workflows/demo.yml` builds a timestamped nightly WordPress
   plugin archive (`0.1.0.YYYYMMDD.HHMMSS-<sha>`) with `Update URI` stamped
@@ -76,12 +76,20 @@ Three gaps stood between Graft's prototype and daily use:
 - `includes/updater.php` pins downloads to HTTPS on the `Update URI` host,
   cross-checks the unpacked `graft.php` Version header against the offered
   version, and restores active state if a package fails verification.
-- The same workflow also builds and publishes a nightly unpacked Chrome
-  extension archive at
-  `https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip`
-  (with a monotonic MV3 numeric `version`, readable `version_name`, and
-  `latest.json`, plus a `graft-chrome-extension` workflow artifact) for
-  local testing via `chrome://extensions` → **Load unpacked**.
+- The same workflow builds and publishes nightly browser extension archives:
+  - Chrome: `https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip`
+    (with a monotonic MV3 numeric `version`, readable `version_name`, and
+    `latest.json`, plus a `graft-chrome-extension` workflow artifact) for
+    local testing via `chrome://extensions` → **Load unpacked**.
+  - Firefox: `https://swissspidy.github.io/graft/firefox-extension/graft-firefox-extension.xpi`
+    (Manifest V3 with `background.scripts`, `sidebar_action`, and
+    `browser_specific_settings.gecko` pointing `update_url` at
+    `https://swissspidy.github.io/graft/firefox-extension/updates.json`
+    with SHA-256 `update_hash`, plus `latest.json` and a
+    `graft-firefox-extension` workflow artifact). Because the `.xpi` is
+    unsigned, install it in Firefox Developer Edition or Nightly with
+    `xpinstall.signatures.required` disabled, or load the unpacked build
+    temporarily via `about:debugging`.
 
 ## Consequences
 

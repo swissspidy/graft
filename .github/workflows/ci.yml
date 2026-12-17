@@ -207,6 +207,8 @@ jobs:
         run: pnpm surface:extension --check
       - name: Verify the example build against a copy of the app
         run: pnpm verify:extension
+      - name: Build the Firefox extension
+        run: pnpm build:extension:firefox
       - name: The unpacked extension in Chromium, and drift detection feeding the upgrade ladder
         run: pnpm test:e2e:extension
         env:
