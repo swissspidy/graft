@@ -470,6 +470,7 @@ function setupAuthoring(): void {
 	draftInput.id = 'authoring-prompt';
 	draftInput.rows = 3;
 	draftInput.placeholder = 'Example: Group open tabs by site or list my bookmarks matching a search query in the side panel.';
+	const ideaChips: HTMLButtonElement[] = [];
 	for (const idea of BROWSER_IDEAS) {
 		const chip = el('button', idea.label, 'idea-chip');
 		chip.type = 'button';
@@ -478,6 +479,7 @@ function setupAuthoring(): void {
 			draftInput.dispatchEvent(new Event('input'));
 			draftInput.focus();
 		});
+		ideaChips.push(chip);
 		ideasRow.append(chip);
 	}
 
@@ -562,8 +564,12 @@ function setupAuthoring(): void {
 		const working = compiling || drafting;
 		compileBtn.disabled = working || !specValid;
 		draftBtn.disabled = working;
+		openManualBtn.disabled = working;
 		draftInput.disabled = working;
 		specInput.disabled = working;
+		for (const chip of ideaChips) {
+			chip.disabled = working;
+		}
 		clarifyHandle?.setDisabled(working);
 	};
 
@@ -736,6 +742,8 @@ function setupAuthoring(): void {
 			});
 			// Discard stale responses if the author edited inputs or started another draft while waiting.
 			if (myGen !== draftGeneration) {
+				compileStatus.className = 'status';
+				compileStatus.textContent = '';
 				return;
 			}
 			if (!drafted.ok) {
@@ -781,6 +789,8 @@ function setupAuthoring(): void {
 			}
 		} catch (error) {
 			if (myGen !== draftGeneration) {
+				compileStatus.className = 'status';
+				compileStatus.textContent = '';
 				return;
 			}
 			const msg = error instanceof Error ? error.message : String(error);
