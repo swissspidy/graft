@@ -75,6 +75,24 @@ describe('draftSpec', () => {
 		expect(model.requests[0]!.system).toContain('items:read: See items');
 		expect(model.requests[0]!.system).toContain('Audiences (roles): manager, clerk');
 		expect(model.requests[0]!.system).toContain('event item.created: Item created');
+
+		const assertScalarTypes = (node: unknown) => {
+			if (!node || typeof node !== 'object') {
+				return;
+			}
+			const record = node as Record<string, unknown>;
+			if ('type' in record) {
+				expect(Array.isArray(record.type)).toBe(false);
+			}
+			for (const value of Object.values(record)) {
+				if (Array.isArray(value)) {
+					value.forEach(assertScalarTypes);
+				} else {
+					assertScalarTypes(value);
+				}
+			}
+		};
+		assertScalarTypes(model.requests[0]!.schema);
 	});
 
 	it('retries when the drafted spec fails validation and feeds diagnostics back', async () => {
