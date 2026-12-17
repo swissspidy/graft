@@ -7,9 +7,9 @@ import { writesLoaded, type A2UIHost } from './walk.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isBinding = (value: unknown): value is { '@path': string } => isObject(value) && typeof value['@path'] === 'string' && Object.keys(value).length === 1;
-const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } =>
-	isObject(value) && typeof value['@call'] === 'string' && Object.keys(value).every((k) => ['@call', 'args', 'returnType'].includes(k));
+const CALL_KEYS = new Set(['@call', 'args', 'returnType']);
+const isBinding = (value: unknown): value is { '@path': string } => isObject(value) && typeof value['@path'] === 'string';
+const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } => isObject(value) && typeof value['@call'] === 'string';
 const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
 /** Envelope keys of a v1.0 component that are not its own properties (`@checks` is one, on the components that take checks). */
 const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
@@ -206,28 +206,36 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 			return;
 		}
 		if (isCall(item)) {
+			const extraKeys = Object.keys(item).filter((k) => !CALL_KEYS.has(k));
+			if (extraKeys.length > 0) {
+				error('a2ui-props', path, `A "@call" object may only have "@call", "args" and "returnType" (unexpected: ${extraKeys.join(', ')}).`);
+			}
 			const name = item['@call'];
 			const fn = catalog.functions.get(name);
 			if (!fn) {
 				error('a2ui-unknown-function', path, `"${name}" is not a function of the ${host.catalogId} catalog.`);
 			} else {
+				const args = isObject(item.args) ? item.args : undefined;
 				const explicitDynamic = new Set<string>();
-				if ((name === 'regex' || name === 'replace') && isDynamic(item.args?.pattern)) {
+				if ((name === 'regex' || name === 'replace') && isDynamic(args?.pattern)) {
 					explicitDynamic.add('pattern');
 				}
-				if (name === 'can' && isDynamic(item.args?.scope)) {
+				if (name === 'can' && isDynamic(args?.scope)) {
 					explicitDynamic.add('scope');
 				}
-				if (name === 'set' && isDynamic(item.args?.target)) {
+				if (name === 'formatString' && typeof args?.value !== 'string') {
+					explicitDynamic.add('value');
+				}
+				if (name === 'set' && isDynamic(args?.target)) {
 					explicitDynamic.add('target');
 				}
-				for (const problem of schemaProblems(fn.schema, item.args ?? {})) {
+				for (const problem of schemaProblems(fn.schema, (item.args ?? {}) as Record<string, unknown>)) {
 					if (!explicitDynamic.has(problem.path)) {
 						error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
 					}
 				}
 				// web_core refuses to run a pattern outside A2UI's regex subset or that can backtrack catastrophically; the call would have no value.
-				const pattern = item.args?.pattern;
+				const pattern = args?.pattern;
 				if ((name === 'regex' || name === 'replace') && isDynamic(pattern)) {
 					error('a2ui-function-args', `${path}/args/pattern`, `${name}: "pattern" must be written out as a string, not read from data.`);
 				} else if (name === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
@@ -239,15 +247,15 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 						`${name}: "${pattern}" is outside A2UI's portable regex subset or can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Use plain classes, anchors and quantifiers (no backreferences or lookbehind), anchor it at the start, and avoid quantified parts that can match the same text.`,
 					);
 				}
-				if (name === 'can' && isDynamic(item.args?.scope)) {
+				if (name === 'can' && isDynamic(args?.scope)) {
 					error('a2ui-function-args', `${path}/args/scope`, 'can: "scope" must be written out as a string, not read from data.');
 				}
 				// A template's calls are not objects, so nothing here can check them: keep the ones that need checking out.
 				if (name === 'formatString') {
-					const template = item.args?.value;
-					if (isDynamic(template)) {
+					const template = args?.value;
+					if (typeof template !== 'string') {
 						error('a2ui-function-args', `${path}/args/value`, 'formatString: "value" must be written out as a string, not read from data.');
-					} else if (typeof template === 'string') {
+					} else {
 						const hidden = hiddenTemplateCall(template);
 						if (hidden) {
 							error(
@@ -259,7 +267,7 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 					}
 				}
 				if (name === 'set') {
-					const target = item.args?.target;
+					const target = args?.target;
 					if (isDynamic(target)) {
 						error('a2ui-function-args', `${path}/args/target`, 'set: "target" must be written out as a string, not read from data.');
 					} else if (typeof target === 'string' && target.startsWith('/') && writesLoaded(target, loaded)) {
@@ -268,8 +276,14 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 				}
 			}
 		}
-		if (isBinding(item) && dotted(item['@path'])) {
-			error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
+		if (isBinding(item)) {
+			const extraKeys = Object.keys(item).filter((k) => k !== '@path');
+			if (extraKeys.length > 0) {
+				error('a2ui-props', path, `A "@path" binding may only have "@path" (unexpected: ${extraKeys.join(', ')}).`);
+			}
+			if (dotted(item['@path'])) {
+				error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
+			}
 		}
 		const event = (item as Record<string, unknown>).event;
 		if (isObject(event) && typeof event.name === 'string') {

@@ -124,14 +124,17 @@ describe('tableField', () => {
 });
 
 describe('isA2UIBuild', () => {
-	it('returns false for null, primitives, missing ui, and ui: null', () => {
+	it('returns false for null, primitives, arrays, missing ui, and non-object ui', () => {
 		expect(isA2UIBuild(null)).toBe(false);
 		expect(isA2UIBuild(undefined)).toBe(false);
 		expect(isA2UIBuild('build')).toBe(false);
+		expect(isA2UIBuild([])).toBe(false);
 		expect(isA2UIBuild({})).toBe(false);
 		expect(isA2UIBuild({ ui: null })).toBe(false);
+		expect(isA2UIBuild({ ui: [] })).toBe(false);
 		expect(isA2UIBuild({ ui: 'a2ui/v1.0' })).toBe(false);
 		expect(uiFormatOf({ ui: null })).toBeUndefined();
+		expect(uiFormatOf({ ui: [] })).toBeUndefined();
 		expect(isA2UIBuild({ ui: { protocol: 'a2ui/v1.0', catalogId: 'graft:acme', components: [] } })).toBe(true);
 	});
 });

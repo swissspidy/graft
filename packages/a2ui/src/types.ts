@@ -34,6 +34,8 @@ export interface A2UIBuild extends Omit<Build, 'ui'> {
 export const isA2UIBuild = (build: unknown): build is A2UIBuild =>
 	typeof build === 'object' &&
 	build !== null &&
+	!Array.isArray(build) &&
 	'ui' in build &&
 	typeof (build as { ui?: unknown }).ui === 'object' &&
-	(build as { ui?: unknown }).ui !== null;
+	(build as { ui?: unknown }).ui !== null &&
+	!Array.isArray((build as { ui?: unknown }).ui);

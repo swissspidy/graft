@@ -350,6 +350,62 @@ describe('A2UI isolation and validation hardening', () => {
 		);
 	});
 
+	it('refuses extra-key @call and @path objects in initial, computed, if.then, and formatString', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.initial = {
+				initBypass: { '@call': 'can', args: { scope: { '@path': '/slot/dynScope' } }, x: 1 },
+			};
+			b.ui.computed = {
+				hiddenCan: { '@call': 'formatString', args: { value: '${can(scope: "secret:admin")}' }, x: 1 },
+				dynTpl: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl' } }, x: 1 },
+				dynSet: { '@call': 'set', args: { target: { '@path': '/slot/target' }, value: 'pwn' }, x: 1 },
+				bothKeys: { '@call': 'lower', args: { value: 'hi' }, '@path': '/slot/name' },
+			};
+			b.ui.components.push({
+				id: 'extra_path_tpl',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl', x: 1 } } },
+			});
+			b.ui.components.push({
+				id: 'non_string_tpl',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: 123 } },
+			});
+			b.ui.components.push({
+				id: 'if_then_bypass',
+				component: 'Text',
+				text: {
+					'@call': 'if',
+					args: {
+						condition: true,
+						then: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl' } }, x: 1 },
+						else: 'ok',
+					},
+				},
+			});
+			(b.ui.components[0]!.children as string[]).push('extra_path_tpl', 'non_string_tpl', 'if_then_bypass');
+		});
+		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(codes).toEqual(
+			expect.arrayContaining([
+				'a2ui-props /ui/initial/initBypass',
+				'a2ui-function-args /ui/initial/initBypass/args/scope',
+				'a2ui-props /ui/computed/hiddenCan',
+				'a2ui-template-call /ui/computed/hiddenCan/args/value',
+				'a2ui-props /ui/computed/dynTpl',
+				'a2ui-function-args /ui/computed/dynTpl/args/value',
+				'a2ui-props /ui/computed/dynSet',
+				'a2ui-function-args /ui/computed/dynSet/args/target',
+				'a2ui-props /ui/computed/bothKeys',
+				'a2ui-function-args /ui/components/3/text/args/value',
+				'a2ui-props /ui/components/3/text/args/value',
+				'a2ui-function-args /ui/components/4/text/args/value',
+				'a2ui-props /ui/components/5/text/args/then',
+				'a2ui-function-args /ui/components/5/text/args/then/args/value',
+			]),
+		);
+	});
+
 	it('reports outdated A2UI protocol versions and accepts current ones', async () => {
 		const current = (await a2uiBuild()) as unknown as A2UIBuild;
 		expect(outdatedA2UI(current)).toBeUndefined();

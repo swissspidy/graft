@@ -52,9 +52,9 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
  * key seeing the ones before it. Values are copied: a literal object would
  * otherwise be the build's own, and what the viewer enters would write into it.
  */
-export function seed(root: DataContext, values: Record<string, unknown> | undefined): void {
+export function seed(root: DataContext, values: Record<string, unknown> | undefined, loaded: ReadonlySet<string> = new Set(['slot'])): void {
 	for (const [key, value] of Object.entries(values ?? {})) {
-		if (key === '') {
+		if (key === '' || loaded.has(key)) {
 			continue;
 		}
 		const escaped = key.replace(/~/g, '~0').replace(/\//g, '~1');
@@ -136,11 +136,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		}
 	};
 
-	safely('"initial"', () => seed(root, build.ui.initial));
-	// What was entered may come from whoever is looking (a host keeps it in the page), so it
-	// never replaces what the host loaded: the data sources' results and the slot.
 	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
 	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
+	safely('"initial"', () => seed(root, build.ui.initial, loaded));
+	// What was entered may come from whoever is looking (a host keeps it in the page), so it
+	// never replaces what the host loaded: the data sources' results and the slot.
 	for (const [id, value] of Object.entries(entered[INPUT_GROUP] ?? {})) {
 		const pointer = id.startsWith('/') ? id : pathOf(components.get(id)?.value);
 		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
@@ -151,7 +151,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}
 	}
-	safely('"computed"', () => seed(root, build.ui.computed));
+	safely('"computed"', () => seed(root, build.ui.computed, loaded));
 
 	const event = (action: { event?: { name?: string; context?: Record<string, unknown> } } | undefined, at: DataContext, row: unknown): Action | undefined => {
 		const name = action?.event?.name;

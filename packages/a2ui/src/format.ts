@@ -108,21 +108,23 @@ export function migrateA2UI(build: A2UIBuild, migration: Migration): A2UIBuild |
 
 const expressionParser = new ExpressionParser();
 
+function recordSlotProp(pointer: string, used: Set<string>): void {
+	if (!pointer.startsWith('/')) {
+		return;
+	}
+	const segments = pointer.split('/').filter(Boolean);
+	if (segments[0] === 'slot' && segments[1]) {
+		used.add(segments[1]);
+	}
+}
+
 function slotPropsInTemplate(template: string, used: Set<string>): void {
-	const record = (pointer: string) => {
-		if (pointer.startsWith('/slot/')) {
-			const prop = pointer.split('/')[2];
-			if (prop) {
-				used.add(prop);
-			}
-		}
-	};
 	const walkExpr = (node: unknown): void => {
 		if (Array.isArray(node)) {
 			node.forEach(walkExpr);
 		} else if (isObject(node)) {
 			if (typeof node.path === 'string') {
-				record(node.path);
+				recordSlotProp(node.path, used);
 			}
 			if (node.call === 'formatString' && isObject(node.args) && typeof node.args.value === 'string') {
 				slotPropsInTemplate(node.args.value, used);
@@ -134,7 +136,7 @@ function slotPropsInTemplate(template: string, used: Set<string>): void {
 		walkExpr(expressionParser.parse(template));
 	} catch {
 		for (const block of template.matchAll(/\$\{([^}]*)\}/g)) {
-			for (const match of block[1]!.matchAll(/(?:^|[^\w/])\/slot\/([^/}\s,)'"]+)/g)) {
+			for (const match of block[1]!.matchAll(/(?:^|[^\w/])\/+slot\/+([^/}\s,)'"]+)/g)) {
 				used.add(match[1]!);
 			}
 		}
@@ -150,11 +152,8 @@ export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 		} else if (isObject(value)) {
 			// A binding, or a child template's list ({"componentId", "path"}).
 			const pointer = value['@path'] ?? (typeof value.componentId === 'string' ? value.path : undefined);
-			if (typeof pointer === 'string' && pointer.startsWith('/slot/')) {
-				const prop = pointer.split('/')[2];
-				if (prop) {
-					used.add(prop);
-				}
+			if (typeof pointer === 'string') {
+				recordSlotProp(pointer, used);
 			}
 			// A formatString template reads pointers inside ${...}, including nested calls.
 			if (value['@call'] === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
