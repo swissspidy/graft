@@ -156,3 +156,29 @@ test('a revoked trigger does not run, and a resume keeps what a run saved', asyn
 	expect(result.state?.lastRun).toBeGreaterThan(0);
 	expect(result.revoked).toBe('It is waiting for approval.');
 });
+
+test('the options page saves, persists, and clears AI provider settings', async ({ context, extensionId }) => {
+	const options = await tab(context, `chrome-extension://${extensionId}/options.html`);
+	// Wait for the initial authoring-config load to finish before editing fields.
+	await expect(options.getByText('API key needed for AI drafting')).toBeVisible();
+	await options.locator('summary', { hasText: 'AI provider' }).click();
+	await options.locator('#authoring-provider').selectOption('anthropic');
+	await options.locator('#authoring-model').fill('claude-sonnet-4-5');
+	await options.locator('#authoring-key').fill('sk-test-123');
+	await options.getByRole('button', { name: 'Save provider' }).click();
+
+	await expect(options.getByText('anthropic · configured')).toBeVisible();
+	await expect(options.getByText('Saved anthropic provider settings.')).toBeVisible();
+
+	await options.reload();
+	await expect(options.getByText('anthropic · configured')).toBeVisible();
+	await options.locator('summary', { hasText: 'AI provider' }).click();
+	await expect(options.locator('#authoring-provider')).toHaveValue('anthropic');
+	await expect(options.locator('#authoring-model')).toHaveValue('claude-sonnet-4-5');
+	await expect(options.locator('#authoring-key')).toHaveValue('sk-test-123');
+
+	await options.getByRole('button', { name: 'Clear key' }).click();
+	await expect(options.getByText('API key cleared.')).toBeVisible();
+	await expect(options.locator('#authoring-key')).toHaveValue('');
+	await expect(options.getByText('API key needed for AI drafting')).toBeVisible();
+});

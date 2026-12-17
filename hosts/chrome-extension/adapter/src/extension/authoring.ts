@@ -262,6 +262,7 @@ export function createBrowserModel(
 			async generate({ system, prompt, schema }) {
 				const payload = await fetchJson<{
 					model?: string;
+					stop_reason?: string;
 					content?: Array<{ type: string; text?: string }>;
 				}>(
 					'anthropic',
@@ -276,7 +277,7 @@ export function createBrowserModel(
 						},
 						body: JSON.stringify({
 							model,
-							max_tokens: 16384,
+							max_tokens: 64000,
 							system,
 							messages: [{ role: 'user', content: prompt }],
 							output_config: { format: { type: 'json_schema', schema } },
@@ -285,6 +286,9 @@ export function createBrowserModel(
 					fetchFn,
 					timeoutMs,
 				);
+				if (payload.stop_reason === 'max_tokens') {
+					throw new Error('Anthropic ran out of output tokens before finishing.');
+				}
 				const text = (payload.content ?? [])
 					.filter((b) => b.type === 'text' && typeof b.text === 'string')
 					.map((b) => b.text!)
@@ -301,12 +305,13 @@ export function createBrowserModel(
 		config.provider === 'openai'
 			? 'https://api.openai.com/v1/chat/completions'
 			: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+	const maxTokens = config.provider === 'openai' ? 16384 : 65536;
 
 	return {
 		async generate({ purpose, system, prompt, schema }) {
 			const payload = await fetchJson<{
 				model?: string;
-				choices?: Array<{ message?: { content?: string | null; refusal?: string | null } }>;
+				choices?: Array<{ finish_reason?: string; message?: { content?: string | null; refusal?: string | null } }>;
 			}>(
 				config.provider,
 				endpoint,
@@ -318,7 +323,7 @@ export function createBrowserModel(
 					},
 					body: JSON.stringify({
 						model,
-						max_tokens: 16384,
+						max_tokens: maxTokens,
 						messages: [
 							{ role: 'system', content: system },
 							{ role: 'user', content: prompt },
@@ -339,6 +344,12 @@ export function createBrowserModel(
 			const choice = payload.choices?.[0];
 			if (choice?.message?.refusal) {
 				throw new Error(`The model declined: ${choice.message.refusal}`);
+			}
+			if (choice?.finish_reason === 'length') {
+				throw new Error('The model ran out of output tokens before finishing.');
+			}
+			if (choice?.finish_reason && choice.finish_reason !== 'stop') {
+				throw new Error(`The model stopped early (${choice.finish_reason}).`);
 			}
 			const text = choice?.message?.content ?? '';
 			if (!text.trim()) {

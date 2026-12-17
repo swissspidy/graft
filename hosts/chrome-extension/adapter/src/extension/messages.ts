@@ -1,4 +1,4 @@
-import type { TriggerRun } from '@swissspidy/graft-core';
+import type { Surface, TriggerRun } from '@swissspidy/graft-core';
 import type { ViewNode } from '../host/a2ui.ts';
 import type { Activity } from '../host/activity.ts';
 import type { Anchor } from '../host/surface.ts';
@@ -133,6 +133,23 @@ export interface DriftEvent {
 	symbol: string;
 	url: string;
 	details: string[];
+}
+
+export interface OptionsReplies {
+	list: Listed[];
+	surfaces: Surface[];
+	'install-bundle': { id: string; title: string };
+	remove: null;
+	'authoring-config': AuthoringConfig;
+	'save-authoring-config': AuthoringConfig;
+	approve: null;
+	revoke: null;
+	activity: ActivityReply;
+	undo: null;
+	trigger: RunRecord | null;
+	'pause-all': null;
+	'safe-mode': null;
+	preview: null;
 }
 
 export type Reply<T> = { ok: true; value: T } | { ok: false; error: string };
