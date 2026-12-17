@@ -75,6 +75,36 @@ export const CheckboxControl = ({ label, checked, onChange }: { label?: string; 
 		createElement('input', { type: 'checkbox', checked, onChange: (e: { target: { checked: boolean } }) => onChange(e.target.checked) }),
 		label,
 	);
+export const SelectControl = ({
+	label,
+	value,
+	options,
+	disabled,
+	onChange,
+	...props
+}: {
+	label?: string;
+	value: string;
+	options: Array<{ label: string; value: string }>;
+	disabled?: boolean;
+	onChange(value: string): void;
+	[prop: string]: unknown;
+}) =>
+	createElement(
+		'label',
+		null,
+		label,
+		createElement(
+			'select',
+			{
+				value,
+				disabled,
+				onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+				...Object.fromEntries(Object.entries(props).filter(([key]) => key.startsWith('data-') || key.startsWith('aria-'))),
+			},
+			options.map((opt) => createElement('option', { key: opt.value, value: opt.value }, opt.label)),
+		),
+	);
 export const RadioControl = ({
 	label,
 	selected,

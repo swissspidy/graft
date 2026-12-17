@@ -89,22 +89,54 @@ function tryParseJson(text: string): Record<string, unknown> | null {
 	}
 }
 
+function isResponseLike(value: unknown): value is Response {
+	return (
+		(typeof Response !== 'undefined' && value instanceof Response) ||
+		(typeof value === 'object' && value !== null && typeof (value as Response).text === 'function' && typeof (value as Response).status === 'number')
+	);
+}
+
+function formatRestErrorPayload(parsed: Record<string, unknown> | null, status: number | undefined, fallback: string): string {
+	const code = parsed && typeof parsed.code === 'string' ? parsed.code : '';
+	const message = parsed && typeof parsed.message === 'string' ? parsed.message.trim() : '';
+	if (message.length > 0) {
+		if (code === 'prompt_network_error') {
+			if (/\b(?:timed?\s*out|cURL error 28|operation timed out)\b/i.test(message)) {
+				return 'The AI provider timed out before responding. Try again, or increase the timeout with the graft_ai_request_timeout filter.';
+			}
+			return "Could not reach the AI provider. Check the site's network connection and AI connector settings, then try again.";
+		}
+		return message;
+	}
+	if (status === 504) {
+		return 'The AI request timed out (HTTP 504). Try again.';
+	}
+	if (status === 503) {
+		return 'The AI service is temporarily unavailable (HTTP 503). Try again.';
+	}
+	if (typeof status === 'number' && status > 0) {
+		return `${fallback} (HTTP ${status})`;
+	}
+	return fallback;
+}
+
+function isWpErrorPayload(value: Record<string, unknown>): boolean {
+	return typeof value.code === 'string' && typeof value.message === 'string' && !('output' in value);
+}
+
 /** Extracts a readable error message from a REST Response or thrown error. */
 export async function extractRestError(error: unknown, fallback: string): Promise<string> {
-	if (typeof Response !== 'undefined' && error instanceof Response) {
+	if (isResponseLike(error)) {
 		try {
 			const text = await error.text();
 			const parsed = tryParseJson(text);
-			if (parsed && typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
-				return parsed.message;
-			}
+			return formatRestErrorPayload(parsed, error.status, fallback);
 		} catch {
-			// Fall through to status-based fallback below.
+			return formatRestErrorPayload(null, error.status, fallback);
 		}
-		return `${fallback} (HTTP ${error.status})`;
 	}
 	if (error && typeof error === 'object' && 'message' in error && typeof (error as { message: unknown }).message === 'string') {
-		return (error as { message: string }).message;
+		return formatRestErrorPayload(error as Record<string, unknown>, undefined, fallback);
 	}
 	return fallback;
 }
@@ -118,20 +150,22 @@ export const restModel: ModelClient = {
 				data: request,
 				parse: false,
 			});
-			if (typeof Response !== 'undefined' && response instanceof Response) {
+			if (isResponseLike(response)) {
 				const text = await response.text();
 				const parsed = tryParseJson(text);
 				if (!response.ok) {
-					const message =
-						parsed && typeof parsed.message === 'string' && parsed.message.trim().length > 0
-							? parsed.message
-							: `AI request failed (HTTP ${response.status}).`;
-					throw new Error(message);
+					throw new Error(formatRestErrorPayload(parsed, response.status, 'AI request failed'));
 				}
 				if (!parsed) {
-					throw new Error('The AI endpoint returned an unexpected response.');
+					throw new Error(`The AI endpoint returned an unexpected response (HTTP ${response.status}).`);
+				}
+				if (isWpErrorPayload(parsed)) {
+					throw new Error(formatRestErrorPayload(parsed, response.status, 'AI request failed'));
 				}
 				return parsed as unknown as ModelResponse;
+			}
+			if (response && typeof response === 'object' && isWpErrorPayload(response as unknown as Record<string, unknown>)) {
+				throw new Error(formatRestErrorPayload(response as unknown as Record<string, unknown>, undefined, 'AI request failed'));
 			}
 			return response as ModelResponse;
 		} catch (error) {

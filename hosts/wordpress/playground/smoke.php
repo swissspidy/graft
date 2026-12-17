@@ -1361,6 +1361,83 @@ check(
 	array( $classified, $extracted, is_wp_error( $over_budget ) ? $over_budget->get_error_code() : $over_budget )
 );
 
+// AI request timeout and timeout/network error normalization.
+$custom_timeout = static fn() => 180.0;
+add_filter( 'graft_ai_request_timeout', $custom_timeout );
+$filtered_timeout = Graft\ai_request_timeout( array( 'purpose' => 'ui' ) );
+remove_filter( 'graft_ai_request_timeout', $custom_timeout );
+$timeout_err = Graft\normalize_ai_error(
+	new WP_Error(
+		'prompt_network_error',
+		'Network error occurred while sending POST request: cURL error 28: Operation timed out after 30001 milliseconds with 0 bytes received',
+		array( 'status' => 503 )
+	),
+	300.0
+);
+$network_err = Graft\normalize_ai_error(
+	new WP_Error(
+		'prompt_network_error',
+		'Network error occurred: Could not resolve host',
+		array( 'status' => 503 )
+	)
+);
+check(
+	'ai_request_timeout defaults to 300s, is filterable, and normalize_ai_error maps timeout and network errors cleanly',
+	300.0 === Graft\ai_request_timeout()
+		&& 180.0 === $filtered_timeout
+		&& 'graft_ai_timeout' === $timeout_err->get_error_code()
+		&& 504 === ( $timeout_err->get_error_data()['status'] ?? null )
+		&& false !== strpos( $timeout_err->get_error_message(), '300 seconds' )
+		&& 'graft_ai_network_error' === $network_err->get_error_code()
+		&& 503 === ( $network_err->get_error_data()['status'] ?? null ),
+	array( $filtered_timeout, $timeout_err->get_error_code(), $timeout_err->get_error_data(), $network_err->get_error_code() )
+);
+
+// Dynamic legacy/deprecated model filtering and admin AI model preference setting.
+check(
+	'is_legacy_or_deprecated_model discards retired, legacy, and specialized models while keeping active ones',
+	Graft\is_legacy_or_deprecated_model( 'gemini-4-argon' )
+		&& Graft\is_legacy_or_deprecated_model( 'gemini-1.5-pro' )
+		&& Graft\is_legacy_or_deprecated_model( 'gemini-2.0-flash' )
+		&& Graft\is_legacy_or_deprecated_model( 'gemini-2.5-flash-tts' )
+		&& Graft\is_legacy_or_deprecated_model( 'gpt-3.5-turbo' )
+		&& Graft\is_legacy_or_deprecated_model( 'claude-3-opus-20240229' )
+		&& Graft\is_legacy_or_deprecated_model( 'custom-model', 'Custom Model (Deprecated)' )
+		&& ! Graft\is_legacy_or_deprecated_model( 'gemini-4-carbon', 'Gemini 4 Carbon' )
+		&& ! Graft\is_legacy_or_deprecated_model( 'gemini-4-neon', 'Gemini 4 Neon' )
+		&& ! Graft\is_legacy_or_deprecated_model( 'claude-sonnet-4-6', 'Claude Sonnet 4.6' )
+		&& ! Graft\is_legacy_or_deprecated_model( 'gpt-5.4', 'GPT-5.4' )
+);
+
+$fake_models = static fn(): array => array(
+	array( 'id' => 'gemini-4-argon', 'name' => 'Gemini 4 Argon', 'provider' => 'google', 'provider_name' => 'Google' ),
+	array( 'id' => 'gemini-4-carbon', 'name' => 'Gemini 4 Carbon', 'provider' => 'google', 'provider_name' => 'Google' ),
+	array( 'id' => 'claude-sonnet-4-6', 'name' => 'Claude Sonnet 4.6', 'provider' => 'anthropic', 'provider_name' => 'Anthropic' ),
+);
+add_filter( 'graft_available_ai_models', $fake_models );
+$auto_prefs = Graft\model_preference();
+wp_set_current_user( $self );
+$ai_settings_denied = rest( 'GET', '/graft/v1/ai-settings' )['status'];
+wp_set_current_user( $admin );
+$ai_settings_before = rest( 'GET', '/graft/v1/ai-settings' );
+$ai_settings_saved  = rest( 'POST', '/graft/v1/ai-settings', array( 'model' => 'anthropic/claude-sonnet-4-6' ) );
+$pinned_prefs       = Graft\model_preference();
+$ai_settings_reset  = rest( 'POST', '/graft/v1/ai-settings', array( 'model' => '' ) );
+remove_filter( 'graft_available_ai_models', $fake_models );
+check(
+	'available_ai_models strips legacy models and /graft/v1/ai-settings lets admins pin or reset the preferred model',
+	array( array( 'google', 'gemini-4-carbon' ), array( 'anthropic', 'claude-sonnet-4-6' ) ) === $auto_prefs
+		&& 403 === $ai_settings_denied
+		&& 200 === $ai_settings_before['status']
+		&& '' === ( $ai_settings_before['data']['model'] ?? null )
+		&& 2 === count( $ai_settings_before['data']['models'] ?? array() )
+		&& 200 === $ai_settings_saved['status']
+		&& 'anthropic/claude-sonnet-4-6' === ( $ai_settings_saved['data']['model'] ?? null )
+		&& array( array( 'anthropic', 'claude-sonnet-4-6' ), array( 'google', 'gemini-4-carbon' ) ) === $pinned_prefs
+		&& '' === ( $ai_settings_reset['data']['model'] ?? null ),
+	array( $auto_prefs, $ai_settings_denied, $ai_settings_saved, $pinned_prefs )
+);
+
 global $wp_version;
 echo wp_json_encode(
 	array(
