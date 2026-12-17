@@ -73,3 +73,24 @@ details{margin:10px 0}summary{cursor:pointer;font-weight:600;display:flex;align-
 .toast.ok{background:#005c12}
 .toast button{background:transparent;border:0;color:inherit;padding:0 4px;font-size:16px;line-height:1;opacity:.85;cursor:pointer}
 .toast button:hover{opacity:1}
+
+/* Neutral A2UI clarifying questions panel */
+.a2ui-clarify-panel{margin:12px 0;padding:12px 14px;border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:8px;background:var(--bg);transition:opacity 120ms ease}
+.a2ui-clarify-panel.is-disabled{opacity:.65}
+.a2ui-column{display:flex;flex-direction:column;gap:10px}
+.a2ui-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.a2ui-row button+button{margin-left:0}
+.a2ui-heading{margin:0;font-size:15px}
+.a2ui-caption,.a2ui-text{margin:0}
+.a2ui-choice{border:0;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.a2ui-choice legend{font-weight:600;font-size:13px;padding:0;margin-bottom:4px}
+.a2ui-chips{display:flex;gap:6px;flex-wrap:wrap}
+.a2ui-chip{font-size:13px;padding:4px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer}
+.a2ui-chip:not(.selected):hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.a2ui-chip.selected{background:var(--accent);border-color:var(--accent);color:#fff}
+.a2ui-choice-list{display:flex;flex-direction:column;gap:4px}
+.a2ui-choice-option{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
+.a2ui-field{display:flex;flex-direction:column;gap:4px}
+.a2ui-field label{font-size:12px;color:var(--muted);font-weight:500}
+.a2ui-field input{width:100%}
+.a2ui-clarify-hint{margin:8px 0 0;font-size:12px}
