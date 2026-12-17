@@ -1,6 +1,6 @@
 import { BASIC_FUNCTIONS, Catalog, ChildListSchema, ChildSchema, createFunctionImplementation, type ComponentApi, type DataContext, type FunctionImplementation } from '@a2ui/web_core/v1_0';
 import { z } from 'zod';
-import { pureFunctions } from './functions.ts';
+import { pureFunctions, writesLoaded } from './functions.ts';
 
 export { readPointer } from './functions.ts';
 
@@ -32,6 +32,8 @@ export interface CatalogContext {
 	/** The host's permission check; `on` refines on an object (a post). */
 	can(scope: string, on: unknown): boolean;
 	now: Date;
+	/** Top-level data model keys loaded by the host (slot and data sources) that `set` may not overwrite. */
+	loaded?: ReadonlySet<string>;
 }
 
 // Dynamic values: a literal, a binding or a function call. The `REF:`
@@ -128,14 +130,18 @@ function rowOf(context: DataContext): unknown {
 }
 
 /** Functions on top of A2UI's basic ones, for one viewer at one moment. */
-export function graftFunctions({ can, now }: CatalogContext): FunctionImplementation[] {
+export function graftFunctions({ can, now, loaded }: CatalogContext): FunctionImplementation[] {
 	const pure = pureFunctions(now);
+	const protectedKeys = loaded ?? new Set(['slot']);
 	return [
 		...Object.entries(pure).map(([name, run]) => fn(name, ARGS[name] ?? {}, (args) => run(args))),
 		fn('can', { scope: z.string(), on: dynamicAny.optional() }, ({ scope, on }, context) => can(String(scope), on ?? rowOf(context)), 'Whether the viewer may use a permission scope; in a row it refines on the row.'),
 		// The local action: writes the data model, where the surface is live.
 		fn('set', { target: z.string().startsWith('/'), value: dynamicAny }, ({ target, value }, context) => {
-			context.set(String(target), value ?? null);
+			if (typeof target !== 'string' || !target.startsWith('/') || writesLoaded(target, protectedKeys)) {
+				return;
+			}
+			context.set(target, value ?? null);
 		}),
 	];
 }

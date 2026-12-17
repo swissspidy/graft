@@ -1,3 +1,4 @@
+import { ExpressionParser } from '@a2ui/web_core/v1_0';
 import { describeSpec, describeSurface, usableCapabilities, type Build, type Check, type Migration, type Refs, type Spec, type Surface, type UiFormat } from '@swissspidy/graft-core';
 import { BASE_COMPONENTS, PROTOCOL } from './catalog.ts';
 import { CATALOG_GUIDE } from './guide.ts';
@@ -105,6 +106,41 @@ export function migrateA2UI(build: A2UIBuild, migration: Migration): A2UIBuild |
 	return build;
 }
 
+const expressionParser = new ExpressionParser();
+
+function slotPropsInTemplate(template: string, used: Set<string>): void {
+	const record = (pointer: string) => {
+		if (pointer.startsWith('/slot/')) {
+			const prop = pointer.split('/')[2];
+			if (prop) {
+				used.add(prop);
+			}
+		}
+	};
+	const walkExpr = (node: unknown): void => {
+		if (Array.isArray(node)) {
+			node.forEach(walkExpr);
+		} else if (isObject(node)) {
+			if (typeof node.path === 'string') {
+				record(node.path);
+			}
+			if (node.call === 'formatString' && isObject(node.args) && typeof node.args.value === 'string') {
+				slotPropsInTemplate(node.args.value, used);
+			}
+			Object.values(node).forEach(walkExpr);
+		}
+	};
+	try {
+		walkExpr(expressionParser.parse(template));
+	} catch {
+		for (const block of template.matchAll(/\$\{([^}]*)\}/g)) {
+			for (const match of block[1]!.matchAll(/(?:^|[^\w/])\/slot\/([^/}\s,)'"]+)/g)) {
+				used.add(match[1]!);
+			}
+		}
+	}
+}
+
 /** The slot props the surface reads: the first key of every /slot/... pointer. */
 export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 	const used = new Set<string>();
@@ -115,13 +151,14 @@ export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 			// A binding, or a child template's list ({"componentId", "path"}).
 			const pointer = value['@path'] ?? (typeof value.componentId === 'string' ? value.path : undefined);
 			if (typeof pointer === 'string' && pointer.startsWith('/slot/')) {
-				used.add(pointer.split('/')[2]!);
-			}
-			// A formatString template reads pointers as ${/slot/...}.
-			if (value['@call'] === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
-				for (const match of value.args.value.matchAll(/\$\{\s*\/slot\/([^/}\s]+)/g)) {
-					used.add(match[1]!);
+				const prop = pointer.split('/')[2];
+				if (prop) {
+					used.add(prop);
 				}
+			}
+			// A formatString template reads pointers inside ${...}, including nested calls.
+			if (value['@call'] === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
+				slotPropsInTemplate(value.args.value, used);
 			}
 			Object.values(value).forEach(walk);
 		}

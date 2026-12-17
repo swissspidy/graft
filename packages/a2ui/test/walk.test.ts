@@ -1,5 +1,6 @@
+import { DataContext, DataModel } from '@a2ui/web_core/v1_0';
 import { describe, expect, it } from 'vitest';
-import { headingOf, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
+import { createGraftCatalog, headingOf, seed, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
 
 const host: A2UIHost = { catalogId: 'graft:acme' };
 
@@ -43,6 +44,63 @@ describe('slot props a surface reads', () => {
 			},
 		} as unknown as A2UIBuild;
 		expect(slotPropsUsedA2UI(build)).toEqual(['posts']);
+	});
+
+	it('detect /slot/... pointers nested inside formatString expressions', () => {
+		const build = makeBuild([
+			{
+				id: 'root',
+				component: 'Text',
+				text: {
+					'@call': 'formatString',
+					args: {
+						value: 'Literal /slot/ignored ${count(value: /slot/items)} by ${lower(value: /slot/author/name)}',
+					},
+				},
+			},
+		]);
+		expect(slotPropsUsedA2UI(build)).toEqual(['author', 'items']);
+	});
+});
+
+describe('data model isolation in seed and set', () => {
+	it('seed skips empty keys and escapes / and ~ so nested host data cannot be overwritten', () => {
+		const dataModel = new DataModel({ slot: { post: 'original' }, open: { items: [{ id: 1 }] } });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		seed(root, {
+			'': { slot: { post: 'wiped' } },
+			'slot/post': 'forged',
+			'open/items': [{ id: 999 }],
+			'a~1b': 'tilde',
+			form: { note: 'ok' },
+		});
+		expect(dataModel.get('/slot/post')).toBe('original');
+		expect(dataModel.get('/open/items')).toEqual([{ id: 1 }]);
+		expect(dataModel.get('/form/note')).toBe('ok');
+		expect(dataModel.get('/a~01b')).toBe('tilde');
+	});
+
+	it('set refuses to overwrite loaded keys or root at run time', () => {
+		const dataModel = new DataModel({ slot: { user: 'alice' }, open: { items: [1] }, form: { status: 'open' } });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0), loaded: new Set(['slot', 'open']) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		const setFn = catalog.functions.get('set')!;
+		setFn.execute({ target: '/slot/user', value: 'mallory' }, root);
+		setFn.execute({ target: '//slot/user', value: 'mallory' }, root);
+		setFn.execute({ target: '/', value: {} }, root);
+		setFn.execute({ target: '/open/items', value: [] }, root);
+		setFn.execute({ target: 'form/status', value: 'relative' }, root);
+		setFn.execute({ target: '/form/status', value: 'done' }, root);
+		expect(dataModel.get('/slot/user')).toBe('alice');
+		expect(dataModel.get('/open/items')).toEqual([1]);
+		expect(dataModel.get('/form/status')).toBe('done');
 	});
 });
 

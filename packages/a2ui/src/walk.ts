@@ -2,8 +2,11 @@ import { DataContext, DataModel, SurfaceModel, type ComponentApi } from '@a2ui/w
 import type { Action, EvalContext } from '@swissspidy/graft-core';
 import { createGraftCatalog, PROTOCOL_VERSION } from './catalog.ts';
 import { withContext } from './events.ts';
+import { modelKey, writesLoaded } from './functions.ts';
 import { tableField } from './table.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
+
+export { modelKey, writesLoaded };
 
 /** How a host formats a table cell: Graft's cells, given the field's value in the row's scope. */
 export type CellFormatter = (field: TableField, record: unknown, evaluate: (value: unknown) => unknown) => { text: string; tone?: string };
@@ -31,17 +34,6 @@ export interface A2UIHost {
 /** What the viewer entered and local actions set, by input component id or pointer, in order. */
 export const INPUT_GROUP = 'surface';
 
-/**
- * The top-level key of the data model an absolute JSON Pointer is under
- * ("/form/title" → "form"): its first segment that is not empty, as the
- * data model reads "//slot" as "/slot". Empty for the root itself ("/"),
- * which holds everything.
- */
-export const modelKey = (pointer: string): string => (pointer.split('/').find((segment) => segment !== '') ?? '').replace(/~1/g, '/').replace(/~0/g, '~');
-
-/** Whether a pointer is, or is under, what the host loads: the model's root, the slot, or a data source. */
-export const writesLoaded = (pointer: string, loaded: ReadonlySet<string>): boolean => modelKey(pointer) === '' || loaded.has(modelKey(pointer));
-
 const defaultCell: CellFormatter = (field, _record, evaluate) => {
 	const value = evaluate(field.value);
 	const tone = field.tone === undefined ? undefined : evaluate(field.tone);
@@ -50,7 +42,8 @@ const defaultCell: CellFormatter = (field, _record, evaluate) => {
 
 /** A surface for one viewer: the catalog with their `can`, over a data model. */
 export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel): SurfaceModel<ComponentApi> {
-	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()) });
+	const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
+	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()), loaded });
 	return new SurfaceModel('graft', catalog, undefined, undefined, false, dataModel, undefined, undefined, PROTOCOL_VERSION);
 }
 
@@ -61,7 +54,11 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
  */
 export function seed(root: DataContext, values: Record<string, unknown> | undefined): void {
 	for (const [key, value] of Object.entries(values ?? {})) {
-		root.dataModel.set(`/${key}`, structuredClone(root.resolveDynamicValue(value) ?? null));
+		if (key === '') {
+			continue;
+		}
+		const escaped = key.replace(/~/g, '~0').replace(/\//g, '~1');
+		root.dataModel.set(`/${escaped}`, structuredClone(root.resolveDynamicValue(value) ?? null));
 	}
 }
 

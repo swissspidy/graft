@@ -18,6 +18,17 @@ export function readPointer(value: unknown, pointer: string): unknown {
 		.reduce<unknown>((inner, key) => (inner && typeof inner === 'object' ? (inner as Record<string, unknown>)[key] : undefined), value);
 }
 
+/**
+ * The top-level key of the data model an absolute JSON Pointer is under
+ * ("/form/title" → "form"): its first segment that is not empty, as the
+ * data model reads "//slot" as "/slot". Empty for the root itself ("/"),
+ * which holds everything.
+ */
+export const modelKey = (pointer: string): string => (pointer.split('/').find((segment) => segment !== '') ?? '').replace(/~1/g, '/').replace(/~0/g, '~');
+
+/** Whether a pointer is, or is under, what the host loads: the model's root, the slot, or a data source. */
+export const writesLoaded = (pointer: string, loaded: ReadonlySet<string>): boolean => modelKey(pointer) === '' || loaded.has(modelKey(pointer));
+
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const text = (value: unknown): string => (value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value));
 const number = (value: unknown): number => (typeof value === 'number' ? value : Number(value));
@@ -25,9 +36,12 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stri
 const DAY = 86_400_000;
 /** Whether a pattern is in A2UI's portable regex subset and cannot backtrack catastrophically, as web_core's `regex` requires. */
 export const safePattern = (pattern: unknown): boolean => {
+	if (typeof pattern !== 'string') {
+		return false;
+	}
 	try {
-		new RegExp(String(pattern));
-		return analyzeRegex(String(pattern)).ok;
+		new RegExp(pattern);
+		return analyzeRegex(pattern).ok;
 	} catch {
 		return false;
 	}
@@ -55,7 +69,8 @@ export function pureFunctions(now: Date): Record<string, PureFunction> {
 		lower: ({ value }) => text(value).toLowerCase(),
 		upper: ({ value }) => text(value).toUpperCase(),
 		// Validation refuses these patterns; a build that never met it gets its text back unchanged.
-		replace: ({ value, pattern, with: replacement }) => (safePattern(pattern) ? text(value).replace(new RegExp(String(pattern), 'g'), text(replacement)) : text(value)),
+		replace: ({ value, pattern, with: replacement }) =>
+			typeof pattern === 'string' && safePattern(pattern) ? text(value).replace(new RegExp(pattern, 'g'), text(replacement)) : text(value),
 		count: ({ value }) => (typeof value === 'string' || Array.isArray(value) ? value.length : 0),
 		join: ({ values, separator }) => list(values).map(text).filter(Boolean).join(separator === undefined ? ', ' : text(separator)),
 		// Lists; "by" is a JSON Pointer into each item ("" for the item itself).
