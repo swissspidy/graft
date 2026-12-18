@@ -207,6 +207,52 @@ describe('verifyBuild', () => {
 		await verifyBuild({ build: emptyTarget, spec, surface, sandbox: emptySandbox, createCan });
 		expect(emptySandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(3);
 	});
+
+	it('runs queued refresh ops after remove-row, matching the React renderer', async () => {
+		for (const then of [
+			['refresh:ns:open', 'remove-row:ns:open'],
+			['remove-row:ns:open', 'refresh:ns:open'],
+		]) {
+			const build = await pageBuild();
+			build.data = { 'ns:open': { call: 'items.list', input: { status: 'open' } } };
+			(build.ui.components as Array<Record<string, unknown>>)[2]!.rows = { '@path': '/ns:open/items' };
+			build.events.close!.then = then;
+			build.checks = [
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [{ action: 'close', row: { title: 'Open A' } }],
+					expect: [{ rows: ['Open A'] }],
+				},
+				{
+					criterion: 'empty',
+					fixtures,
+					view_as: 'm',
+					steps: [{ action: 'close', row: { title: 'Open A' } }],
+					expect: [{ rows: [] }],
+				},
+			];
+			build.refs = extractRefs(build, surface);
+			// Server accepts items.close without removing id 1 from the list.
+			const base = fakeSandbox();
+			const sandbox = {
+				...base,
+				async call(user: string, name: string, input: unknown) {
+					if (name === 'items.close') {
+						base.calls.push(`${user} ${name}`);
+						return { id: 1, title: 'Open A', status: 'open' };
+					}
+					return base.call(user, name, input);
+				},
+			};
+			const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+			expect(result.results[0]!.failures).toEqual([]);
+			expect(result.results[1]!.passed).toBe(false);
+			expect(result.results[1]!.failures[0]).toContain('found "Open A"');
+			expect(base.calls.filter((c) => c === 'm items.list')).toHaveLength(4); // initial + refresh for each of the 2 checks
+		}
+	});
 });
 
 describe('verificationProblem', () => {
