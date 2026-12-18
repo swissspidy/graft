@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { PluginContext } from 'emdash';
-import { buildHash, hashSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { buildHash, extractRefs, hashSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Block } from '../src/host/blocks.ts';
 import '../src/host/a2ui.ts';
-import { HostError, type Viewer } from '../src/plugin/host.ts';
+import { HostError, usableScopes, type Viewer } from '../src/plugin/host.ts';
 import { routePermissions } from '../src/plugin/manifest.ts';
 import { GraftRouteError, graftRoutes } from '../src/plugin/routes.ts';
 import { gateway, servable, serveAdmin, type Served } from '../src/plugin/serve.ts';
@@ -185,6 +185,29 @@ describe('EmDash store lifecycle: decline and archive', () => {
 
 		const archived = await store.archive('publish-queue');
 		expect(archived.versions[0]!.state).toBe('archived');
+		expect(archived.grant).toEqual([]);
+	});
+
+	it('clears record.grant on archive so a subsequent version with previously granted scopes requires fresh approval', async () => {
+		const kv = createMemoryKV();
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		const approved = await store.approve('publish-queue');
+		expect(approved.grant).toEqual(['content.status:write', 'content:read']);
+
+		const archived = await store.archive('publish-queue');
+		expect(archived.versions[0]!.state).toBe('archived');
+		expect(archived.grant).toEqual([]);
+
+		// Re-submitting a verified version with the previously granted scopes must not auto-activate.
+		const resubmitted = await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		expect(resubmitted.version.n).toBe(2);
+		expect(resubmitted.version.state).toBe('needs_approval');
+		expect(resubmitted.record.grant).toEqual([]);
+		expect(activeVersion(resubmitted.record)).toBeUndefined();
+		expect(await servable(store, surface)).toEqual([]);
 	});
 });
 
@@ -248,6 +271,102 @@ describe('EmDash grant narrowing on approval', () => {
 			capability: 'content.publish',
 			code: 'graft_not_granted',
 		});
+	});
+
+	it('narrows record.grant on verified_within_grant auto-activation so dropped scopes are refused and require re-approval', async () => {
+		const kv = createMemoryKV();
+		const ctx = makeCtx(kv);
+		const store = createStore(kv, async () => surface);
+
+		// v1 requires content:read and content.status:write; admin approves it.
+		const v1Verification = await verificationFor(publishQueueBuild);
+		const v1 = await store.put({ source: publishQueueSource, build: publishQueueBuild, verification: v1Verification });
+		expect(v1.version.state).toBe('needs_approval');
+		const approvedV1 = await store.approve('publish-queue');
+		expect(approvedV1.grant).toEqual(['content.status:write', 'content:read']);
+
+		// v2 narrows the customization to read-only (only content.list / content:read).
+		const readOnlySource = `---
+graft: 1
+id: publish-queue
+host: emdash
+mount:
+  slot: admin.page
+  title: Publish queue
+audience: [editor, admin, contributor]
+permissions:
+  - content:read
+---
+
+# Publish queue
+
+Editors see the posts that are still drafts, oldest first.
+
+## Acceptance criteria
+
+- Only draft posts are listed {#drafts-only}
+`;
+		const readOnlySpecHash = await hashSpec(readOnlySource);
+		const readOnlyBuildBase: Build = {
+			...structuredClone(publishQueueBuild),
+			spec: { id: 'publish-queue', hash: readOnlySpecHash },
+			ui: {
+				protocol: 'a2ui/v1.0',
+				catalogId: 'graft:emdash',
+				components: [
+					{ id: 'root', component: 'Column', children: ['title', 'queue_table'] },
+					{ id: 'title', component: 'Text', text: '# Publish queue' },
+					{
+						id: 'queue_table',
+						component: 'Table',
+						rows: { '@path': '/queue/items' },
+						fields: [{ id: 'title', label: 'Title', primary: true }],
+						empty: 'Nothing waiting',
+					},
+				],
+			},
+			events: {},
+			checks: [structuredClone(publishQueueBuild.checks[0]!)],
+		};
+		const readOnlyBuild: Build = {
+			...readOnlyBuildBase,
+			refs: extractRefs(readOnlyBuildBase, surface),
+		};
+		const v2Verification = await verificationFor(readOnlyBuild);
+
+		// Install v2 as a built draft, then attach its verification; it auto-activates via verified_within_grant.
+		const v2Draft = await store.put({ source: readOnlySource, build: readOnlyBuild });
+		expect(v2Draft.version.n).toBe(2);
+		expect(v2Draft.version.state).toBe('draft');
+
+		const v2Activated = await store.attach('publish-queue', 2, v2Verification);
+		expect(v2Activated.version.state).toBe('active');
+		expect(v2Activated.record.versions[0]!.state).toBe('superseded');
+		expect(v2Activated.record.grant).toEqual(['content:read']);
+
+		// Effective scopes for an editor no longer include the dropped scope.
+		expect(usableScopes(EDITOR, v2Activated.record.grant)).toEqual({ 'content:read': true });
+
+		// Gateway refuses the dropped scope on the narrowed grant.
+		const narrowedServed: Served = {
+			record: v2Activated.record,
+			version: v2Activated.version,
+			build: publishQueueBuild,
+			audience: ['editor', 'admin', 'contributor'],
+			title: 'Publish queue',
+		};
+		const call = gateway(ctx, EDITOR, narrowedServed, surface);
+		await expect(call('content.publish', { collection: 'posts', id: 'p1' })).rejects.toMatchObject({
+			name: 'HostError',
+			code: 'graft_not_granted',
+		});
+
+		// v3 re-requesting content.status:write must enter needs_approval instead of auto-activating.
+		const v3 = await store.put({ source: publishQueueSource, build: publishQueueBuild, verification: v1Verification });
+		expect(v3.version.n).toBe(3);
+		expect(v3.version.state).toBe('needs_approval');
+		expect(v3.record.grant).toEqual(['content:read']);
+		expect(activeVersion(v3.record)?.n).toBe(2);
 	});
 });
 
@@ -483,5 +602,58 @@ describe('EmDash bounded KV gateway refusal audit log', () => {
 		const entries = await readAuditLog(kv);
 		expect(entries).toHaveLength(1);
 		expect(entries[0]!.user).toBe('u1');
+	});
+
+	it('enforces MAX_AUDIT_ENTRIES when maxEntries is NaN or non-finite', async () => {
+		const kv = createMemoryKV();
+		const total = MAX_AUDIT_ENTRIES + 5;
+		for (let i = 0; i < total; i++) {
+			await recordAuditRefusal(
+				kv,
+				{
+					user: `u-${i}`,
+					role: EDITOR.role,
+					spec: 'publish-queue',
+					capability: 'content.publish',
+					code: 'graft_not_granted',
+				},
+				Number.NaN,
+			);
+		}
+		const entries = await readAuditLog(kv);
+		expect(entries).toHaveLength(MAX_AUDIT_ENTRIES);
+		expect(entries[0]!.user).toBe('u-5');
+		expect(entries.at(-1)!.user).toBe(`u-${total - 1}`);
+	});
+
+	it('strips extra own keys including __proto__ when reading audit entries from KV', async () => {
+		const rawStore = new Map<string, unknown>();
+		const rawKv: KV = {
+			async get<T>(k: string): Promise<T | null> {
+				return (rawStore.get(k) as T) ?? null;
+			},
+			async set(k: string, value: unknown): Promise<void> {
+				rawStore.set(k, value);
+			},
+			async delete(k: string): Promise<boolean> {
+				return rawStore.delete(k);
+			},
+			async list(): Promise<Array<{ key: string; value: unknown }>> {
+				return [];
+			},
+		};
+		const corrupted = JSON.parse(
+			'{"time":"2026-12-01T00:00:00Z","user":"u1","role":40,"spec":"s1","capability":"content.publish","code":"graft_not_granted","extra":"leak","__proto__":{"polluted":true}}',
+		) as Record<string, unknown>;
+		expect(Object.hasOwn(corrupted, '__proto__')).toBe(true);
+		expect(Object.hasOwn(corrupted, 'extra')).toBe(true);
+
+		await rawKv.set('audit:refusals', [corrupted]);
+		const entries = await readAuditLog(rawKv);
+		expect(entries).toHaveLength(1);
+		expect(Object.keys(entries[0]!).sort()).toEqual(['capability', 'code', 'role', 'spec', 'time', 'user']);
+		expect(Object.hasOwn(entries[0]!, '__proto__')).toBe(false);
+		expect(Object.hasOwn(entries[0]!, 'extra')).toBe(false);
+		expect((entries[0] as unknown as Record<string, unknown>).polluted).toBeUndefined();
 	});
 });

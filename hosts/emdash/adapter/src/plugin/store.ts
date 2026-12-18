@@ -86,7 +86,10 @@ export async function readAuditLog(kv: KV): Promise<AuditEntry[]> {
 	if (!Array.isArray(stored)) {
 		return [];
 	}
-	return stored.filter(isAuditEntry).slice(-MAX_AUDIT_ENTRIES);
+	return stored
+		.filter(isAuditEntry)
+		.slice(-MAX_AUDIT_ENTRIES)
+		.map(({ time, user, role, spec, capability, code }): AuditEntry => ({ time, user, role, spec, capability, code }));
 }
 
 /** Records a gateway refusal in a bounded KV log, evicting the oldest entries past the cap. */
@@ -95,7 +98,7 @@ export async function recordAuditRefusal(
 	entry: Omit<AuditEntry, 'time'> & { time?: string },
 	maxEntries = MAX_AUDIT_ENTRIES,
 ): Promise<void> {
-	const limit = Math.max(1, Math.min(maxEntries, MAX_AUDIT_ENTRIES));
+	const limit = Math.max(1, Math.min(Number.isFinite(maxEntries) ? Math.floor(maxEntries) : MAX_AUDIT_ENTRIES, MAX_AUDIT_ENTRIES));
 	const next: AuditEntry = {
 		time: entry.time ?? new Date().toISOString(),
 		user: String(entry.user).slice(0, 64),
@@ -142,6 +145,7 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 				transition(older, 'decline');
 			}
 		}
+		record.grant = [...new Set(version.scopes)].sort();
 	};
 
 	/**
@@ -247,7 +251,6 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 			if (!record || !version) {
 				throw new StoreError(`"${id}" has nothing waiting for approval.`);
 			}
-			record.grant = [...new Set(version.scopes)].sort();
 			activate(record, version, 'approve');
 			await kv.set(key(id), record);
 			return record;
@@ -275,6 +278,7 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 				throw new StoreError(`"${id}" is not active.`);
 			}
 			transition(version, 'archive');
+			record.grant = [];
 			await kv.set(key(id), record);
 			return record;
 		},
