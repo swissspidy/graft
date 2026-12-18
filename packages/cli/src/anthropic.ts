@@ -44,8 +44,30 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', timeout
 				system: [{ type: 'text' as const, text: system, cache_control: { type: 'ephemeral' as const } }],
 				messages: [{ role: 'user' as const, content: prompt }],
 			};
-			const stream = timeoutMs !== undefined ? api.beta.messages.stream(params, { timeout: timeoutMs }) : api.beta.messages.stream(params);
-			const message = await stream.finalMessage();
+			// The SDK clears its request timeout once response headers arrive, so
+			// keep an abort timer active until finalMessage() settles.
+			const controller = timeoutMs !== undefined ? new AbortController() : undefined;
+			const timer =
+				controller && timeoutMs !== undefined
+					? setTimeout(() => controller.abort(new DOMException(`Anthropic request timed out after ${timeoutMs}ms.`, 'TimeoutError')), timeoutMs)
+					: undefined;
+			let message: Anthropic.Beta.BetaMessage;
+			try {
+				const stream =
+					controller && timeoutMs !== undefined
+						? api.beta.messages.stream(params, { timeout: timeoutMs, signal: controller.signal })
+						: api.beta.messages.stream(params);
+				message = await stream.finalMessage();
+			} catch (error) {
+				if (controller?.signal.aborted) {
+					throw new Error(`Anthropic request timed out after ${timeoutMs}ms for ${model}.`, { cause: error });
+				}
+				throw error;
+			} finally {
+				if (timer !== undefined) {
+					clearTimeout(timer);
+				}
+			}
 			const reportedModel = message.model ?? model;
 			const usage = (
 				message as {

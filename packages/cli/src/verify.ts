@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, parseSpec, validateBuild, validateSpec, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostTools, loadHostFormats } from './hosts.ts';
 import { displayPath, formatSpecLocation } from './format.ts';
 import { loadSurface } from './validate.ts';
@@ -23,8 +23,31 @@ export interface VerifyCommandResult {
 	spec?: { file: string; criteria: Record<string, number> };
 }
 
-const SPEC_FRONTMATTER = /^\uFEFF?---\r?\n(?:(?!---\r?\n).*\r?\n)*?graft:/;
 const SKIP_DIRS = new Set(['node_modules', 'test-results', 'dist', 'build']);
+
+/** Frontmatter lines using the same `---` delimiter rules as core's `parseSpec`. */
+function frontmatterLines(source: string): string[] | undefined {
+	const lines = source.replace(/^\uFEFF/, '').split(/\r?\n/);
+	if (lines[0]?.trim() !== '---') {
+		return undefined;
+	}
+	const end = lines.findIndex((line, i) => i > 0 && line.trim() === '---');
+	return end === -1 ? lines.slice(1) : lines.slice(1, end);
+}
+
+/** Whether a Markdown file starts with YAML frontmatter carrying a `graft` key. */
+export function hasSpecFrontmatter(source: string): boolean {
+	const lines = frontmatterLines(source);
+	if (!lines) {
+		return false;
+	}
+	const { frontmatter } = parseSpec(source);
+	if (frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)) {
+		return Object.hasOwn(frontmatter, 'graft');
+	}
+	// Keep malformed or unterminated specs discoverable so their diagnostics are reported.
+	return lines.some((line) => /^(?:graft|"graft"|'graft')\s*:/.test(line));
+}
 
 interface LoadedSpecs {
 	singleFile: boolean;
@@ -52,8 +75,14 @@ async function collectMarkdownFiles(dir: string): Promise<string[]> {
 }
 
 function extractFrontmatterId(source: string): string | undefined {
-	const frontmatter = source.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
-	const match = frontmatter?.[1]?.match(/^id:\s*["']?([^\s"'\r\n]+)["']?\s*$/m);
+	const { frontmatter } = parseSpec(source);
+	if (frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)) {
+		const id = (frontmatter as Record<string, unknown>).id;
+		if (typeof id === 'string') {
+			return id;
+		}
+	}
+	const match = frontmatterLines(source)?.join('\n').match(/^id:\s*["']?([^\s"'\r\n]+)["']?\s*$/m);
 	return match?.[1];
 }
 
@@ -68,7 +97,7 @@ async function loadSpecs(path: string, surface: Surface): Promise<LoadedSpecs> {
 
 	for (const file of files) {
 		const source = await readFile(file, 'utf8');
-		if (!singleFile && !SPEC_FRONTMATTER.test(source)) {
+		if (!singleFile && !hasSpecFrontmatter(source)) {
 			continue;
 		}
 		const { spec, diagnostics } = validateSpec(source, { surface });

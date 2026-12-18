@@ -57,6 +57,20 @@ describe('site commands (WordPress)', () => {
 
 		fetchMock.mockResolvedValueOnce(jsonResponse({ code: 'forbidden', message: 'Denied' }, 403));
 		await expect(siteFetch(site, '/graft/v1/specs')).rejects.toThrow('403 forbidden Denied');
+
+		fetchMock.mockResolvedValueOnce(new Response('not json', { status: 502 }));
+		await expect(siteFetch(site, '/graft/v1/specs')).rejects.toThrow('502');
+
+		const aborted = new Response(
+			new ReadableStream({
+				start(controller) {
+					controller.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+				},
+			}),
+			{ status: 200, headers: { 'content-type': 'application/json' } },
+		);
+		fetchMock.mockResolvedValueOnce(aborted);
+		await expect(siteFetch(site, '/graft/v1/specs')).rejects.toThrow('timeout');
 	});
 
 	it('siteVerify handles missing surfacesDir (ENOENT), validates builds before sandbox boot, and encodes spec_id', async () => {
@@ -196,10 +210,24 @@ describe('site commands (EmDash)', () => {
 		vi.clearAllMocks();
 	});
 
-	it('emdashRoute passes a timeout AbortSignal', async () => {
+	it('emdashRoute passes a timeout AbortSignal and propagates 200 body-read errors', async () => {
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ data: { ok: true } }));
 		await expect(emdashRoute(site, 'surface')).resolves.toEqual({ ok: true });
 		expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+		fetchMock.mockResolvedValueOnce(new Response('not json', { status: 502 }));
+		await expect(emdashRoute(site, 'surface')).rejects.toThrow('502');
+
+		const aborted = new Response(
+			new ReadableStream({
+				start(controller) {
+					controller.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+				},
+			}),
+			{ status: 200, headers: { 'content-type': 'application/json' } },
+		);
+		fetchMock.mockResolvedValueOnce(aborted);
+		await expect(emdashRoute(site, 'install', {})).rejects.toThrow('timeout');
 	});
 
 	it('emdashSiteVerify handles missing surfacesDir (ENOENT) and skips invalid builds without booting sandbox', async () => {

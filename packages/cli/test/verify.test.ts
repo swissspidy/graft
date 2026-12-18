@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -52,6 +52,17 @@ describe('graft verify', () => {
 		mkdirSync(nested, { recursive: true });
 		cpSync(reviewQueueSpec, join(nested, 'review-queue.md'));
 		writeFileSync(join(dir, 'README.md'), '# Not a spec\n');
+
+		const [result] = await verifyFiles([reviewQueueBuild], { surface, spec: dir });
+		expect(result?.errors).toEqual([]);
+		expect(result?.verification).toBeDefined();
+	});
+
+	it('discovers specs with trailing whitespace on frontmatter delimiters and ignores non-spec Markdown', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'graft-verify-delim-'));
+		const spaced = readFileSync(reviewQueueSpec, 'utf8').replace(/^---\n/, '--- \n').replace(/\n---\n/, '\n--- \n');
+		writeFileSync(join(dir, 'review-queue.md'), spaced);
+		writeFileSync(join(dir, 'notes.md'), '--- \ntitle: Notes\n--- \ngraft: 1\n');
 
 		const [result] = await verifyFiles([reviewQueueBuild], { surface, spec: dir });
 		expect(result?.errors).toEqual([]);

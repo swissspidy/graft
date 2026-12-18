@@ -39,11 +39,11 @@ export async function siteFetch<T>(site: Site, route: string, init: { method?: s
 		...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
 		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
-	const data = (await response.json().catch(() => null)) as T & { code?: string; message?: string };
 	if (!response.ok) {
+		const data = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
 		throw new Error(`${site.url} ${route}: ${response.status} ${data?.code ?? ''} ${data?.message ?? ''}`.trim());
 	}
-	return data;
+	return (await response.json()) as T;
 }
 
 async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {

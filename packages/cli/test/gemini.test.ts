@@ -176,4 +176,55 @@ describe('geminiModel', () => {
 			}).generate(request),
 		).rejects.toThrow('Gemini returned invalid JSON for gemini-3.8-flash');
 	});
+
+	it('retries transport failures while reading a 200 response body, but not malformed JSON', async () => {
+		const delays: number[] = [];
+		const sleep = async (ms: number) => {
+			delays.push(ms);
+		};
+		const brokenBody = new Response(
+			new ReadableStream({
+				start(controller) {
+					controller.error(new TypeError('terminated'));
+				},
+			}),
+			{ status: 200, headers: { 'content-type': 'application/json' } },
+		);
+		const fetch = vi
+			.fn()
+			.mockResolvedValueOnce(brokenBody)
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				}),
+			);
+
+		const response = await geminiModel({ model: 'gemini-3.8-flash', apiKey: 'k', retries: 1, fetch, sleep }).generate(request);
+		expect(response).toEqual({ output: { ok: true }, model: 'gemini-3.8-flash' });
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(delays).toEqual([2000]);
+
+		const exhausted = vi.fn(
+			async () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.error(new TypeError('socket hang up'));
+						},
+					}),
+					{ status: 200 },
+				),
+		);
+		await expect(geminiModel({ model: 'gemini-3.8-flash', apiKey: 'k', retries: 1, fetch: exhausted, sleep }).generate(request)).rejects.toThrow(
+			'Gemini request failed for gemini-3.8-flash: socket hang up',
+		);
+		expect(exhausted).toHaveBeenCalledTimes(2);
+
+		const malformed = vi.fn(async () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } }));
+		await expect(geminiModel({ model: 'gemini-3.8-flash', apiKey: 'k', retries: 2, fetch: malformed, sleep }).generate(request)).rejects.toThrow(
+			'Gemini returned invalid JSON response for gemini-3.8-flash',
+		);
+		expect(malformed).toHaveBeenCalledOnce();
+	});
 });

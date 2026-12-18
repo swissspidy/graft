@@ -113,8 +113,9 @@ export function geminiModel({
 				},
 			});
 
-			let response: Response | undefined;
+			let responseText: string | undefined;
 			for (let attempt = 0; attempt <= retries; attempt++) {
+				let response: Response;
 				try {
 					response = await fetchFn(endpoint, {
 						method: 'POST',
@@ -125,15 +126,16 @@ export function geminiModel({
 						body,
 						signal: AbortSignal.timeout(timeoutMs),
 					});
+					if (response.ok) {
+						responseText = await response.text();
+						break;
+					}
 				} catch (error) {
 					if (attempt === retries) {
 						throw new Error(`Gemini request failed for ${model}: ${error instanceof Error ? error.message : String(error)}`);
 					}
 					await sleep(Math.min(2000 * 2 ** attempt, MAX_RETRY_AFTER_MS));
 					continue;
-				}
-				if (response.ok) {
-					break;
 				}
 				const lastError = await response.text().catch(() => '');
 				if (!RETRYABLE_STATUS.has(response.status) || attempt === retries) {
@@ -145,7 +147,7 @@ export function geminiModel({
 
 			let rawPayload: unknown;
 			try {
-				rawPayload = await response!.json();
+				rawPayload = JSON.parse(responseText!);
 			} catch (error) {
 				throw new Error(`Gemini returned invalid JSON response for ${model}: ${error instanceof Error ? error.message : String(error)}`);
 			}

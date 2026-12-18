@@ -38,11 +38,12 @@ export async function emdashRoute<T>(site: EmDashSite, route: string, body: unkn
 		body: JSON.stringify(body),
 		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
-	const json = (await response.json().catch(() => null)) as { data?: T; error?: { code?: string; message?: string; details?: { diagnostics?: Diagnostic[] } } } | null;
 	if (!response.ok) {
+		const json = (await response.json().catch(() => null)) as { error?: { code?: string; message?: string; details?: { diagnostics?: Diagnostic[] } } } | null;
 		const diagnostics = json?.error?.details?.diagnostics?.map((d) => `\n  ${d.path ?? ''} ${d.message}`).join('') ?? '';
 		throw new Error(`${site.url} ${route}: ${response.status} ${json?.error?.code ?? ''} ${json?.error?.message ?? ''}${diagnostics}`.trim());
 	}
+	const json = (await response.json()) as { data?: T } | null;
 	return json?.data as T;
 }
 

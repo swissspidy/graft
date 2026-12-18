@@ -4,6 +4,7 @@ import { canonicalJson, hasErrors, hashSpec, hashSurface, validateBuild, validat
 import { formatSpecLocation } from './format.ts';
 import { loadHostFormats } from './hosts.ts';
 import { loadSurface } from './validate.ts';
+import { hasSpecFrontmatter } from './verify.ts';
 
 export interface CheckCommandOptions {
 	/** Surface files to check builds against, besides the surfaces found under the paths. */
@@ -24,9 +25,6 @@ export interface CheckCommandResult {
 	files: CheckFileResult[];
 	surfaces: string[];
 }
-
-/** A Markdown file is a spec when its frontmatter has a `graft` key; other Markdown is documentation. */
-const SPEC_FRONTMATTER = /^\uFEFF?---\r?\n(?:(?!---\r?\n).*\r?\n)*?graft:/;
 
 const SKIP_DIRS = new Set(['node_modules', 'test-results', 'dist', 'build']);
 
@@ -136,7 +134,7 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 				files.push({ file, kind: 'spec', ok: false, diagnostics: [{ severity: 'error', code: 'check-read', path: '/', message: `Could not read the file: ${reason}` }] });
 				continue;
 			}
-			if (!SPEC_FRONTMATTER.test(source)) {
+			if (!hasSpecFrontmatter(source)) {
 				continue; // Documentation, not a spec.
 			}
 			const result = validateSpec(source);

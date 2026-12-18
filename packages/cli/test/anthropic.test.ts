@@ -1,3 +1,4 @@
+import Anthropic from '@anthropic-ai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { anthropicModel } from '../src/anthropic.ts';
 
@@ -44,10 +45,16 @@ describe('anthropicModel', () => {
 	});
 
 	it('rejects empty text and invalid JSON with model context, falls back to requested model, and forwards timeoutMs', async () => {
+		const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
 		const fallback = fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{"ok":true}' }] });
 		const res = await anthropicModel({ client: fallback.client, model: 'claude-test', timeoutMs: 12_345 }).generate(request);
 		expect(res).toEqual({ output: { ok: true }, model: 'claude-test' });
-		expect(fallback.stream).toHaveBeenCalledWith(expect.objectContaining({ model: 'claude-test' }), { timeout: 12_345 });
+		expect(fallback.stream).toHaveBeenCalledWith(expect.objectContaining({ model: 'claude-test' }), {
+			timeout: 12_345,
+			signal: expect.any(AbortSignal),
+		});
+		expect(clearSpy).toHaveBeenCalled();
+		clearSpy.mockRestore();
 
 		await expect(
 			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '   ' }] }).client, model: 'claude-test' }).generate(request),
@@ -60,5 +67,44 @@ describe('anthropicModel', () => {
 		await expect(
 			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{bad' }] }).client, model: 'claude-test' }).generate(request),
 		).rejects.toThrow('Anthropic returned invalid JSON for claude-test');
+	});
+
+	it('aborts a stream that stalls after response headers arrive when timeoutMs expires', async () => {
+		const encoder = new TextEncoder();
+		let finishTimer: ReturnType<typeof setTimeout> | undefined;
+		const client = new Anthropic({
+			apiKey: 'test-key',
+			maxRetries: 0,
+			fetch: async (_url, init) => {
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(
+							encoder.encode(
+								'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+							),
+						);
+						finishTimer = setTimeout(() => {
+							controller.enqueue(encoder.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+							controller.close();
+						}, 2_000);
+						init?.signal?.addEventListener('abort', () => {
+							clearTimeout(finishTimer);
+							controller.error(init.signal?.reason ?? new Error('aborted'));
+						});
+					},
+					cancel() {
+						clearTimeout(finishTimer);
+					},
+				});
+				return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+			},
+		});
+
+		const started = Date.now();
+		await expect(anthropicModel({ client, model: 'claude-test', timeoutMs: 60 }).generate(request)).rejects.toThrow(
+			'Anthropic request timed out after 60ms for claude-test.',
+		);
+		expect(Date.now() - started).toBeLessThan(1_000);
+		clearTimeout(finishTimer);
 	});
 });

@@ -1,8 +1,15 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { main } from '../src/main.ts';
 
 describe('CLI main argument parsing and exit codes', () => {
 	const originalEnv = { ...process.env };
+
+	beforeEach(() => {
+		delete process.env.GRAFT_SITE;
+		delete process.env.GRAFT_USER;
+		delete process.env.GRAFT_APP_PASSWORD;
+		delete process.env.GRAFT_TOKEN;
+	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -70,6 +77,14 @@ describe('CLI main argument parsing and exit codes', () => {
 			await main(['site', 'verify', '--site', 'https://x.test', '--token', 'tok', '--user', 'admin', '--password', 'pw']),
 		).toBe(2);
 		expect(String(err.mock.calls.at(-1)?.[0])).toContain('not both');
+
+		const fetchSpy = vi.spyOn(globalThis, 'fetch');
+		for (const extra of [['--user', 'admin'], ['--password', 'pw']]) {
+			err.mockClear();
+			expect(await main(['site', 'verify', '--site', 'https://x.test', '--token', 'tok', ...extra])).toBe(2);
+			expect(String(err.mock.calls.at(-1)?.[0])).toContain('not both');
+		}
+		expect(fetchSpy).not.toHaveBeenCalled();
 
 		expect(
 			await main(['site', 'install', 'a.md', 'b.json', '--site', 'https://x.test', '--token', 'tok', '--user', 'admin', '--password', 'pw']),
