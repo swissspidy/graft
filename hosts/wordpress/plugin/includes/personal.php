@@ -100,6 +100,17 @@ function self_approvable( array $record, array $build ): bool {
 }
 
 /**
+ * Option name storing one user's daily model-call count.
+ *
+ * @param int         $user_id User id.
+ * @param string|null $day     UTC day (YYYY-MM-DD), default today.
+ * @return string
+ */
+function generate_budget_option( int $user_id, ?string $day = null ): string {
+	return 'graft_generate_calls_' . $user_id . '_' . ( $day ?? gmdate( 'Y-m-d' ) );
+}
+
+/**
  * Counts a model call against the current user's day, or refuses it.
  * Administrators are not counted: they spend the site's calls on the
  * site's customizations.
@@ -107,9 +118,12 @@ function self_approvable( array $record, array $build ): bool {
  * @return true|WP_Error
  */
 function spend_generate_call() {
+	global $wpdb;
+
 	if ( current_user_can( 'manage_options' ) ) {
 		return true;
 	}
+	$user_id = get_current_user_id();
 	/**
 	 * Filters how many model calls a person who is not an administrator
 	 * may make a day when writing customizations for themselves.
@@ -117,24 +131,47 @@ function spend_generate_call() {
 	 * @param int $limit   Default PERSONAL_GENERATE_LIMIT.
 	 * @param int $user_id User.
 	 */
-	$limit = (int) apply_filters( 'graft_personal_generate_limit', PERSONAL_GENERATE_LIMIT, get_current_user_id() );
-	$today = gmdate( 'Y-m-d' );
-	$spent = get_user_meta( get_current_user_id(), '_graft_generate_calls', true );
-	$count = is_array( $spent ) && ( $spent['day'] ?? '' ) === $today ? (int) $spent['count'] : 0;
-	if ( $count >= $limit ) {
+	$limit = (int) apply_filters( 'graft_personal_generate_limit', PERSONAL_GENERATE_LIMIT, $user_id );
+	if ( $limit <= 0 ) {
 		return new WP_Error(
 			'graft_generate_limit',
 			__( 'You have built as much as one person may in a day on this site. Try again tomorrow, or ask an administrator.', 'graft' ),
 			array( 'status' => 429 )
 		);
 	}
-	update_user_meta(
-		get_current_user_id(),
-		'_graft_generate_calls',
-		array(
-			'day'   => $today,
-			'count' => $count + 1,
+	$option   = generate_budget_option( $user_id );
+	$inserted = $wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
+			$option
 		)
 	);
+	if ( 1 === (int) $inserted ) {
+		$old_options = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s",
+				$wpdb->esc_like( 'graft_generate_calls_' . $user_id . '_' ) . '%',
+				$option
+			)
+		);
+		foreach ( $old_options as $old_option ) {
+			delete_option( (string) $old_option );
+		}
+	}
+	$reserved = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->options} SET option_value = CAST(option_value AS UNSIGNED) + 1 WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+			$option,
+			$limit
+		)
+	);
+	wp_cache_delete( $option, 'options' );
+	if ( 1 !== (int) $reserved ) {
+		return new WP_Error(
+			'graft_generate_limit',
+			__( 'You have built as much as one person may in a day on this site. Try again tomorrow, or ask an administrator.', 'graft' ),
+			array( 'status' => 429 )
+		);
+	}
 	return true;
 }

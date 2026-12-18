@@ -36,12 +36,14 @@ function register_generate_route(): void {
 					'required' => true,
 				),
 				'system'  => array(
-					'type'     => 'string',
-					'required' => true,
+					'type'      => 'string',
+					'required'  => true,
+					'maxLength' => 65536,
 				),
 				'prompt'  => array(
-					'type'     => 'string',
-					'required' => true,
+					'type'      => 'string',
+					'required'  => true,
+					'maxLength' => 131072,
 				),
 				'schema'  => array(
 					'type'     => 'object',
@@ -503,13 +505,17 @@ function rest_generate( WP_REST_Request $request ) {
 	 * @param array|WP_Error|null  $response Null to use the AI client.
 	 * @param array<string, mixed> $args     purpose, system, prompt, schema.
 	 */
-	$spent = spend_generate_call();
-	if ( is_wp_error( $spent ) ) {
-		return $spent;
-	}
-	$pre = apply_filters( 'graft_pre_generate', null, $args );
-	if ( null !== $pre ) {
-		return is_wp_error( $pre ) ? $pre : new WP_REST_Response( $pre );
+	$charged = false;
+	if ( has_filter( 'graft_pre_generate' ) ) {
+		$spent = spend_generate_call();
+		if ( is_wp_error( $spent ) ) {
+			return $spent;
+		}
+		$charged = true;
+		$pre     = apply_filters( 'graft_pre_generate', null, $args );
+		if ( null !== $pre ) {
+			return is_wp_error( $pre ) ? $pre : new WP_REST_Response( $pre );
+		}
 	}
 
 	if ( ! function_exists( 'wp_ai_client_prompt' ) || ! wp_supports_ai() ) {
@@ -529,13 +535,19 @@ function rest_generate( WP_REST_Request $request ) {
 			array( 'status' => 501 )
 		);
 	}
+	if ( ! $charged ) {
+		$spent = spend_generate_call();
+		if ( is_wp_error( $spent ) ) {
+			return $spent;
+		}
+	}
 	apply_ai_request_timeout( $prompt, $args );
 	$result = $prompt->generate_text_result();
 	if ( is_wp_error( $result ) ) {
 		return normalize_ai_error( $result );
 	}
-	$output = json_decode( $result->toText(), true );
-	if ( null === $output ) {
+	$output = json_decode( $result->toText() );
+	if ( JSON_ERROR_NONE !== json_last_error() || null === $output ) {
 		return new WP_Error( 'graft_invalid_model_output', __( 'The model did not return valid JSON.', 'graft' ), array( 'status' => 502 ) );
 	}
 	return new WP_REST_Response(

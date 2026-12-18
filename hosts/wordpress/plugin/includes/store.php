@@ -664,6 +664,30 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 		return new WP_Error( 'graft_unverified', __( 'A verified build can only be replaced by a verified one.', 'graft' ), array( 'status' => 400 ) );
 	}
 
+	// Defense in depth: a tightened policy cannot be bypassed via an inherited grant when auto-activating.
+	$within_grant = grant_covers_build( $record['grant'], $build );
+	if (
+		$within_grant
+		&& ( $verified || $allowed )
+		&& in_array( $record['state'], array( 'draft', 'building' ), true )
+		&& null === managed_by( $spec_id )
+	) {
+		$policy_ok = policy_allows_manifest( (array) $record['manifest'] );
+		if ( is_wp_error( $policy_ok ) ) {
+			return $policy_ok;
+		}
+		$scopes_ok = policy_allows_scopes( $scopes );
+		if ( is_wp_error( $scopes_ok ) ) {
+			return $scopes_ok;
+		}
+		foreach ( $triggers as $trigger ) {
+			$trigger_ok = policy_allows_trigger( (array) $trigger, trigger_scopes( (array) $trigger ) );
+			if ( is_wp_error( $trigger_ok ) ) {
+				return $trigger_ok;
+			}
+		}
+	}
+
 	// Stored as sent: the builds already there are read back as objects too.
 	$builds                    = stored_builds( $post->ID );
 	$builds->{ $surface_hash } = array(
@@ -709,7 +733,7 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 	if ( 'building' !== get_post_meta( $post->ID, '_graft_state', true ) ) {
 		return version_record( get_post( $post->ID ) );
 	}
-	$result = transition( $post, grant_covers_build( $record['grant'], $build ) ? 'verified_within_grant' : 'verified_needs_grant' );
+	$result = transition( $post, $within_grant ? 'verified_within_grant' : 'verified_needs_grant' );
 	// A customization its author alone sees, that only reads, needs no administrator (ADR 0014).
 	if ( ! is_wp_error( $result ) && 'needs_approval' === $result['state'] && $verified && self_approvable( $result, $build ) ) {
 		return approve_version( $spec_id, $version, (int) $result['owner'] );
@@ -876,15 +900,22 @@ function promote_spec( string $spec_id ) {
 		delete_post_meta( $sibling->ID, '_graft_grant' );
 	}
 
-	// Verified builds wait for an administrator's site-wide approval; unverified ones wait for a build.
-	$has_verified = false;
-	foreach ( $record['builds'] as $entry ) {
-		if ( ! empty( $entry['verification']['passed'] ) ) {
-			$has_verified = true;
-			break;
-		}
+	// Verified builds for the current surface in the supported UI protocol wait for an
+	// administrator's site-wide approval; anything else waits for a build.
+	$current       = current_surface();
+	$current_entry = $current ? ( $record['builds'][ $current['hash'] ] ?? null ) : null;
+	$has_verified  = is_array( $current_entry )
+		&& ! empty( $current_entry['verification']['passed'] )
+		&& UI_PROTOCOL === ( $current_entry['build']['ui']['protocol'] ?? null );
+	$previous      = (string) get_post_meta( $post->ID, '_graft_state', true );
+	$next          = $has_verified ? 'needs_approval' : 'building';
+	update_post_meta( $post->ID, '_graft_state', $next );
+	if ( $next !== $previous ) {
+		/** This action is documented in includes/store.php */
+		do_action( 'graft_spec_transition', $next, $previous, 'promote', $post );
+	} else {
+		clear_servable_cache();
 	}
-	update_post_meta( $post->ID, '_graft_state', $has_verified ? 'needs_approval' : 'building' );
 	record_change(
 		'promoted',
 		$spec_id,

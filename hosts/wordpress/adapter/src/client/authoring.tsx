@@ -55,7 +55,7 @@ export const WORDPRESS_IDEAS: StarterIdea[] = [
 	},
 	{
 		label: 'Pre-publish checklist',
-		slot: 'editor.panel',
+		slot: 'post.editor.panel',
 		prompt: 'A block editor sidebar panel checking that the headline is 20 to 70 characters and an excerpt is filled in before publishing.',
 	},
 	{

@@ -30,6 +30,26 @@ function shipped_snapshots(): array {
 }
 
 /**
+ * Shipped surface snapshots decoded as objects (preserving empty JSON objects
+ * `{}`), keyed by surface hash.
+ *
+ * @return array<string, object>
+ */
+function shipped_snapshot_objects(): array {
+	static $objects = null;
+	if ( null === $objects ) {
+		$objects = array();
+		foreach ( glob( dirname( __DIR__ ) . '/surfaces/*.json' ) ?: array() as $file ) {
+			$surface = json_decode( (string) file_get_contents( $file ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+			if ( is_object( $surface ) && isset( $surface->hash, $surface->fingerprint ) && is_string( $surface->hash ) ) {
+				$objects[ $surface->hash ] = $surface;
+			}
+		}
+	}
+	return $objects;
+}
+
+/**
  * Surfaces recorded on this site, newest first: its own content model (or
  * a WordPress version) that no shipped snapshot describes. See
  * store_site_surface().
@@ -68,10 +88,11 @@ function surface_snapshots(): array {
  * host (its fingerprint is the host's), so a site surface can only differ
  * from a shipped one in what the host itself exposes.
  *
- * @param mixed $surface Surface.
+ * @param mixed       $surface     Surface (decoded array).
+ * @param object|null $raw_surface Optional object-preserving surface (json_decode() without $assoc).
  * @return array<string, mixed>|\WP_Error The stored surface.
  */
-function store_site_surface( $surface ) {
+function store_site_surface( $surface, ?object $raw_surface = null ) {
 	$invalid = static function ( string $message ): \WP_Error {
 		return new \WP_Error( 'graft_invalid_surface', $message, array( 'status' => 400 ) );
 	};
@@ -87,9 +108,22 @@ function store_site_surface( $surface ) {
 	if ( surface_snapshot( $surface['hash'] ) ) {
 		return $surface;
 	}
-	$surfaces = array_merge( array( $surface ), site_surfaces() );
-	update_option( 'graft_site_surfaces', array_slice( $surfaces, 0, MAX_SITE_SURFACES ), false );
+	$surfaces = array_slice( array_merge( array( $surface ), site_surfaces() ), 0, MAX_SITE_SURFACES );
+	update_option( 'graft_site_surfaces', $surfaces, false );
+	if ( null !== $raw_surface ) {
+		$kept    = array_flip( array_column( $surfaces, 'hash' ) );
+		$raw_map = get_option( 'graft_site_surfaces_raw', array() );
+		$raw_map = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
+		$encoded = wp_json_encode( $raw_surface, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+		if ( is_string( $encoded ) ) {
+			$raw_map[ $surface['hash'] ] = $encoded;
+			update_option( 'graft_site_surfaces_raw', $raw_map, false );
+		}
+	}
 	current_surface( true );
+	if ( function_exists( __NAMESPACE__ . '\clear_servable_cache' ) ) {
+		clear_servable_cache();
+	}
 	return $surface;
 }
 
@@ -106,6 +140,33 @@ function surface_snapshot( string $hash ): ?array {
 		}
 	}
 	return null;
+}
+
+/**
+ * The snapshot with a given surface hash, decoded as an object so empty JSON
+ * objects (`{}`) stay objects when serialized back to JSON.
+ *
+ * @param string $hash Surface hash.
+ * @return object|null
+ */
+function surface_snapshot_object( string $hash ): ?object {
+	$shipped = shipped_snapshot_objects();
+	if ( isset( $shipped[ $hash ] ) ) {
+		return $shipped[ $hash ];
+	}
+	$raw_map = get_option( 'graft_site_surfaces_raw', array() );
+	if ( is_array( $raw_map ) && isset( $raw_map[ $hash ] ) && is_string( $raw_map[ $hash ] ) ) {
+		$decoded = json_decode( $raw_map[ $hash ] );
+		if ( is_object( $decoded ) ) {
+			return $decoded;
+		}
+	}
+	$snapshot = surface_snapshot( $hash );
+	if ( null === $snapshot ) {
+		return null;
+	}
+	$decoded = json_decode( (string) wp_json_encode( $snapshot ) );
+	return is_object( $decoded ) ? $decoded : null;
 }
 
 /**
@@ -130,4 +191,19 @@ function current_surface( bool $refresh = false ): ?array {
 		}
 	}
 	return $current;
+}
+
+/**
+ * The current surface snapshot as an object (preserving empty JSON objects `{}`),
+ * for JSON serialization to the browser or REST responses.
+ *
+ * @param bool $refresh Recompute instead of using this request's answer.
+ * @return object|null
+ */
+function current_surface_object( bool $refresh = false ): ?object {
+	$current = current_surface( $refresh );
+	if ( null === $current || empty( $current['hash'] ) ) {
+		return null;
+	}
+	return surface_snapshot_object( (string) $current['hash'] );
 }
