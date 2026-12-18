@@ -128,6 +128,7 @@ function transition(version: Version, event: SpecEvent): void {
 
 export const activeVersion = (record: SpecRecord) => record.versions.find((v) => v.state === 'active');
 export const pendingVersion = (record: SpecRecord) => [...record.versions].reverse().find((v) => v.state === 'needs_approval');
+export const archivableVersion = (record: SpecRecord) => activeVersion(record) ?? [...record.versions].reverse().find((v) => v.state === 'suspended');
 
 export function createStore(kv: KV, surface: () => Promise<Surface>) {
 	const read = async (id: string) => kv.get<SpecRecord>(key(id));
@@ -239,43 +240,57 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 			if (live && live.n > version.n) {
 				throw new StoreError(`Version ${live.n} of "${id}" is live; version ${n} is older and cannot replace it. Install it again as a new version.`);
 			}
+			// A draft that already holds a passing verification for its build was declined; keep it out of the approval queue.
+			if (version.verification?.passed && !(await verificationProblem(version.verification, version.build))) {
+				throw new StoreError(`Version ${n} of "${id}" was already verified and declined. Install it again as a new version.`);
+			}
 			await settle(record, version, verification, await surface());
 			await kv.set(key(id), record);
 			return { record, version };
 		},
 
 		/** Approves the pending version: its scopes become the grant and it goes live. */
-		async approve(id: string): Promise<SpecRecord> {
+		async approve(id: string, versionNumber?: number): Promise<SpecRecord> {
 			const record = await read(id);
 			const version = record && pendingVersion(record);
 			if (!record || !version) {
-				throw new StoreError(`"${id}" has nothing waiting for approval.`);
+				throw new StoreError(
+					versionNumber !== undefined ? `Version ${versionNumber} of "${id}" is not waiting for approval.` : `"${id}" has nothing waiting for approval.`,
+				);
+			}
+			if (versionNumber !== undefined && version.n !== versionNumber) {
+				throw new StoreError(`Version ${versionNumber} of "${id}" is no longer the version waiting for approval (version ${version.n} is).`);
 			}
 			activate(record, version, 'approve');
 			await kv.set(key(id), record);
 			return record;
 		},
 
-		/** Declines a pending version back to draft without affecting an active version. */
+		/** Declines the pending version back to draft without affecting an active version. */
 		async decline(id: string, versionNumber?: number): Promise<SpecRecord> {
 			const record = await read(id);
-			const version =
-				versionNumber !== undefined
-					? record?.versions.find((v) => v.n === versionNumber)
-					: record && pendingVersion(record);
+			const version = record && pendingVersion(record);
 			if (!record || !version) {
-				throw new StoreError(versionNumber !== undefined ? `"${id}" has no version ${versionNumber}.` : `"${id}" has nothing waiting for approval.`);
+				throw new StoreError(
+					versionNumber !== undefined ? `Version ${versionNumber} of "${id}" is not waiting for approval.` : `"${id}" has nothing waiting for approval.`,
+				);
+			}
+			if (versionNumber !== undefined && version.n !== versionNumber) {
+				throw new StoreError(`Version ${versionNumber} of "${id}" is no longer the version waiting for approval (version ${version.n} is).`);
 			}
 			transition(version, 'decline');
 			await kv.set(key(id), record);
 			return record;
 		},
 
-		async archive(id: string): Promise<SpecRecord> {
+		async archive(id: string, versionNumber?: number): Promise<SpecRecord> {
 			const record = await read(id);
-			const version = record && (activeVersion(record) ?? [...record.versions].reverse().find((v) => v.state === 'suspended'));
+			const version = record && archivableVersion(record);
 			if (!record || !version) {
 				throw new StoreError(`"${id}" is not active.`);
+			}
+			if (versionNumber !== undefined && version.n !== versionNumber) {
+				throw new StoreError(`Version ${versionNumber} of "${id}" is no longer the ${version.state} version (version ${version.n} is).`);
 			}
 			transition(version, 'archive');
 			record.grant = [];

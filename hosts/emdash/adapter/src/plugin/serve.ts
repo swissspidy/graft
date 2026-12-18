@@ -5,7 +5,7 @@ import { nextA2UIState, renderA2UI } from '../host/a2ui.ts';
 import { createCan } from '../host/can.ts';
 import { roleName } from '../host/surface.ts';
 import { HostError, runCapability, usableScopes, type Viewer } from './host.ts';
-import { activeVersion, pendingVersion, recordAuditRefusal, type SpecRecord, type Store, type Version } from './store.ts';
+import { activeVersion, archivableVersion, pendingVersion, recordAuditRefusal, StoreError, type SpecRecord, type Store, type Version } from './store.ts';
 import { describeVersion } from './describe.ts';
 import { authoringAction, authoringBlocks, type Authoring, type AuthoringResult } from './author-ui.ts';
 import type { PluginContext } from 'emdash';
@@ -222,22 +222,39 @@ async function manage(store: Store, surface: Surface, authoring: Authoring | und
 		}
 		blocks.push(...describeVersion(record, surface));
 		const pending = pendingVersion(record);
-		const archivable = activeVersion(record) ?? [...record.versions].reverse().find((v) => v.state === 'suspended');
+		const archivable = archivableVersion(record);
 		const elements: Block[] = [];
 		if (pending) {
 			elements.push(
-				{ type: 'button', action_id: 'graft:approve', value: record.id, label: `Approve version ${pending.n}`, style: 'primary' },
-				{ type: 'button', action_id: 'graft:decline', value: record.id, label: `Decline version ${pending.n}` },
+				{ type: 'button', action_id: 'graft:approve', value: `${record.id}:${pending.n}`, label: `Approve version ${pending.n}`, style: 'primary' },
+				{ type: 'button', action_id: 'graft:decline', value: `${record.id}:${pending.n}`, label: `Decline version ${pending.n}` },
 			);
 		}
 		if (archivable) {
-			elements.push({ type: 'button', action_id: 'graft:archive', value: record.id, label: 'Archive', style: 'danger' });
+			elements.push({ type: 'button', action_id: 'graft:archive', value: `${record.id}:${archivable.n}`, label: `Archive version ${archivable.n}`, style: 'danger' });
 		}
 		if (elements.length > 0) {
 			blocks.push({ type: 'actions', elements });
 		}
 	}
 	return blocks;
+}
+
+function parseManageTarget(sent: unknown): { id: string; version: number } {
+	if (typeof sent === 'string') {
+		const sep = sent.lastIndexOf(':');
+		if (sep > 0) {
+			const id = sent.slice(0, sep);
+			const raw = sent.slice(sep + 1);
+			if (/^[1-9]\d*$/.test(raw)) {
+				const version = Number(raw);
+				if (Number.isSafeInteger(version)) {
+					return { id, version };
+				}
+			}
+		}
+	}
+	throw new StoreError('That action is missing a version number. Reload the page and try again.');
 }
 
 export interface ServeOptions {
@@ -288,15 +305,15 @@ export async function serveAdmin({ ctx, viewer, store, surface, authoring }: Ser
 			toast = { message: messages[action], type: 'error' };
 		} else {
 			try {
-				const id = String(interaction.value ?? '');
+				const { id, version } = parseManageTarget(interaction.value);
 				if (action === 'approve') {
-					await store.approve(id);
+					await store.approve(id, version);
 					toast = { message: 'Approved.', type: 'success' };
 				} else if (action === 'decline') {
-					await store.decline(id);
+					await store.decline(id, version);
 					toast = { message: 'Declined.', type: 'success' };
 				} else {
-					await store.archive(id);
+					await store.archive(id, version);
 					toast = { message: 'Archived.', type: 'success' };
 				}
 			} catch (error) {

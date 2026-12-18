@@ -20,7 +20,8 @@ const states: Record<string, string> = {
  * permissions it needs, and each check next to the criterion it proves.
  */
 export function describeVersion(record: SpecRecord, surface: Surface): Block[] {
-	const version = pendingVersion(record) ?? activeVersion(record) ?? record.versions.at(-1);
+	const active = activeVersion(record);
+	const version = pendingVersion(record) ?? active ?? record.versions.at(-1);
 	if (!version) {
 		return [];
 	}
@@ -32,6 +33,7 @@ export function describeVersion(record: SpecRecord, surface: Surface): Block[] {
 			fields: [
 				{ label: 'Id', value: record.id },
 				{ label: `Version ${version.n}`, value: Object.hasOwn(states, version.state) ? states[version.state]! : version.state },
+				...(active && active.n !== version.n ? [{ label: 'Live', value: `Version ${active.n}` }] : []),
 				{ label: 'Permissions', value: version.scopes.map((s) => (Object.hasOwn(surface.scopes, s) ? (surface.scopes[s]?.title ?? s) : s)).join('; ') || 'None' },
 			],
 		},

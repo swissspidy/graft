@@ -67,7 +67,7 @@ export async function emdashSiteVerify(site: EmDashSite, surfacesDir: string, lo
 
 	for (const record of specs) {
 		const version = record.versions.at(-1);
-		if (!version?.build || version.state !== 'draft') {
+		if (!version?.build || version.state !== 'draft' || version.verification?.passed) {
 			continue;
 		}
 		const base = { spec: record.id, version: version.n, surface: version.build.surface.hash };

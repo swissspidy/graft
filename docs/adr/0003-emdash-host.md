@@ -78,13 +78,29 @@ WordPress's per-post flags.
 ### Store, lifecycle and approval
 
 Specs and their versions live in the plugin's KV and follow the shared
-lifecycle table. Only administrators install (`POST
+lifecycle table. Only administrators (`plugins:manage`) install (`POST
 /_emdash/api/plugins/graft/install`, with the spec, the build and its
-verification) and approve (in the Manage tab or through the `approve`
-route). A build goes live only when its verification passed for this spec
-version and this surface. If it needs scopes outside the grant, it waits
-for approval. The scopes a build needs are derived from its content, as on
-WordPress. Audience is a visibility rule, as before.
+verification), approve, decline and archive (in the Manage tab or through
+the `approve`, `decline` and `archive` routes). Manage tab buttons carry
+the target version number, and the store refuses an action when that
+version is no longer the pending or active (or suspended) one.
+
+A build goes live only when its verification passed for this spec version
+and this surface. If it needs scopes outside the grant, it waits for
+approval. The scopes a build needs are derived from its content, as on
+WordPress. Activating a version—by approval or automatically within the
+existing grant—replaces the grant with that version's scopes, so dropped
+scopes are removed rather than kept forever. Declining returns the pending
+version to `draft` without affecting a live version; both `graft site
+verify` and `attach` skip or refuse a draft that already holds a passing
+verification for its build, so a declined version stays declined until
+installed again as a new version. Archiving an active or suspended version
+stops serving it and clears the grant, so a later version that needs scopes
+requires fresh approval. Audience is a visibility rule, as before.
+
+Gateway refusals are recorded in a bounded KV log (`audit:refusals`, at
+most 100 entries, oldest evicted first) without input payloads.
+Administrators read it through the `audit` route.
 
 ### Verification in a throwaway EmDash
 

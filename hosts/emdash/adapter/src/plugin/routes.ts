@@ -8,7 +8,7 @@ import { routePermissions, type RouteName } from './manifest.ts';
 import { ModelSetupError, modelSettings, pluginModel } from './model.ts';
 import { handleSandbox } from './sandbox.ts';
 import { serveAdmin, servePanel, type Interaction } from './serve.ts';
-import { activeVersion, createStore, StoreError } from './store.ts';
+import { createStore, StoreError } from './store.ts';
 
 /**
  * The plugin's routes, independent of how EmDash runs the plugin: the
@@ -69,6 +69,14 @@ function viewerOf(request: RouteRequest): Viewer {
 		throw new GraftRouteError('UNAUTHORIZED', 'Sign in first.', 401);
 	}
 	return { id: request.user.id, role: request.user.role };
+}
+
+function versionTarget(raw: unknown): { id: string; version: number | undefined } {
+	const input = (raw ?? {}) as { id?: unknown; version?: unknown };
+	if (typeof input.id !== 'string' || (input.version !== undefined && (typeof input.version !== 'number' || !Number.isInteger(input.version)))) {
+		throw new GraftRouteError('BAD_REQUEST', 'Pass "id" and optional integer "version".');
+	}
+	return { id: input.id, version: input.version };
 }
 
 /** Store and host errors as route errors, with diagnostics for the CLI. */
@@ -158,29 +166,18 @@ export function graftRoutes(options: RouteOptions = {}): Partial<Record<RouteNam
 			return { id: record.id, version: stored.n, state: stored.state };
 		}),
 		approve: route('approve', async (request, ctx) => {
-			const id = (request.input as { id?: unknown } | undefined)?.id;
-			if (typeof id !== 'string') {
-				throw new GraftRouteError('BAD_REQUEST', 'Pass "id".');
-			}
-			const record = await guarded(() => storeFor(ctx).approve(id));
+			const { id, version: versionNumber } = versionTarget(request.input);
+			const record = await guarded(() => storeFor(ctx).approve(id, versionNumber));
 			return { id: record.id, grant: record.grant };
 		}),
 		decline: route('decline', async (request, ctx) => {
-			const input = (request.input ?? {}) as { id?: unknown; version?: unknown };
-			if (typeof input.id !== 'string' || (input.version !== undefined && (typeof input.version !== 'number' || !Number.isInteger(input.version)))) {
-				throw new GraftRouteError('BAD_REQUEST', 'Pass "id" and optional integer "version".');
-			}
-			const id = input.id;
-			const versionNumber = input.version as number | undefined;
+			const { id, version: versionNumber } = versionTarget(request.input);
 			const record = await guarded(() => storeFor(ctx).decline(id, versionNumber));
-			return { id: record.id, state: activeVersion(record)?.state ?? 'draft' };
+			return { id: record.id, state: 'draft' };
 		}),
 		archive: route('archive', async (request, ctx) => {
-			const id = (request.input as { id?: unknown } | undefined)?.id;
-			if (typeof id !== 'string') {
-				throw new GraftRouteError('BAD_REQUEST', 'Pass "id".');
-			}
-			const record = await guarded(() => storeFor(ctx).archive(id));
+			const { id, version: versionNumber } = versionTarget(request.input);
+			const record = await guarded(() => storeFor(ctx).archive(id, versionNumber));
 			return { id: record.id, state: 'archived' };
 		}),
 		audit: route('audit', async (_request, ctx) => ({ entries: await storeFor(ctx).auditLog() })),

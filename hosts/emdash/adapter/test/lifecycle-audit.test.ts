@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { emdashSiteVerify } from '../../../../packages/cli/src/site-emdash.ts';
 import type { PluginContext } from 'emdash';
 import { buildHash, extractRefs, hashSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Block } from '../src/host/blocks.ts';
@@ -141,6 +142,38 @@ describe('EmDash store lifecycle: decline and archive', () => {
 		await expect(store.decline('publish-queue')).rejects.toThrow(StoreError);
 		await expect(store.decline('publish-queue', 1)).rejects.toThrow(StoreError);
 		await expect(store.decline('publish-queue', 99)).rejects.toThrow(StoreError);
+	});
+
+	it('keeps a declined version declined: attach refuses it and emdashSiteVerify skips it', async () => {
+		const kv = createMemoryKV();
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		const installed = await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		expect(installed.version.state).toBe('needs_approval');
+
+		const declined = await store.decline('publish-queue', 1);
+		expect(declined.versions[0]!.state).toBe('draft');
+		expect(declined.versions[0]!.verification?.passed).toBe(true);
+
+		await expect(store.attach('publish-queue', 1, verification)).rejects.toThrow(StoreError);
+		const afterAttach = (await store.read('publish-queue'))!;
+		expect(afterAttach.versions[0]!.state).toBe('draft');
+		expect(pendingVersion(afterAttach)).toBeUndefined();
+
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+			new Response(JSON.stringify({ data: { specs: await store.list() } }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			}),
+		);
+		try {
+			const results = await emdashSiteVerify({ url: 'https://emdash.test', token: 'tok' }, `${process.cwd()}/hosts/emdash/adapter/surfaces`);
+			expect(results).toEqual([]);
+			expect(fetchSpy).toHaveBeenCalledOnce();
+		} finally {
+			fetchSpy.mockRestore();
+		}
 	});
 
 	it('archives an active customization and stops serving it', async () => {
@@ -408,10 +441,35 @@ describe('EmDash routes: decline, archive, and audit', () => {
 		const declined = await routes.decline!.handler({ input: { id: 'publish-queue' } }, ctx);
 		expect(declined).toEqual({ id: 'publish-queue', state: 'draft' });
 
-		// Re-install, approve, and archive via routes.
+		// Re-install, approve, and verify declining a pending v3 while v2 is live returns state: 'draft'.
 		await routes.install!.handler({ input: { source: publishQueueSource, build: publishQueueBuild, verification } }, ctx);
-		await routes.approve!.handler({ input: { id: 'publish-queue' } }, ctx);
-		const archived = await routes.archive!.handler({ input: { id: 'publish-queue' } }, ctx);
+		await expect(routes.approve!.handler({ input: { id: 'publish-queue', version: '2' } }, ctx)).rejects.toMatchObject({
+			name: 'GraftRouteError',
+			code: 'BAD_REQUEST',
+			status: 400,
+		});
+		await expect(routes.approve!.handler({ input: { id: 'publish-queue', version: 1 } }, ctx)).rejects.toBeInstanceOf(GraftRouteError);
+		await routes.approve!.handler({ input: { id: 'publish-queue', version: 2 } }, ctx);
+
+		const withPending = (await kv.get<SpecRecord>('spec:publish-queue'))!;
+		withPending.versions.push({
+			...structuredClone(withPending.versions[1]!),
+			n: 3,
+			state: 'needs_approval',
+			scopes: ['content:read', 'content.status:write', 'extra:scope'],
+		});
+		await kv.set('spec:publish-queue', withPending);
+		const declinedV3 = await routes.decline!.handler({ input: { id: 'publish-queue', version: 3 } }, ctx);
+		expect(declinedV3).toEqual({ id: 'publish-queue', state: 'draft' });
+		expect(activeVersion((await kv.get<SpecRecord>('spec:publish-queue'))!)?.n).toBe(2);
+
+		await expect(routes.archive!.handler({ input: { id: 'publish-queue', version: 1 } }, ctx)).rejects.toBeInstanceOf(GraftRouteError);
+		await expect(routes.archive!.handler({ input: { id: 'publish-queue', version: 1.5 } }, ctx)).rejects.toMatchObject({
+			name: 'GraftRouteError',
+			code: 'BAD_REQUEST',
+			status: 400,
+		});
+		const archived = await routes.archive!.handler({ input: { id: 'publish-queue', version: 2 } }, ctx);
 		expect(archived).toEqual({ id: 'publish-queue', state: 'archived' });
 
 		// Archiving again returns a 400 GraftRouteError.
@@ -432,7 +490,7 @@ describe('EmDash routes: decline, archive, and audit', () => {
 });
 
 describe('EmDash Manage tab UI: approve, decline, and archive actions', () => {
-	it('renders Decline for pending and Archive for active customizations, and handles clicks with RBAC', async () => {
+	it('renders versioned Approve, Decline, and Archive buttons, and handles clicks with RBAC', async () => {
 		const kv = createMemoryKV();
 		const ctx = makeCtx(kv);
 		const store = createStore(kv, async () => surface);
@@ -440,44 +498,54 @@ describe('EmDash Manage tab UI: approve, decline, and archive actions', () => {
 
 		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
 
-		// Pending customization shows Approve and Decline, not Archive.
+		// Pending customization shows Approve and Decline, not Archive, each carrying id:version.
 		const pendingPage = await serveAdmin({ ctx, viewer: ADMIN, store, surface }, { type: 'page_load', page: '/customizations' }, 'admin-page');
-		const pendingButtons = actionButtons(pendingPage.blocks).map((b) => b.action_id);
-		expect(pendingButtons).toContain('graft:approve');
-		expect(pendingButtons).toContain('graft:decline');
-		expect(pendingButtons).not.toContain('graft:archive');
+		const pendingButtons = actionButtons(pendingPage.blocks);
+		expect(pendingButtons.map((b) => [b.action_id, b.label, b.value])).toEqual([
+			['graft:approve', 'Approve version 1', 'publish-queue:1'],
+			['graft:decline', 'Decline version 1', 'publish-queue:1'],
+		]);
 
 		// Non-admin cannot decline.
 		const editorDecline = await serveAdmin(
 			{ ctx, viewer: EDITOR, store, surface },
-			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue' },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue:1' },
 			'admin-page',
 		);
 		expect(editorDecline.toast?.type).toBe('error');
 		expect(pendingVersion((await store.read('publish-queue'))!)?.n).toBe(1);
 
+		// Versionless button values are rejected.
+		const missingVersion = await serveAdmin(
+			{ ctx, viewer: ADMIN, store, surface },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue' },
+			'admin-page',
+		);
+		expect(missingVersion.toast?.type).toBe('error');
+		expect(pendingVersion((await store.read('publish-queue'))!)?.n).toBe(1);
+
 		// Admin declines.
 		const adminDecline = await serveAdmin(
 			{ ctx, viewer: ADMIN, store, surface },
-			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue' },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue:1' },
 			'admin-page',
 		);
 		expect(adminDecline.toast).toEqual({ message: 'Declined.', type: 'success' });
 		expect(pendingVersion((await store.read('publish-queue'))!)).toBeUndefined();
 
-		// Re-install and approve: now shows Archive button.
+		// Re-install and approve: now shows Archive version 2 button.
 		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
 		await store.approve('publish-queue');
 		const activePage = await serveAdmin({ ctx, viewer: ADMIN, store, surface }, { type: 'page_load', page: '/customizations' }, 'admin-page');
-		const activeButtons = actionButtons(activePage.blocks).map((b) => b.action_id);
-		expect(activeButtons).toContain('graft:archive');
-		expect(activeButtons).not.toContain('graft:approve');
-		expect(activeButtons).not.toContain('graft:decline');
+		const activeButtons = actionButtons(activePage.blocks);
+		expect(activeButtons.map((b) => [b.action_id, b.label, b.value])).toEqual([
+			['graft:archive', 'Archive version 2', 'publish-queue:2'],
+		]);
 
 		// Non-admin cannot archive.
 		const editorArchive = await serveAdmin(
 			{ ctx, viewer: EDITOR, store, surface },
-			{ type: 'block_action', page: '/customizations', action_id: 'graft:archive', value: 'publish-queue' },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:archive', value: 'publish-queue:2' },
 			'admin-page',
 		);
 		expect(editorArchive.toast?.type).toBe('error');
@@ -486,12 +554,75 @@ describe('EmDash Manage tab UI: approve, decline, and archive actions', () => {
 		// Admin archives and the customization stops serving.
 		const adminArchive = await serveAdmin(
 			{ ctx, viewer: ADMIN, store, surface },
-			{ type: 'block_action', page: '/customizations', action_id: 'graft:archive', value: 'publish-queue' },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:archive', value: 'publish-queue:2' },
 			'admin-page',
 		);
 		expect(adminArchive.toast).toEqual({ message: 'Archived.', type: 'success' });
 		expect(activeVersion((await store.read('publish-queue'))!)).toBeUndefined();
 		expect(await servable(store, surface)).toEqual([]);
+	});
+
+	it('labels Archive with the live version when a newer version is pending and refuses stale version clicks', async () => {
+		const kv = createMemoryKV();
+		const ctx = makeCtx(kv);
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		await store.approve('publish-queue', 1);
+
+		// Add pending v2 while v1 is live.
+		const record = (await store.read('publish-queue'))!;
+		record.versions.push({
+			...structuredClone(record.versions[0]!),
+			n: 2,
+			state: 'needs_approval',
+			scopes: ['content:read', 'content.status:write', 'extra:scope'],
+		});
+		await kv.set('spec:publish-queue', record);
+
+		const page = await serveAdmin({ ctx, viewer: ADMIN, store, surface }, { type: 'page_load', page: '/customizations' }, 'admin-page');
+		expect(actionButtons(page.blocks).map((b) => [b.action_id, b.label, b.value])).toEqual([
+			['graft:approve', 'Approve version 2', 'publish-queue:2'],
+			['graft:decline', 'Decline version 2', 'publish-queue:2'],
+			['graft:archive', 'Archive version 1', 'publish-queue:1'],
+		]);
+		expect(JSON.stringify(page.blocks)).toContain('"label":"Live","value":"Version 1"');
+
+		// A newer pending v3 arrives before the admin clicks the rendered v2 buttons.
+		record.versions.push({
+			...structuredClone(record.versions[1]!),
+			n: 3,
+			state: 'needs_approval',
+		});
+		await kv.set('spec:publish-queue', record);
+
+		const staleDecline = await serveAdmin(
+			{ ctx, viewer: ADMIN, store, surface },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:decline', value: 'publish-queue:2' },
+			'admin-page',
+		);
+		expect(staleDecline.toast?.type).toBe('error');
+		expect(pendingVersion((await store.read('publish-queue'))!)?.n).toBe(3);
+
+		const staleApprove = await serveAdmin(
+			{ ctx, viewer: ADMIN, store, surface },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'publish-queue:2' },
+			'admin-page',
+		);
+		expect(staleApprove.toast?.type).toBe('error');
+		expect(activeVersion((await store.read('publish-queue'))!)?.n).toBe(1);
+		expect(pendingVersion((await store.read('publish-queue'))!)?.n).toBe(3);
+
+		// Once v3 is approved, a stale Archive version 1 click cannot archive v3.
+		await store.approve('publish-queue', 3);
+		const staleArchive = await serveAdmin(
+			{ ctx, viewer: ADMIN, store, surface },
+			{ type: 'block_action', page: '/customizations', action_id: 'graft:archive', value: 'publish-queue:1' },
+			'admin-page',
+		);
+		expect(staleArchive.toast?.type).toBe('error');
+		expect(activeVersion((await store.read('publish-queue'))!)?.n).toBe(3);
 	});
 });
 
