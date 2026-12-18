@@ -2,8 +2,11 @@ import { DataContext, DataModel, SurfaceModel, type ComponentApi } from '@a2ui/w
 import type { Action, EvalContext } from '@swissspidy/graft-core';
 import { createGraftCatalog, PROTOCOL_VERSION } from './catalog.ts';
 import { withContext } from './events.ts';
+import { modelKey, writesLoaded } from './functions.ts';
 import { tableField } from './table.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
+
+export { modelKey, writesLoaded };
 
 /** How a host formats a table cell: Graft's cells, given the field's value in the row's scope. */
 export type CellFormatter = (field: TableField, record: unknown, evaluate: (value: unknown) => unknown) => { text: string; tone?: string };
@@ -31,17 +34,6 @@ export interface A2UIHost {
 /** What the viewer entered and local actions set, by input component id or pointer, in order. */
 export const INPUT_GROUP = 'surface';
 
-/**
- * The top-level key of the data model an absolute JSON Pointer is under
- * ("/form/title" → "form"): its first segment that is not empty, as the
- * data model reads "//slot" as "/slot". Empty for the root itself ("/"),
- * which holds everything.
- */
-export const modelKey = (pointer: string): string => (pointer.split('/').find((segment) => segment !== '') ?? '').replace(/~1/g, '/').replace(/~0/g, '~');
-
-/** Whether a pointer is, or is under, what the host loads: the model's root, the slot, or a data source. */
-export const writesLoaded = (pointer: string, loaded: ReadonlySet<string>): boolean => modelKey(pointer) === '' || loaded.has(modelKey(pointer));
-
 const defaultCell: CellFormatter = (field, _record, evaluate) => {
 	const value = evaluate(field.value);
 	const tone = field.tone === undefined ? undefined : evaluate(field.tone);
@@ -49,8 +41,8 @@ const defaultCell: CellFormatter = (field, _record, evaluate) => {
 };
 
 /** A surface for one viewer: the catalog with their `can`, over a data model. */
-export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel): SurfaceModel<ComponentApi> {
-	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()) });
+export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel, loaded: ReadonlySet<string> = new Set(['slot', ...Object.keys(build.data ?? {})])): SurfaceModel<ComponentApi> {
+	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()), loaded });
 	return new SurfaceModel('graft', catalog, undefined, undefined, false, dataModel, undefined, undefined, PROTOCOL_VERSION);
 }
 
@@ -58,10 +50,18 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
  * Sets `initial` (once) or `computed` (on every change) in the model, each
  * key seeing the ones before it. Values are copied: a literal object would
  * otherwise be the build's own, and what the viewer enters would write into it.
+ * Unchanged values are skipped so live subscribers are not notified again.
  */
-export function seed(root: DataContext, values: Record<string, unknown> | undefined): void {
+export function seed(root: DataContext, values: Record<string, unknown> | undefined, loaded: ReadonlySet<string> = new Set(['slot'])): void {
 	for (const [key, value] of Object.entries(values ?? {})) {
-		root.dataModel.set(`/${key}`, structuredClone(root.resolveDynamicValue(value) ?? null));
+		if (key === '' || loaded.has(key)) {
+			continue;
+		}
+		const pointer = `/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`;
+		const next = root.resolveDynamicValue(value) ?? null;
+		if (JSON.stringify(next) !== JSON.stringify(root.dataModel.get(pointer))) {
+			root.dataModel.set(pointer, structuredClone(next));
+		}
 	}
 }
 
@@ -126,9 +126,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 	}
 	const components = new Map(build.ui.components.map((component) => [component.id, component]));
 	const cellOf = host.cell ?? defaultCell;
+	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
+	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
 	// A copy: inputs and local actions write into the model, never into the data sources' results.
 	const dataModel = new DataModel(structuredClone({ ...ctx.data, slot: ctx.slot ?? null }));
-	const surface = createSurface(build, host, ctx, dataModel);
+	const surface = createSurface(build, host, ctx, dataModel, loaded);
 	surface.onError.subscribe((error) => drawer.problem(error.message));
 	const root = new DataContext(surface, '/');
 	const safely = (what: string, run: () => void) => {
@@ -139,11 +141,9 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		}
 	};
 
-	safely('"initial"', () => seed(root, build.ui.initial));
+	safely('"initial"', () => seed(root, build.ui.initial, loaded));
 	// What was entered may come from whoever is looking (a host keeps it in the page), so it
 	// never replaces what the host loaded: the data sources' results and the slot.
-	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
-	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
 	for (const [id, value] of Object.entries(entered[INPUT_GROUP] ?? {})) {
 		const pointer = id.startsWith('/') ? id : pathOf(components.get(id)?.value);
 		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
@@ -154,7 +154,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}
 	}
-	safely('"computed"', () => seed(root, build.ui.computed));
+	safely('"computed"', () => seed(root, build.ui.computed, loaded));
 
 	const event = (action: { event?: { name?: string; context?: Record<string, unknown> } } | undefined, at: DataContext, row: unknown): Action | undefined => {
 		const name = action?.event?.name;

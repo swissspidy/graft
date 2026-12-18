@@ -1,3 +1,4 @@
+import { ExpressionParser } from '@a2ui/web_core/v1_0';
 import { describeSpec, describeSurface, usableCapabilities, type Build, type Check, type Migration, type Refs, type Spec, type Surface, type UiFormat } from '@swissspidy/graft-core';
 import { BASE_COMPONENTS, PROTOCOL } from './catalog.ts';
 import { CATALOG_GUIDE } from './guide.ts';
@@ -105,6 +106,55 @@ export function migrateA2UI(build: A2UIBuild, migration: Migration): A2UIBuild |
 	return build;
 }
 
+const expressionParser = new ExpressionParser();
+
+function recordSlotProp(pointer: string, used: Set<string>): void {
+	if (!pointer.startsWith('/')) {
+		return;
+	}
+	const segments = pointer.split('/').filter(Boolean);
+	if (segments[0] === 'slot' && segments[1]) {
+		used.add(segments[1]);
+	}
+}
+
+function slotPropsInTemplate(template: string, used: Set<string>): void {
+	const walkExpr = (node: unknown): void => {
+		if (Array.isArray(node)) {
+			node.forEach(walkExpr);
+		} else if (isObject(node)) {
+			if (typeof node.path === 'string') {
+				recordSlotProp(node.path, used);
+			}
+			if (node.call === 'formatString' && isObject(node.args) && typeof node.args.value === 'string') {
+				slotPropsInTemplate(node.args.value, used);
+			}
+			Object.values(node).forEach(walkExpr);
+		}
+	};
+	try {
+		walkExpr(expressionParser.parse(template));
+	} catch {
+		// Single pass so many unmatched "${" openings cannot rescan the remaining suffix.
+		let from = 0;
+		while (from < template.length) {
+			const open = template.indexOf('${', from);
+			if (open === -1) {
+				break;
+			}
+			const close = template.indexOf('}', open + 2);
+			if (close === -1) {
+				break;
+			}
+			const block = template.slice(open + 2, close);
+			for (const match of block.matchAll(/(?:^|[^\w/])\/+slot\/+([^/}\s,)'"]+)/g)) {
+				used.add(match[1]!);
+			}
+			from = close + 1;
+		}
+	}
+}
+
 /** The slot props the surface reads: the first key of every /slot/... pointer. */
 export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 	const used = new Set<string>();
@@ -114,14 +164,12 @@ export function slotPropsUsedA2UI(build: A2UIBuild): string[] {
 		} else if (isObject(value)) {
 			// A binding, or a child template's list ({"componentId", "path"}).
 			const pointer = value['@path'] ?? (typeof value.componentId === 'string' ? value.path : undefined);
-			if (typeof pointer === 'string' && pointer.startsWith('/slot/')) {
-				used.add(pointer.split('/')[2]!);
+			if (typeof pointer === 'string') {
+				recordSlotProp(pointer, used);
 			}
-			// A formatString template reads pointers as ${/slot/...}.
+			// A formatString template reads pointers inside ${...}, including nested calls.
 			if (value['@call'] === 'formatString' && isObject(value.args) && typeof value.args.value === 'string') {
-				for (const match of value.args.value.matchAll(/\$\{\s*\/slot\/([^/}\s]+)/g)) {
-					used.add(match[1]!);
-				}
+				slotPropsInTemplate(value.args.value, used);
 			}
 			Object.values(value).forEach(walk);
 		}
