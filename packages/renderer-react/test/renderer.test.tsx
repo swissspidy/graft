@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { StrictMode, Suspense, act, startTransition, useState } from 'react';
+import { StrictMode, Suspense, act, startTransition, useEffect, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Action, Build } from '@swissspidy/graft-core';
@@ -372,6 +372,38 @@ describe('GraftRoot', () => {
 		expect(latestData.queue).toEqual({ items: [{ id: 3, title: 'From GW2' }] });
 		expect(onNotice).not.toHaveBeenCalled();
 		expect(onReload).not.toHaveBeenCalled();
+
+		// Switching back to the original (buildA, gateway1) must not revive the retired invokeFromA.
+		await act(async () => {
+			root.render(<GraftRoot build={buildA} ui={CaptureUi} gateway={gateway1} can={() => true} onNotice={onNotice} onReload={onReload} />);
+		});
+		expect(latestData.queue).toEqual({ items: [{ id: 1, title: 'From A' }] });
+		const invokeFromA2 = latestInvoke;
+
+		await act(async () => {
+			await invokeFromA({
+				$action: true,
+				capability: 'items.actARetired',
+				input: {},
+				then: ['refresh:queue', 'reload:page'],
+				notice: 'Retired A',
+			});
+		});
+		expect(call1).not.toHaveBeenCalledWith('items.actARetired', expect.anything());
+		expect(onNotice).not.toHaveBeenCalled();
+		expect(onReload).not.toHaveBeenCalled();
+
+		await act(async () => {
+			await invokeFromA2({
+				$action: true,
+				capability: 'items.actAFresh',
+				input: {},
+				then: [],
+				notice: 'Fresh A',
+			});
+		});
+		expect(call1).toHaveBeenCalledWith('items.actAFresh', {});
+		expect(onNotice).toHaveBeenCalledWith({ status: 'success', message: 'Fresh A' });
 	});
 
 	it('does not fire callbacks or update state when unmounted during in-flight initial load', async () => {
@@ -860,6 +892,387 @@ describe('GraftRoot', () => {
 			await invokeA({ $action: true, capability: 'items.save', input: {}, then: [] });
 		});
 		expect(callA).not.toHaveBeenCalled();
+	});
+
+	it('dispatches and completes actions invoked from layout effects when switching builds', async () => {
+		const buildA = makeBuild({
+			spec: { id: 'a', hash: 'sha256:a' },
+			data: { queue: { call: 'items.a', input: null } },
+		});
+		const buildB = makeBuild({
+			spec: { id: 'b', hash: 'sha256:b' },
+			data: { queue: { call: 'items.b', input: null } },
+		});
+		const pendingChildAction = deferred<unknown>();
+		const pendingSiblingAction = deferred<unknown>();
+		let invokeB: UiRootProps['invoke'] | undefined;
+		let childDone: Promise<void> | undefined;
+		let siblingDone: Promise<void> | undefined;
+		let latestData: Record<string, unknown> = {};
+
+		function LayoutUi({ build: current, data, invoke }: UiRootProps) {
+			latestData = data;
+			if (current === buildB) {
+				invokeB = invoke;
+			}
+			useLayoutEffect(() => {
+				if (current === buildB) {
+					childDone = invoke({
+						$action: true,
+						capability: 'items.fromChild',
+						input: {},
+						then: ['refresh:queue', 'reload:page'],
+						notice: 'Child B done.',
+					});
+				}
+			}, [current, invoke]);
+			return <p>{current.spec.id}</p>;
+		}
+
+		function AfterSibling({ active }: { active: boolean }) {
+			useLayoutEffect(() => {
+				if (active && invokeB) {
+					siblingDone = invokeB({
+						$action: true,
+						capability: 'items.fromSibling',
+						input: {},
+						then: [],
+						notice: 'Sibling B done.',
+					});
+				}
+			}, [active]);
+			return null;
+		}
+
+		let bLists = 0;
+		const callA = vi.fn(async () => ({ items: [{ id: 1, title: 'A' }] }));
+		const callB = vi.fn((capability: string) => {
+			if (capability === 'items.fromChild') {
+				return pendingChildAction.promise;
+			}
+			if (capability === 'items.fromSibling') {
+				return pendingSiblingAction.promise;
+			}
+			bLists += 1;
+			return Promise.resolve({ items: [{ id: bLists, title: `B-${bLists}` }] });
+		});
+		const gatewayA: Gateway = { call: callA };
+		const gatewayB: Gateway = { call: callB };
+		const onNoticeA = vi.fn();
+		const onNoticeB = vi.fn();
+		const onReloadB = vi.fn();
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(
+				<>
+					<GraftRoot build={buildA} ui={LayoutUi} gateway={gatewayA} can={() => true} onNotice={onNoticeA} />
+					<AfterSibling active={false} />
+				</>,
+			);
+		});
+
+		await act(async () => {
+			root.render(
+				<>
+					<GraftRoot build={buildB} ui={LayoutUi} gateway={gatewayB} can={() => true} onNotice={onNoticeB} onReload={onReloadB} />
+					<AfterSibling active={true} />
+				</>,
+			);
+		});
+
+		expect(callB).toHaveBeenCalledWith('items.fromChild', {});
+		expect(callB).toHaveBeenCalledWith('items.fromSibling', {});
+		expect(callA).not.toHaveBeenCalledWith('items.fromChild', expect.anything());
+
+		// Resolve after passive effects have settled; both layout-effect actions stay current.
+		await act(async () => {
+			pendingChildAction.resolve({});
+			pendingSiblingAction.resolve({});
+			await Promise.all([childDone, siblingDone]);
+		});
+		expect(onNoticeA).not.toHaveBeenCalled();
+		expect(onNoticeB).toHaveBeenCalledWith({ status: 'success', message: 'Child B done.' });
+		expect(onNoticeB).toHaveBeenCalledWith({ status: 'success', message: 'Sibling B done.' });
+		expect(onReloadB).toHaveBeenCalledTimes(1);
+		expect(latestData.queue).toEqual({ items: [{ id: 2, title: 'B-2' }] });
+	});
+
+	it('invalidates retained invoke before surviving sibling layout effects on removal', async () => {
+		let retained!: UiRootProps['invoke'];
+		const siblingCalls: string[] = [];
+		function CaptureUi({ invoke }: UiRootProps) {
+			retained = invoke;
+			return <p>mounted</p>;
+		}
+		function Sibling({ name, removed }: { name: string; removed: boolean }) {
+			useLayoutEffect(() => {
+				if (removed) {
+					siblingCalls.push(name);
+					void retained({ $action: true, capability: `items.${name}`, input: {}, then: [] });
+				}
+			}, [name, removed]);
+			return null;
+		}
+		const call = vi.fn(async () => ({ items: [] }));
+		const gateway: Gateway = { call };
+		const { root } = mountRoot();
+
+		await act(async () => {
+			root.render(
+				<StrictMode>
+					<Sibling name="before" removed={false} />
+					<GraftRoot build={build} ui={CaptureUi} gateway={gateway} can={() => true} />
+					<Sibling name="after" removed={false} />
+				</StrictMode>,
+			);
+		});
+		// StrictMode replay keeps the active callback working.
+		await act(async () => {
+			await retained({ $action: true, capability: 'items.live', input: {}, then: [] });
+		});
+		expect(call).toHaveBeenCalledWith('items.live', {});
+
+		call.mockClear();
+		await act(async () => {
+			root.render(
+				<StrictMode>
+					<Sibling name="before" removed={true} />
+					{null}
+					<Sibling name="after" removed={true} />
+				</StrictMode>,
+			);
+		});
+		expect(siblingCalls).toEqual(['before', 'after']);
+		expect(call).not.toHaveBeenCalled();
+	});
+
+	it('ignores stale load success and failure settling between commit and passive effects', async () => {
+		const buildA = makeBuild({
+			spec: { id: 'a', hash: 'sha256:a' },
+			data: {
+				ok: { call: 'items.a.ok', input: null },
+				err: { call: 'items.a.err', input: null },
+			},
+		});
+		const buildB = makeBuild({
+			spec: { id: 'b', hash: 'sha256:b' },
+			data: { ok: { call: 'items.b.ok', input: null } },
+		});
+		const pendingOkA = deferred<{ items: string[] }>();
+		const pendingErrA = deferred<unknown>();
+		const pendingErrB = deferred<unknown>();
+		const settled = deferred<void>();
+		let passiveBRan = false;
+		let settledBeforePassive = false;
+		let latestData: Record<string, unknown> = {};
+
+		function ObserveUi({ build: current, data }: UiRootProps) {
+			latestData = data;
+			useLayoutEffect(() => {
+				if (current === buildB) {
+					pendingOkA.resolve({ items: ['stale-a'] });
+					pendingErrA.reject(new Error('stale-a-error'));
+					void Promise.all([pendingOkA.promise, pendingErrA.promise.catch(() => {})]).then(() => {
+						settledBeforePassive = !passiveBRan;
+						settled.resolve();
+					});
+				}
+			}, [current]);
+			useEffect(() => {
+				if (current === buildB) {
+					passiveBRan = true;
+				}
+			}, [current]);
+			return <p>{current.spec.id}</p>;
+		}
+
+		const gateway: Gateway = {
+			call: vi.fn((capability: string) => {
+				if (capability === 'items.a.ok') {
+					return pendingOkA.promise;
+				}
+				if (capability === 'items.a.err') {
+					return pendingErrA.promise;
+				}
+				return pendingErrB.promise;
+			}),
+		};
+		const onNoticeA = vi.fn();
+		const onNoticeB1 = vi.fn();
+		const onNoticeB2 = vi.fn();
+		const { root } = mountRoot();
+
+		await act(async () => {
+			root.render(<GraftRoot build={buildA} ui={ObserveUi} gateway={gateway} can={() => true} onNotice={onNoticeA} />);
+		});
+
+		// Commit B via startTransition outside act so passive effects run in a later task, after A's microtasks settle.
+		const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+		(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+		try {
+			startTransition(() => {
+				root.render(<GraftRoot build={buildB} ui={ObserveUi} gateway={gateway} can={() => true} onNotice={onNoticeB1} />);
+			});
+			await settled.promise;
+		} finally {
+			(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct;
+		}
+
+		expect(container.textContent).toBe('b');
+		expect(settledBeforePassive).toBe(true);
+		expect(onNoticeA).not.toHaveBeenCalled();
+		expect(onNoticeB1).not.toHaveBeenCalled();
+		expect(latestData).toEqual({});
+
+		// Flush passive effects, update B's onNotice, and ensure B's own load error hits the latest callback.
+		await act(async () => {
+			root.render(<GraftRoot build={buildB} ui={ObserveUi} gateway={gateway} can={() => true} onNotice={onNoticeB2} />);
+		});
+		expect(passiveBRan).toBe(true);
+		await act(async () => {
+			pendingErrB.reject(new Error('b-error'));
+			await pendingErrB.promise.catch(() => {});
+		});
+		expect(onNoticeB1).not.toHaveBeenCalled();
+		expect(onNoticeB2).toHaveBeenCalledWith({ status: 'error', message: 'b-error' });
+	});
+
+	it('supports a declared empty data source name while ignoring ops without a colon', async () => {
+		const emptyKeyBuild = makeBuild({
+			data: { '': { call: 'items.list', input: null } },
+		});
+		let latestData: Record<string, unknown> = {};
+		let capturedInvoke!: UiRootProps['invoke'];
+		function CaptureUi({ data, invoke }: UiRootProps) {
+			latestData = data;
+			capturedInvoke = invoke;
+			return <p>ok</p>;
+		}
+		let listCount = 0;
+		const call = vi.fn(async (capability: string) => {
+			if (capability === 'items.list') {
+				listCount += 1;
+				return {
+					items:
+						listCount === 1
+							? [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }]
+							: [{ id: 2, title: 'Two refreshed' }],
+				};
+			}
+			return {};
+		});
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<GraftRoot build={emptyKeyBuild} ui={CaptureUi} gateway={{ call }} can={() => true} />);
+		});
+		expect(latestData['']).toEqual({ items: [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }] });
+
+		// Missing separator must not target the declared "" source.
+		await act(async () => {
+			await capturedInvoke({ $action: true, capability: 'items.noop', input: null, then: ['remove-row', 'refresh'], row: { id: 1 } });
+		});
+		expect(latestData['']).toEqual({ items: [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }] });
+		expect(listCount).toBe(1);
+
+		// Present separator with empty target hits the declared "" source.
+		await act(async () => {
+			await capturedInvoke({ $action: true, capability: 'items.close', input: { id: 1 }, then: ['remove-row:'], row: { id: 1 } });
+		});
+		expect(latestData['']).toEqual({ items: [{ id: 2, title: 'Two' }] });
+
+		await act(async () => {
+			await capturedInvoke({ $action: true, capability: 'items.touch', input: null, then: ['refresh:'] });
+		});
+		expect(latestData['']).toEqual({ items: [{ id: 2, title: 'Two refreshed' }] });
+	});
+
+	it('invalidates earlier in-flight reads on remove-row without stranding an unloaded source', async () => {
+		const twoSourceBuild = makeBuild({
+			data: {
+				queue: { call: 'items.list', input: null },
+				other: { call: 'items.other', input: null },
+			},
+		});
+		let capturedInvoke!: UiRootProps['invoke'];
+		let latestData: Record<string, unknown> = {};
+		function CaptureUi(props: UiRootProps) {
+			capturedInvoke = props.invoke;
+			latestData = props.data;
+			return <Ui {...props} />;
+		}
+		const slowRefresh = deferred<{ items: Array<{ id: number; title: string }> }>();
+		const pendingOther = deferred<{ items: Array<{ id: number; title: string }> }>();
+		let listCalls = 0;
+		const call = vi.fn((capability: string) => {
+			if (capability === 'items.other') {
+				return pendingOther.promise;
+			}
+			if (capability === 'items.list') {
+				listCalls += 1;
+				if (listCalls === 1) {
+					return Promise.resolve({ items: [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }] });
+				}
+				if (listCalls === 2) {
+					return slowRefresh.promise;
+				}
+				return Promise.resolve({ items: [{ id: 3, title: 'Fresh' }] });
+			}
+			return Promise.resolve({});
+		});
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<GraftRoot build={twoSourceBuild} ui={CaptureUi} gateway={{ call }} can={() => true} />);
+		});
+		expect(container.textContent).toBe('OneCloseTwoClose');
+
+		// Start a refresh before removing row 1.
+		let refreshDone!: Promise<void>;
+		await act(async () => {
+			refreshDone = capturedInvoke({ $action: true, capability: 'items.touch', input: null, then: ['refresh:queue'] });
+			await Promise.resolve();
+		});
+		expect(listCalls).toBe(2);
+
+		// Remove row 1 from loaded `queue` and also mention still-loading `other`.
+		await act(async () => {
+			await capturedInvoke({
+				$action: true,
+				capability: 'items.close',
+				input: { id: 1 },
+				then: ['remove-row:queue', 'remove-row:other'],
+				row: { id: 1 },
+			});
+		});
+		expect(container.textContent).toBe('TwoClose');
+
+		// The earlier refresh must not restore row 1.
+		await act(async () => {
+			slowRefresh.resolve({ items: [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }] });
+			await refreshDone;
+		});
+		expect(container.textContent).toBe('TwoClose');
+
+		// A later refresh in the same `then` as remove-row still applies.
+		await act(async () => {
+			await capturedInvoke({
+				$action: true,
+				capability: 'items.close',
+				input: { id: 2 },
+				then: ['remove-row:queue', 'refresh:queue'],
+				row: { id: 2 },
+			});
+		});
+		expect(container.textContent).toBe('FreshClose');
+
+		// The unloaded `other` source still receives its initial response.
+		await act(async () => {
+			pendingOther.resolve({ items: [{ id: 10, title: 'Other' }] });
+			await pendingOther.promise;
+		});
+		expect(latestData.other).toEqual({ items: [{ id: 10, title: 'Other' }] });
 	});
 });
 
