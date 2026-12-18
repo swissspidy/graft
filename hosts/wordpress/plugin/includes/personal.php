@@ -115,9 +115,10 @@ function generate_budget_option( int $user_id, ?string $day = null ): string {
  * Administrators are not counted: they spend the site's calls on the
  * site's customizations.
  *
+ * @param string|null $day UTC day (YYYY-MM-DD), default today.
  * @return true|WP_Error
  */
-function spend_generate_call() {
+function spend_generate_call( ?string $day = null ) {
 	global $wpdb;
 
 	if ( current_user_can( 'manage_options' ) ) {
@@ -139,7 +140,7 @@ function spend_generate_call() {
 			array( 'status' => 429 )
 		);
 	}
-	$option   = generate_budget_option( $user_id );
+	$option   = generate_budget_option( $user_id, $day );
 	$inserted = $wpdb->query(
 		$wpdb->prepare(
 			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
@@ -174,4 +175,25 @@ function spend_generate_call() {
 		);
 	}
 	return true;
+}
+
+/**
+ * Refunds one reserved model call from a user's daily counter, e.g. when no AI
+ * connector is available to run the request.
+ *
+ * @param string|null $option Option name from generate_budget_option(), or null for uncounted callers.
+ */
+function refund_generate_call( ?string $option ): void {
+	global $wpdb;
+
+	if ( null === $option ) {
+		return;
+	}
+	$wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->options} SET option_value = CAST(option_value AS UNSIGNED) - 1 WHERE option_name = %s AND CAST(option_value AS UNSIGNED) > 0",
+			$option
+		)
+	);
+	clear_option_cache( $option );
 }

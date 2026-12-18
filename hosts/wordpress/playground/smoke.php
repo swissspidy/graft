@@ -1677,6 +1677,7 @@ $m2_501 = rest(
 	)
 );
 $m2_quota_after_501 = get_option( $m2_gen_opt, false );
+delete_option( $m2_gen_opt );
 remove_filter( 'graft_policy', $h1_open_policy, 20 );
 wp_set_current_user( $admin );
 check(
@@ -1684,7 +1685,7 @@ check(
 	400 === $m2_big_prompt['status']
 		&& 400 === $m2_big_system['status']
 		&& 501 === $m2_501['status']
-		&& false === $m2_quota_after_501,
+		&& '0' === (string) $m2_quota_after_501,
 	array( $m2_big_prompt['status'], $m2_big_system['status'], $m2_501['status'], $m2_quota_after_501 )
 );
 
@@ -1831,11 +1832,17 @@ $r2_pass_res = rest(
 );
 $r2_quota_after_pass = get_option( $r2_pre_opt, false );
 remove_filter( 'graft_pre_generate', $r2_passthrough );
-$r2_shortcircuit = static fn() => array(
-	'output' => (object) array( 'ok' => true ),
-	'model'  => 'stub',
-);
+$r2_short_calls  = 0;
+$r2_shortcircuit = static function () use ( &$r2_short_calls ) {
+	++$r2_short_calls;
+	return array(
+		'output' => (object) array( 'ok' => true ),
+		'model'  => 'stub',
+	);
+};
+$r2_limit_one    = static fn() => 1;
 add_filter( 'graft_pre_generate', $r2_shortcircuit );
+add_filter( 'graft_personal_generate_limit', $r2_limit_one );
 $r2_short_res = rest(
 	'POST',
 	'/graft/v1/generate',
@@ -1847,17 +1854,51 @@ $r2_short_res = rest(
 	)
 );
 $r2_quota_after_short = get_option( $r2_pre_opt, false );
+$r2_over_res          = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_over  = get_option( $r2_pre_opt, false );
 remove_filter( 'graft_pre_generate', $r2_shortcircuit );
+remove_filter( 'graft_personal_generate_limit', $r2_limit_one );
+// With 1 call already spent and room left, a 501 refunds back to 1 (not 0 or 2).
+$r2_pass_after_one   = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_pass2 = get_option( $r2_pre_opt, false );
 remove_filter( 'graft_policy', $h1_open_policy, 20 );
 delete_option( $r2_pre_opt );
 wp_set_current_user( $admin );
 check(
 	'graft_pre_generate pass-through returning null does not burn quota on 501 while short-circuit charges quota',
 	501 === $r2_pass_res['status']
-		&& false === $r2_quota_after_pass
+		&& '0' === (string) $r2_quota_after_pass
 		&& 200 === $r2_short_res['status']
-		&& '1' === (string) $r2_quota_after_short,
-	array( $r2_pass_res['status'], $r2_quota_after_pass, $r2_short_res['status'], $r2_quota_after_short )
+		&& '1' === (string) $r2_quota_after_short
+		&& 501 === $r2_pass_after_one['status']
+		&& '1' === (string) $r2_quota_after_pass2,
+	array( $r2_pass_res['status'], $r2_quota_after_pass, $r2_short_res['status'], $r2_quota_after_short, $r2_pass_after_one['status'], $r2_quota_after_pass2 )
+);
+check(
+	'graft_pre_generate is skipped once the user has reached their daily generate limit',
+	429 === $r2_over_res['status']
+		&& 'graft_generate_limit' === $r2_over_res['code']
+		&& 1 === $r2_short_calls
+		&& '1' === (string) $r2_quota_after_over,
+	array( $r2_over_res['status'], $r2_over_res['code'] ?? null, $r2_short_calls, $r2_quota_after_over )
 );
 
 // M5 Iter 2 regression 4: attach_build in upgrading state enforces tightened graft_policy.

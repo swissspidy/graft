@@ -497,6 +497,15 @@ function rest_generate( WP_REST_Request $request ) {
 		'schema'  => $request['schema'],
 	);
 
+	// Reserve before graft_pre_generate so an over-limit user cannot trigger a
+	// paid external call inside the filter; refund only if no AI client can run.
+	$budget_day      = gmdate( 'Y-m-d' );
+	$reserved_option = current_user_can( 'manage_options' ) ? null : generate_budget_option( get_current_user_id(), $budget_day );
+	$spent           = spend_generate_call( $budget_day );
+	if ( is_wp_error( $spent ) ) {
+		return $spent;
+	}
+
 	/**
 	 * Short-circuits model generation, e.g. to script responses in tests or
 	 * route requests elsewhere. Return an array `{ output, model }` or a
@@ -507,14 +516,11 @@ function rest_generate( WP_REST_Request $request ) {
 	 */
 	$pre = apply_filters( 'graft_pre_generate', null, $args );
 	if ( null !== $pre ) {
-		$spent = spend_generate_call();
-		if ( is_wp_error( $spent ) ) {
-			return $spent;
-		}
 		return is_wp_error( $pre ) ? $pre : new WP_REST_Response( $pre );
 	}
 
 	if ( ! function_exists( 'wp_ai_client_prompt' ) || ! wp_supports_ai() ) {
+		refund_generate_call( $reserved_option );
 		return new WP_Error( 'graft_ai_unavailable', __( 'AI is not available on this site.', 'graft' ), array( 'status' => 501 ) );
 	}
 	$prompt = wp_ai_client_prompt( $args['prompt'] )
@@ -525,15 +531,12 @@ function rest_generate( WP_REST_Request $request ) {
 		$prompt->using_model_preference( ...$preferred );
 	}
 	if ( ! $prompt->is_supported_for_text_generation() ) {
+		refund_generate_call( $reserved_option );
 		return new WP_Error(
 			'graft_ai_not_configured',
 			__( 'No AI connector is configured for text generation. Configure one under Settings → Connectors.', 'graft' ),
 			array( 'status' => 501 )
 		);
-	}
-	$spent = spend_generate_call();
-	if ( is_wp_error( $spent ) ) {
-		return $spent;
 	}
 	apply_ai_request_timeout( $prompt, $args );
 	$result = $prompt->generate_text_result();
