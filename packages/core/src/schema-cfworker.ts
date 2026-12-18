@@ -15,7 +15,7 @@ import type { SchemaEngine, SchemaError, Validator } from './schema.ts';
  */
 
 /** Entries that only summarize errors reported on their own. */
-const SUMMARIES = new Set(['properties', 'items', 'prefixItems', '$ref', '$dynamicRef', 'allOf', 'false', 'dependentSchemas', 'unevaluatedProperties', 'unevaluatedItems', 'contains', 'then', 'else', 'propertyNames']);
+const SUMMARIES = new Set(['properties', 'items', 'prefixItems', '$ref', '$dynamicRef', 'allOf', 'dependentSchemas', 'unevaluatedProperties', 'unevaluatedItems', 'then', 'else', 'propertyNames']);
 
 const quoted = (text: string, pattern: RegExp) => pattern.exec(text)?.[1];
 
@@ -102,6 +102,8 @@ function toSchemaError(unit: OutputUnit, schema: unknown): SchemaError {
 			return { ...base, params: {}, message: 'must match a schema in anyOf' };
 		case 'oneOf':
 			return { ...base, params: {}, message: 'must match exactly one schema in oneOf' };
+		case 'false':
+			return { ...base, keyword: 'false schema', params: {}, message: 'boolean schema is false' };
 		default:
 			return { ...base, params: {}, message: lower.charAt(0).toLowerCase() + lower.slice(1) };
 	}
@@ -121,8 +123,28 @@ export function cfworkerEngine(): SchemaEngine {
 			const validator = new CfValidator(own, '2020-12', false);
 			const validate: Validator = (data: unknown) => {
 				const result = validator.validate(data);
-				validate.errors = result.valid ? null : result.errors.filter((unit) => !SUMMARIES.has(unit.keyword) && !isDeclaredProperty(unit, reference)).map((unit) => toSchemaError(unit, reference));
-				return result.valid;
+				if (result.valid) {
+					validate.errors = null;
+					return true;
+				}
+				const filtered = result.errors.filter((unit, i) => {
+					if (SUMMARIES.has(unit.keyword) || isDeclaredProperty(unit, reference)) {
+						return false;
+					}
+					// additionalProperties: false emits a trailing `false` unit for the same property.
+					const prev = result.errors[i - 1];
+					if (unit.keyword === 'false' && prev?.keyword === 'additionalProperties' && unit.instanceLocation.startsWith(prev.instanceLocation === '#' ? '#/' : `${prev.instanceLocation}/`)) {
+						return false;
+					}
+					return true;
+				});
+				// Never report a failed validation with an empty error list.
+				const kept = filtered.length > 0 ? filtered : result.errors;
+				validate.errors =
+					kept.length > 0
+						? kept.map((unit) => toSchemaError(unit, reference))
+						: [{ keyword: 'schema', instancePath: '', schemaPath: '#', params: {}, message: 'must match schema' }];
+				return false;
 			};
 			validate.errors = null;
 			return validate;

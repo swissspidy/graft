@@ -123,6 +123,31 @@ describe('schema engines', () => {
 		expect(JSON.stringify(surface)).toBe(before);
 	});
 
+	it('never reports a failed validation with an empty error list on cfworker', () => {
+		setSchemaEngine(cfworkerEngine());
+		const cases: Array<[object | boolean, unknown, string]> = [
+			[false, null, 'false schema'],
+			[{ type: 'object', properties: { x: false } }, { x: 1 }, 'false schema'],
+			[{ type: 'array', items: false }, [1], 'false schema'],
+			[{ type: 'object', unevaluatedProperties: false }, { x: 1 }, 'false schema'],
+			[{ type: 'array', prefixItems: [{ type: 'string' }], unevaluatedItems: false }, ['a', 1], 'false schema'],
+			[{ type: 'object', dependentSchemas: { a: false } }, { a: 1 }, 'false schema'],
+			[{ type: 'array', contains: { const: 1 } }, [2], 'contains'],
+			[{ type: 'array', contains: { const: 1 } }, [], 'contains'],
+		];
+		for (const [schema, data, expectedKeyword] of cases) {
+			const validate = compileSchema(schema);
+			expect(validate(data)).toBe(false);
+			expect(validate.errors?.length).toBeGreaterThan(0);
+			expect(validate.errors?.map((e) => e.keyword)).toContain(expectedKeyword);
+		}
+
+		// A declared `false` property is still reported alongside `additionalProperties: false` without duplicating the extra property.
+		const mixed = compileSchema({ type: 'object', properties: { x: false }, additionalProperties: false });
+		expect(mixed({ x: 1, extra: 2 })).toBe(false);
+		expect(mixed.errors?.map((e) => `${e.instancePath}:${e.keyword}`)).toEqual(['/x:false schema', ':additionalProperties']);
+	});
+
 describe('a deeply nested expression', () => {
 	afterAll(() => setSchemaEngine(ajvEngine()));
 	const nested = (depth: number, leaf: unknown): unknown => (depth === 0 ? leaf : { $not: nested(depth - 1, leaf) });
