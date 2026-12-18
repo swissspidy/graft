@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Capability } from '@swissspidy/graft-core';
-import { buildRequest, CallError, perform, project } from '../src/host/http.ts';
+import { buildRequest, CallError, perform, project, viewerRole } from '../src/host/http.ts';
 import { tasklet } from '../src/apps/tasklet.ts';
 
 const list = tasklet.capabilities['tasks.list']!;
@@ -42,5 +42,35 @@ describe('HTTP bindings', () => {
 			details: ['/tasks/0 is missing "due"'],
 		});
 		await expect(call(200, { tasks: [] })).resolves.toEqual({ tasks: [] });
+	});
+
+	it('handles 204 No Content without throwing graft_drift when output schema permits empty or null', async () => {
+		const noContent = async () => new Response(null, { status: 204 });
+		const nullCap: Capability = {
+			...complete,
+			output: { type: 'null' },
+		};
+		const emptyObjCap: Capability = {
+			...complete,
+			output: { type: 'object', properties: {} },
+		};
+		const requiredCap: Capability = {
+			...complete,
+			output: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
+		};
+
+		await expect(perform(nullCap, { id: 't1' }, 'https://app.example.com', noContent)).resolves.toBeNull();
+		await expect(perform(emptyObjCap, { id: 't1' }, 'https://app.example.com', noContent)).resolves.toEqual({});
+		await expect(perform(requiredCap, { id: 't1' }, 'https://app.example.com', noContent)).rejects.toMatchObject({ code: 'graft_drift' });
+	});
+
+	it('returns undefined from viewerRole() when the endpoint returns non-JSON, malformed JSON, or non-ok status', async () => {
+		const viewer = { binding: { method: 'GET' as const, path: '/api/me' }, role: '/user/role' };
+
+		await expect(viewerRole(viewer, 'https://app.example.com', respond(200, { user: { role: 'editor' } }))).resolves.toBe('editor');
+		await expect(viewerRole(viewer, 'https://app.example.com', async () => new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } }))).resolves.toBeUndefined();
+		await expect(viewerRole(viewer, 'https://app.example.com', async () => new Response('{broken', { status: 200, headers: { 'content-type': 'application/json' } }))).resolves.toBeUndefined();
+		await expect(viewerRole(viewer, 'https://app.example.com', async () => new Response(null, { status: 401 }))).resolves.toBeUndefined();
+		await expect(viewerRole({ binding: viewer.binding, role: '/toString' }, 'https://app.example.com', respond(200, {}))).resolves.toBeUndefined();
 	});
 });

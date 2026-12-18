@@ -142,5 +142,18 @@ describe('the extension manifest with the browser surface', () => {
 		expect(manifest).not.toHaveProperty('minimum_chrome_version');
 		expect(manifest).not.toHaveProperty('version_name');
 		expect(() => extensionManifest([tasklet], '0.0.1', { target: 'firefox', updateUrl: 'http://example.com/updates.json' })).toThrow('https://');
+
+		const appOnlyFirefox = extensionManifest([tasklet], '0.1.0', { target: 'firefox', geckoId: 'custom@example.com' });
+		expect(appOnlyFirefox.permissions).toEqual(['storage']);
+		expect(appOnlyFirefox.background).toEqual({ scripts: ['background.js'], type: 'module' });
+		expect(appOnlyFirefox).not.toHaveProperty('sidebar_action');
+		expect(appOnlyFirefox).not.toHaveProperty('action');
+		expect(appOnlyFirefox.browser_specific_settings).toEqual({
+			gecko: {
+				id: 'custom@example.com',
+				strict_min_version: '140.0',
+				data_collection_permissions: { required: ['none'] },
+			},
+		});
 	});
 });

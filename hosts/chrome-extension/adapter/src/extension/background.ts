@@ -52,17 +52,17 @@ function loadPackaged(): Promise<Packaged> {
 	return packaged;
 }
 
-async function stored(): Promise<Record<string, Installed>> {
-	return ((await browser.storage.local.get('customizations')).customizations as Record<string, Installed> | undefined) ?? {};
-}
-
-async function store(customizations: Record<string, Installed>): Promise<void> {
-	await browser.storage.local.set({ customizations });
-}
-
 // Storage in order (./queue.ts): two changes at once never drop each other.
 const queue = createQueue({ get: (key) => browser.storage.local.get(key), set: (items) => browser.storage.local.set(items) });
 const { update, read } = queue;
+
+async function stored(): Promise<Record<string, Installed>> {
+	return read<Record<string, Installed>>('customizations', {});
+}
+
+async function store(customizations: Record<string, Installed>): Promise<void> {
+	await update<Record<string, Installed>>('customizations', {}, () => customizations);
+}
 
 /**
  * Installs the packaged bundles that validate for a shipped surface. A
@@ -71,8 +71,7 @@ const { update, read } = queue;
  */
 async function installPackaged(): Promise<void> {
 	const { surfaces, bundles } = await loadPackaged();
-	const customizations = await stored();
-	const shipped = new Set<string>();
+	const candidates: Installed[] = [];
 	for (const bundle of bundles) {
 		for (const surface of surfaces) {
 			const { installed, problems } = await fromBundle(bundle, surface, PACKAGED);
@@ -82,13 +81,20 @@ async function installPackaged(): Promise<void> {
 				}
 				continue;
 			}
+			candidates.push(installed);
+		}
+	}
+	await update<Record<string, Installed>>('customizations', {}, (current) => {
+		const next: Record<string, Installed> = { ...current };
+		const shipped = new Set<string>();
+		for (const installed of candidates) {
 			shipped.add(installed.id);
-			const previous = customizations[installed.id];
+			const previous = next[installed.id];
 			if (previous?.from === USER) {
 				continue;
 			}
 			const keep = previous && previous.specHash === installed.specHash && previous.grant;
-			customizations[installed.id] = keep
+			next[installed.id] = keep
 				? {
 						...installed,
 						grant: previous.grant,
@@ -97,15 +103,15 @@ async function installPackaged(): Promise<void> {
 					}
 				: installed;
 		}
-	}
-	// What an update of the extension withdrew, or ships in a form that no longer installs, goes with its grant.
-	// User-installed customizations (`from: 'user'`) are never deleted by extension updates.
-	for (const [id, installed] of Object.entries(customizations)) {
-		if (installed.from === PACKAGED && !shipped.has(id)) {
-			delete customizations[id];
+		// What an update of the extension withdrew, or ships in a form that no longer installs, goes with its grant.
+		// User-installed customizations (`from: 'user'`) are never deleted by extension updates.
+		for (const [id, installed] of Object.entries(next)) {
+			if (installed.from === PACKAGED && !shipped.has(id)) {
+				delete next[id];
+			}
 		}
-	}
-	await store(customizations);
+		return next;
+	});
 	// Woken every 15 minutes to start the triggers that are due; schedules are at least an hour apart. Created
 	// once: creating it again on every start of the service worker would push it back each time, and a busy
 	// browser would never let it fire.
@@ -615,7 +621,17 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 		if (installed) {
 			// Always unapproved on install: human approval happens on the options page.
 			const fresh: Installed = { ...installed, grant: null };
-			await update<Record<string, Installed>>('customizations', {}, (latest) => ({ ...latest, [fresh.id]: fresh }));
+			let shadowedPackaged = false;
+			await update<Record<string, Installed>>('customizations', {}, (latest) => {
+				if (latest[fresh.id]?.from === PACKAGED) {
+					shadowedPackaged = true;
+					return latest;
+				}
+				return { ...latest, [fresh.id]: fresh };
+			});
+			if (shadowedPackaged) {
+				throw new Error(`"${fresh.id}" is shipped with the extension and cannot be replaced by a user bundle.`);
+			}
 			return { id: fresh.id, title: fresh.title };
 		}
 		allProblems.push(...problems);
@@ -784,6 +800,16 @@ async function fromOptions<M extends OptionsMessage>(message: M, now: number = D
 	return handler(message, now);
 }
 
+function isExtensionPage(senderUrl: string, page: 'options.html' | 'sidepanel.html'): boolean {
+	try {
+		const actual = new URL(senderUrl);
+		const expected = new URL(browser.runtime.getURL(page));
+		return actual.origin === expected.origin && actual.pathname === expected.pathname;
+	} catch {
+		return false;
+	}
+}
+
 /** Answers a message from the extension's own content scripts and pages; anything else is refused. */
 async function handle(message: unknown, sender: chrome.runtime.MessageSender): Promise<Reply<unknown>> {
 	try {
@@ -793,11 +819,17 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 		}
 		const own = browser.runtime.getURL('');
 		if (sender.url?.startsWith(own) && !sender.frameId) {
-			const type = String((message as { type?: unknown }).type);
-			if (type.startsWith('panel-')) {
+			if (isExtensionPage(sender.url, 'sidepanel.html')) {
+				const type = String((message as { type?: unknown }).type);
+				if (!type.startsWith('panel-')) {
+					throw new Error('Refused.');
+				}
 				return { ok: true, value: await fromPanel(message as Extract<PageMessage, { type: `panel-${string}` }>) };
 			}
-			return { ok: true, value: await fromOptions(message as OptionsMessage) };
+			if (isExtensionPage(sender.url, 'options.html')) {
+				return { ok: true, value: await fromOptions(message as OptionsMessage) };
+			}
+			throw new Error('Refused.');
 		}
 		// A content script in a top-level page; the URL is the browser's, not something the page says.
 		if (!sender.tab || sender.frameId !== 0 || !sender.url) {

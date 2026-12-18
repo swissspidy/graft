@@ -107,6 +107,17 @@ export async function perform(capability: Capability, input: unknown, origin: st
 	if (!response.ok) {
 		throw new CallError('host_error', `The app answered ${response.status}.`);
 	}
+	if (response.status === 204) {
+		const asNull = checkOutput(capability, null);
+		if (asNull.problems.length === 0) {
+			return asNull.output;
+		}
+		const asEmpty = checkOutput(capability, {});
+		if (asEmpty.problems.length === 0) {
+			return asEmpty.output;
+		}
+		throw new CallError('graft_drift', `The app's answer no longer matches what this customization expects (${asNull.problems.slice(0, 3).join('; ')}).`, asNull.problems);
+	}
 	let body: unknown;
 	try {
 		body = await response.json();
@@ -141,10 +152,15 @@ export async function viewerRole(viewer: { binding: HttpBinding; role: string },
 	if (!response.ok) {
 		return undefined;
 	}
-	const body = (await response.json()) as unknown;
+	let body: unknown;
+	try {
+		body = (await response.json()) as unknown;
+	} catch {
+		return undefined;
+	}
 	const role = viewer.role
 		.replace(/^\//, '')
 		.split('/')
-		.reduce<unknown>((value, key) => (isObject(value) ? value[key] : undefined), body);
+		.reduce<unknown>((value, key) => (isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined), body);
 	return typeof role === 'string' ? role : undefined;
 }
