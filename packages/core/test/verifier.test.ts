@@ -165,6 +165,94 @@ describe('verifyBuild', () => {
 		const result = await verifyBuild({ build, spec: narrow, surface, sandbox: fakeSandbox(), createCan: () => () => true });
 		expect(result.results[0]!.failures[0]).toContain('(graft_not_granted)');
 	});
+
+	it('splits then ops at the first colon and only reloads on reload:page', async () => {
+		for (const op of ['remove-row:ns:open', 'refresh:ns:open']) {
+			const build = await pageBuild();
+			build.data = { 'ns:open': { call: 'items.list', input: { status: 'open' } } };
+			(build.ui.components as Array<Record<string, unknown>>)[2]!.rows = { '@path': '/ns:open/items' };
+			build.events.close!.then = [op];
+			build.checks = [build.checks[1]!];
+			build.refs = extractRefs(build, surface);
+			const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+			expect(result.results[0]!.failures).toEqual([]);
+		}
+
+		// Trailing unknown segments, bare ops without a colon, and non-page reload targets must not touch `open` or reload.
+		const ignored = await pageBuild();
+		ignored.data = {
+			open: { call: 'items.list', input: { status: 'open' } },
+			'': { call: 'items.list', input: { status: 'open' } },
+		};
+		ignored.events.close!.then = ['remove-row:open:extra', 'refresh:open:extra', 'refresh', 'remove-row', 'reload', 'reload:other', 'reload:page:extra'];
+		ignored.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ action: 'close', row: { title: 'Open A' } }],
+				expect: [{ rows: ['Open A'] }],
+			},
+		];
+		ignored.refs = extractRefs(ignored, surface);
+		const sandbox = fakeSandbox();
+		const ignoredResult = await verifyBuild({ build: ignored, spec, surface, sandbox, createCan });
+		expect(ignoredResult.results[0]!.failures).toEqual([]);
+		expect(sandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(2); // initial load of `open` and `""` only
+
+		// A present colon with an empty target still refreshes a declared `""` source.
+		const emptyTarget = structuredClone(ignored);
+		emptyTarget.events.close!.then = ['refresh:'];
+		const emptySandbox = fakeSandbox();
+		await verifyBuild({ build: emptyTarget, spec, surface, sandbox: emptySandbox, createCan });
+		expect(emptySandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(3);
+	});
+
+	it('runs queued refresh ops after remove-row, matching the React renderer', async () => {
+		for (const then of [
+			['refresh:ns:open', 'remove-row:ns:open'],
+			['remove-row:ns:open', 'refresh:ns:open'],
+		]) {
+			const build = await pageBuild();
+			build.data = { 'ns:open': { call: 'items.list', input: { status: 'open' } } };
+			(build.ui.components as Array<Record<string, unknown>>)[2]!.rows = { '@path': '/ns:open/items' };
+			build.events.close!.then = then;
+			build.checks = [
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [{ action: 'close', row: { title: 'Open A' } }],
+					expect: [{ rows: ['Open A'] }],
+				},
+				{
+					criterion: 'empty',
+					fixtures,
+					view_as: 'm',
+					steps: [{ action: 'close', row: { title: 'Open A' } }],
+					expect: [{ rows: [] }],
+				},
+			];
+			build.refs = extractRefs(build, surface);
+			// Server accepts items.close without removing id 1 from the list.
+			const base = fakeSandbox();
+			const sandbox = {
+				...base,
+				async call(user: string, name: string, input: unknown) {
+					if (name === 'items.close') {
+						base.calls.push(`${user} ${name}`);
+						return { id: 1, title: 'Open A', status: 'open' };
+					}
+					return base.call(user, name, input);
+				},
+			};
+			const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+			expect(result.results[0]!.failures).toEqual([]);
+			expect(result.results[1]!.passed).toBe(false);
+			expect(result.results[1]!.failures[0]).toContain('found "Open A"');
+			expect(base.calls.filter((c) => c === 'm items.list')).toHaveLength(4); // initial + refresh for each of the 2 checks
+		}
+	});
 });
 
 describe('verificationProblem', () => {

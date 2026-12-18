@@ -391,8 +391,10 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 			error('build-invalid-value', `${path}/input`, `Input for "${binding.call}": ${problem}.`);
 		}
 		(binding.then ?? []).forEach((op, i) => {
-			const [kind, target, ...rest] = op.split(':');
-			const ok = rest.length === 0 && ((kind === 'reload' && target === 'page') || ((kind === 'refresh' || kind === 'remove-row') && target !== undefined && Object.hasOwn(build.data, target)));
+			const sep = op.indexOf(':');
+			const kind = sep === -1 ? op : op.slice(0, sep);
+			const target = sep === -1 ? undefined : op.slice(sep + 1);
+			const ok = (kind === 'reload' && target === 'page') || ((kind === 'refresh' || kind === 'remove-row') && target !== undefined && Object.hasOwn(build.data, target));
 			if (!ok) {
 				error('build-unknown-data', `${path}/then/${i}`, `"${op}" is not "refresh:<source>", "remove-row:<source>" or "reload:page".`);
 			}
