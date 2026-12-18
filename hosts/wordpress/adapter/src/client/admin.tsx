@@ -141,6 +141,8 @@ function Version({
 }) {
 	const Heading = level === 3 ? 'h3' : 'h4';
 	const current = config.surface ? version.builds[config.surface.hash] : undefined;
+	const currentFormat = current ? uiFormatOf(current.build) : undefined;
+	const currentOutdated = Boolean(current && (!currentFormat || currentFormat.outdated?.(current.build)));
 	const granted = version.grant?.scopes ?? [];
 	const needed = [...new Set([...version.manifest.permissions, ...(current?.build.refs.scopes ?? [])])];
 	const criteria = new Map(parseSpec(version.source).criteria.map((c) => [c.id, c.text]));
@@ -153,7 +155,7 @@ function Version({
 				{` · version ${version.version}`}
 				{version.unverified ? ' · not verified' : ''}
 				{current
-					? ` · build ${current.build.provenance.strategy ?? 'compiled'}${current.verification?.passed ? ', verified' : ', not verified yet'}`
+					? ` · build ${current.build.provenance.strategy ?? 'compiled'}${current.verification?.passed ? ', verified' : ', not verified yet'}${currentOutdated ? ', earlier UI protocol' : ''}`
 					: ' · no build for this WordPress'}
 			</p>
 			{/* An active customization that shows nowhere: the other states say why themselves. */}
@@ -165,6 +167,13 @@ function Version({
 			{/* Check and upgrade does not replace a build a maintainer shipped; one made on this site it does (ADR 0019). */}
 			{managed && version.state === 'upgrading' && current?.verification?.runner === 'managed' ? (
 				<p data-graft-managed-upgrade="">Its maintainer replaces this build with their next bundle.</p>
+			) : null}
+			{!managed && !own && version.state === 'building' ? (
+				<p className="description" data-graft-building-help="">
+					{current && !current.verification?.passed && !currentOutdated
+						? 'Verify this build (for example with graft site verify) before approving it.'
+						: `It stays off until version ${version.version} has a verified build for this site's current surface and UI protocol. Attach one via POST /graft/v1/specs/${version.spec_id}/versions/${version.version}/builds, then approve it.`}
+				</p>
 			) : null}
 
 			<Heading>Permissions</Heading>
@@ -268,6 +277,27 @@ function Version({
 	);
 }
 
+/** Notice shown after promoting a personal customization, reflecting whether it is ready to approve. */
+export function promoteMessage(
+	title: string,
+	promoted: Pick<VersionRecord, 'spec_id' | 'version' | 'state'>,
+	hasSurface: boolean,
+): { message: string; ready: boolean } {
+	if (promoted.state === 'needs_approval') {
+		return {
+			ready: true,
+			message: `Promoted "${title}" to a site-wide customization. Review its permissions and approve it to put it live.`,
+		};
+	}
+	const endpoint = `POST /graft/v1/specs/${promoted.spec_id}/versions/${promoted.version}/builds`;
+	return {
+		ready: false,
+		message: hasSurface
+			? `Promoted "${title}" to a site-wide customization. It stays off until version ${promoted.version} has a verified build for this site's current surface and UI protocol. Attach one via ${endpoint}, then approve it to put it live.`
+			: `Promoted "${title}" to a site-wide customization. It stays off until this site's surface is recorded and version ${promoted.version} has a verified build for it. Attach one via ${endpoint}, then approve it to put it live.`,
+	};
+}
+
 function App({ config }: { config: AdminConfig }) {
 	// Older plugin code sent no flag: this screen was the administrator's alone.
 	const admin = config.admin !== false;
@@ -277,7 +307,7 @@ function App({ config }: { config: AdminConfig }) {
 	const [authoring, setAuthoring] = useState(false);
 	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
 	const [importing, setImporting] = useState(false);
-	const [saved, setSaved] = useState<string | null>(null);
+	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
 
 	const notify = useCallback((content: string, status: 'error' | 'success' | 'info' = 'info') => {
@@ -405,10 +435,10 @@ function App({ config }: { config: AdminConfig }) {
 		setBusy(spec.spec_id);
 		setError(null);
 		try {
-			await apiFetch({ path: `/graft/v1/specs/${spec.spec_id}/promote`, method: 'POST' });
-			const message = `Promoted "${spec.title}" to a site-wide customization. Review its permissions and approve it to put it live.`;
-			setSaved(message);
-			notify(message, 'success');
+			const promoted = await apiFetch<VersionRecord>({ path: `/graft/v1/specs/${spec.spec_id}/promote`, method: 'POST' });
+			const { message, ready } = promoteMessage(spec.title, promoted, Boolean(config.surface));
+			setSaved({ message, status: ready ? 'success' : 'warning' });
+			notify(message, ready ? 'success' : 'info');
 			await load();
 		} catch (e) {
 			const message = (e as { message?: string }).message ?? 'Could not promote this customization.';
@@ -474,8 +504,8 @@ function App({ config }: { config: AdminConfig }) {
 				</Notice>
 			) : null}
 			{saved ? (
-				<Notice status="success" onRemove={() => setSaved(null)}>
-					{saved}
+				<Notice status={saved.status} onRemove={() => setSaved(null)}>
+					{saved.message}
 				</Notice>
 			) : null}
 			{config.surface && !authoring && !importing && config.policy.authoring ? (
@@ -517,7 +547,7 @@ function App({ config }: { config: AdminConfig }) {
 							onCancel={() => setImporting(false)}
 							onImported={(message) => {
 								setImporting(false);
-								setSaved(message);
+								setSaved({ message, status: 'success' });
 								notify(message, 'success');
 								void load();
 							}}
@@ -559,7 +589,7 @@ function App({ config }: { config: AdminConfig }) {
 							onSaved={(message) => {
 								setAuthoring(false);
 								setAuthoringHandoff(undefined);
-								setSaved(message);
+								setSaved({ message, status: 'success' });
 								notify(message, 'success');
 								void load();
 							}}

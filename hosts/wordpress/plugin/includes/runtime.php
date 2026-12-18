@@ -43,16 +43,29 @@ function applies_to_user( array $record, WP_User $user ): bool {
 }
 
 /**
+ * Clears the per-request cache of servable specs.
+ */
+function clear_servable_cache(): void {
+	servable_specs( false, true );
+}
+
+/**
  * Active specs that have a build for the current surface and apply to the
  * current user, keyed by spec id. Each entry has the version record and the
  * build for this surface.
  *
+ * @param bool $refresh Recompute for the current user instead of using the cached result.
+ * @param bool $clear   Clear the cache for all users and return an empty array.
  * @return array<string, array{record: array<string, mixed>, build: array<string, mixed>}>
  */
-function servable_specs(): array {
+function servable_specs( bool $refresh = false, bool $clear = false ): array {
 	static $cache = array();
+	if ( $clear ) {
+		$cache = array();
+		return array();
+	}
 	$user_id = get_current_user_id();
-	if ( isset( $cache[ $user_id ] ) ) {
+	if ( ! $refresh && isset( $cache[ $user_id ] ) ) {
 		return $cache[ $user_id ];
 	}
 	$servable = array();
@@ -174,14 +187,19 @@ function enqueue_runtime(): void {
 
 	$specs     = array();
 	$servable  = servable_specs();
+	$surface   = current_surface();
+	$hash      = $surface ? (string) $surface['hash'] : '';
 	$with_a2ui = false;
 	foreach ( array_keys( $rendered ) as $spec_id ) {
 		if ( isset( $servable[ $spec_id ] ) ) {
+			$record            = $servable[ $spec_id ]['record'];
+			$version           = get_version_post( $spec_id, (int) $record['version'] );
+			$stored_build      = $version && '' !== $hash ? ( stored_builds( $version->ID )->{ $hash }->build ?? null ) : null;
 			$specs[ $spec_id ] = array(
-				'build'  => $servable[ $spec_id ]['build'],
-				'scopes' => (object) usable_scopes( $servable[ $spec_id ]['record'] ),
+				'build'  => null !== $stored_build ? $stored_build : $servable[ $spec_id ]['build'],
+				'scopes' => (object) usable_scopes( $record ),
 			);
-			$with_a2ui = $with_a2ui || isset( $servable[ $spec_id ]['build']['ui'] );
+			$with_a2ui         = $with_a2ui || isset( $servable[ $spec_id ]['build']['ui'] );
 		}
 	}
 
@@ -197,8 +215,7 @@ function enqueue_runtime(): void {
 	}
 	wp_enqueue_script( 'graft-runtime', plugins_url( 'build/runtime.js', __DIR__ ), $deps, $asset['version'], true );
 	wp_enqueue_style( 'wp-components' );
-	$config  = array( 'specs' => (object) $specs );
-	$surface = current_surface();
+	$config = array( 'specs' => (object) $specs );
 	if ( $editor ) {
 		// Reads may run while the editor has unsaved changes; everything
 		// else waits for a save (see editorGuard in the client).
@@ -331,7 +348,7 @@ function register_admin_screen(): void {
 			$asset = require $asset_file;
 			wp_enqueue_script( 'graft-admin', plugins_url( 'build/admin.js', __DIR__ ), $asset['dependencies'], $asset['version'], true );
 			wp_enqueue_style( 'wp-components' );
-			$surface           = current_surface();
+			$surface           = current_surface_object();
 			$playground_file   = dirname( __DIR__ ) . '/build/playground-client.asset.php';
 			$playground_client = is_readable( $playground_file ) ? require $playground_file : array( 'version' => '' );
 			wp_add_inline_script(

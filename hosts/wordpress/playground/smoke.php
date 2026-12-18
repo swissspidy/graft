@@ -1346,19 +1346,26 @@ $classified = $ai_classify_ability ? $ai_classify_ability->execute( array( 'text
 $extracted  = $ai_extract_ability ? $ai_extract_ability->execute( array( 'text' => 'Budget review', 'instruction' => 'Topic', 'fields' => array( 'topic' ) ) ) : null;
 remove_filter( 'graft_pre_ai_classify', $ai_classify_stub );
 remove_filter( 'graft_pre_ai_extract', $ai_extract_stub );
-$budget_opt     = Graft\ai_capability_budget_option();
+$budget_opt = Graft\ai_capability_budget_option();
+delete_option( $budget_opt );
+$no_connector_classify = $ai_classify_ability ? $ai_classify_ability->execute( array( 'text' => 'Deadline tonight', 'instruction' => 'Urgency', 'labels' => array( 'urgent', 'normal' ) ) ) : null;
+$no_connector_extract  = $ai_extract_ability ? $ai_extract_ability->execute( array( 'text' => 'Budget review', 'instruction' => 'Topic', 'fields' => array( 'topic' ) ) ) : null;
+$budget_after_501      = get_option( $budget_opt, '0' );
 update_option( $budget_opt, '2', false );
 $positive_limit = static fn() => 2;
 add_filter( 'graft_ai_capability_daily_limit', $positive_limit );
-$over_budget = $ai_classify_ability ? $ai_classify_ability->execute( array( 'text' => 'Deadline tonight', 'instruction' => 'Urgency', 'labels' => array( 'urgent', 'normal' ) ) ) : null;
+$over_budget = Graft\spend_ai_capability_call();
 remove_filter( 'graft_ai_capability_daily_limit', $positive_limit );
 delete_option( $budget_opt );
 check(
-	'ai.classify and ai.extract execute with strict schemas and enforce positive daily budget',
+	'ai.classify and ai.extract execute with strict schemas, do not burn budget on 501, and enforce positive daily budget',
 	is_array( $classified ) && 'urgent' === ( $classified['label'] ?? null )
 		&& is_array( $extracted ) && 'budget' === ( $extracted['values']['topic'] ?? null )
+		&& is_wp_error( $no_connector_classify ) && 'graft_ai_not_configured' === $no_connector_classify->get_error_code()
+		&& is_wp_error( $no_connector_extract ) && 'graft_ai_not_configured' === $no_connector_extract->get_error_code()
+		&& '0' === (string) $budget_after_501
 		&& is_wp_error( $over_budget ) && 'graft_ai_budget_exceeded' === $over_budget->get_error_code(),
-	array( $classified, $extracted, is_wp_error( $over_budget ) ? $over_budget->get_error_code() : $over_budget )
+	array( $classified, $extracted, $budget_after_501, is_wp_error( $over_budget ) ? $over_budget->get_error_code() : $over_budget )
 );
 
 // AI request timeout and timeout/network error normalization.
@@ -1459,6 +1466,752 @@ check(
 		&& array( array( 'anthropic', 'claude-sonnet-4-6' ) ) === $pinned_prefs
 		&& '' === ( $ai_settings_reset['data']['model'] ?? null ),
 	array( $auto_prefs, $ai_settings_denied, $ai_settings_saved, $pinned_prefs )
+);
+
+// ---------------------------------------------------------------------------
+// Regressions: H1 (MCP & inherited-grant policy), H2 ({} preservation),
+// H3 (AI delimiter, per-user cap, option pruning), M1 (servable_specs cache),
+// M2 (generate bounds & no 501 quota burn), M4 (promote_spec surface & hook).
+// ---------------------------------------------------------------------------
+
+// H1: MCP graft/save-spec enforces policy_allows_manifest() & policy_allows_changing(),
+// and attach_build() enforces policy_allows_manifest() before auto-activating via inherited grant.
+wp_set_current_user( $admin );
+$h1_policy = static fn( array $p ): array => array_merge(
+	$p,
+	array(
+		'authoring' => true,
+		'slots'     => array( 'dashboard.widget' ),
+		'scopes'    => array( 'posts:read' ),
+		'triggers'  => false,
+	)
+);
+add_filter( 'graft_policy', $h1_policy, 20 );
+$h1_slot_res = $mcp_save->execute(
+	array(
+		'source'   => $waiting['source'],
+		'title'    => 'Disallowed slot',
+		'manifest' => array_merge(
+			$waiting['manifest'],
+			array(
+				'id'    => 'mcp-bad-slot',
+				'mount' => array( 'slot' => 'post.editor.panel', 'title' => 'Nope' ),
+			)
+		),
+	)
+);
+$h1_scope_res = $mcp_save->execute(
+	array(
+		'source'   => $waiting['source'],
+		'title'    => 'Disallowed scope',
+		'manifest' => array_merge(
+			$waiting['manifest'],
+			array(
+				'id'          => 'mcp-bad-scope',
+				'mount'       => array( 'slot' => 'dashboard.widget', 'title' => 'Ok' ),
+				'permissions' => array( 'posts:read', 'posts.status:write' ),
+			)
+		),
+	)
+);
+remove_filter( 'graft_policy', $h1_policy, 20 );
+check(
+	'MCP graft/save-spec enforces policy_allows_manifest for slots and scopes',
+	is_wp_error( $h1_slot_res ) && 'graft_policy_slot' === $h1_slot_res->get_error_code()
+		&& is_wp_error( $h1_scope_res ) && 'graft_policy_scope' === $h1_scope_res->get_error_code(),
+	array(
+		is_wp_error( $h1_slot_res ) ? $h1_slot_res->get_error_code() : $h1_slot_res,
+		is_wp_error( $h1_scope_res ) ? $h1_scope_res->get_error_code() : $h1_scope_res,
+	)
+);
+
+// Defense in depth: an active v1 spec whose v2 inherits its grant cannot auto-activate
+// when policy is tightened to disallow v2's slot.
+$h1_open_policy = static fn( array $p ): array => array_merge(
+	$p,
+	array(
+		'authoring' => true,
+		'slots'     => null,
+		'scopes'    => null,
+	)
+);
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$h1_src_v1                  = str_replace( 'id: waiting-posts', 'id: h1-tightened', $waiting['source'] );
+$h1_man_v1                  = $waiting['manifest'];
+$h1_man_v1['id']            = 'h1-tightened';
+$h1_man_v1['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'H1 V1' );
+$h1_man_v1['permissions']   = array( 'posts:read' );
+$h1_bld_v1                  = $waiting['build'];
+$h1_bld_v1['spec']          = array( 'id' => 'h1-tightened', 'hash' => Graft\hash_spec( $h1_src_v1 ) );
+$h1_bld_v1['surface']['hash'] = Graft\current_surface()['hash'];
+$h1_bld_v1['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'H1 V1' );
+Graft\create_version( array( 'source' => $h1_src_v1, 'title' => 'H1 V1', 'manifest' => $h1_man_v1 ) );
+Graft\attach_build( 'h1-tightened', 1, $h1_bld_v1, array( 'passed' => true ) );
+Graft\approve_version( 'h1-tightened', 1 );
+$h1_src_v2                  = $h1_src_v1 . "\n<!-- v2 -->\n";
+$h1_man_v2                  = $h1_man_v1;
+$h1_man_v2['mount']         = array( 'slot' => 'admin.page', 'menu' => array( 'parent' => 'posts', 'title' => 'H1 V2' ) );
+$h1_bld_v2                  = $h1_bld_v1;
+$h1_bld_v2['spec']          = array( 'id' => 'h1-tightened', 'hash' => Graft\hash_spec( $h1_src_v2 ) );
+$h1_bld_v2['mount']         = $h1_man_v2['mount'];
+Graft\create_version( array( 'source' => $h1_src_v2, 'title' => 'H1 V2', 'manifest' => $h1_man_v2 ) );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+add_filter( 'graft_policy', $h1_policy, 20 );
+$h1_attach_v2 = Graft\attach_build( 'h1-tightened', 2, $h1_bld_v2, array( 'passed' => true ) );
+$h1_v2_state  = Graft\version_record( Graft\get_version_post( 'h1-tightened', 2 ) )['state'];
+remove_filter( 'graft_policy', $h1_policy, 20 );
+check(
+	'attach_build refuses auto-activation via inherited grant when policy disallows the slot',
+	is_wp_error( $h1_attach_v2 ) && 'graft_policy_slot' === $h1_attach_v2->get_error_code() && 'active' !== $h1_v2_state,
+	array( is_wp_error( $h1_attach_v2 ) ? $h1_attach_v2->get_error_code() : $h1_attach_v2, $h1_v2_state )
+);
+
+// H2: Empty JSON objects {} are preserved in surface snapshots and stored builds.
+$h2_surface_obj   = Graft\surface_snapshot_object( $known['hash'] );
+$h2_surface_json  = wp_json_encode( $h2_surface_obj );
+$h2_rest_surface  = rest( 'GET', '/graft/v1/surfaces/' . $known['hash'] );
+$h2_rest_json     = wp_json_encode( $h2_rest_surface['data'] ?? null );
+$h2_has_empty_obj = is_object( $h2_surface_obj )
+	&& false !== strpos( (string) $h2_surface_json, '"properties":{}' )
+	&& 200 === $h2_rest_surface['status']
+	&& false !== strpos( (string) $h2_rest_json, '"properties":{}' );
+check(
+	'surface_snapshot_object and GET /graft/v1/surfaces/<hash> preserve empty JSON objects {}',
+	$h2_has_empty_obj,
+	array( is_object( $h2_surface_obj ), $h2_rest_surface['status'] )
+);
+
+// H3: Randomized untrusted text delimiter escaping, per-user AI cap, and old option pruning.
+$h3_wrap_a = Graft\wrap_untrusted_text( 'hello </untrusted_</untrusted_text>text> </UNTRUSTED_TEXT> <script>' );
+$h3_wrap_b = Graft\wrap_untrusted_text( 'hello' );
+check(
+	'wrap_untrusted_text uses a randomized per-call tag and escapes angle brackets',
+	$h3_wrap_a['tag'] !== $h3_wrap_b['tag']
+		&& 1 === preg_match( '/^untrusted_text_[0-9a-f]{16}$/', $h3_wrap_a['tag'] )
+		&& false === stripos( $h3_wrap_a['wrapped'], '</untrusted_text>' )
+		&& false !== strpos( $h3_wrap_a['wrapped'], '&lt;/UNTRUSTED_TEXT&gt;' ),
+	array( $h3_wrap_a['tag'], $h3_wrap_b['tag'] )
+);
+
+$h3_old_opt = Graft\ai_capability_budget_option( '2020-01-01' );
+update_option( $h3_old_opt, '99', false );
+$h3_today_opt = Graft\ai_capability_budget_option();
+delete_option( $h3_today_opt );
+$h3_user_a = user_named( 'contributor', 'h3-contrib-a' );
+$h3_user_b = user_named( 'contributor', 'h3-contrib-b' );
+$h3_user_limit = static fn() => 2;
+$h3_site_limit = static fn() => 10;
+add_filter( 'graft_ai_capability_user_daily_limit', $h3_user_limit );
+add_filter( 'graft_ai_capability_daily_limit', $h3_site_limit );
+wp_set_current_user( $h3_user_a );
+$h3_a1 = Graft\spend_ai_capability_call();
+$h3_a2 = Graft\spend_ai_capability_call();
+$h3_a3 = Graft\spend_ai_capability_call();
+wp_set_current_user( $h3_user_b );
+$h3_b1 = Graft\spend_ai_capability_call();
+$h3_old_gone = false === get_option( $h3_old_opt, false );
+remove_filter( 'graft_ai_capability_user_daily_limit', $h3_user_limit );
+remove_filter( 'graft_ai_capability_daily_limit', $h3_site_limit );
+delete_option( $h3_today_opt );
+delete_option( Graft\ai_capability_user_budget_option( $h3_user_a ) );
+delete_option( Graft\ai_capability_user_budget_option( $h3_user_b ) );
+wp_set_current_user( $admin );
+check(
+	'AI capability per-user cap isolates contributors from site-wide budget and prunes prior-day options',
+	true === $h3_a1 && true === $h3_a2
+		&& is_wp_error( $h3_a3 ) && 'graft_ai_user_budget_exceeded' === $h3_a3->get_error_code()
+		&& true === $h3_b1
+		&& $h3_old_gone,
+	array( $h3_a1, $h3_a2, is_wp_error( $h3_a3 ) ? $h3_a3->get_error_code() : $h3_a3, $h3_b1, $h3_old_gone )
+);
+
+// M1: servable_specs() cache invalidates immediately on graft_spec_transition.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+wp_set_current_user( $admin );
+$m1_before = Graft\servable_specs();
+$m1_had    = isset( $m1_before['h1-tightened'] );
+Graft\apply_event( 'h1-tightened', 1, 'archive' );
+$m1_after  = Graft\servable_specs();
+$m1_gone   = ! isset( $m1_after['h1-tightened'] );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+check(
+	'servable_specs cache invalidates on graft_spec_transition in the same request',
+	$m1_had && $m1_gone,
+	array( $m1_had, $m1_gone )
+);
+
+// M2: /graft/v1/generate rejects oversized prompt/system and does not burn user quota on 501.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$m2_user = user_named( 'contributor', 'm2-contrib' );
+wp_set_current_user( $m2_user );
+$m2_big_prompt = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => str_repeat( 'a', 131073 ),
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$m2_big_system = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => str_repeat( 's', 65537 ),
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$m2_gen_opt = Graft\generate_budget_option( $m2_user );
+delete_option( $m2_gen_opt );
+$m2_501 = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$m2_quota_after_501 = get_option( $m2_gen_opt, false );
+delete_option( $m2_gen_opt );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+wp_set_current_user( $admin );
+check(
+	'/graft/v1/generate rejects oversized system/prompt and does not burn user quota on 501',
+	400 === $m2_big_prompt['status']
+		&& 400 === $m2_big_system['status']
+		&& 501 === $m2_501['status']
+		&& '0' === (string) $m2_quota_after_501,
+	array( $m2_big_prompt['status'], $m2_big_system['status'], $m2_501['status'], $m2_quota_after_501 )
+);
+
+// M4: promote_spec() checks current-surface build (not outdated surface) and fires graft_spec_transition.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+wp_set_current_user( $self );
+$m4_src                  = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: m4-outdated-personal', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$m4_man                  = $waiting['manifest'];
+$m4_man['id']            = 'm4-outdated-personal';
+$m4_man['audience']      = array( 'editor', 'administrator', 'contributor' );
+$m4_bld                  = $waiting['build'];
+$m4_bld['spec']          = array( 'id' => 'm4-outdated-personal', 'hash' => Graft\hash_spec( $m4_src ) );
+$m4_bld['surface']['hash'] = Graft\current_surface()['hash'];
+Graft\create_version( array( 'source' => $m4_src, 'title' => 'M4 Personal', 'manifest' => $m4_man, 'scope' => array( 'type' => 'user' ) ) );
+Graft\attach_build( 'm4-outdated-personal', 1, $m4_bld, array( 'passed' => true ) );
+// Replace stored build key with an outdated surface hash so current_surface() has no verified build.
+$m4_post   = Graft\get_version_post( 'm4-outdated-personal', 1 );
+$m4_old    = new stdClass();
+$m4_old->{'sha256:' . str_repeat( '0', 64 )} = (object) array(
+	'build'        => $m4_bld,
+	'verification' => array( 'passed' => true ),
+	'attached'     => gmdate( 'c' ),
+);
+Graft\set_json_meta( $m4_post->ID, '_graft_builds', $m4_old );
+wp_set_current_user( $admin );
+$m4_transitions = array();
+$m4_listener    = static function ( string $next, string $prev, string $event ) use ( &$m4_transitions ): void {
+	$m4_transitions[] = array( $prev, $next, $event );
+};
+add_action( 'graft_spec_transition', $m4_listener, 10, 3 );
+$m4_promoted = Graft\promote_spec( 'm4-outdated-personal' );
+remove_action( 'graft_spec_transition', $m4_listener, 10 );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+check(
+	'promote_spec moves a spec without a current-surface verified build to building and fires graft_spec_transition',
+	is_array( $m4_promoted )
+		&& 'building' === ( $m4_promoted['state'] ?? null )
+		&& array( array( 'active', 'building', 'promote' ) ) === $m4_transitions,
+	array( $m4_promoted, $m4_transitions )
+);
+
+// M5 Iter 2 regression 1: automated triggers / service user are exempt from per-user AI cap and governed by site-wide cap.
+$r2_today_opt = Graft\ai_capability_budget_option();
+delete_option( $r2_today_opt );
+$r2_svc_id = Graft\service_user_id();
+delete_option( Graft\ai_capability_user_budget_option( $r2_svc_id ) );
+$r2_user_limit = static fn() => 2;
+$r2_site_limit = static fn() => 4;
+add_filter( 'graft_ai_capability_user_daily_limit', $r2_user_limit );
+add_filter( 'graft_ai_capability_daily_limit', $r2_site_limit );
+$r2_svc_results = Graft\as_service_user(
+	array( 'ai:read' ),
+	static function (): array {
+		return array(
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+		);
+	}
+);
+remove_filter( 'graft_ai_capability_user_daily_limit', $r2_user_limit );
+remove_filter( 'graft_ai_capability_daily_limit', $r2_site_limit );
+delete_option( $r2_today_opt );
+delete_option( Graft\ai_capability_user_budget_option( $r2_svc_id ) );
+check(
+	'as_service_user is exempt from per-user AI capability cap and governed by site-wide cap',
+	true === $r2_svc_results[0]
+		&& true === $r2_svc_results[1]
+		&& true === $r2_svc_results[2]
+		&& true === $r2_svc_results[3]
+		&& is_wp_error( $r2_svc_results[4] )
+		&& 'graft_ai_budget_exceeded' === $r2_svc_results[4]->get_error_code(),
+	array_map( static fn( $r ) => is_wp_error( $r ) ? $r->get_error_code() : $r, $r2_svc_results )
+);
+
+// M5 Iter 2 regression 2: raw SQL option writes clear notoptions and alloptions caches so get_option() stays coherent.
+$r2_cache_user    = user_named( 'contributor', 'r2-cache-contrib' );
+$r2_gen_opt       = Graft\generate_budget_option( $r2_cache_user );
+$r2_ai_user_opt   = Graft\ai_capability_user_budget_option( $r2_cache_user );
+$r2_ai_site_opt   = Graft\ai_capability_budget_option();
+delete_option( $r2_gen_opt );
+delete_option( $r2_ai_user_opt );
+delete_option( $r2_ai_site_opt );
+// Prime notoptions cache with misses.
+$r2_gen_miss     = get_option( $r2_gen_opt, false );
+$r2_ai_user_miss = get_option( $r2_ai_user_opt, false );
+$r2_ai_site_miss = get_option( $r2_ai_site_opt, false );
+wp_set_current_user( $r2_cache_user );
+Graft\spend_generate_call();
+Graft\spend_ai_capability_call();
+$r2_gen_after_notopt     = get_option( $r2_gen_opt, false );
+$r2_ai_user_after_notopt = get_option( $r2_ai_user_opt, false );
+$r2_ai_site_after_notopt = get_option( $r2_ai_site_opt, false );
+// Prime alloptions cache with an autoloaded option.
+delete_option( $r2_gen_opt );
+add_option( $r2_gen_opt, '0', '', true );
+wp_load_alloptions( true );
+$r2_gen_before_allopt = get_option( $r2_gen_opt, false );
+Graft\spend_generate_call();
+$r2_gen_after_allopt = get_option( $r2_gen_opt, false );
+delete_option( $r2_gen_opt );
+delete_option( $r2_ai_user_opt );
+delete_option( $r2_ai_site_opt );
+wp_set_current_user( $admin );
+check(
+	'raw SQL budget updates evict notoptions and alloptions caches for coherent get_option reads',
+	false === $r2_gen_miss
+		&& false === $r2_ai_user_miss
+		&& false === $r2_ai_site_miss
+		&& '1' === (string) $r2_gen_after_notopt
+		&& '1' === (string) $r2_ai_user_after_notopt
+		&& '1' === (string) $r2_ai_site_after_notopt
+		&& '0' === (string) $r2_gen_before_allopt
+		&& '1' === (string) $r2_gen_after_allopt,
+	array(
+		$r2_gen_after_notopt,
+		$r2_ai_user_after_notopt,
+		$r2_ai_site_after_notopt,
+		$r2_gen_before_allopt,
+		$r2_gen_after_allopt,
+	)
+);
+
+// M5 Iter 2 regression 3: pass-through graft_pre_generate returning null does not burn quota on 501,
+// while a short-circuiting graft_pre_generate still charges quota.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_pre_user = user_named( 'contributor', 'r2-pre-gen-contrib' );
+$r2_pre_opt  = Graft\generate_budget_option( $r2_pre_user );
+delete_option( $r2_pre_opt );
+wp_set_current_user( $r2_pre_user );
+$r2_passthrough = static fn( $pre ) => $pre;
+add_filter( 'graft_pre_generate', $r2_passthrough );
+$r2_pass_res = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_pass = get_option( $r2_pre_opt, false );
+remove_filter( 'graft_pre_generate', $r2_passthrough );
+$r2_short_calls  = 0;
+$r2_shortcircuit = static function () use ( &$r2_short_calls ) {
+	++$r2_short_calls;
+	return array(
+		'output' => (object) array( 'ok' => true ),
+		'model'  => 'stub',
+	);
+};
+$r2_limit_one    = static fn() => 1;
+add_filter( 'graft_pre_generate', $r2_shortcircuit );
+add_filter( 'graft_personal_generate_limit', $r2_limit_one );
+$r2_short_res = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_short = get_option( $r2_pre_opt, false );
+$r2_over_res          = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_over  = get_option( $r2_pre_opt, false );
+remove_filter( 'graft_pre_generate', $r2_shortcircuit );
+remove_filter( 'graft_personal_generate_limit', $r2_limit_one );
+// With 1 call already spent and room left, a 501 refunds back to 1 (not 0 or 2).
+$r2_pass_after_one   = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_pass2 = get_option( $r2_pre_opt, false );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+delete_option( $r2_pre_opt );
+wp_set_current_user( $admin );
+check(
+	'graft_pre_generate pass-through returning null does not burn quota on 501 while short-circuit charges quota',
+	501 === $r2_pass_res['status']
+		&& '0' === (string) $r2_quota_after_pass
+		&& 200 === $r2_short_res['status']
+		&& '1' === (string) $r2_quota_after_short
+		&& 501 === $r2_pass_after_one['status']
+		&& '1' === (string) $r2_quota_after_pass2,
+	array( $r2_pass_res['status'], $r2_quota_after_pass, $r2_short_res['status'], $r2_quota_after_short, $r2_pass_after_one['status'], $r2_quota_after_pass2 )
+);
+check(
+	'graft_pre_generate is skipped once the user has reached their daily generate limit',
+	429 === $r2_over_res['status']
+		&& 'graft_generate_limit' === $r2_over_res['code']
+		&& 1 === $r2_short_calls
+		&& '1' === (string) $r2_quota_after_over,
+	array( $r2_over_res['status'], $r2_over_res['code'] ?? null, $r2_short_calls, $r2_quota_after_over )
+);
+
+// M5 Iter 2 regression 4: attach_build in upgrading state enforces tightened graft_policy.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_upg_src                  = str_replace( 'id: waiting-posts', 'id: r2-upgrading-policy', $waiting['source'] );
+$r2_upg_man                  = $waiting['manifest'];
+$r2_upg_man['id']            = 'r2-upgrading-policy';
+$r2_upg_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Upgrading V1' );
+$r2_upg_man['permissions']   = array( 'posts:read' );
+$r2_upg_bld                  = $waiting['build'];
+$r2_upg_bld['spec']          = array( 'id' => 'r2-upgrading-policy', 'hash' => Graft\hash_spec( $r2_upg_src ) );
+$r2_upg_bld['surface']['hash'] = Graft\current_surface()['hash'];
+$r2_upg_bld['mount']         = $r2_upg_man['mount'];
+Graft\create_version( array( 'source' => $r2_upg_src, 'title' => 'Upgrading V1', 'manifest' => $r2_upg_man ) );
+Graft\attach_build( 'r2-upgrading-policy', 1, $r2_upg_bld, array( 'passed' => true ) );
+Graft\approve_version( 'r2-upgrading-policy', 1 );
+Graft\transition( Graft\get_version_post( 'r2-upgrading-policy', 1 ), 'host_changed' );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_tight_slot_policy = static fn( array $p ): array => array_merge(
+	$p,
+	array(
+		'authoring' => true,
+		'slots'     => array( 'post.editor.panel' ),
+		'scopes'    => array( 'posts:read' ),
+	)
+);
+add_filter( 'graft_policy', $r2_tight_slot_policy, 20 );
+$r2_upg_attach = Graft\attach_build( 'r2-upgrading-policy', 1, $r2_upg_bld, array( 'passed' => true ) );
+$r2_upg_state  = Graft\version_record( Graft\get_version_post( 'r2-upgrading-policy', 1 ) )['state'];
+remove_filter( 'graft_policy', $r2_tight_slot_policy, 20 );
+check(
+	'attach_build refuses auto-activation in upgrading state when policy disallows the slot',
+	is_wp_error( $r2_upg_attach )
+		&& 'graft_policy_slot' === $r2_upg_attach->get_error_code()
+		&& 'upgrading' === $r2_upg_state,
+	array( is_wp_error( $r2_upg_attach ) ? $r2_upg_attach->get_error_code() : $r2_upg_attach, $r2_upg_state )
+);
+
+// M5 Iter 2 regression 5: evicted site surface is pruned from graft_site_surfaces_raw and returns null / 404.
+$r2_orig_surfaces     = get_option( 'graft_site_surfaces', array() );
+$r2_orig_surfaces_raw = get_option( 'graft_site_surfaces_raw', array() );
+$r2_fp                = Graft\host_fingerprint();
+$r2_evicted_hash      = 'sha256:' . hash( 'sha256', 'r2-evict-0' );
+$r2_s1                = array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r2_evicted_hash,
+	'fingerprint' => $r2_fp,
+	'slots'       => array(),
+);
+$r2_s1_raw            = (object) array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r2_evicted_hash,
+	'fingerprint' => $r2_fp,
+	'slots'       => new stdClass(),
+);
+Graft\store_site_surface( $r2_s1, $r2_s1_raw );
+foreach ( array( 1, 2, 3 ) as $r2_idx ) {
+	Graft\store_site_surface(
+		array(
+			'graft'       => 1,
+			'host'        => 'wordpress',
+			'hash'        => 'sha256:' . hash( 'sha256', 'r2-evict-' . $r2_idx ),
+			'fingerprint' => $r2_fp,
+			'slots'       => array(),
+		),
+		null
+	);
+}
+$r2_evicted_arr  = Graft\surface_snapshot( $r2_evicted_hash );
+$r2_evicted_obj  = Graft\surface_snapshot_object( $r2_evicted_hash );
+$r2_evicted_rest = rest( 'GET', '/graft/v1/surfaces/' . $r2_evicted_hash );
+$r2_raw_map_now  = get_option( 'graft_site_surfaces_raw', array() );
+update_option( 'graft_site_surfaces', $r2_orig_surfaces, false );
+update_option( 'graft_site_surfaces_raw', $r2_orig_surfaces_raw, false );
+Graft\current_surface( true );
+Graft\clear_servable_cache();
+check(
+	'evicted site surfaces are pruned from graft_site_surfaces_raw and return null / 404',
+	null === $r2_evicted_arr
+		&& null === $r2_evicted_obj
+		&& 404 === $r2_evicted_rest['status']
+		&& ( ! is_array( $r2_raw_map_now ) || ! isset( $r2_raw_map_now[ $r2_evicted_hash ] ) ),
+	array( $r2_evicted_arr, $r2_evicted_obj, $r2_evicted_rest['status'], is_array( $r2_raw_map_now ) ? array_keys( $r2_raw_map_now ) : $r2_raw_map_now )
+);
+
+// M5 Iter 2 regression 6: attach_build replacing a build on an active version invalidates servable_specs() cache.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_rep_src                  = str_replace( 'id: waiting-posts', 'id: r2-active-replace', $waiting['source'] );
+$r2_rep_man                  = $waiting['manifest'];
+$r2_rep_man['id']            = 'r2-active-replace';
+$r2_rep_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Replace V1' );
+$r2_rep_man['permissions']   = array( 'posts:read' );
+$r2_rep_bld1                 = $waiting['build'];
+$r2_rep_bld1['spec']         = array( 'id' => 'r2-active-replace', 'hash' => Graft\hash_spec( $r2_rep_src ) );
+$r2_rep_bld1['surface']['hash'] = Graft\current_surface()['hash'];
+$r2_rep_bld1['mount']        = array( 'slot' => 'dashboard.widget', 'title' => 'Replace V1' );
+Graft\create_version( array( 'source' => $r2_rep_src, 'title' => 'Replace V1', 'manifest' => $r2_rep_man ) );
+Graft\attach_build( 'r2-active-replace', 1, $r2_rep_bld1, array( 'passed' => true ) );
+Graft\approve_version( 'r2-active-replace', 1 );
+$r2_servable_before = Graft\servable_specs();
+$r2_title_before    = $r2_servable_before['r2-active-replace']['build']['mount']['title'] ?? null;
+$r2_rep_bld2        = $r2_rep_bld1;
+$r2_rep_bld2['mount']['title'] = 'Replace V2';
+Graft\attach_build( 'r2-active-replace', 1, $r2_rep_bld2, array( 'passed' => true ) );
+$r2_servable_after  = Graft\servable_specs();
+$r2_title_after     = $r2_servable_after['r2-active-replace']['build']['mount']['title'] ?? null;
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+check(
+	'attach_build invalidates servable_specs cache when replacing a build on an active version',
+	'Replace V1' === $r2_title_before && 'Replace V2' === $r2_title_after,
+	array( $r2_title_before, $r2_title_after )
+);
+
+// Review round regressions:
+// 1. Daily counter cleanup deletes only earlier UTC days and preserves newer-day counters.
+$r3_user        = user_named( 'contributor', 'r3-rollover-contrib' );
+$r3_ai_user_old = Graft\ai_capability_user_budget_option( $r3_user, '2020-01-01' );
+$r3_ai_user_new = Graft\ai_capability_user_budget_option( $r3_user, '2099-12-31' );
+$r3_ai_user_now = Graft\ai_capability_user_budget_option( $r3_user );
+$r3_ai_site_old = Graft\ai_capability_budget_option( '2020-01-01' );
+$r3_ai_site_new = Graft\ai_capability_budget_option( '2099-12-31' );
+$r3_ai_site_now = Graft\ai_capability_budget_option();
+$r3_gen_old     = Graft\generate_budget_option( $r3_user, '2026-06-14' );
+$r3_gen_now     = Graft\generate_budget_option( $r3_user, '2026-06-15' );
+$r3_gen_new     = Graft\generate_budget_option( $r3_user, '2026-06-16' );
+foreach ( array( $r3_ai_user_now, $r3_ai_site_now, $r3_gen_now ) as $r3_opt ) {
+	delete_option( $r3_opt );
+}
+foreach ( array( $r3_ai_user_old, $r3_ai_site_old, $r3_gen_old ) as $r3_opt ) {
+	update_option( $r3_opt, '5', false );
+}
+foreach ( array( $r3_ai_user_new, $r3_ai_site_new, $r3_gen_new ) as $r3_opt ) {
+	update_option( $r3_opt, '7', false );
+}
+wp_set_current_user( $r3_user );
+$r3_ai_spent  = Graft\spend_ai_capability_call();
+$r3_gen_spent = Graft\spend_generate_call( '2026-06-15' );
+$r3_state     = array(
+	'ai_user_old' => get_option( $r3_ai_user_old, false ),
+	'ai_user_now' => get_option( $r3_ai_user_now, false ),
+	'ai_user_new' => get_option( $r3_ai_user_new, false ),
+	'ai_site_old' => get_option( $r3_ai_site_old, false ),
+	'ai_site_now' => get_option( $r3_ai_site_now, false ),
+	'ai_site_new' => get_option( $r3_ai_site_new, false ),
+	'gen_old'     => get_option( $r3_gen_old, false ),
+	'gen_now'     => get_option( $r3_gen_now, false ),
+	'gen_new'     => get_option( $r3_gen_new, false ),
+);
+foreach ( array( $r3_ai_user_old, $r3_ai_user_now, $r3_ai_user_new, $r3_ai_site_old, $r3_ai_site_now, $r3_ai_site_new, $r3_gen_old, $r3_gen_now, $r3_gen_new ) as $r3_opt ) {
+	delete_option( $r3_opt );
+}
+check(
+	'daily counter cleanup deletes earlier UTC days and preserves newer-day counters',
+	true === $r3_ai_spent
+		&& true === $r3_gen_spent
+		&& false === $r3_state['ai_user_old'] && '1' === (string) $r3_state['ai_user_now'] && '7' === (string) $r3_state['ai_user_new']
+		&& false === $r3_state['ai_site_old'] && '1' === (string) $r3_state['ai_site_now'] && '7' === (string) $r3_state['ai_site_new']
+		&& false === $r3_state['gen_old'] && '1' === (string) $r3_state['gen_now'] && '7' === (string) $r3_state['gen_new'],
+	$r3_state
+);
+
+// 2. Personal generation quota carries forward same-day legacy _graft_generate_calls user meta on upgrade.
+$r3_leg_day1 = Graft\generate_budget_option( $r3_user, '2026-06-20' );
+$r3_leg_day2 = Graft\generate_budget_option( $r3_user, '2026-06-21' );
+delete_option( $r3_leg_day1 );
+delete_option( $r3_leg_day2 );
+update_user_meta(
+	$r3_user,
+	'_graft_generate_calls',
+	array(
+		'day'   => '2026-06-20',
+		'count' => 2,
+	)
+);
+$r3_limit_three = static fn() => 3;
+add_filter( 'graft_personal_generate_limit', $r3_limit_three );
+$r3_leg_first  = Graft\spend_generate_call( '2026-06-20' );
+$r3_leg_second = Graft\spend_generate_call( '2026-06-20' );
+$r3_leg_count1 = get_option( $r3_leg_day1, false );
+$r3_leg_next   = Graft\spend_generate_call( '2026-06-21' );
+$r3_leg_count2 = get_option( $r3_leg_day2, false );
+remove_filter( 'graft_personal_generate_limit', $r3_limit_three );
+delete_option( $r3_leg_day1 );
+delete_option( $r3_leg_day2 );
+delete_user_meta( $r3_user, '_graft_generate_calls' );
+wp_set_current_user( $admin );
+check(
+	'spend_generate_call carries forward same-day legacy _graft_generate_calls user meta only for that day',
+	true === $r3_leg_first
+		&& is_wp_error( $r3_leg_second ) && 'graft_generate_limit' === $r3_leg_second->get_error_code()
+		&& '3' === (string) $r3_leg_count1
+		&& true === $r3_leg_next
+		&& '1' === (string) $r3_leg_count2,
+	array( $r3_leg_first, is_wp_error( $r3_leg_second ) ? $r3_leg_second->get_error_code() : $r3_leg_second, $r3_leg_count1, $r3_leg_next, $r3_leg_count2 )
+);
+
+// 3. Re-registering a site surface backfills/repairs graft_site_surfaces_raw, and surface_snapshot_object()
+// preserves graft_surface_snapshots filter edits alongside empty JSON objects for shipped and site surfaces.
+$r3_orig_surfaces     = get_option( 'graft_site_surfaces', array() );
+$r3_orig_surfaces_raw = get_option( 'graft_site_surfaces_raw', array() );
+$r3_unfiltered_json   = wp_json_encode( Graft\surface_snapshot_object( $known['hash'] ) );
+$r3_shipped_raw_json  = wp_json_encode( Graft\shipped_snapshot_objects()[ $known['hash'] ] ?? null );
+$r3_site_hash         = 'sha256:' . hash( 'sha256', 'r3-backfill' );
+$r3_site              = array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r3_site_hash,
+	'fingerprint' => Graft\host_fingerprint(),
+	'label'       => 'orig',
+	'extra'       => 'remove-me',
+	'slots'       => array(),
+	'numbered'    => array( '0' => 'zero' ),
+);
+$r3_site_raw          = (object) array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r3_site_hash,
+	'fingerprint' => Graft\host_fingerprint(),
+	'label'       => 'orig',
+	'extra'       => 'remove-me',
+	'slots'       => new stdClass(),
+	'numbered'    => json_decode( '{"0":"zero"}' ),
+);
+Graft\store_site_surface( $r3_site, null );
+$r3_before_backfill = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+$r3_count_before    = count( Graft\site_surfaces() );
+Graft\store_site_surface( $r3_site, $r3_site_raw );
+$r3_after_backfill  = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+$r3_count_after     = count( Graft\site_surfaces() );
+$r3_corrupt_map     = get_option( 'graft_site_surfaces_raw', array() );
+$r3_corrupt_map[ $r3_site_hash ] = '[]';
+update_option( 'graft_site_surfaces_raw', $r3_corrupt_map, false );
+Graft\store_site_surface( $r3_site, $r3_site_raw );
+$r3_after_repair    = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+
+$r3_filter = static function ( array $snapshots ) use ( $known, $r3_site_hash ): array {
+	foreach ( $snapshots as $key => $surface ) {
+		if ( ( $surface['hash'] ?? null ) === $known['hash'] ) {
+			$snapshots[ $key ]['migrations']  = array(
+				array(
+					'op'   => 'rename',
+					'from' => 'old.cap',
+					'to'   => 'new.cap',
+				),
+			);
+			$snapshots[ $key ]['hostVersion'] = '7.1.99';
+			$snapshots[ $key ]['customEmpty'] = new stdClass();
+		}
+		if ( ( $surface['hash'] ?? null ) === $r3_site_hash ) {
+			$snapshots[ $key ]['migrations'] = array(
+				array(
+					'op'   => 'rename',
+					'from' => 'a',
+					'to'   => 'b',
+				),
+			);
+			$snapshots[ $key ]['label']      = 'filtered';
+			unset( $snapshots[ $key ]['extra'] );
+		}
+	}
+	return $snapshots;
+};
+add_filter( 'graft_surface_snapshots', $r3_filter, 20 );
+$r3_filtered_shipped      = Graft\surface_snapshot_object( $known['hash'] );
+$r3_filtered_shipped_json = (string) wp_json_encode( $r3_filtered_shipped );
+$r3_filtered_rest         = rest( 'GET', '/graft/v1/surfaces/' . $known['hash'] );
+$r3_filtered_rest_json    = (string) wp_json_encode( $r3_filtered_rest['data'] ?? null );
+$r3_filtered_site         = Graft\surface_snapshot_object( $r3_site_hash );
+$r3_filtered_site_json    = (string) wp_json_encode( $r3_filtered_site );
+remove_filter( 'graft_surface_snapshots', $r3_filter, 20 );
+$r3_shipped_after_json = wp_json_encode( Graft\shipped_snapshot_objects()[ $known['hash'] ] ?? null );
+
+update_option( 'graft_site_surfaces', $r3_orig_surfaces, false );
+update_option( 'graft_site_surfaces_raw', $r3_orig_surfaces_raw, false );
+Graft\current_surface( true );
+Graft\clear_servable_cache();
+
+check(
+	'store_site_surface backfills and repairs missing or invalid graft_site_surfaces_raw on re-registration',
+	false !== strpos( $r3_before_backfill, '"slots":[]' )
+		&& false !== strpos( $r3_after_backfill, '"slots":{}' )
+		&& false !== strpos( $r3_after_backfill, '"numbered":{"0":"zero"}' )
+		&& $r3_count_before === $r3_count_after
+		&& false !== strpos( $r3_after_repair, '"slots":{}' ),
+	array( $r3_before_backfill, $r3_after_backfill, $r3_after_repair, $r3_count_before, $r3_count_after )
+);
+check(
+	'surface_snapshot_object preserves graft_surface_snapshots edits and empty JSON objects for shipped and site surfaces',
+	$r3_unfiltered_json === $r3_shipped_raw_json
+		&& $r3_shipped_after_json === $r3_shipped_raw_json
+		&& is_object( $r3_filtered_shipped )
+		&& '7.1.99' === ( $r3_filtered_shipped->hostVersion ?? null )
+		&& 'old.cap' === ( $r3_filtered_shipped->migrations[0]->from ?? null )
+		&& false !== strpos( $r3_filtered_shipped_json, '"properties":{}' )
+		&& false !== strpos( $r3_filtered_shipped_json, '"customEmpty":{}' )
+		&& 200 === $r3_filtered_rest['status']
+		&& false !== strpos( $r3_filtered_rest_json, '"old.cap"' )
+		&& false !== strpos( $r3_filtered_rest_json, '"properties":{}' )
+		&& is_object( $r3_filtered_site )
+		&& 'filtered' === ( $r3_filtered_site->label ?? null )
+		&& 'b' === ( $r3_filtered_site->migrations[0]->to ?? null )
+		&& ! property_exists( $r3_filtered_site, 'extra' )
+		&& false !== strpos( $r3_filtered_site_json, '"slots":{}' )
+		&& false !== strpos( $r3_filtered_site_json, '"numbered":{"0":"zero"}' ),
+	array(
+		$r3_unfiltered_json === $r3_shipped_raw_json,
+		$r3_filtered_shipped->hostVersion ?? null,
+		$r3_filtered_shipped->migrations ?? null,
+		$r3_filtered_rest['status'],
+		$r3_filtered_site_json,
+	)
 );
 
 global $wp_version;

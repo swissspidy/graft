@@ -42,8 +42,12 @@ function rest_sandbox_package() {
 	}
 	$root = dirname( __DIR__ );
 	$file = tempnam( get_temp_dir(), 'graft' );
-	$zip  = new \ZipArchive();
+	if ( false === $file ) {
+		return new WP_Error( 'graft_zip_failed', __( 'Could not create the package.', 'graft' ), array( 'status' => 500 ) );
+	}
+	$zip = new \ZipArchive();
 	if ( true !== $zip->open( $file, \ZipArchive::OVERWRITE ) ) {
+		wp_delete_file( $file );
 		return new WP_Error( 'graft_zip_failed', __( 'Could not create the package.', 'graft' ), array( 'status' => 500 ) );
 	}
 	$files = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $root, \FilesystemIterator::SKIP_DOTS ) );

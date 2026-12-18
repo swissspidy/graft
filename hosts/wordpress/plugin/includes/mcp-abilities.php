@@ -212,14 +212,17 @@ function execute_list_customizations(): array {
  * @return array<string, mixed>|WP_Error
  */
 function execute_save_spec( array $input ) {
-	$allowed = policy_allows_authoring();
-	if ( is_wp_error( $allowed ) ) {
-		return $allowed;
-	}
 	$manifest = (array) $input['manifest'];
 	$spec_id  = isset( $manifest['id'] ) ? (string) $manifest['id'] : '';
-	if ( '' !== $spec_id && null !== managed_by( $spec_id ) ) {
-		return new WP_Error( 'graft_managed', __( 'Managed customizations cannot be modified here.', 'graft' ), array( 'status' => 403 ) );
+	$checks   = array(
+		policy_allows_authoring(),
+		policy_allows_manifest( $manifest ),
+		'' !== $spec_id ? policy_allows_changing( $spec_id ) : true,
+	);
+	foreach ( $checks as $allowed ) {
+		if ( is_wp_error( $allowed ) ) {
+			return $allowed;
+		}
 	}
 	$scope = isset( $input['scope'] ) && is_array( $input['scope'] ) ? $input['scope'] : null;
 	if ( ! current_user_can( 'manage_options' ) ) {
