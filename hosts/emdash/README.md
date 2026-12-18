@@ -75,11 +75,12 @@ decline pending versions, and archive active or suspended ones, in the
 Manage tab (or through the `approve`, `decline` and `archive` plugin
 routes, which require `plugins:manage` and accept an optional `version`).
 Activating a version replaces the grant with that version's scopes, and
-archiving clears the grant so a later version needs fresh approval. A
-declined version returns to `draft` and is skipped by `graft site verify`
-until installed again as a new version. Administrators can also inspect the
-latest gateway refusals (up to 100 entries in KV) through the `audit`
-route.
+archiving clears the grant so a later version that needs scopes requires
+fresh approval. A declined version returns to `draft` and is skipped by
+`graft site verify` until installed again as a new version (each
+customization keeps at most 25 versions, dropping the oldest inactive one
+when full). Administrators can also inspect the latest gateway refusals
+(up to 100 entries in KV) through the `audit` route.
 
 A build made for an earlier version of Graft, which drew customizations
 in another A2UI version, is not served. The Manage tab says so. Pull the

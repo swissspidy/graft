@@ -83,7 +83,12 @@ lifecycle table. Only administrators (`plugins:manage`) install (`POST
 verification), approve, decline and archive (in the Manage tab or through
 the `approve`, `decline` and `archive` routes). Manage tab buttons carry
 the target version number, and the store refuses an action when that
-version is no longer the pending or active (or suspended) one.
+version is no longer the pending or active (or suspended) one. Record
+updates commit through EmDash KV's `getVersioned` and `compareAndSet`
+with bounded retries (returning `409 CONFLICT` if contention persists),
+so overlapping installs and lifecycle transitions cannot overwrite each
+other or reuse a version number; unversioned transitions pin the version
+seen on their first read.
 
 A build goes live only when its verification passed for this spec version
 and this surface. If it needs scopes outside the grant, it waits for
@@ -91,16 +96,23 @@ approval. The scopes a build needs are derived from its content, as on
 WordPress. Activating a version—by approval or automatically within the
 existing grant—replaces the grant with that version's scopes, so dropped
 scopes are removed rather than kept forever. Declining returns the pending
-version to `draft` without affecting a live version; both `graft site
-verify` and `attach` skip or refuse a draft that already holds a passing
-verification for its build, so a declined version stays declined until
-installed again as a new version. Archiving an active or suspended version
-stops serving it and clears the grant, so a later version that needs scopes
-requires fresh approval. Audience is a visibility rule, as before.
+version to `draft` (per `schemas/spec-lifecycle.json`) without affecting a
+live version; both `graft site verify` and `attach` skip or refuse a draft
+that already holds a passing verification for its build, so a declined
+version stays declined until installed again as a new version. (Because
+the shared lifecycle has no separate `declined` state, rolling back to an
+older plugin without that `attach` guard would not block re-attaching a
+declined draft.) Each customization keeps at most 25 versions; installing
+when full drops the oldest inactive version (terminal states first, then
+declined drafts, then other drafts) without reusing version numbers, so a
+declined version at the cap can still be replaced. Archiving an active or
+suspended version stops serving it and clears the grant, so a later
+version that needs scopes requires fresh approval. Audience is a
+visibility rule, as before.
 
 Gateway refusals are recorded in a bounded KV log (`audit:refusals`, at
-most 100 entries, oldest evicted first) without input payloads.
-Administrators read it through the `audit` route.
+most 100 entries, oldest evicted first) using `compareAndSet` retries and
+without input payloads. Administrators read it through the `audit` route.
 
 ### Verification in a throwaway EmDash
 

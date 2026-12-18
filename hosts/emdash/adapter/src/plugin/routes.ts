@@ -85,7 +85,7 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
 		return await run();
 	} catch (error) {
 		if (error instanceof StoreError) {
-			throw new GraftRouteError('BAD_REQUEST', error.message, 400, { diagnostics: error.diagnostics });
+			throw new GraftRouteError(error.status === 409 ? 'CONFLICT' : 'BAD_REQUEST', error.message, error.status, { diagnostics: error.diagnostics });
 		}
 		if (error instanceof HostError) {
 			throw new GraftRouteError(error.code, error.message, 403);

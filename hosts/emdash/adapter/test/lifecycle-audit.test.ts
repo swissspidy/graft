@@ -5,6 +5,7 @@ import type { PluginContext } from 'emdash';
 import { buildHash, extractRefs, hashSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Block } from '../src/host/blocks.ts';
 import '../src/host/a2ui.ts';
+import { describeVersion } from '../src/plugin/describe.ts';
 import { HostError, usableScopes, type Viewer } from '../src/plugin/host.ts';
 import { routePermissions } from '../src/plugin/manifest.ts';
 import { GraftRouteError, graftRoutes } from '../src/plugin/routes.ts';
@@ -13,6 +14,7 @@ import {
 	activeVersion,
 	createStore,
 	MAX_AUDIT_ENTRIES,
+	MAX_VERSIONS,
 	pendingVersion,
 	readAuditLog,
 	recordAuditRefusal,
@@ -32,13 +34,29 @@ const EDITOR: Viewer = { id: 'user-editor', role: 40 };
 const CONTRIBUTOR: Viewer = { id: 'user-contributor', role: 20 };
 
 function createMemoryKV(): KV {
-	const data = new Map<string, unknown>();
+	const data = new Map<string, { value: unknown; revision: string }>();
+	let seq = 0;
+	const nextRevision = () => `rev-${++seq}`;
 	return {
 		async get<T>(k: string): Promise<T | null> {
-			return data.has(k) ? (structuredClone(data.get(k)) as T) : null;
+			const entry = data.get(k);
+			return entry ? (structuredClone(entry.value) as T) : null;
+		},
+		async getVersioned<T>(k: string): Promise<{ value: T; revision: string } | null> {
+			const entry = data.get(k);
+			return entry ? { value: structuredClone(entry.value) as T, revision: entry.revision } : null;
+		},
+		async compareAndSet(k: string, expectedRevision: string | null, value: unknown) {
+			const current = data.get(k);
+			if ((current?.revision ?? null) !== expectedRevision) {
+				return { applied: false as const };
+			}
+			const revision = nextRevision();
+			data.set(k, { value: structuredClone(value), revision });
+			return { applied: true as const, revision };
 		},
 		async set(k: string, value: unknown): Promise<void> {
-			data.set(k, structuredClone(value));
+			data.set(k, { value: structuredClone(value), revision: nextRevision() });
 		},
 		async delete(k: string): Promise<boolean> {
 			return data.delete(k);
@@ -46,7 +64,7 @@ function createMemoryKV(): KV {
 		async list(prefix?: string): Promise<Array<{ key: string; value: unknown }>> {
 			return [...data.entries()]
 				.filter(([k]) => !prefix || k.startsWith(prefix))
-				.map(([k, v]) => ({ key: k, value: structuredClone(v) }));
+				.map(([k, entry]) => ({ key: k, value: structuredClone(entry.value) }));
 		},
 	};
 }
@@ -700,6 +718,12 @@ describe('EmDash bounded KV gateway refusal audit log', () => {
 			async get() {
 				throw new Error('KV read failure');
 			},
+			async getVersioned() {
+				throw new Error('KV read failure');
+			},
+			async compareAndSet() {
+				throw new Error('KV write failure');
+			},
 			async set() {
 				throw new Error('KV write failure');
 			},
@@ -763,6 +787,13 @@ describe('EmDash bounded KV gateway refusal audit log', () => {
 			async get<T>(k: string): Promise<T | null> {
 				return (rawStore.get(k) as T) ?? null;
 			},
+			async getVersioned<T>(k: string) {
+				return rawStore.has(k) ? { value: rawStore.get(k) as T, revision: 'rev-1' } : null;
+			},
+			async compareAndSet(k: string, _expected: string | null, value: unknown) {
+				rawStore.set(k, value);
+				return { applied: true as const, revision: 'rev-2' };
+			},
 			async set(k: string, value: unknown): Promise<void> {
 				rawStore.set(k, value);
 			},
@@ -786,5 +817,204 @@ describe('EmDash bounded KV gateway refusal audit log', () => {
 		expect(Object.hasOwn(entries[0]!, '__proto__')).toBe(false);
 		expect(Object.hasOwn(entries[0]!, 'extra')).toBe(false);
 		expect((entries[0] as unknown as Record<string, unknown>).polluted).toBeUndefined();
+	});
+
+	it('keeps every refusal when writes overlap concurrently', async () => {
+		const base = createMemoryKV();
+		const kv: KV = {
+			...base,
+			async getVersioned<T>(k: string) {
+				const value = await base.getVersioned<T>(k);
+				// Yield so concurrent callers observe the same revision and trigger CAS retries.
+				await Promise.resolve();
+				return value;
+			},
+		};
+		const users = Array.from({ length: 8 }, (_, i) => `u-${i}`);
+		await Promise.all(
+			users.map((user) =>
+				recordAuditRefusal(kv, {
+					user,
+					role: EDITOR.role,
+					spec: 'publish-queue',
+					capability: 'content.publish',
+					code: 'graft_not_granted',
+				}),
+			),
+		);
+		const entries = await readAuditLog(kv);
+		expect(entries.map((e) => e.user).sort()).toEqual(users);
+	});
+});
+
+describe('EmDash store concurrency, version cap, and declined-draft labels', () => {
+	it('does not lose a concurrent approve or archive when put retries on CAS conflict', async () => {
+		const base = createMemoryKV();
+		const verification = await verificationFor(publishQueueBuild);
+		const seedStore = createStore(base, async () => surface);
+		await seedStore.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+
+		// Inject a concurrent approve(1) right before put's first compareAndSet.
+		let injectedApprove = false;
+		const racingApproveKv: KV = {
+			...base,
+			async compareAndSet(k, expected, value) {
+				if (!injectedApprove && k === 'spec:publish-queue') {
+					injectedApprove = true;
+					await seedStore.approve('publish-queue', 1);
+				}
+				return base.compareAndSet(k, expected, value);
+			},
+		};
+		const racingStore = createStore(racingApproveKv, async () => surface);
+		const { record: afterPut, version: v2 } = await racingStore.put({ source: publishQueueSource });
+		expect(v2.n).toBe(2);
+		expect(activeVersion(afterPut)?.n).toBe(1);
+		expect(afterPut.versions.map((v) => v.n)).toEqual([1, 2]);
+
+		// Inject a concurrent archive(1) right before a verified put's first compareAndSet:
+		// v3 must not auto-activate under the revoked grant.
+		let injectedArchive = false;
+		const racingArchiveKv: KV = {
+			...base,
+			async compareAndSet(k, expected, value) {
+				if (!injectedArchive && k === 'spec:publish-queue') {
+					injectedArchive = true;
+					await seedStore.archive('publish-queue', 1);
+				}
+				return base.compareAndSet(k, expected, value);
+			},
+		};
+		const archiveRaceStore = createStore(racingArchiveKv, async () => surface);
+		const { record: afterArchiveRace, version: v3 } = await archiveRaceStore.put({
+			source: publishQueueSource,
+			build: publishQueueBuild,
+			verification,
+		});
+		expect(v3.n).toBe(3);
+		expect(v3.state).toBe('needs_approval');
+		expect(afterArchiveRace.grant).toEqual([]);
+		expect(activeVersion(afterArchiveRace)).toBeUndefined();
+	});
+
+	it('allocates distinct version numbers for overlapping puts and lets only one of approve/decline win', async () => {
+		const base = createMemoryKV();
+		const kv: KV = {
+			...base,
+			async getVersioned<T>(k: string) {
+				const value = await base.getVersioned<T>(k);
+				await Promise.resolve();
+				return value;
+			},
+		};
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		const [first, second] = await Promise.all([
+			store.put({ source: publishQueueSource }),
+			store.put({ source: publishQueueSource }),
+		]);
+		expect([first.version.n, second.version.n].sort((a, b) => a - b)).toEqual([1, 2]);
+
+		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		const outcomes = await Promise.allSettled([store.approve('publish-queue', 3), store.decline('publish-queue', 3)]);
+		expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+		expect(outcomes.filter((o) => o.status === 'rejected')).toHaveLength(1);
+	});
+
+	it('pins the first observed version on unversioned approve and returns 409 CONFLICT when CAS retries exhaust', async () => {
+		const base = createMemoryKV();
+		const verification = await verificationFor(publishQueueBuild);
+		const seedStore = createStore(base, async () => surface);
+		await seedStore.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+
+		// A newer pending v2 lands between approve()'s first read and its compareAndSet.
+		let injectedV2 = false;
+		const racingKv: KV = {
+			...base,
+			async compareAndSet(k, expected, value) {
+				if (!injectedV2 && k === 'spec:publish-queue') {
+					injectedV2 = true;
+					await seedStore.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+				}
+				return base.compareAndSet(k, expected, value);
+			},
+		};
+		await expect(createStore(racingKv, async () => surface).approve('publish-queue')).rejects.toThrow(
+			/Version 1 of "publish-queue" is no longer the version waiting for approval \(version 2 is\)/,
+		);
+		expect(activeVersion((await seedStore.read('publish-queue'))!)).toBeUndefined();
+
+		// Persistent CAS conflicts surface as 409 CONFLICT on the route.
+		const conflictingKv: KV = {
+			...base,
+			async compareAndSet() {
+				return { applied: false as const };
+			},
+		};
+		const routes = graftRoutes({ emdashVersion: surface.hostVersion });
+		await expect(routes.approve!.handler({ input: { id: 'publish-queue', version: 2 }, user: ADMIN }, makeCtx(conflictingKv))).rejects.toMatchObject({
+			name: 'GraftRouteError',
+			code: 'CONFLICT',
+			status: 409,
+		});
+	});
+
+	it('evicts the oldest inactive version at MAX_VERSIONS so a declined version can be reinstalled', async () => {
+		const kv = createMemoryKV();
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		// Keep v1 active, fill v2..v25 with declined drafts.
+		await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		await store.approve('publish-queue', 1);
+		const record = (await store.read('publish-queue'))!;
+		const template = record.versions[0]!;
+		for (let n = 2; n <= MAX_VERSIONS; n++) {
+			record.versions.push({ ...structuredClone(template), n, state: n === MAX_VERSIONS ? 'needs_approval' : 'draft' });
+		}
+		await kv.set('spec:publish-queue', record);
+
+		await store.decline('publish-queue', MAX_VERSIONS);
+		const { record: updated, version: next } = await store.put({ source: publishQueueSource });
+		expect(next.n).toBe(MAX_VERSIONS + 1);
+		expect(updated.versions).toHaveLength(MAX_VERSIONS);
+		expect(activeVersion(updated)?.n).toBe(1);
+		expect(updated.versions.some((v) => v.n === 2)).toBe(false);
+
+		// When all MAX_VERSIONS are pending, put refuses until one is declined, then allocates n + 1 without reuse.
+		const allPending: SpecRecord = {
+			...structuredClone(record),
+			grant: [],
+			versions: Array.from({ length: MAX_VERSIONS }, (_, i) => ({
+				...structuredClone(template),
+				n: i + 1,
+				state: 'needs_approval',
+			})),
+		};
+		await kv.set('spec:publish-queue', allPending);
+		await expect(store.put({ source: publishQueueSource })).rejects.toThrow(`at most ${MAX_VERSIONS} versions`);
+
+		await store.decline('publish-queue', MAX_VERSIONS);
+		const { record: recovered, version: v26 } = await store.put({ source: publishQueueSource, build: publishQueueBuild, verification });
+		expect(v26.n).toBe(MAX_VERSIONS + 1);
+		expect(v26.state).toBe('needs_approval');
+		expect(recovered.versions).toHaveLength(MAX_VERSIONS);
+		expect(recovered.versions.some((v) => v.n === MAX_VERSIONS)).toBe(false);
+	});
+
+	it('distinguishes a declined verified draft from an unverified draft in describeVersion', async () => {
+		const kv = createMemoryKV();
+		const store = createStore(kv, async () => surface);
+		const verification = await verificationFor(publishQueueBuild);
+
+		const { record: unverified } = await store.put({ source: publishQueueSource, build: publishQueueBuild });
+		expect(JSON.stringify(describeVersion(unverified, surface))).toContain('"Draft (not verified)"');
+
+		await store.attach('publish-queue', 1, verification);
+		const declined = await store.decline('publish-queue', 1);
+		const rendered = JSON.stringify(describeVersion(declined, surface));
+		expect(rendered).toContain('"Draft (declined; install a new version)"');
+		expect(rendered).not.toContain('"Draft (not verified)"');
 	});
 });
