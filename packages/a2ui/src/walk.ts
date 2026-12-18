@@ -41,8 +41,7 @@ const defaultCell: CellFormatter = (field, _record, evaluate) => {
 };
 
 /** A surface for one viewer: the catalog with their `can`, over a data model. */
-export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel): SurfaceModel<ComponentApi> {
-	const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
+export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalContext, 'can' | 'now'>, dataModel: DataModel, loaded: ReadonlySet<string> = new Set(['slot', ...Object.keys(build.data ?? {})])): SurfaceModel<ComponentApi> {
 	const catalog = createGraftCatalog({ id: build.ui.catalogId, components: host.components ?? [], without: host.without ?? [], can: ctx.can, now: new Date(ctx.now ?? Date.now()), loaded });
 	return new SurfaceModel('graft', catalog, undefined, undefined, false, dataModel, undefined, undefined, PROTOCOL_VERSION);
 }
@@ -51,14 +50,18 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
  * Sets `initial` (once) or `computed` (on every change) in the model, each
  * key seeing the ones before it. Values are copied: a literal object would
  * otherwise be the build's own, and what the viewer enters would write into it.
+ * Unchanged values are skipped so live subscribers are not notified again.
  */
 export function seed(root: DataContext, values: Record<string, unknown> | undefined, loaded: ReadonlySet<string> = new Set(['slot'])): void {
 	for (const [key, value] of Object.entries(values ?? {})) {
 		if (key === '' || loaded.has(key)) {
 			continue;
 		}
-		const escaped = key.replace(/~/g, '~0').replace(/\//g, '~1');
-		root.dataModel.set(`/${escaped}`, structuredClone(root.resolveDynamicValue(value) ?? null));
+		const pointer = `/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`;
+		const next = root.resolveDynamicValue(value) ?? null;
+		if (JSON.stringify(next) !== JSON.stringify(root.dataModel.get(pointer))) {
+			root.dataModel.set(pointer, structuredClone(next));
+		}
 	}
 }
 
@@ -123,9 +126,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 	}
 	const components = new Map(build.ui.components.map((component) => [component.id, component]));
 	const cellOf = host.cell ?? defaultCell;
+	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
+	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
 	// A copy: inputs and local actions write into the model, never into the data sources' results.
 	const dataModel = new DataModel(structuredClone({ ...ctx.data, slot: ctx.slot ?? null }));
-	const surface = createSurface(build, host, ctx, dataModel);
+	const surface = createSurface(build, host, ctx, dataModel, loaded);
 	surface.onError.subscribe((error) => drawer.problem(error.message));
 	const root = new DataContext(surface, '/');
 	const safely = (what: string, run: () => void) => {
@@ -136,8 +141,6 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		}
 	};
 
-	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
-	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
 	safely('"initial"', () => seed(root, build.ui.initial, loaded));
 	// What was entered may come from whoever is looking (a host keeps it in the page), so it
 	// never replaces what the host loaded: the data sources' results and the slot.

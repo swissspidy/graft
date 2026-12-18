@@ -318,6 +318,22 @@ describe('A2UI isolation and validation hardening', () => {
 		);
 	});
 
+	it('scans malformed formatString templates with many unmatched ${ openings in linear time', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.computed = {
+				benign: { '@call': 'formatString', args: { value: '${'.repeat(40_000) } },
+				unclosedCan: { '@call': 'formatString', args: { value: `${'${'.repeat(20_000)}can(scope: "items:write")` } },
+				afterClosed: { '@call': 'formatString', args: { value: '${ok} can(ignored) ${replace(value: "a", pattern: "a", with: "b")' } },
+			};
+		});
+		const started = performance.now();
+		const templateCalls = (await validateBuild(build, surface)).diagnostics
+			.filter((d) => d.code === 'a2ui-template-call')
+			.map((d) => d.path);
+		expect(performance.now() - started).toBeLessThan(250);
+		expect(templateCalls).toEqual(['/ui/computed/unclosedCan/args/value', '/ui/computed/afterClosed/args/value']);
+	});
+
 	it('refuses dynamic set.target and dynamic values on literal-only props', async () => {
 		const build = await a2uiBuild((b) => {
 			b.ui.components.push({

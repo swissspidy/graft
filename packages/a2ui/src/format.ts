@@ -135,10 +135,22 @@ function slotPropsInTemplate(template: string, used: Set<string>): void {
 	try {
 		walkExpr(expressionParser.parse(template));
 	} catch {
-		for (const block of template.matchAll(/\$\{([^}]*)\}/g)) {
-			for (const match of block[1]!.matchAll(/(?:^|[^\w/])\/+slot\/+([^/}\s,)'"]+)/g)) {
+		// Single pass so many unmatched "${" openings cannot rescan the remaining suffix.
+		let from = 0;
+		while (from < template.length) {
+			const open = template.indexOf('${', from);
+			if (open === -1) {
+				break;
+			}
+			const close = template.indexOf('}', open + 2);
+			if (close === -1) {
+				break;
+			}
+			const block = template.slice(open + 2, close);
+			for (const match of block.matchAll(/(?:^|[^\w/])\/+slot\/+([^/}\s,)'"]+)/g)) {
 				used.add(match[1]!);
 			}
+			from = close + 1;
 		}
 	}
 }

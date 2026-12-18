@@ -74,6 +74,24 @@ describe('slot props a surface reads', () => {
 		]);
 		expect(slotPropsUsedA2UI(build)).toEqual(['email', 'name', 'title']);
 	});
+
+	it('scans malformed formatString templates with many unmatched ${ openings in linear time', () => {
+		const build = makeBuild([
+			{
+				id: 'root',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: `${'${'.repeat(40_000)}/slot/unclosed` } },
+			},
+			{
+				id: 'closed',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: `${'${'.repeat(20_000)}/slot/title} ${'${'.repeat(20_000)}` } },
+			},
+		]);
+		const started = performance.now();
+		expect(slotPropsUsedA2UI(build)).toEqual(['title']);
+		expect(performance.now() - started).toBeLessThan(250);
+	});
 });
 
 describe('data model isolation in seed and set', () => {

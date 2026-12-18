@@ -59,8 +59,25 @@ function hiddenTemplateCall(template: string): string | undefined {
 	try {
 		return findForbiddenTemplateCall(expressionParser.parse(template));
 	} catch {
-		const match = /\$\{[^}]*(?:^|[^\w$])(can|regex|replace|set)\s*\(/.exec(template);
-		return match?.[1];
+		// Single pass so many unmatched "${" openings cannot rescan the remaining suffix.
+		let from = 0;
+		while (from < template.length) {
+			const open = template.indexOf('${', from);
+			if (open === -1) {
+				return undefined;
+			}
+			const close = template.indexOf('}', open + 2);
+			const block = close === -1 ? template.slice(open + 2) : template.slice(open + 2, close);
+			const match = /(?:^|[^\w$])(can|regex|replace|set)\s*\(/.exec(block);
+			if (match) {
+				return match[1];
+			}
+			if (close === -1) {
+				return undefined;
+			}
+			from = close + 1;
+		}
+		return undefined;
 	}
 }
 
