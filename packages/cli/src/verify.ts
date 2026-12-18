@@ -1,6 +1,6 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashSpec, validateBuild, validateSpec, type Build, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostTools, loadHostFormats } from './hosts.ts';
 import { displayPath, formatSpecLocation } from './format.ts';
 import { loadSurface } from './validate.ts';
@@ -23,18 +23,72 @@ export interface VerifyCommandResult {
 	spec?: { file: string; criteria: Record<string, number> };
 }
 
-/** Valid specs in a file or directory, by id, with their hash and file. */
-async function loadSpecs(path: string, surface: Surface): Promise<Map<string, { spec: Spec; hash: string; file: string }>> {
-	const files = path.endsWith('.md') ? [path] : (await readdir(path)).filter((f) => f.endsWith('.md')).map((f) => join(path, f));
+const SPEC_FRONTMATTER = /^\uFEFF?---\r?\n(?:(?!---\r?\n).*\r?\n)*?graft:/;
+const SKIP_DIRS = new Set(['node_modules', 'test-results', 'dist', 'build']);
+
+interface LoadedSpecs {
+	singleFile: boolean;
+	specs: Map<string, { spec: Spec; hash: string; file: string }>;
+	duplicates: Map<string, string[]>;
+	invalid: Array<{ file: string; id?: string; diagnostics: Diagnostic[] }>;
+}
+
+async function collectMarkdownFiles(dir: string): Promise<string[]> {
+	const files: string[] = [];
+	const walk = async (current: string) => {
+		for (const entry of await readdir(current, { withFileTypes: true })) {
+			const full = join(current, entry.name);
+			if (entry.isDirectory()) {
+				if (!entry.name.startsWith('.') && !SKIP_DIRS.has(entry.name)) {
+					await walk(full);
+				}
+			} else if (entry.isFile() && entry.name.endsWith('.md')) {
+				files.push(full);
+			}
+		}
+	};
+	await walk(dir);
+	return files.sort();
+}
+
+function extractFrontmatterId(source: string): string | undefined {
+	const frontmatter = source.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
+	const match = frontmatter?.[1]?.match(/^id:\s*["']?([^\s"'\r\n]+)["']?\s*$/m);
+	return match?.[1];
+}
+
+/** Valid specs in a file or directory (recursively), by id, plus duplicate and invalid diagnostics. */
+async function loadSpecs(path: string, surface: Surface): Promise<LoadedSpecs> {
+	const info = await stat(path);
+	const singleFile = !info.isDirectory();
+	const files = singleFile ? [path] : await collectMarkdownFiles(path);
 	const specs = new Map<string, { spec: Spec; hash: string; file: string }>();
+	const duplicates = new Map<string, string[]>();
+	const invalid: Array<{ file: string; id?: string; diagnostics: Diagnostic[] }> = [];
+
 	for (const file of files) {
 		const source = await readFile(file, 'utf8');
-		const { spec } = validateSpec(source, { surface });
+		if (!singleFile && !SPEC_FRONTMATTER.test(source)) {
+			continue;
+		}
+		const { spec, diagnostics } = validateSpec(source, { surface });
 		if (spec) {
-			specs.set(spec.manifest.id, { spec, hash: await hashSpec(source), file });
+			const id = spec.manifest.id;
+			const existing = specs.get(id);
+			if (existing || duplicates.has(id)) {
+				const list = duplicates.get(id) ?? [existing!.file];
+				list.push(file);
+				duplicates.set(id, list);
+				specs.delete(id);
+			} else {
+				specs.set(id, { spec, hash: await hashSpec(source), file });
+			}
+		} else {
+			const id = extractFrontmatterId(source);
+			invalid.push({ file, ...(id ? { id } : {}), diagnostics });
 		}
 	}
-	return specs;
+	return { singleFile, specs, duplicates, invalid };
 }
 
 /**
@@ -44,7 +98,7 @@ async function loadSpecs(path: string, surface: Surface): Promise<Map<string, { 
  */
 export async function verifyFiles(files: string[], options: VerifyCommandOptions): Promise<VerifyCommandResult[]> {
 	const surface = await loadSurface(options.surface);
-	const specs = await loadSpecs(options.spec, surface);
+	const { singleFile, specs, duplicates, invalid } = await loadSpecs(options.spec, surface);
 	const results: VerifyCommandResult[] = [];
 	const targets: Array<{ file: string; build: Build; spec: Spec; specFile: string }> = [];
 
@@ -57,9 +111,21 @@ export async function verifyFiles(files: string[], options: VerifyCommandOptions
 			results.push({ file, errors: [`Could not read the build: ${(error as Error).message}`] });
 			continue;
 		}
-		const spec = specs.get(build.spec?.id);
+		const id = build.spec?.id;
+		const duplicateFiles = id ? duplicates.get(id) : undefined;
+		if (duplicateFiles) {
+			results.push({ file, errors: [`Duplicate spec id "${id}" in ${options.spec}: ${duplicateFiles.join(', ')}.`] });
+			continue;
+		}
+		const spec = specs.get(id);
 		if (!spec) {
-			results.push({ file, errors: [`No valid spec with id "${build.spec?.id}" in ${options.spec}.`] });
+			const broken = singleFile ? invalid[0] : invalid.find((entry) => entry.id === id);
+			if (broken) {
+				const details = broken.diagnostics.map((d) => `${d.line !== undefined ? `line ${d.line}: ` : ''}${d.message}`).join('; ');
+				results.push({ file, errors: [`Invalid spec ${broken.file}: ${details}`] });
+			} else {
+				results.push({ file, errors: [`No valid spec with id "${id}" in ${options.spec}.`] });
+			}
 			continue;
 		}
 		const validation = await validateBuild(build, surface, { spec });

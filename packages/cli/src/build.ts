@@ -23,7 +23,26 @@ export interface BuildCommandResult {
  */
 export async function checkBuildFile(file: string, options: BuildCommandOptions): Promise<BuildCommandResult> {
 	const surface = await loadSurface(options.surface);
-	let build = JSON.parse(await readFile(file, 'utf8')) as Build;
+	let raw: string;
+	try {
+		raw = await readFile(file, 'utf8');
+	} catch (error) {
+		return {
+			ok: false,
+			fixed: false,
+			diagnostics: [{ severity: 'error', code: 'build-read', path: '/', message: `Could not read the build: ${error instanceof Error ? error.message : String(error)}` }],
+		};
+	}
+	let build: Build;
+	try {
+		build = JSON.parse(raw) as Build;
+	} catch (error) {
+		return {
+			ok: false,
+			fixed: false,
+			diagnostics: [{ severity: 'error', code: 'build-json', path: '/', message: `Not valid JSON: ${error instanceof Error ? error.message : String(error)}` }],
+		};
+	}
 	await loadHostFormats(surface.host);
 
 	let spec: Parameters<typeof validateBuild>[2] = {};
@@ -46,9 +65,10 @@ export async function checkBuildFile(file: string, options: BuildCommandOptions)
 			refs: result.refs,
 		};
 		result = await validateBuild(build, surface, spec);
+		const updated = JSON.stringify(build, null, '\t') + '\n';
 		// Only a build that is valid once re-stamped is written: stamping a broken one would hide that its spec moved on.
-		if (result.ok) {
-			await writeFile(file, JSON.stringify(build, null, '\t') + '\n');
+		if (result.ok && updated !== raw) {
+			await writeFile(file, updated);
 			fixed = true;
 		}
 	}

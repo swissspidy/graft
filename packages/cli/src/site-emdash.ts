@@ -27,6 +27,8 @@ interface SpecRecord {
 	grant: string[];
 }
 
+const FETCH_TIMEOUT_MS = 30_000;
+
 /** Calls a Graft plugin route on the site. */
 export async function emdashRoute<T>(site: EmDashSite, route: string, body: unknown = {}): Promise<T> {
 	const url = `${site.url.replace(/\/$/, '')}/_emdash/api/plugins/graft/${route}`;
@@ -34,6 +36,7 @@ export async function emdashRoute<T>(site: EmDashSite, route: string, body: unkn
 		method: 'POST',
 		headers: { Authorization: `Bearer ${site.token}`, 'Content-Type': 'application/json', 'X-EmDash-Request': '1' },
 		body: JSON.stringify(body),
+		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
 	const json = (await response.json().catch(() => null)) as { data?: T; error?: { code?: string; message?: string; details?: { diagnostics?: Diagnostic[] } } } | null;
 	if (!response.ok) {
@@ -45,7 +48,16 @@ export async function emdashRoute<T>(site: EmDashSite, route: string, body: unkn
 
 async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {
 	const snapshots = new Map<string, Surface>();
-	for (const file of (await readdir(dir)).filter((f) => f.endsWith('.json'))) {
+	let entries: string[];
+	try {
+		entries = await readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+			return snapshots;
+		}
+		throw error;
+	}
+	for (const file of entries.filter((f) => f.endsWith('.json'))) {
 		const surface = JSON.parse(await readFile(join(dir, file), 'utf8')) as Surface;
 		if (surface.hash) {
 			snapshots.set(surface.hash, surface);
@@ -73,12 +85,20 @@ export async function emdashSiteVerify(site: EmDashSite, surfacesDir: string, lo
 		const base = { spec: record.id, version: version.n, surface: version.build.surface.hash };
 		const surface = snapshots.get(version.build.surface.hash);
 		const { spec } = validateSpec(version.source, surface ? { surface } : {});
+		const specHash = await hashSpec(version.source);
 		if (!surface) {
 			results.push({ ...base, skipped: 'no local snapshot for this surface' });
-		} else if (!spec || (await hashSpec(version.source)) !== version.build.spec.hash) {
+		} else if (!spec || specHash !== version.build.spec?.hash) {
 			results.push({ ...base, skipped: 'the stored spec does not match its build' });
 		} else {
-			targets.push({ record, version, build: version.build, surface, spec });
+			await loadHostFormats(surface.host);
+			const validation = await validateBuild(version.build, surface, { spec: { spec, hash: specHash } });
+			if (!validation.ok) {
+				const failures = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `${d.path ?? ''} ${d.message}`.trim());
+				results.push({ ...base, skipped: 'build failed static validation', failures });
+			} else {
+				targets.push({ record, version, build: version.build, surface, spec });
+			}
 		}
 	}
 

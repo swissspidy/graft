@@ -44,6 +44,50 @@ console.log('✔ the A2UI format registers with core');
 `;
 	await writeFile(join(project, 'check.mjs'), script);
 	execFileSync('node', ['check.mjs'], { cwd: project, stdio: 'inherit' });
+
+	// Published declarations must not keep relative .ts import specifiers.
+	for (const dir of PUBLISHED) {
+		const manifest = JSON.parse(await readFile(join(root, dir, 'package.json'), 'utf8')) as { name: string };
+		const distDir = join(project, 'node_modules', ...manifest.name.split('/'), 'dist');
+		const entries = await readdir(distDir, { recursive: true, withFileTypes: true });
+		for (const entry of entries) {
+			if (entry.isFile() && entry.name.endsWith('.d.ts')) {
+				const dtsPath = join(entry.parentPath, entry.name);
+				const dts = await readFile(dtsPath, 'utf8');
+				if (/['"]\.{1,2}\/[^'"]+\.ts['"]/.test(dts)) {
+					throw new Error(`${manifest.name}: ${entry.name} still contains a relative .ts import specifier`);
+				}
+			}
+		}
+	}
+
+	// TypeScript consumer check: verify published .d.ts declarations resolve cleanly under NodeNext.
+	await writeFile(
+		join(project, 'tsconfig.json'),
+		JSON.stringify({
+			compilerOptions: {
+				target: 'ES2022',
+				module: 'NodeNext',
+				moduleResolution: 'NodeNext',
+				strict: true,
+				skipLibCheck: true,
+				noEmit: true,
+			},
+			include: ['check.ts'],
+		}),
+	);
+	const tsCheck = `${imports.map((name, i) => `import * as m${i} from '${name}';`).join('\n')}
+import { registerUiFormat, uiFormatNamed, type Build, type Spec, type Surface } from '@swissspidy/graft-core';
+import { createA2UIFormat } from '@swissspidy/graft-a2ui';
+
+export const loaded = [${imports.map((_, i) => `m${i}`).join(', ')}];
+export type ConsumerTypes = { build: Build; spec: Spec; surface: Surface };
+registerUiFormat(createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' }));
+export const format = uiFormatNamed('A2UI', 'acme');
+`;
+	await writeFile(join(project, 'check.ts'), tsCheck);
+	execFileSync(join(root, 'node_modules/.bin/tsc'), ['--noEmit'], { cwd: project, stdio: 'inherit' });
+	console.log('✔ TypeScript consumer typecheck passes');
 } finally {
 	await rm(work, { recursive: true, force: true });
 }

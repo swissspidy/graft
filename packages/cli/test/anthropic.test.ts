@@ -33,10 +33,28 @@ describe('anthropicModel', () => {
 		});
 	});
 
-	it('turns refusals and truncation into errors', async () => {
+	it('turns refusals, truncation, and other non-end_turn stop reasons into errors', async () => {
 		await expect(
 			anthropicModel(fakeClient({ stop_reason: 'refusal', stop_details: { category: 'cyber' }, content: [] })).generate(request),
 		).rejects.toThrow('declined to compile this spec (cyber)');
 		await expect(anthropicModel(fakeClient({ stop_reason: 'max_tokens', content: [] })).generate(request)).rejects.toThrow('ran out of output tokens');
+		await expect(anthropicModel(fakeClient({ stop_reason: 'pause_turn', content: [] })).generate(request)).rejects.toThrow(
+			'stopped early (pause_turn)',
+		);
+	});
+
+	it('rejects empty text and invalid JSON with model context, falls back to requested model, and forwards timeoutMs', async () => {
+		const fallback = fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{"ok":true}' }] });
+		const res = await anthropicModel({ client: fallback.client, model: 'claude-test', timeoutMs: 12_345 }).generate(request);
+		expect(res).toEqual({ output: { ok: true }, model: 'claude-test' });
+		expect(fallback.stream).toHaveBeenCalledWith(expect.objectContaining({ model: 'claude-test' }), { timeout: 12_345 });
+
+		await expect(
+			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '   ' }] }).client, model: 'claude-test' }).generate(request),
+		).rejects.toThrow('Anthropic returned empty output for claude-test');
+
+		await expect(
+			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{bad' }] }).client, model: 'claude-test' }).generate(request),
+		).rejects.toThrow('Anthropic returned invalid JSON for claude-test');
 	});
 });

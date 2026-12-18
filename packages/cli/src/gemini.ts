@@ -15,12 +15,14 @@ export interface GeminiModelOptions {
 	baseUrl?: string;
 	/** Per-request timeout in milliseconds. Default 5 minutes. */
 	timeoutMs?: number;
-	/** Retries on transient 429/5xx responses. Default 3. */
+	/** Retries on transient network or 429/5xx responses. Default 3. */
 	retries?: number;
 	/** Optional hook called after each completed model call with latency and token usage. */
 	onUsage?: (usage: GeminiUsage) => void;
 	/** Injected for tests; defaults to global fetch. */
 	fetch?: typeof globalThis.fetch;
+	/** Injected for tests; defaults to setTimeout. */
+	sleep?: (ms: number) => Promise<void>;
 }
 
 interface OpenAIChatResponse {
@@ -42,6 +44,25 @@ interface OpenAIChatResponse {
 
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRY_AFTER_MS = 60_000;
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+	if (!header) {
+		return undefined;
+	}
+	const seconds = Number(header);
+	if (Number.isFinite(seconds) && seconds > 0) {
+		return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+	}
+	const dateMs = Date.parse(header);
+	if (Number.isFinite(dateMs)) {
+		const delta = dateMs - Date.now();
+		if (delta > 0) {
+			return Math.min(delta, MAX_RETRY_AFTER_MS);
+		}
+	}
+	return undefined;
+}
 
 /**
  * The compiler's model on Gemini's OpenAI-compatible chat completions endpoint.
@@ -55,9 +76,13 @@ export function geminiModel({
 	retries = 3,
 	onUsage,
 	fetch: fetchFn = globalThis.fetch,
+	sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
 }: GeminiModelOptions): ModelClient {
 	if (!apiKey) {
 		throw new Error('Missing GEMINI_API_KEY (or GRAFT_GEMINI_API_KEY / GOOGLE_API_KEY) for Gemini model.');
+	}
+	if (!Number.isInteger(retries) || retries < 0) {
+		throw new Error(`Invalid retries (${retries}): expected a non-negative integer.`);
 	}
 	const endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
 
@@ -82,30 +107,41 @@ export function geminiModel({
 			});
 
 			let response: Response | undefined;
-			let lastError = '';
 			for (let attempt = 0; attempt <= retries; attempt++) {
-				response = await fetchFn(endpoint, {
-					method: 'POST',
-					headers: {
-						'content-type': 'application/json',
-						authorization: `Bearer ${apiKey}`,
-					},
-					body,
-					signal: AbortSignal.timeout(timeoutMs),
-				});
+				try {
+					response = await fetchFn(endpoint, {
+						method: 'POST',
+						headers: {
+							'content-type': 'application/json',
+							authorization: `Bearer ${apiKey}`,
+						},
+						body,
+						signal: AbortSignal.timeout(timeoutMs),
+					});
+				} catch (error) {
+					if (attempt === retries) {
+						throw new Error(`Gemini request failed for ${model}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+					await sleep(Math.min(2000 * 2 ** attempt, MAX_RETRY_AFTER_MS));
+					continue;
+				}
 				if (response.ok) {
 					break;
 				}
-				lastError = await response.text().catch(() => '');
+				const lastError = await response.text().catch(() => '');
 				if (!RETRYABLE_STATUS.has(response.status) || attempt === retries) {
 					throw new Error(`Gemini API ${response.status} for ${model}: ${lastError.slice(0, 400)}`);
 				}
-				const retryAfter = Number(response.headers.get('retry-after'));
-				const delayMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 2000 * 2 ** attempt;
-				await new Promise((resolve) => setTimeout(resolve, delayMs));
+				const delayMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? Math.min(2000 * 2 ** attempt, MAX_RETRY_AFTER_MS);
+				await sleep(delayMs);
 			}
 
-			const payload = (await response!.json()) as OpenAIChatResponse;
+			let payload: OpenAIChatResponse;
+			try {
+				payload = (await response!.json()) as OpenAIChatResponse;
+			} catch (error) {
+				throw new Error(`Gemini returned invalid JSON response for ${model}: ${error instanceof Error ? error.message : String(error)}`);
+			}
 			const elapsedMs = Date.now() - started;
 			const reportedModel = payload.model ?? model;
 			const inputTokens = payload.usage?.prompt_tokens ?? 0;
@@ -139,7 +175,13 @@ export function geminiModel({
 			if (!text.trim()) {
 				throw new Error(`Gemini returned empty output for ${model}.`);
 			}
-			return { output: JSON.parse(text) as unknown, model: reportedModel };
+			let output: unknown;
+			try {
+				output = JSON.parse(text) as unknown;
+			} catch (error) {
+				throw new Error(`Gemini returned invalid JSON for ${reportedModel}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			return { output, model: reportedModel };
 		},
 	};
 }
