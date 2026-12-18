@@ -89,7 +89,7 @@ async function installPackaged(): Promise<void> {
 		const shipped = new Set<string>();
 		for (const installed of candidates) {
 			shipped.add(installed.id);
-			const previous = next[installed.id];
+			const previous = Object.hasOwn(next, installed.id) ? next[installed.id] : undefined;
 			if (previous?.from === USER) {
 				continue;
 			}
@@ -191,7 +191,12 @@ async function activePreviews(now: number = Date.now()): Promise<Map<string, Pre
 	const previews = await read<Record<string, Preview>>('previews', {});
 	const customizations = await stored();
 	// One read, kept with its entries: eligibility and the expiry shown come from the same snapshot.
-	return new Map(Object.entries(previews).filter(([id, p]) => p.until > now && customizations[id]?.specHash === p.specHash && !customizations[id]?.grant));
+	return new Map(
+		Object.entries(previews).filter(([id, p]) => {
+			const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
+			return p.until > now && installed !== undefined && installed.specHash === p.specHash && !installed.grant;
+		}),
+	);
 }
 
 const titleOf = (m: Mount) => `${(m.installed.build.mount.title as string | undefined) ?? m.installed.title}${m.preview ? ' (preview)' : ''}`;
@@ -354,7 +359,10 @@ async function runTriggerOnce(installed: Installed, surface: Surface, trigger: s
 	if (how !== 'dry-run') {
 		// Against the state stored now: a pause or resume saved while the run went on is kept.
 		const key = triggerKey(installed.id, trigger);
-		await update<Record<string, TriggerState>>('triggers', {}, (stored) => ({ ...stored, [key]: afterRun(stored[key], state, before) }));
+		await update<Record<string, TriggerState>>('triggers', {}, (stored) => ({
+			...stored,
+			[key]: afterRun(Object.hasOwn(stored, key) ? stored[key] : undefined, state, before),
+		}));
 	}
 	const record: RunRecord = { at: new Date(now).toISOString(), customization: installed.id, title: installed.title, trigger, how, run };
 	await recordRun(record);
@@ -623,7 +631,8 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 			const fresh: Installed = { ...installed, grant: null };
 			let shadowedPackaged = false;
 			await update<Record<string, Installed>>('customizations', {}, (latest) => {
-				if (latest[fresh.id]?.from === PACKAGED) {
+				const existing = Object.hasOwn(latest, fresh.id) ? latest[fresh.id] : undefined;
+				if (existing?.from === PACKAGED) {
 					shadowedPackaged = true;
 					return latest;
 				}
@@ -642,18 +651,23 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 
 /** Removes a user-installed customization and its preview/trigger state. */
 async function removeUserCustomization(id: string): Promise<void> {
-	const customizations = await stored();
-	const installed = customizations[id];
-	if (!installed) {
-		throw new Error('No such customization.');
-	}
-	if (installed.from !== USER) {
-		throw new Error('Customizations shipped with the extension cannot be removed; revoke them instead.');
-	}
+	let refusal: string | undefined;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
+		const installed = Object.hasOwn(latest, id) ? latest[id] : undefined;
+		if (!installed) {
+			refusal = 'No such customization.';
+			return latest;
+		}
+		if (installed.from !== USER) {
+			refusal = 'Customizations shipped with the extension cannot be removed; revoke them instead.';
+			return latest;
+		}
 		const { [id]: _removed, ...rest } = latest;
 		return rest;
 	});
+	if (refusal) {
+		throw new Error(refusal);
+	}
 	await update<Record<string, Preview>>('previews', {}, (previews) => {
 		const { [id]: _removed, ...rest } = previews;
 		return rest;
@@ -668,7 +682,8 @@ type OptionsHandlers = {
 };
 
 async function requireInstalled(id: string): Promise<Installed> {
-	const installed = (await stored())[id];
+	const customizations = await stored();
+	const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
 	if (!installed) {
 		throw new Error('No such customization.');
 	}
@@ -680,7 +695,7 @@ async function approveOrRevoke(message: Extract<OptionsMessage, { type: 'approve
 	// In the storage queue, on the map as it is then: two approvals at once must not drop each other.
 	let staleApproval = false;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
-		const current = latest[message.id];
+		const current = Object.hasOwn(latest, message.id) ? latest[message.id] : undefined;
 		if (!current) {
 			return latest;
 		}
@@ -747,7 +762,8 @@ const optionsHandlers: OptionsHandlers = {
 		const installed = await requireInstalled(message.id);
 		const surface = await surfaceOf(installed);
 		const trigger = String(message.trigger);
-		if (!surface || !installed.build.triggers?.[trigger]) {
+		const triggers = installed.build.triggers;
+		if (!surface || !triggers || !Object.hasOwn(triggers, trigger)) {
 			throw new Error(`It has no trigger "${trigger}".`);
 		}
 		const state = stateFor(installed, trigger, await triggerStates());
@@ -804,7 +820,13 @@ function isExtensionPage(senderUrl: string, page: 'options.html' | 'sidepanel.ht
 	try {
 		const actual = new URL(senderUrl);
 		const expected = new URL(browser.runtime.getURL(page));
-		return actual.origin === expected.origin && actual.pathname === expected.pathname;
+		return (
+			actual.origin === expected.origin &&
+			actual.protocol === expected.protocol &&
+			actual.host !== '' &&
+			actual.host === expected.host &&
+			actual.pathname === expected.pathname
+		);
 	} catch {
 		return false;
 	}
@@ -869,7 +891,8 @@ if (browser.sidePanel?.setPanelBehavior) {
 	tick,
 	fireEvent,
 	runTrigger: async (id: string, trigger: string, options: { now?: number; dryRun?: boolean } = {}) => {
-		const installed = (await stored())[id];
+		const customizations = await stored();
+		const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
 		const surface = installed ? await surfaceOf(installed) : undefined;
 		const why = (await safeMode()) && !options.dryRun ? SAFE_MODE_REASON : installed && surface ? await unrunnable(installed, surface, trigger) : 'No such customization.';
 		if (why) {

@@ -212,4 +212,57 @@ describe('background script hardening', () => {
 		firefox.triggerActionClick();
 		expect(firefox.sidebarToggle).toHaveBeenCalledTimes(1);
 	});
+
+	it('does not delete a packaged customization when remove races with installPackaged()', async () => {
+		const { graft, optionsSender } = await loadBackground({ storageDelayMs: 10 });
+
+		// Initial install via readiness, then replace with a pre-existing user entry sharing the packaged id.
+		await graft.handle({ type: 'list' }, optionsSender());
+		const current = await graft.stored();
+		const userCopy: Installed = { ...current['stale-tabs']!, from: 'user', grant: null };
+		await graft.store({ 'stale-tabs': userCopy });
+
+		const [firstRemove, , secondRemove] = await Promise.all([
+			graft.handle({ type: 'remove', id: 'stale-tabs' }, optionsSender()),
+			graft.installPackaged(),
+			graft.handle({ type: 'remove', id: 'stale-tabs' }, optionsSender()),
+		]);
+
+		expect(firstRemove).toEqual({ ok: true, value: null });
+		expect(secondRemove.ok).toBe(false);
+		expect(!secondRemove.ok && secondRemove.error).toMatch(/no such customization|shipped with the extension cannot be removed/i);
+
+		const after = await graft.stored();
+		expect(after['stale-tabs']?.from).toBe('packaged');
+
+		const removePackaged = await graft.handle({ type: 'remove', id: 'stale-tabs' }, optionsSender());
+		expect(removePackaged.ok).toBe(false);
+		expect(!removePackaged.ok && removePackaged.error).toMatch(/shipped with the extension cannot be removed/i);
+	});
+
+	it('rejects prototype keys in revoke, approve, remove, and preview without corrupting storage', async () => {
+		const { graft, optionsSender, panelSender } = await loadBackground();
+		await graft.handle({ type: 'list' }, optionsSender());
+
+		const beforeKeys = Object.keys(await graft.stored());
+
+		for (const message of [
+			{ type: 'revoke', id: '__proto__' },
+			{ type: 'approve', id: 'toString', specHash: 'ignored' },
+			{ type: 'remove', id: 'constructor' },
+			{ type: 'preview', id: '__proto__', on: true },
+		]) {
+			const reply = await graft.handle(message, optionsSender());
+			expect(reply).toEqual({ ok: false, error: 'No such customization.' });
+		}
+
+		expect(Object.keys(await graft.stored())).toEqual(beforeKeys);
+
+		const listReply = await graft.handle({ type: 'list' }, optionsSender());
+		expect(listReply.ok).toBe(true);
+
+		const panelReply = await graft.handle({ type: 'panel-mounts' }, panelSender());
+		expect(panelReply).toEqual({ ok: true, value: [] });
+	});
 });
+
