@@ -236,5 +236,22 @@ describe('a deeply nested expression', () => {
 			expect(invalid.diagnostics.map((d) => d.code)).toContain('build-schema');
 		});
 	}
+
+	it('handles prototype keys and cyclic $refs safely in cfworkerEngine', () => {
+		setSchemaEngine(cfworkerEngine());
+		const cyclic = {
+			$defs: {
+				node: {
+					type: 'object',
+					properties: { next: { $ref: '#/$defs/node' }, kind: { enum: ['leaf'] } },
+					additionalProperties: false,
+				},
+			},
+			$ref: '#/$defs/node',
+		};
+		const validate = compileSchema(cyclic);
+		expect(validate({ kind: 'bad', constructor: 1, toString: 2 })).toBe(false);
+		expect(validate.errors?.some((e) => e.keyword === 'additionalProperties')).toBe(true);
+	});
 });
 });

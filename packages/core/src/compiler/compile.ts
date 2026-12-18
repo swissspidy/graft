@@ -19,6 +19,8 @@ export const COMPILER_VERSION = 'graft-compiler/0.1.0';
 // The check definition, with the definitions it refers to.
 const validateCheck: Validator = lazyValidator({ $defs: buildSchema.$defs, $ref: '#/$defs/check' });
 
+const validateBuildShape: Validator = lazyValidator(buildSchema);
+
 /** The format to build the UI in: the caller's, else the previous build's, else the host's. */
 function compileFormat(options: CompileOptions): UiFormat {
 	const format = options.format ?? (options.previous ? uiFormatOf(options.previous) : undefined) ?? uiFormatNamed(options.host.ui, options.surface.host);
@@ -137,7 +139,9 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 			refs: { slot: spec.manifest.mount.slot, capabilities: [], scopes: [], catalog: {} },
 			provenance,
 		};
-		candidate.refs = extractRefs(candidate, surface);
+		if (validateBuildShape(candidate) && uiFormatOf(candidate)) {
+			candidate.refs = extractRefs(candidate, surface);
+		}
 
 		const validation = await validateBuild(candidate, surface, { spec: { spec, hash: options.specHash } });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error');
@@ -194,6 +198,12 @@ function assembleTriggers(output: unknown): { value?: NonNullable<Build['trigger
 	try {
 		const value = JSON.parse(typeof text === 'string' ? text : '') as unknown;
 		if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+			const invalid = Object.entries(value)
+				.filter(([, entry]) => typeof entry !== 'object' || entry === null || Array.isArray(entry))
+				.map(([id]) => id);
+			if (invalid.length > 0) {
+				return { problems: [`Each trigger in triggers_json must be an object (not ${invalid.map((id) => `"${id}"`).join(', ')}).`] };
+			}
 			return { value: value as NonNullable<Build['triggers']>, problems: [] };
 		}
 		return { problems: ['triggers_json must be a JSON object keyed by trigger id.'] };
@@ -207,6 +217,10 @@ function checkProblems(checks: Check[], criteria: string[]): string[] {
 	checks.forEach((check, i) => {
 		if (!validateCheck(check)) {
 			problems.push(`Check ${i + 1} (${check.criterion}) is malformed: ${(validateCheck.errors ?? []).map((e) => describeSchemaError(e, '', 'the check')).join(' ')}.`);
+			return;
+		}
+		if (!criteria.includes(check.criterion)) {
+			problems.push(`Check ${i + 1} references unknown criterion "${check.criterion}". Known criteria: ${criteria.join(', ')}.`);
 			return;
 		}
 		// Caught here, a viewer missing from the fixtures costs a checks attempt instead of every UI attempt.

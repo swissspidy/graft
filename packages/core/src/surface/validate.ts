@@ -52,7 +52,7 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 	for (const [name, capability] of Object.entries(surface.capabilities)) {
 		const path = `/capabilities/${escape(name)}`;
 		for (const scope of capability.scopes) {
-			if (!surface.scopes[scope]) {
+			if (!Object.hasOwn(surface.scopes, scope)) {
 				error('surface-unknown-scope', `${path}/scopes`, `Capability "${name}" requires undeclared scope "${scope}".`);
 			}
 		}
@@ -62,7 +62,7 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 
 	if (surface.triggers) {
 		surface.triggers.capabilities.forEach((name, i) => {
-			if (!surface.capabilities[name]) {
+			if (!Object.hasOwn(surface.capabilities, name)) {
 				error('surface-unknown-capability', `/triggers/capabilities/${i}`, `Triggers may use "${name}", which the surface does not declare.`);
 			}
 		});
@@ -78,7 +78,7 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 		event: surface.triggers?.events ?? {},
 	};
 	surface.migrations?.forEach((migration, i) => {
-		if (migration.op === 'rename' && !collections[migration.kind][migration.to]) {
+		if (migration.op === 'rename' && !Object.hasOwn(collections[migration.kind], migration.to)) {
 			error('surface-migration-target', `/migrations/${i}/to`, `Migration renames ${migration.kind} "${migration.from}" to "${migration.to}", which this surface does not declare.`);
 		}
 	});

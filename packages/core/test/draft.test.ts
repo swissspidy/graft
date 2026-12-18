@@ -249,4 +249,24 @@ describe('draftSpec', () => {
 		expect(model.requests).toHaveLength(2);
 		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
 	});
+
+	it('preserves previousId from frontmatter when refining a partially-invalid previousSpec', async () => {
+		const invalidPrevious = validSpec.replace('permissions: [items:read]', 'permissions: [unknown:read]');
+		const renamedSpec = validSpec.replace('id: open-items', 'id: other-items');
+		const model = scripted([
+			{ spec: renamedSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const result = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			previousSpec: invalidPrevious,
+			answers: [{ question: 'Which permission?', answer: 'items:read' }],
+		});
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[0]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
+		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
+	});
 });

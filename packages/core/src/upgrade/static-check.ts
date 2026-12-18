@@ -57,8 +57,8 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 
 	// Slot, including the slot props the build reads.
 	const slotId = build.mount.slot;
-	const oldSlot = from.slots[slotId];
-	const newSlot = to.slots[slotId];
+	const oldSlot = Object.hasOwn(from.slots, slotId) ? from.slots[slotId] : undefined;
+	const newSlot = Object.hasOwn(to.slots, slotId) ? to.slots[slotId] : undefined;
 	if (!newSlot) {
 		add({ kind: 'slot', symbol: slotId, change: 'removed' });
 	} else if (newSlot.deprecated) {
@@ -70,8 +70,8 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 	// Capabilities, the viewer's and the triggers'.
 	const triggers = build.refs.triggers;
 	for (const name of [...new Set([...build.refs.capabilities, ...(triggers?.capabilities ?? [])])].sort()) {
-		const before = from.capabilities[name];
-		const after = to.capabilities[name];
+		const before = Object.hasOwn(from.capabilities, name) ? from.capabilities[name] : undefined;
+		const after = Object.hasOwn(to.capabilities, name) ? to.capabilities[name] : undefined;
 		if (!after) {
 			add({ kind: 'capability', symbol: name, change: 'removed' });
 		} else if (before && canonicalJson({ ...before, description: null, binding: null }) !== canonicalJson({ ...after, description: null, binding: null })) {
@@ -85,22 +85,27 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 
 	// Scopes used by permission checks.
 	for (const scope of build.refs.scopes) {
-		if (!to.scopes[scope]) {
+		if (!Object.hasOwn(to.scopes, scope)) {
 			add({ kind: 'scope', symbol: scope, change: 'removed' });
 		}
 	}
 
 	// What triggers rely on: that the host still lets them use their capabilities, and their events.
 	if (triggers) {
-		const seen = new Set(changes.map((c) => `${c.kind} ${c.symbol}`));
 		for (const name of triggers.capabilities) {
-			if (to.capabilities[name] && !to.triggers?.capabilities.includes(name) && !seen.has(`capability ${name}`)) {
-				add({ kind: 'capability', symbol: name, change: 'changed' });
+			if (Object.hasOwn(to.capabilities, name) && !to.triggers?.capabilities.includes(name)) {
+				const existing = changes.find((c) => c.kind === 'capability' && c.symbol === name);
+				if (!existing) {
+					add({ kind: 'capability', symbol: name, change: 'changed' });
+				} else if (existing.refsOnly || existing.compatible) {
+					delete existing.refsOnly;
+					delete existing.compatible;
+				}
 			}
 		}
 		for (const event of triggers.events) {
-			const before = from.triggers?.events[event];
-			const after = to.triggers?.events[event];
+			const before = from.triggers?.events && Object.hasOwn(from.triggers.events, event) ? from.triggers.events[event] : undefined;
+			const after = to.triggers?.events && Object.hasOwn(to.triggers.events, event) ? to.triggers.events[event] : undefined;
 			if (!after) {
 				add({ kind: 'event', symbol: event, change: 'removed' });
 			} else if (before && canonicalJson(before.provides) !== canonicalJson(after.provides)) {
@@ -181,9 +186,30 @@ export function compatibleSchema(before: unknown, after: unknown, mode: 'accepts
 					return false;
 				}
 			}
+			if (isObject(before.additionalProperties)) {
+				for (const [name, schema] of Object.entries(ap)) {
+					if (!Object.hasOwn(bp, name) && !compatibleSchema(before.additionalProperties, schema, mode)) {
+						return false;
+					}
+				}
+			}
 		} else if (key === 'additionalProperties') {
-			// Inputs may not start refusing unknown fields; outputs may gain or lose the promise freely.
-			if (mode === 'accepts' && b !== false && a === false) {
+			const bEff = b === undefined ? true : b;
+			const aEff = a === undefined ? true : a;
+			if (isObject(bEff) || isObject(aEff)) {
+				if (isObject(bEff) && isObject(aEff)) {
+					if (!compatibleSchema(bEff, aEff, mode)) {
+						return false;
+					}
+				} else if (mode === 'accepts') {
+					if (bEff !== false && aEff !== true) {
+						return false;
+					}
+				} else if (bEff !== true && aEff !== false) {
+					return false;
+				}
+			} else if (mode === 'accepts' && bEff !== false && aEff === false) {
+				// Inputs may not start refusing unknown fields; boolean outputs may gain or lose the promise freely.
 				return false;
 			}
 		} else if (key === 'items') {

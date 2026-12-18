@@ -134,6 +134,8 @@ describe('validateSpec', () => {
 		expect(codes(valid.replace(/- Only[^\n]*\n- "Approve"[^\n]*\n[^\n]*\n/, 'Nothing listed.\n'))).toContain(
 			'criteria-empty',
 		);
+		const emptyThenDuplicate = valid.replace('## Acceptance criteria\n', '## Acceptance criteria\n\n## Acceptance criteria\n');
+		expect(codes(emptyThenDuplicate)).toEqual(expect.arrayContaining(['criteria-empty', 'criteria-duplicate-section']));
 	});
 
 	it('rejects duplicate and invalid criterion ids', () => {

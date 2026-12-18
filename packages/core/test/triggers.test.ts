@@ -14,6 +14,7 @@ import {
 	SandboxCallError,
 	staticCheck,
 	triggerCallRefusal,
+	triggerRefs,
 	upgradeBuild,
 	validateBuild,
 	validateSpec,
@@ -420,6 +421,23 @@ describe('upgrading triggers', () => {
 		const unattended = staticCheck(build, surface, to((s) => (s.triggers!.capabilities = ['items.list'])));
 		expect(unattended.changes).toEqual([{ kind: 'capability', symbol: 'items.close', change: 'changed' }]);
 		expect(staticCheck(build, surface, to((s) => delete s.triggers)).start).toBe('regenerate');
+
+		// Compatible schema widening on the same capability must not mask its removal from to.triggers.capabilities.
+		const widenedAndDropped = staticCheck(
+			build,
+			surface,
+			to((s) => {
+				s.capabilities['items.close']!.input = {
+					type: 'object',
+					properties: { id: { type: 'integer' }, note: { type: 'string' } },
+					required: ['id'],
+					additionalProperties: false,
+				};
+				s.triggers!.capabilities = ['items.list'];
+			}),
+		);
+		expect(widenedAndDropped.start).toBe('regenerate');
+		expect(widenedAndDropped.changes).toEqual([{ kind: 'capability', symbol: 'items.close', change: 'changed' }]);
 	});
 
 	it('migrates renamed capabilities and events in triggers', async () => {
@@ -517,5 +535,35 @@ describe('compiling triggers', () => {
 		expect(requests[0]!.system).toContain('{"trigger": "<trigger id>"}');
 		expect(requests[1]!.system).toContain('Trigger "close-stale" runs every day at 09:00 and may use');
 		expect((requests[1]!.schema.required as string[]).at(-1)).toBe('triggers_json');
+	});
+
+	it('retries cleanly when the model returns a non-object trigger entry in triggers_json', async () => {
+		const build = await triggerBuild();
+		const answers = modelAnswers(build);
+		let uiCalls = 0;
+		const model: ModelClient = {
+			async generate(request) {
+				if (request.purpose === 'checks') {
+					return { output: answers.checks, model: 'scripted' };
+				}
+				uiCalls++;
+				return {
+					output: uiCalls === 1 ? { ...(answers.ui as Record<string, unknown>), triggers_json: '{"flag": null}' } : answers.ui,
+					model: 'scripted',
+				};
+			},
+		};
+		const result = await compileSpec({
+			spec,
+			specHash,
+			surface,
+			model,
+			host: { fixtures: '', assertions: '', ui: 'A2UI' },
+			verify: (candidate) => verifyBuild({ build: candidate, spec, surface, sandbox: triggerSandbox(), createCan }),
+		});
+		expect(result.ok).toBe(true);
+		expect(uiCalls).toBe(2);
+		expect(result.attempts[1]!.problems).toEqual([expect.stringContaining('Each trigger in triggers_json must be an object')]);
+		expect(triggerRefs({ ...build, triggers: { flag: null as never } }, surface)).toBeUndefined();
 	});
 });

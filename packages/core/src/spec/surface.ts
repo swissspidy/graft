@@ -73,7 +73,7 @@ export function checkManifestAgainstSurface(
 	}
 
 	manifest.permissions.forEach((scope, i) => {
-		if (!surface.scopes[scope]) {
+		if (!Object.hasOwn(surface.scopes, scope)) {
 			report(
 				'error',
 				'permission-unknown-scope',
@@ -105,7 +105,7 @@ export function checkManifestAgainstSurface(
 			trigger.permissions.forEach((scope, i) => {
 				if (!Object.hasOwn(surface.scopes, scope)) {
 					report('error', 'permission-unknown-scope', `${path}/permissions/${i}`, `Unknown permission "${scope}". Available: ${Object.keys(surface.scopes).join(', ')}.`);
-				} else if (!host.capabilities.some((name) => surface.capabilities[name]?.scopes.includes(scope))) {
+				} else if (!host.capabilities.some((name) => Object.hasOwn(surface.capabilities, name) && surface.capabilities[name]?.scopes.includes(scope))) {
 					report('error', 'trigger-scope-unusable', `${path}/permissions/${i}`, `No capability triggers may use needs "${scope}", so granting it does nothing.`);
 				}
 			});

@@ -227,12 +227,44 @@ describe('hashSpec', () => {
 	});
 
 describe('names every object has', () => {
-	it('are not slots, events or scopes of a surface', async () => {
+	it('are not slots, events, capabilities, triggers or scopes of a surface', async () => {
 		const b = await build();
 		b.mount.slot = 'constructor';
 		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).toContain('build-unknown-slot');
 		const mounted = validateSpec(specSource.replace('mount: { slot: page }', 'mount: { slot: constructor }'), { surface });
 		expect(mounted.diagnostics.map((d) => d.code)).toContain('mount-unknown-slot');
+
+		const capBuild = await build();
+		capBuild.data.items = { call: 'constructor', input: {} };
+		capBuild.refs = extractRefs(capBuild, surface);
+		expect((await validateBuild(capBuild, surface)).diagnostics.map((d) => d.code)).toContain('build-unknown-capability');
+
+		const withTriggers: Surface = {
+			...surface,
+			triggers: { minInterval: 3600, maxPerRun: 10, capabilities: ['items.list', 'items.close'], events: {} },
+		};
+		const specWithConstructorTrigger = validateSpec(
+			specSource.replace('permissions: [items:read, items:write]', 'permissions: [items:read, items:write]\ntriggers:\n  constructor:\n    schedule: { every: 1d }\n    permissions: [items:write]'),
+		).spec!;
+		const missingTrigger = await build();
+		missingTrigger.surface.hash = await hashSurface(withTriggers);
+		expect(
+			(await validateBuild(missingTrigger, withTriggers, { spec: { spec: specWithConstructorTrigger, hash: await hashSpec(specSource) } })).diagnostics.map(
+				(d) => d.code,
+			),
+		).toContain('build-trigger-missing');
+
+		const undeclaredTrigger = await build();
+		undeclaredTrigger.surface.hash = await hashSurface(withTriggers);
+		undeclaredTrigger.triggers = {
+			constructor: { schedule: { every: '1d' }, targets: { call: 'items.list' }, call: 'constructor' },
+		};
+		undeclaredTrigger.refs = extractRefs(undeclaredTrigger, withTriggers);
+		const triggerCodes = (await validateBuild(undeclaredTrigger, withTriggers, { spec: { spec, hash: await hashSpec(specSource) } })).diagnostics.map(
+			(d) => d.code,
+		);
+		expect(triggerCodes).toContain('build-trigger-undeclared');
+		expect(triggerCodes).toContain('build-unknown-capability');
 	});
 
 	it('does not matter in which order the refs are written', async () => {

@@ -114,20 +114,20 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		return result();
 	}
 	const viewer = check.view_as ?? Object.keys(users)[0];
-	if (!viewer || !users[viewer]) {
+	if (!viewer || !Object.hasOwn(users, viewer)) {
 		failures.push(`The check views as "${viewer ?? '(nobody)'}", who is not in its fixtures.`);
 		return result();
 	}
 
 	const permissions = options.grant ?? spec.manifest.permissions;
 	const audience = spec.manifest.audience ?? [];
-	const applies = audience.length === 0 || users[viewer].some((role) => audience.includes(role));
+	const applies = audience.length === 0 || users[viewer]!.some((role) => audience.includes(role));
 	const can = options.createCan(await sandbox.scopes(viewer, permissions));
 	// The check's clock: now, or later than the fixtures by `clock.advanceDays`.
 	const now = Date.now() + (check.clock?.advanceDays ?? 0) * 24 * 60 * 60 * 1000;
 	const call = async (capability: string, input: unknown): Promise<unknown> => {
 		// The gateway's checks, as the host runtime applies them.
-		const declared = options.surface.capabilities[capability];
+		const declared = Object.hasOwn(options.surface.capabilities, capability) ? options.surface.capabilities[capability] : undefined;
 		if (!build.refs.capabilities.includes(capability) || !declared) {
 			throw new SandboxCallError('graft_capability_not_in_build', `The build does not use "${capability}".`);
 		}
@@ -140,7 +140,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	const loadData = async (slot: Record<string, unknown>, names = Object.keys(build.data), data: Record<string, unknown> = {}) => {
 		const next = { ...data };
 		for (const name of names) {
-			const source = build.data[name];
+			const source = Object.hasOwn(build.data, name) ? build.data[name] : undefined;
 			if (!source) {
 				continue;
 			}
@@ -192,7 +192,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	for (const [i, written] of (check.steps ?? []).entries()) {
 		let step: CheckStep = written;
 		if ('trigger' in step) {
-			const trigger = build.triggers?.[step.trigger];
+			const trigger = build.triggers && Object.hasOwn(build.triggers, step.trigger) ? build.triggers[step.trigger] : undefined;
 			if (!trigger) {
 				failures.push(`Step ${i + 1}: the build has no trigger "${step.trigger}".`);
 				return result();
@@ -201,8 +201,8 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 				failures.push(`Step ${i + 1}: this host's sandbox cannot run triggers.`);
 				return result();
 			}
-			const declared = spec.manifest.triggers?.[step.trigger];
-			const grant = options.triggerGrant?.[step.trigger] ?? declared?.permissions ?? [];
+			const declared = spec.manifest.triggers && Object.hasOwn(spec.manifest.triggers, step.trigger) ? spec.manifest.triggers[step.trigger] : undefined;
+			const grant = (options.triggerGrant && Object.hasOwn(options.triggerGrant, step.trigger) ? options.triggerGrant[step.trigger] : undefined) ?? declared?.permissions ?? [];
 			const fire = { build, trigger: step.trigger, grant, limit: triggerLimit(declared, options.surface), now };
 			runs.push(await sandbox.fire(step.target ? { ...fire, target: step.target } : fire));
 			// What the viewer sees afterwards.
@@ -281,7 +281,9 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			if (kind === 'refresh') {
 				refresh.push(target);
 			} else if (kind === 'remove-row') {
-				data = { ...data, [target]: removeRow(data[target], action.action.row) };
+				if (Object.hasOwn(data, target)) {
+					data = { ...data, [target]: removeRow(data[target], action.action.row) };
+				}
 			} else if (kind === 'reload') {
 				if (target === 'page') {
 					reload = true;
@@ -303,9 +305,9 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	for (const expectation of check.expect) {
 		const failure =
 			expectationProblem(expectation) ??
-			('run' in expectation
+			(Object.hasOwn(expectation, 'run')
 				? expectRun(expectation.run, runs)
-				: 'refused' in expectation
+				: Object.hasOwn(expectation, 'refused')
 					? refusedFailure(expectation, direct)
 					: await evaluateExpectation(expectation, merged, sandbox));
 		if (failure) {
@@ -322,8 +324,8 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
  */
 function expectRun(expected: unknown, runs: TriggerRun[]): string | undefined {
 	const want = (expected ?? {}) as { trigger?: string; calls?: number; failed?: number; skipped?: number; matched?: number; status?: string };
-	const run = runs.filter((r) => !want.trigger || r.trigger === want.trigger).at(-1);
-	const which = want.trigger ? `"${want.trigger}"` : 'a trigger';
+	const run = runs.filter((r) => want.trigger === undefined || r.trigger === want.trigger).at(-1);
+	const which = want.trigger !== undefined ? `"${want.trigger}"` : 'a trigger';
 	if (!run) {
 		return `Expected ${which} to have run, but it did not.`;
 	}
@@ -394,7 +396,7 @@ function findAction(view: Instance[], id: string, matcher?: Record<string, unkno
  * Anything else is a host assertion handed to the sandbox.
  */
 async function evaluateExpectation(expectation: Record<string, unknown>, snapshot: Snapshot, sandbox: Sandbox): Promise<string | undefined> {
-	if ('rows' in expectation) {
+	if (Object.hasOwn(expectation, 'rows')) {
 		// The first list, or with "in", the lists drawn in the place of that name (e.g. a column's drop target).
 		const expected = expectation.rows as string[];
 		const zone = typeof expectation.in === 'string' ? expectation.in : undefined;
@@ -406,23 +408,24 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 		}
 		return sameSet(expected, actual) ? undefined : `Expected rows ${list(expected)}${where}, found ${list(actual)}.`;
 	}
-	if ('columns' in expectation) {
+	if (Object.hasOwn(expectation, 'columns')) {
 		const expected = expectation.columns as string[];
 		const actual = snapshot.tables[0]?.columns ?? [];
 		return canonicalJson(expected) === canonicalJson(actual) ? undefined : `Expected columns ${list(expected)}, found ${list(actual)}.`;
 	}
-	if ('text' in expectation) {
+	if (Object.hasOwn(expectation, 'text')) {
 		const expected = String(expectation.text);
 		return snapshot.texts.some((text) => text.includes(expected)) ? undefined : `Expected the text "${expected}" to be shown.`;
 	}
-	if ('cell' in expectation) {
+	if (Object.hasOwn(expectation, 'cell')) {
 		const cell = (expectation.cell ?? {}) as { row?: Record<string, unknown>; column?: string; text?: string; tone?: string };
 		const row = snapshot.tables.flatMap((t) => t.rows).find((r) => !cell.row || matchesRecord(cell.row, r.record));
 		const where = `the "${cell.column}" cell${cell.row ? ` for ${describeMatcher(cell.row)}` : ''}`;
 		if (!row) {
 			return `Expected ${where}, but no such row is listed.`;
 		}
-		const actual = row.cells?.[String(cell.column)];
+		const col = String(cell.column);
+		const actual = row.cells && Object.hasOwn(row.cells, col) ? row.cells[col] : undefined;
 		if (!actual) {
 			return `Expected ${where}, but the row has no such column.`;
 		}
@@ -434,7 +437,7 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 		}
 		return undefined;
 	}
-	if ('input' in expectation) {
+	if (Object.hasOwn(expectation, 'input')) {
 		// What an input shows: {"input": "title", "value": "...", "row": {...}}.
 		const id = String(expectation.input);
 		const matcher = expectation.row as Record<string, unknown> | undefined;
@@ -448,7 +451,7 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 		}
 		return undefined;
 	}
-	if ('action' in expectation) {
+	if (Object.hasOwn(expectation, 'action')) {
 		const id = String(expectation.action);
 		const matcher = expectation.row as Record<string, unknown> | undefined;
 		const wanted = expectation.available !== false;
@@ -469,6 +472,18 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 }
 
 const VIEW_KINDS = ['rows', 'columns', 'text', 'cell', 'input', 'action', 'run', 'refused'];
+const VIEW_KEYS: Record<string, readonly string[]> = {
+	rows: ['rows', 'in'],
+	columns: ['columns'],
+	text: ['text'],
+	cell: ['cell'],
+	input: ['input', 'value', 'row'],
+	action: ['action', 'available', 'row'],
+	refused: ['refused', 'row'],
+	run: ['run'],
+};
+const CELL_KEYS = ['row', 'column', 'text', 'tone'];
+const RUN_KEYS = ['trigger', 'calls', 'failed', 'skipped', 'matched', 'status'];
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === 'string');
 const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
@@ -479,11 +494,27 @@ const isNonEmptyString = (value: unknown): value is string => typeof value === '
  * by having part of it ignored nor stops the whole run.
  */
 export function expectationProblem(expectation: Record<string, unknown>): string | undefined {
-	const kinds = VIEW_KINDS.filter((kind) => kind in expectation);
+	const kinds = VIEW_KINDS.filter((kind) => Object.hasOwn(expectation, kind));
 	if (kinds.length > 1) {
 		return `The expectation ${canonicalJson(expectation)} names ${list(kinds)}: an expectation checks one thing, so only the first would count. Write one expectation for each.`;
 	}
-	if ('rows' in expectation) {
+	if (kinds.length === 1) {
+		const kind = kinds[0]!;
+		const allowed = VIEW_KEYS[kind]!;
+		const extra = Object.keys(expectation).filter((key) => !allowed.includes(key));
+		if (extra.length > 0) {
+			return `The "${kind}" expectation has unexpected ${extra.length === 1 ? 'key' : 'keys'} ${list(extra)} (allowed: ${list([...allowed])}).`;
+		}
+	} else {
+		const keys = Object.keys(expectation);
+		if (keys.length === 0) {
+			return `The expectation ${canonicalJson(expectation)} is empty: write one expectation.`;
+		}
+		if (keys.length > 1) {
+			return `The expectation ${canonicalJson(expectation)} names ${list(keys)}: an expectation checks one thing. Write one expectation for each.`;
+		}
+	}
+	if (Object.hasOwn(expectation, 'rows')) {
 		if (!strings(expectation.rows)) {
 			return `"rows" must be a list of row labels, not ${canonicalJson(expectation.rows ?? null)}.`;
 		}
@@ -491,17 +522,21 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 			return `"in" on a "rows" expectation must be a string, not ${canonicalJson(expectation.in)}.`;
 		}
 	}
-	if ('columns' in expectation && !strings(expectation.columns)) {
+	if (Object.hasOwn(expectation, 'columns') && !strings(expectation.columns)) {
 		return `"columns" must be a list of column labels, not ${canonicalJson(expectation.columns ?? null)}.`;
 	}
-	if ('text' in expectation && typeof expectation.text !== 'string') {
+	if (Object.hasOwn(expectation, 'text') && typeof expectation.text !== 'string') {
 		return `"text" must be a string, not ${canonicalJson(expectation.text ?? null)}.`;
 	}
-	if ('cell' in expectation) {
+	if (Object.hasOwn(expectation, 'cell')) {
 		if (!isPlainObject(expectation.cell)) {
 			return `"cell" must be an object with "column" and "text" or "tone", not ${canonicalJson(expectation.cell ?? null)}.`;
 		}
 		const cell = expectation.cell;
+		const extra = Object.keys(cell).filter((key) => !CELL_KEYS.includes(key));
+		if (extra.length > 0) {
+			return `"cell" has unexpected ${extra.length === 1 ? 'key' : 'keys'} ${list(extra)} (allowed: ${list(CELL_KEYS)}).`;
+		}
 		if (!isNonEmptyString(cell.column)) {
 			return `"cell" must name a non-empty string "column", not ${canonicalJson(cell.column ?? null)}.`;
 		}
@@ -518,7 +553,7 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 			return `"cell.row" must be an object, not ${canonicalJson(cell.row)}.`;
 		}
 	}
-	if ('action' in expectation) {
+	if (Object.hasOwn(expectation, 'action')) {
 		if (!isNonEmptyString(expectation.action)) {
 			return `"action" must be a non-empty string, not ${canonicalJson(expectation.action ?? null)}.`;
 		}
@@ -529,18 +564,18 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 			return `"row" on an "action" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
 		}
 	}
-	if ('input' in expectation) {
+	if (Object.hasOwn(expectation, 'input')) {
 		if (!isNonEmptyString(expectation.input)) {
 			return `"input" must be a non-empty string, not ${canonicalJson(expectation.input ?? null)}.`;
 		}
-		if (!('value' in expectation)) {
+		if (!Object.hasOwn(expectation, 'value')) {
 			return `"input" expectation for "${expectation.input}" must include "value".`;
 		}
 		if (expectation.row !== undefined && !isPlainObject(expectation.row)) {
 			return `"row" on an "input" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
 		}
 	}
-	if ('refused' in expectation) {
+	if (Object.hasOwn(expectation, 'refused')) {
 		if (!isNonEmptyString(expectation.refused)) {
 			return `"refused" must be a non-empty string, not ${canonicalJson(expectation.refused ?? null)}.`;
 		}
@@ -548,13 +583,17 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 			return `"row" on a "refused" expectation must be an object, not ${canonicalJson(expectation.row)}.`;
 		}
 	}
-	if ('run' in expectation) {
+	if (Object.hasOwn(expectation, 'run')) {
 		if (!isPlainObject(expectation.run)) {
 			return `"run" must be an object, not ${canonicalJson(expectation.run ?? null)}.`;
 		}
 		const run = expectation.run;
-		if (run.trigger !== undefined && typeof run.trigger !== 'string') {
-			return `"run.trigger" must be a string, not ${canonicalJson(run.trigger)}.`;
+		const extra = Object.keys(run).filter((key) => !RUN_KEYS.includes(key));
+		if (extra.length > 0) {
+			return `"run" has unexpected ${extra.length === 1 ? 'key' : 'keys'} ${list(extra)} (allowed: ${list(RUN_KEYS)}).`;
+		}
+		if (run.trigger !== undefined && !isNonEmptyString(run.trigger)) {
+			return `"run.trigger" must be a non-empty string, not ${canonicalJson(run.trigger)}.`;
 		}
 		for (const key of ['calls', 'failed', 'skipped', 'matched'] as const) {
 			if (run[key] !== undefined && (typeof run[key] !== 'number' || !Number.isFinite(run[key]))) {

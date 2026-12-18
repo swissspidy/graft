@@ -23,7 +23,8 @@ export function extractRefs(build: Build, surface: Surface): Refs {
 		});
 	}
 	for (const capability of capabilities) {
-		for (const scope of surface.capabilities[capability]?.scopes ?? []) {
+		const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
+		for (const scope of declared?.scopes ?? []) {
 			scopes.add(scope);
 		}
 	}

@@ -30,8 +30,13 @@ function parseJson(text: string | undefined): unknown {
 	}
 }
 
+const MAX_REF_DEPTH = 32;
+
 /** Follows a keyword location (`#/items/$ref/pattern`) through local $refs. */
-function resolveKeyword(root: unknown, location: string): unknown {
+function resolveKeyword(root: unknown, location: string, depth = 0): unknown {
+	if (depth > MAX_REF_DEPTH) {
+		return undefined;
+	}
 	let current: unknown = root;
 	for (const raw of location.replace(/^#\/?/, '').split('/').filter(Boolean)) {
 		const segment = decodeURIComponent(raw).replace(/~1/g, '/').replace(/~0/g, '~');
@@ -39,12 +44,15 @@ function resolveKeyword(root: unknown, location: string): unknown {
 			return undefined;
 		}
 		if (segment === '$ref') {
-			const ref = (current as { $ref?: unknown }).$ref;
+			const ref = Object.hasOwn(current, '$ref') ? (current as { $ref?: unknown }).$ref : undefined;
 			if (typeof ref !== 'string' || !ref.startsWith('#')) {
 				return undefined;
 			}
-			current = resolveKeyword(root, ref);
+			current = resolveKeyword(root, ref, depth + 1);
 			continue;
+		}
+		if (!Object.hasOwn(current, segment)) {
+			return undefined;
 		}
 		current = (current as Record<string, unknown>)[segment];
 	}

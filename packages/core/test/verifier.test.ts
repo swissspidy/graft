@@ -347,6 +347,75 @@ describe('matchesRecord', () => {
 		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
 		expect(result.results[0]!.failures).toEqual([]);
 	});
+
+	it('fails cleanly when view_as or trigger step names a prototype property', async () => {
+		const build = await pageBuild();
+		build.checks = [
+			{
+				criterion: 'open-only',
+				fixtures: { users: [{ as: 'm', roles: ['manager'] }], items: [] },
+				view_as: 'constructor',
+				expect: [{ rows: [] }],
+			},
+			{
+				criterion: 'close',
+				fixtures: { users: [{ as: 'm', roles: ['manager'] }], items: [] },
+				view_as: 'm',
+				steps: [{ trigger: 'constructor' }],
+				expect: [{ rows: [] }],
+			},
+		];
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		expect(result.passed).toBe(false);
+		expect(result.results[0]!.failures).toEqual(['The check views as "constructor", who is not in its fixtures.']);
+		expect(result.results[1]!.failures).toEqual(['Step 1: the build has no trigger "constructor".']);
+	});
+
+	it('does not read Object.prototype or pollute data on remove-row with a prototype key', async () => {
+		const build = await pageBuild();
+		build.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ action: 'close', row: { title: 'Open A' } }],
+				expect: [{ text: 'ok' }],
+			},
+		];
+		const seenData: Record<string, unknown>[] = [];
+		const result = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: fakeSandbox(),
+			createCan,
+			snapshot: (_build, ctx) => {
+				seenData.push(ctx.data);
+				return {
+					texts: ['ok'],
+					tables: [],
+					actions: [
+						{
+							id: 'close',
+							label: 'Close',
+							available: true,
+							row: { id: 1, title: 'Open A' },
+							action: {
+								$action: true,
+								capability: 'items.close',
+								input: { id: 1 },
+								then: ['remove-row:constructor'],
+								row: { id: 1, title: 'Open A' },
+							},
+						},
+					],
+				};
+			},
+		});
+		expect(result.results[0]!.failures).toEqual([]);
+		expect(seenData).toHaveLength(2);
+		expect(Object.hasOwn(seenData[1]!, 'constructor')).toBe(false);
+	});
 });
 
 describe('expectationProblem', () => {
@@ -361,6 +430,7 @@ describe('expectationProblem', () => {
 		expect(expectationProblem({ input: 'note', value: 'hello', row: { title: 'Open A' } })).toBeUndefined();
 		expect(expectationProblem({ refused: 'close', row: { title: 'Open A' } })).toBeUndefined();
 		expect(expectationProblem({ run: { trigger: 'stale', calls: 1, failed: 0, skipped: 0, matched: 1, status: 'ok' } })).toBeUndefined();
+		expect(expectationProblem({ run: { calls: 1 } })).toBeUndefined();
 		// Host assertion passes through.
 		expect(expectationProblem({ item: { title: 'Open A', status: 'done' } })).toBeUndefined();
 	});
@@ -386,8 +456,68 @@ describe('expectationProblem', () => {
 		expect(expectationProblem({ run: null })).toMatch(/"run"/);
 		expect(expectationProblem({ run: {} })).toMatch(/at least one of/);
 		expect(expectationProblem({ run: { trigger: 1, calls: 1 } })).toMatch(/"run\.trigger"/);
+		expect(expectationProblem({ run: { trigger: '', calls: 1 } })).toMatch(/"run\.trigger" must be a non-empty string/);
+		expect(expectationProblem({ run: { trigger: '   ', calls: 1 } })).toMatch(/"run\.trigger" must be a non-empty string/);
 		expect(expectationProblem({ run: { calls: '1' } })).toMatch(/"run\.calls"/);
 		expect(expectationProblem({ run: { status: 200 } })).toMatch(/"run\.status"/);
+	});
+
+	it('rejects combined view+host keys, typoed modifiers, and unknown inner keys', () => {
+		expect(expectationProblem({ text: 'Saved', post: { title: 'A', status: 'publish' } })).toMatch(/unexpected key "post"/);
+		expect(expectationProblem({ action: 'close', availble: false })).toMatch(/unexpected key "availble"/);
+		expect(expectationProblem({ rows: ['Open A'], zone: 'todo' })).toMatch(/unexpected key "zone"/);
+		expect(expectationProblem({ columns: ['Title'], extra: true })).toMatch(/unexpected key "extra"/);
+		expect(expectationProblem({ input: 'note', value: 'x', target: {} })).toMatch(/unexpected key "target"/);
+		expect(expectationProblem({ refused: 'close', available: false })).toMatch(/unexpected key "available"/);
+		expect(expectationProblem({ cell: { column: 'Status', text: 'Open', color: 'red' } })).toMatch(/"cell" has unexpected key "color"/);
+		expect(expectationProblem({ run: { calls: 1, unknown: true } })).toMatch(/"run" has unexpected key "unknown"/);
+	});
+
+	it('rejects empty and multi-host expectations', () => {
+		expect(expectationProblem({})).toMatch(/empty/);
+		expect(expectationProblem({ item: { title: 'Open A' }, extraHost: { status: 'open' } })).toMatch(/checks one thing/);
+	});
+
+	it('fails verifyBuild on an empty run.trigger while an omitted selector picks the latest run', async () => {
+		const build = await pageBuild();
+		build.triggers = {
+			earlier: { schedule: { every: '1d' }, targets: { call: 'items.list' }, call: 'items.close' },
+			daily: { schedule: { every: '1d' }, targets: { call: 'items.list' }, call: 'items.close' },
+		};
+		build.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ trigger: 'daily' }],
+				expect: [{ run: { trigger: '', calls: 1 } }],
+			},
+			{
+				criterion: 'open-only',
+				fixtures,
+				view_as: 'm',
+				steps: [{ trigger: 'earlier' }, { trigger: 'daily' }],
+				expect: [{ run: { calls: 1 } }, { run: { trigger: 'earlier', calls: 2 } }],
+			},
+		];
+		const sandbox = {
+			...fakeSandbox(),
+			async fire({ trigger }: { trigger: string }) {
+				const count = trigger === 'earlier' ? 2 : 1;
+				return {
+					trigger,
+					status: 'ok' as const,
+					targets: count,
+					matched: count,
+					skipped: 0,
+					calls: Array.from({ length: count }, (_, idx) => ({ target: { id: idx + 1 }, input: { id: idx + 1 }, ok: true })),
+				};
+			},
+		};
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		expect(result.results[0]!.passed).toBe(false);
+		expect(result.results[0]!.failures[0]).toMatch(/"run\.trigger" must be a non-empty string/);
+		expect(result.results[1]!.failures).toEqual([]);
 	});
 });
 

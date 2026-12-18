@@ -103,7 +103,7 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 	// Data sources.
 	for (const [name, source] of Object.entries(build.data)) {
 		const path = `/data/${name}`;
-		const capability = surface.capabilities[source.call];
+		const capability = Object.hasOwn(surface.capabilities, source.call) ? surface.capabilities[source.call] : undefined;
 		if (!capability) {
 			error('build-unknown-capability', `${path}/call`, `Unknown capability "${source.call}".`);
 			continue;
@@ -258,7 +258,7 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 	const inSpec = (pointer: string) => (options.spec ? { spec: specKey(options.spec.spec, pointer) } : {});
 	if (options.spec) {
 		for (const id of Object.keys(declared)) {
-			if (!triggers[id]) {
+			if (!Object.hasOwn(triggers, id)) {
 				diagnostics.push({
 					severity: 'error',
 					code: 'build-trigger-missing',
@@ -281,7 +281,7 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 
 	for (const [id, trigger] of Object.entries(triggers)) {
 		const path = `/triggers/${id}`;
-		const spec = declared[id];
+		const spec = Object.hasOwn(declared, id) ? declared[id] : undefined;
 		if (options.spec && !spec) {
 			diagnostics.push({ severity: 'error', code: 'build-trigger-undeclared', path, message: `The spec declares no trigger "${id}".`, ...inSpec('/triggers') });
 		}
@@ -319,7 +319,7 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 		// What it reads and calls.
 		let itemSchema: JsonSchema | undefined;
 		if (trigger.targets) {
-			const capability = surface.capabilities[trigger.targets.call];
+			const capability = Object.hasOwn(surface.capabilities, trigger.targets.call) ? surface.capabilities[trigger.targets.call] : undefined;
 			if (!capability) {
 				error('build-unknown-capability', `${path}/targets/call`, `Unknown capability "${trigger.targets.call}".`);
 			} else {
@@ -338,9 +338,9 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 				}
 			});
 		} else if (trigger.event) {
-			itemSchema = host.events[trigger.event]?.provides;
+			itemSchema = Object.hasOwn(host.events, trigger.event) ? host.events[trigger.event]?.provides : undefined;
 		}
-		const capability = surface.capabilities[trigger.call];
+		const capability = Object.hasOwn(surface.capabilities, trigger.call) ? surface.capabilities[trigger.call] : undefined;
 		if (!capability) {
 			error('build-unknown-capability', `${path}/call`, `Unknown capability "${trigger.call}".`);
 		} else {
@@ -391,7 +391,7 @@ function listItemSchema(output: JsonSchema, path: string): JsonSchema | undefine
 	let schema: unknown = output;
 	for (const segment of path.split('.').filter(Boolean)) {
 		const properties = (schema as { properties?: Record<string, unknown> } | undefined)?.properties;
-		schema = properties?.[segment];
+		schema = properties && Object.hasOwn(properties, segment) ? properties[segment] : undefined;
 	}
 	return (schema as { items?: JsonSchema } | undefined)?.items;
 }

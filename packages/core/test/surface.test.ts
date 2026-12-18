@@ -97,6 +97,18 @@ describe('validateSurface', () => {
 		]);
 	});
 
+	it('rejects prototype property names as undeclared symbols', async () => {
+		const s = surface();
+		s.triggers = { minInterval: 3600, maxPerRun: 10, capabilities: ['constructor'], events: {} };
+		s.migrations = [{ op: 'rename', kind: 'capability', from: 'items.list', to: 'constructor' }];
+		const result = await validateSurface(s);
+		expect(result.ok).toBe(false);
+		expect(result.diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['surface-unknown-capability', '/triggers/capabilities/0'],
+			['surface-migration-target', '/migrations/0/to'],
+		]);
+	});
+
 	it('rejects documents of the wrong shape', async () => {
 		const result = await validateSurface({ graft: 1, host: 'acme' });
 		expect(result.ok).toBe(false);
