@@ -138,7 +138,8 @@ const implement = (apis: ComponentApi[]) => implementComponents(apis, views);
  * every change of the model.
  */
 export function createProcessor(build: A2UIBuild, slot: Record<string, unknown>, can: UiRootProps['can']): A2UIProcessor {
-	const catalog = createGraftCatalog({ id: build.ui.catalogId, can, now: new Date(), implement });
+	const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
+	const catalog = createGraftCatalog({ id: build.ui.catalogId, can, now: new Date(), implement, loaded });
 	const processor = new A2UIProcessor({ catalogs: [catalog] });
 	processor.processMessages([
 		{ version: PROTOCOL_VERSION, createSurface: { surfaceId, catalogId: build.ui.catalogId } },
@@ -147,8 +148,8 @@ export function createProcessor(build: A2UIBuild, slot: Record<string, unknown>,
 	]);
 	const surface = processor.getSurface(surfaceId)!;
 	const root = new DataContext(surface, '/');
-	// The verifier's own seeding: values copied, so what the viewer enters never writes into the build.
-	seed(root, build.ui.initial);
+	// The verifier's own seeding: values copied, host-loaded keys skipped, pointer segments escaped.
+	seed(root, build.ui.initial, loaded);
 	if (build.ui.computed) {
 		let computing = false;
 		const recompute = () => {
@@ -157,13 +158,8 @@ export function createProcessor(build: A2UIBuild, slot: Record<string, unknown>,
 			}
 			computing = true;
 			try {
-				// Only what changed: every write notifies this subscription again.
-				for (const [key, expression] of Object.entries(build.ui.computed!)) {
-					const value = root.resolveDynamicValue(expression as never);
-					if (JSON.stringify(value) !== JSON.stringify(surface.dataModel.get(`/${key}`))) {
-						surface.dataModel.set(`/${key}`, structuredClone(value));
-					}
-				}
+				// Reuses seed so computed keys match the verifier's host-ownership and escaping rules; unchanged values are skipped.
+				seed(root, build.ui.computed, loaded);
 			} finally {
 				computing = false;
 			}

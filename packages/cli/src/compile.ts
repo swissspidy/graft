@@ -1,4 +1,5 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { compileSpec, hashSpec, validateSpec, type Build, type CompileEvent, type CompileResult, type ModelClient } from '@swissspidy/graft-core';
 import { hostTools } from './hosts.ts';
 import { loadSurface } from './validate.ts';
@@ -26,6 +27,26 @@ function describe(event: CompileEvent): string {
 	}
 }
 
+async function loadPreviousBuild(file: string, expectedId: string, expectedHash: string): Promise<Build> {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(await readFile(file, 'utf8'));
+	} catch (error) {
+		throw new Error(`Could not read previous build ${file}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		throw new Error(`Previous build ${file} is not a valid build object.`);
+	}
+	const previous = parsed as Build;
+	if (previous.spec?.id !== expectedId) {
+		throw new Error(`Previous build ${file} is for spec "${String(previous.spec?.id)}", not "${expectedId}".`);
+	}
+	if (previous.spec?.hash !== expectedHash) {
+		throw new Error(`Previous build ${file} was compiled from spec hash ${String(previous.spec?.hash)}, not ${expectedHash}. Compile without --previous when the spec changes.`);
+	}
+	return previous;
+}
+
 /**
  * Compiles a spec file into a build: checks from the criteria, then the UI
  * (an A2UI surface) verified against them in a sandbox of the host, with retries. Writes the
@@ -40,14 +61,15 @@ export async function compileFile(specFile: string, options: CompileCommandOptio
 		throw new Error(`Invalid spec ${specFile}:\n${parsed.diagnostics.map((d) => `  ${d.line ?? ''} ${d.message}`).join('\n')}`);
 	}
 	const spec = parsed.spec;
+	const specHash = await hashSpec(source);
+	const previous = options.previous ? await loadPreviousBuild(options.previous, spec.manifest.id, specHash) : undefined;
 	const host = await hostTools(surface);
 
-	const previous = options.previous ? (JSON.parse(await readFile(options.previous, 'utf8')) as Build) : undefined;
 	const sandbox = options.verify === false ? undefined : await host.startSandbox();
 	try {
 		const result = await compileSpec({
 			spec,
-			specHash: await hashSpec(source),
+			specHash,
 			surface,
 			model: options.model,
 			host: host.guide,
@@ -58,6 +80,15 @@ export async function compileFile(specFile: string, options: CompileCommandOptio
 				: {}),
 			onEvent: (event) => log(describe(event)),
 		});
+		if (result.unverifiable?.length) {
+			log('✖ Unverifiable criteria:');
+			for (const item of result.unverifiable) {
+				log(`    ${item.criterion}: ${item.reason}`);
+			}
+		}
+		if (result.build || result.verification) {
+			await mkdir(dirname(options.out), { recursive: true });
+		}
 		if (result.build) {
 			await writeFile(options.out, JSON.stringify(result.build, null, '\t') + '\n');
 			log(`${result.ok ? 'Wrote' : 'Wrote the last (failing) candidate to'} ${options.out}`);

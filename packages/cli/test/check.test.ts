@@ -193,6 +193,26 @@ describe('graft check', () => {
 		expect(codes(await checkFiles([nullSurface]), 'managed/upcoming-events.json')).toContain('check-build-shape');
 	});
 
+	it('prefers the closer spec by tree distance when shared depth ties across nested directories', async () => {
+		const dir = copyAgency();
+		const nested = join(dir, 'nested/specs');
+		cpSync(join(dir, 'specs'), nested, { recursive: true });
+		const result = await checkFiles([dir]);
+		expect(result.ok).toBe(true);
+		const build = result.files.find((f) => f.file.endsWith('builds/upcoming-events.json'));
+		expect(build?.spec).toBe(join(dir, 'specs/upcoming-events.md'));
+	});
+
+	it('skips build/ directories when walking paths', async () => {
+		const dir = copyAgency();
+		const buildDir = join(dir, 'build');
+		cpSync(join(dir, 'builds'), buildDir, { recursive: true });
+		writeFileSync(join(buildDir, 'broken.json'), '{"graft":"1",}');
+		const result = await checkFiles([dir]);
+		expect(result.ok).toBe(true);
+		expect(result.files.some((f) => f.file.includes('/build/'))).toBe(false);
+	});
+
 	it('exits 2 without paths', async () => {
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 		expect(await main(['check'])).toBe(2);
@@ -211,6 +231,11 @@ describe('graft build --fix-refs', () => {
 		expect(JSON.parse(readFileSync(build, 'utf8')).refs.capabilities.length).toBeGreaterThan(0);
 	});
 
+	it('is idempotent when a build is already valid and up to date', async () => {
+		const { build, options } = files(copyAgency());
+		expect(await checkBuildFile(build, options)).toMatchObject({ ok: true, fixed: false });
+	});
+
 	it('leaves a build that is still invalid as it was, so its stale spec hash keeps showing', async () => {
 		const { build, options } = files(copyAgency());
 		editJson(build, (value) => {
@@ -220,5 +245,22 @@ describe('graft build --fix-refs', () => {
 		const before = readFileSync(build, 'utf8');
 		expect(await checkBuildFile(build, options)).toMatchObject({ ok: false, fixed: false });
 		expect(readFileSync(build, 'utf8')).toBe(before);
+	});
+
+	it('returns a friendly diagnostic on invalid JSON and includes line numbers on invalid --spec', async () => {
+		const dir = copyAgency();
+		const broken = join(dir, 'builds/broken.json');
+		writeFileSync(broken, '{not json');
+		const jsonRes = await checkBuildFile(broken, { surface: join(dir, 'surface.json') });
+		expect(jsonRes.ok).toBe(false);
+		expect(jsonRes.diagnostics[0]?.code).toBe('build-json');
+
+		const badSpec = join(dir, 'specs/bad.md');
+		writeFileSync(badSpec, '---\ngraft: "1"\nid: upcoming-events\n---\n');
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const code = await main(['build', join(dir, 'builds/upcoming-events.json'), '--surface', join(dir, 'surface.json'), '--spec', badSpec]);
+		expect(code).toBe(1);
+		const output = log.mock.calls.map((c) => String(c[0])).join('\n');
+		expect(output).toMatch(/bad\.md:\d+/);
 	});
 });

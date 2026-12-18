@@ -4,6 +4,7 @@ import { canonicalJson, hasErrors, hashSpec, hashSurface, validateBuild, validat
 import { formatSpecLocation } from './format.ts';
 import { loadHostFormats } from './hosts.ts';
 import { loadSurface } from './validate.ts';
+import { hasSpecFrontmatter } from './verify.ts';
 
 export interface CheckCommandOptions {
 	/** Surface files to check builds against, besides the surfaces found under the paths. */
@@ -25,10 +26,7 @@ export interface CheckCommandResult {
 	surfaces: string[];
 }
 
-/** A Markdown file is a spec when its frontmatter has a `graft` key; other Markdown is documentation. */
-const SPEC_FRONTMATTER = /^\uFEFF?---\r?\n(?:(?!---\r?\n).*\r?\n)*?graft:/;
-
-const SKIP_DIRS = new Set(['node_modules', 'test-results', 'dist']);
+const SKIP_DIRS = new Set(['node_modules', 'test-results', 'dist', 'build']);
 
 /** Every file under the paths (recursively), skipping dependencies, outputs and dot directories. */
 async function collectFiles(paths: string[]): Promise<string[]> {
@@ -92,6 +90,17 @@ function sharedDepth(a: string, b: string): number {
 	return depth;
 }
 
+/** Directory hops between two files' parent directories. */
+function treeDistance(a: string, b: string): number {
+	const left = dirname(a).split(sep);
+	const right = dirname(b).split(sep);
+	let depth = 0;
+	while (depth < left.length && depth < right.length && left[depth] === right[depth]) {
+		depth++;
+	}
+	return left.length - depth + (right.length - depth);
+}
+
 /**
  * Checks, without a sandbox, that every build under the paths is up to date
  * with what it was made from: the spec it claims (same id on the same host,
@@ -117,8 +126,15 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 
 	for (const file of await collectFiles(paths)) {
 		if (file.endsWith('.md')) {
-			const source = await readFile(file, 'utf8');
-			if (!SPEC_FRONTMATTER.test(source)) {
+			let source: string;
+			try {
+				source = await readFile(file, 'utf8');
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				files.push({ file, kind: 'spec', ok: false, diagnostics: [{ severity: 'error', code: 'check-read', path: '/', message: `Could not read the file: ${reason}` }] });
+				continue;
+			}
+			if (!hasSpecFrontmatter(source)) {
 				continue; // Documentation, not a spec.
 			}
 			const result = validateSpec(source);
@@ -165,8 +181,13 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 
 	const nearestSpec = (file: string, id: unknown, host: unknown) => {
 		const candidates = specs.filter((s) => s.spec.manifest.id === id && s.spec.manifest.host === host);
-		const nearest = Math.max(-1, ...candidates.map((s) => sharedDepth(s.file, file)));
-		const closest = candidates.filter((s) => sharedDepth(s.file, file) === nearest);
+		if (candidates.length === 0) {
+			return { candidates, closest: [], spec: undefined };
+		}
+		const maxDepth = Math.max(...candidates.map((s) => sharedDepth(s.file, file)));
+		const deepest = candidates.filter((s) => sharedDepth(s.file, file) === maxDepth);
+		const minDistance = Math.min(...deepest.map((s) => treeDistance(s.file, file)));
+		const closest = deepest.filter((s) => treeDistance(s.file, file) === minDistance);
 		return { candidates, closest, spec: closest.length === 1 ? closest[0] : undefined };
 	};
 

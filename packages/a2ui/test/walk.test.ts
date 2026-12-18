@@ -1,5 +1,6 @@
+import { DataContext, DataModel } from '@a2ui/web_core/v1_0';
 import { describe, expect, it } from 'vitest';
-import { headingOf, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
+import { createGraftCatalog, headingOf, seed, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
 
 const host: A2UIHost = { catalogId: 'graft:acme' };
 
@@ -43,6 +44,127 @@ describe('slot props a surface reads', () => {
 			},
 		} as unknown as A2UIBuild;
 		expect(slotPropsUsedA2UI(build)).toEqual(['posts']);
+	});
+
+	it('detect /slot/... pointers nested inside formatString expressions', () => {
+		const build = makeBuild([
+			{
+				id: 'root',
+				component: 'Text',
+				text: {
+					'@call': 'formatString',
+					args: {
+						value: 'Literal /slot/ignored ${count(value: /slot/items)} by ${lower(value: /slot/author/name)}',
+					},
+				},
+			},
+		]);
+		expect(slotPropsUsedA2UI(build)).toEqual(['author', 'items']);
+	});
+
+	it('normalizes repeated leading slashes like //slot/<prop> consistently with DataModel.get', () => {
+		const build = makeBuild([
+			{ id: 'root', component: 'Column', children: ['direct', 'tpl'] },
+			{ id: 'direct', component: 'Text', text: { '@path': '//slot/name' } },
+			{
+				id: 'tpl',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: '${//slot/email} ${///slot//title}' } },
+			},
+		]);
+		expect(slotPropsUsedA2UI(build)).toEqual(['email', 'name', 'title']);
+	});
+
+	it('scans malformed formatString templates with many unmatched ${ openings in linear time', () => {
+		const build = makeBuild([
+			{
+				id: 'root',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: `${'${'.repeat(40_000)}/slot/unclosed` } },
+			},
+			{
+				id: 'closed',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: `${'${'.repeat(20_000)}/slot/title} ${'${'.repeat(20_000)}` } },
+			},
+		]);
+		const started = performance.now();
+		expect(slotPropsUsedA2UI(build)).toEqual(['title']);
+		expect(performance.now() - started).toBeLessThan(250);
+	});
+});
+
+describe('data model isolation in seed and set', () => {
+	it('seed skips empty and loaded keys and escapes / and ~ so host data cannot be overwritten', () => {
+		const dataModel = new DataModel({ slot: { post: 'original' }, open: { items: [{ id: 1 }] } });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		seed(
+			root,
+			{
+				'': { slot: { post: 'wiped' } },
+				slot: { post: 'overwritten' },
+				open: { items: [] },
+				'slot/post': 'forged',
+				'open/items': [{ id: 999 }],
+				'a~1b': 'tilde',
+				form: { note: 'ok' },
+			},
+			new Set(['slot', 'open']),
+		);
+		expect(dataModel.get('/slot/post')).toBe('original');
+		expect(dataModel.get('/open/items')).toEqual([{ id: 1 }]);
+		expect(dataModel.get('/form/note')).toBe('ok');
+		expect(dataModel.get('/a~01b')).toBe('tilde');
+
+		// Default loaded set still protects slot even when callers omit `loaded`.
+		seed(root, { slot: 'overwritten-default' });
+		expect(dataModel.get('/slot/post')).toBe('original');
+	});
+
+	it('walkA2UI prevents unvalidated initial and computed keys from overwriting slot or loaded data sources', () => {
+		const build = makeBuild([
+			{ id: 'root', component: 'Column', children: ['slot_text', 'data_text'] },
+			{ id: 'slot_text', component: 'Text', text: { '@path': '/slot/name' } },
+			{ id: 'data_text', component: 'Text', text: { '@path': '/posts/0/title' } },
+		]);
+		build.data = { posts: { call: 'posts.list' } } as A2UIBuild['data'];
+		build.ui.initial = { slot: { name: 'forged-initial' }, posts: [{ title: 'forged-initial' }] };
+		build.ui.computed = { slot: { name: 'forged-computed' }, posts: [{ title: 'forged-computed' }] };
+		const snapshot = snapshotA2UI(
+			build,
+			{
+				slot: { name: 'Alice' },
+				data: { posts: [{ title: 'Real Post' }] },
+				can: () => false,
+				now: Date.UTC(2026, 10, 15, 12, 0, 0),
+			},
+			{},
+			host,
+		);
+		expect(snapshot.texts).toEqual(['Alice', 'Real Post']);
+	});
+
+	it('set refuses to overwrite loaded keys or root at run time', () => {
+		const dataModel = new DataModel({ slot: { user: 'alice' }, open: { items: [1] }, form: { status: 'open' } });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0), loaded: new Set(['slot', 'open']) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		const setFn = catalog.functions.get('set')!;
+		setFn.execute({ target: '/slot/user', value: 'mallory' }, root);
+		setFn.execute({ target: '//slot/user', value: 'mallory' }, root);
+		setFn.execute({ target: '/', value: {} }, root);
+		setFn.execute({ target: '/open/items', value: [] }, root);
+		setFn.execute({ target: 'form/status', value: 'relative' }, root);
+		setFn.execute({ target: '/form/status', value: 'done' }, root);
+		expect(dataModel.get('/slot/user')).toBe('alice');
+		expect(dataModel.get('/open/items')).toEqual([1]);
+		expect(dataModel.get('/form/status')).toBe('done');
 	});
 });
 

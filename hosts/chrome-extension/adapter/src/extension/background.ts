@@ -52,17 +52,17 @@ function loadPackaged(): Promise<Packaged> {
 	return packaged;
 }
 
-async function stored(): Promise<Record<string, Installed>> {
-	return ((await browser.storage.local.get('customizations')).customizations as Record<string, Installed> | undefined) ?? {};
-}
-
-async function store(customizations: Record<string, Installed>): Promise<void> {
-	await browser.storage.local.set({ customizations });
-}
-
 // Storage in order (./queue.ts): two changes at once never drop each other.
 const queue = createQueue({ get: (key) => browser.storage.local.get(key), set: (items) => browser.storage.local.set(items) });
 const { update, read } = queue;
+
+async function stored(): Promise<Record<string, Installed>> {
+	return read<Record<string, Installed>>('customizations', {});
+}
+
+async function store(customizations: Record<string, Installed>): Promise<void> {
+	await update<Record<string, Installed>>('customizations', {}, () => customizations);
+}
 
 /**
  * Installs the packaged bundles that validate for a shipped surface. A
@@ -71,8 +71,7 @@ const { update, read } = queue;
  */
 async function installPackaged(): Promise<void> {
 	const { surfaces, bundles } = await loadPackaged();
-	const customizations = await stored();
-	const shipped = new Set<string>();
+	const candidates: Installed[] = [];
 	for (const bundle of bundles) {
 		for (const surface of surfaces) {
 			const { installed, problems } = await fromBundle(bundle, surface, PACKAGED);
@@ -82,13 +81,20 @@ async function installPackaged(): Promise<void> {
 				}
 				continue;
 			}
+			candidates.push(installed);
+		}
+	}
+	await update<Record<string, Installed>>('customizations', {}, (current) => {
+		const next: Record<string, Installed> = { ...current };
+		const shipped = new Set<string>();
+		for (const installed of candidates) {
 			shipped.add(installed.id);
-			const previous = customizations[installed.id];
+			const previous = Object.hasOwn(next, installed.id) ? next[installed.id] : undefined;
 			if (previous?.from === USER) {
 				continue;
 			}
 			const keep = previous && previous.specHash === installed.specHash && previous.grant;
-			customizations[installed.id] = keep
+			next[installed.id] = keep
 				? {
 						...installed,
 						grant: previous.grant,
@@ -97,15 +103,15 @@ async function installPackaged(): Promise<void> {
 					}
 				: installed;
 		}
-	}
-	// What an update of the extension withdrew, or ships in a form that no longer installs, goes with its grant.
-	// User-installed customizations (`from: 'user'`) are never deleted by extension updates.
-	for (const [id, installed] of Object.entries(customizations)) {
-		if (installed.from === PACKAGED && !shipped.has(id)) {
-			delete customizations[id];
+		// What an update of the extension withdrew, or ships in a form that no longer installs, goes with its grant.
+		// User-installed customizations (`from: 'user'`) are never deleted by extension updates.
+		for (const [id, installed] of Object.entries(next)) {
+			if (installed.from === PACKAGED && !shipped.has(id)) {
+				delete next[id];
+			}
 		}
-	}
-	await store(customizations);
+		return next;
+	});
 	// Woken every 15 minutes to start the triggers that are due; schedules are at least an hour apart. Created
 	// once: creating it again on every start of the service worker would push it back each time, and a busy
 	// browser would never let it fire.
@@ -185,7 +191,12 @@ async function activePreviews(now: number = Date.now()): Promise<Map<string, Pre
 	const previews = await read<Record<string, Preview>>('previews', {});
 	const customizations = await stored();
 	// One read, kept with its entries: eligibility and the expiry shown come from the same snapshot.
-	return new Map(Object.entries(previews).filter(([id, p]) => p.until > now && customizations[id]?.specHash === p.specHash && !customizations[id]?.grant));
+	return new Map(
+		Object.entries(previews).filter(([id, p]) => {
+			const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
+			return p.until > now && installed !== undefined && installed.specHash === p.specHash && !installed.grant;
+		}),
+	);
 }
 
 const titleOf = (m: Mount) => `${(m.installed.build.mount.title as string | undefined) ?? m.installed.title}${m.preview ? ' (preview)' : ''}`;
@@ -348,7 +359,10 @@ async function runTriggerOnce(installed: Installed, surface: Surface, trigger: s
 	if (how !== 'dry-run') {
 		// Against the state stored now: a pause or resume saved while the run went on is kept.
 		const key = triggerKey(installed.id, trigger);
-		await update<Record<string, TriggerState>>('triggers', {}, (stored) => ({ ...stored, [key]: afterRun(stored[key], state, before) }));
+		await update<Record<string, TriggerState>>('triggers', {}, (stored) => ({
+			...stored,
+			[key]: afterRun(Object.hasOwn(stored, key) ? stored[key] : undefined, state, before),
+		}));
 	}
 	const record: RunRecord = { at: new Date(now).toISOString(), customization: installed.id, title: installed.title, trigger, how, run };
 	await recordRun(record);
@@ -615,7 +629,18 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 		if (installed) {
 			// Always unapproved on install: human approval happens on the options page.
 			const fresh: Installed = { ...installed, grant: null };
-			await update<Record<string, Installed>>('customizations', {}, (latest) => ({ ...latest, [fresh.id]: fresh }));
+			let shadowedPackaged = false;
+			await update<Record<string, Installed>>('customizations', {}, (latest) => {
+				const existing = Object.hasOwn(latest, fresh.id) ? latest[fresh.id] : undefined;
+				if (existing?.from === PACKAGED) {
+					shadowedPackaged = true;
+					return latest;
+				}
+				return { ...latest, [fresh.id]: fresh };
+			});
+			if (shadowedPackaged) {
+				throw new Error(`"${fresh.id}" is shipped with the extension and cannot be replaced by a user bundle.`);
+			}
 			return { id: fresh.id, title: fresh.title };
 		}
 		allProblems.push(...problems);
@@ -626,18 +651,23 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 
 /** Removes a user-installed customization and its preview/trigger state. */
 async function removeUserCustomization(id: string): Promise<void> {
-	const customizations = await stored();
-	const installed = customizations[id];
-	if (!installed) {
-		throw new Error('No such customization.');
-	}
-	if (installed.from !== USER) {
-		throw new Error('Customizations shipped with the extension cannot be removed; revoke them instead.');
-	}
+	let refusal: string | undefined;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
+		const installed = Object.hasOwn(latest, id) ? latest[id] : undefined;
+		if (!installed) {
+			refusal = 'No such customization.';
+			return latest;
+		}
+		if (installed.from !== USER) {
+			refusal = 'Customizations shipped with the extension cannot be removed; revoke them instead.';
+			return latest;
+		}
 		const { [id]: _removed, ...rest } = latest;
 		return rest;
 	});
+	if (refusal) {
+		throw new Error(refusal);
+	}
 	await update<Record<string, Preview>>('previews', {}, (previews) => {
 		const { [id]: _removed, ...rest } = previews;
 		return rest;
@@ -652,7 +682,8 @@ type OptionsHandlers = {
 };
 
 async function requireInstalled(id: string): Promise<Installed> {
-	const installed = (await stored())[id];
+	const customizations = await stored();
+	const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
 	if (!installed) {
 		throw new Error('No such customization.');
 	}
@@ -664,7 +695,7 @@ async function approveOrRevoke(message: Extract<OptionsMessage, { type: 'approve
 	// In the storage queue, on the map as it is then: two approvals at once must not drop each other.
 	let staleApproval = false;
 	await update<Record<string, Installed>>('customizations', {}, (latest) => {
-		const current = latest[message.id];
+		const current = Object.hasOwn(latest, message.id) ? latest[message.id] : undefined;
 		if (!current) {
 			return latest;
 		}
@@ -731,7 +762,8 @@ const optionsHandlers: OptionsHandlers = {
 		const installed = await requireInstalled(message.id);
 		const surface = await surfaceOf(installed);
 		const trigger = String(message.trigger);
-		if (!surface || !installed.build.triggers?.[trigger]) {
+		const triggers = installed.build.triggers;
+		if (!surface || !triggers || !Object.hasOwn(triggers, trigger)) {
 			throw new Error(`It has no trigger "${trigger}".`);
 		}
 		const state = stateFor(installed, trigger, await triggerStates());
@@ -784,6 +816,22 @@ async function fromOptions<M extends OptionsMessage>(message: M, now: number = D
 	return handler(message, now);
 }
 
+function isExtensionPage(senderUrl: string, page: 'options.html' | 'sidepanel.html'): boolean {
+	try {
+		const actual = new URL(senderUrl);
+		const expected = new URL(browser.runtime.getURL(page));
+		return (
+			actual.origin === expected.origin &&
+			actual.protocol === expected.protocol &&
+			actual.host !== '' &&
+			actual.host === expected.host &&
+			actual.pathname === expected.pathname
+		);
+	} catch {
+		return false;
+	}
+}
+
 /** Answers a message from the extension's own content scripts and pages; anything else is refused. */
 async function handle(message: unknown, sender: chrome.runtime.MessageSender): Promise<Reply<unknown>> {
 	try {
@@ -793,11 +841,17 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 		}
 		const own = browser.runtime.getURL('');
 		if (sender.url?.startsWith(own) && !sender.frameId) {
-			const type = String((message as { type?: unknown }).type);
-			if (type.startsWith('panel-')) {
+			if (isExtensionPage(sender.url, 'sidepanel.html')) {
+				const type = String((message as { type?: unknown }).type);
+				if (!type.startsWith('panel-')) {
+					throw new Error('Refused.');
+				}
 				return { ok: true, value: await fromPanel(message as Extract<PageMessage, { type: `panel-${string}` }>) };
 			}
-			return { ok: true, value: await fromOptions(message as OptionsMessage) };
+			if (isExtensionPage(sender.url, 'options.html')) {
+				return { ok: true, value: await fromOptions(message as OptionsMessage) };
+			}
+			throw new Error('Refused.');
 		}
 		// A content script in a top-level page; the URL is the browser's, not something the page says.
 		if (!sender.tab || sender.frameId !== 0 || !sender.url) {
@@ -837,7 +891,8 @@ if (browser.sidePanel?.setPanelBehavior) {
 	tick,
 	fireEvent,
 	runTrigger: async (id: string, trigger: string, options: { now?: number; dryRun?: boolean } = {}) => {
-		const installed = (await stored())[id];
+		const customizations = await stored();
+		const installed = Object.hasOwn(customizations, id) ? customizations[id] : undefined;
 		const surface = installed ? await surfaceOf(installed) : undefined;
 		const why = (await safeMode()) && !options.dryRun ? SAFE_MODE_REASON : installed && surface ? await unrunnable(installed, surface, trigger) : 'No such customization.';
 		if (why) {

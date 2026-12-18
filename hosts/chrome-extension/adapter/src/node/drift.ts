@@ -1,9 +1,9 @@
 import { fileURLToPath } from 'node:url';
 import { build as esbuild } from 'esbuild';
 import { chromium, type Browser, type BrowserContext } from '@playwright/test';
-import { canonicalJson, compileSchema, hashSurface, sha256, staticCheck, type Build, type JsonSchema, type LadderStart, type RefChange, type Surface } from '@swissspidy/graft-core';
+import { canonicalJson, compileSchema, hashSurface, sha256, staticCheck, type Build, type Capability, type JsonSchema, type LadderStart, type RefChange, type Surface } from '@swissspidy/graft-core';
 import type { Resolved } from '../host/anchor.ts';
-import { buildRequest, checkOutput, viewerRole, type Fetch } from '../host/http.ts';
+import { buildRequest, checkEmptyOutput, checkOutput, viewerRole, type Fetch } from '../host/http.ts';
 import { appModel, httpBinding, type Anchor } from '../host/surface.ts';
 
 /**
@@ -212,6 +212,33 @@ function contextFetch(context: BrowserContext): Fetch {
 	};
 }
 
+/** Positions in lists are data, not structure: "/tasks/3 …" and "/tasks/0 …" are the same problem. */
+const normalizeProblems = (problems: string[]): string[] => [...new Set(problems.map((p) => p.replace(/\/\d+(?=\/|\s|$)/g, '/[]')))].sort();
+
+/** Checks one probed read capability's HTTP response with the same acceptance rules as the gateway. */
+export async function observeCapabilityResponse(capability: Capability, response: Response): Promise<CapabilityObservation> {
+	if (!response.ok) {
+		return { status: 'broken', problems: [`The app answered ${response.status}.`], ...(response.status === 404 || response.status === 410 ? { gone: true } : {}) };
+	}
+	if (response.status === 204) {
+		const checked = checkEmptyOutput(capability);
+		const problems = normalizeProblems(checked.problems);
+		return problems.length === 0 ? { status: 'ok', shape: driftedOutput(capability.output, checked.output) } : { status: 'broken', problems };
+	}
+	const parsed = await response.json().then(
+		(value: unknown) => ({ ok: true as const, value }),
+		() => ({ ok: false as const }),
+	);
+	if (!parsed.ok) {
+		// A sign-in page after the session expired, say: broken, with no shape to replace the declared output.
+		return { status: 'broken', problems: ['The app did not answer with JSON.'] };
+	}
+	const body = parsed.value;
+	const problems = normalizeProblems(checkOutput(capability, body).problems);
+	const undeclared = undeclaredKeys(capability.output, body);
+	return { status: problems.length === 0 ? 'ok' : 'broken', shape: driftedOutput(capability.output, body), ...(problems.length ? { problems } : {}), ...(undeclared.length ? { undeclared } : {}) };
+}
+
 /** Probes the app at `url`: every slot's anchor on its page, every read capability with its probe input. */
 export async function observe(surface: Surface, options: ObserveOptions): Promise<Observation> {
 	const model = appModel(surface);
@@ -250,25 +277,7 @@ export async function observe(surface: Surface, options: ObserveOptions): Promis
 				continue;
 			}
 			const { url, init } = buildRequest(httpBinding(capability), options.probes.inputs[id], options.url);
-			const response = await fetch(url, init);
-			if (!response.ok) {
-				capabilities[id] = { status: 'broken', problems: [`The app answered ${response.status}.`], ...(response.status === 404 || response.status === 410 ? { gone: true } : {}) };
-				continue;
-			}
-			const parsed = await response.json().then(
-				(value: unknown) => ({ ok: true as const, value }),
-				() => ({ ok: false as const }),
-			);
-			if (!parsed.ok) {
-				// A sign-in page after the session expired, say: broken, with no shape to replace the declared output.
-				capabilities[id] = { status: 'broken', problems: ['The app did not answer with JSON.'] };
-				continue;
-			}
-			const body = parsed.value;
-			// Positions in lists are data, not structure: "/tasks/3 …" and "/tasks/0 …" are the same problem.
-			const problems = [...new Set(checkOutput(capability, body).problems.map((p) => p.replace(/\/\d+(?=\/|\s|$)/g, '/[]')))].sort();
-			const undeclared = undeclaredKeys(capability.output, body);
-			capabilities[id] = { status: problems.length === 0 ? 'ok' : 'broken', shape: driftedOutput(capability.output, body), ...(problems.length ? { problems } : {}), ...(undeclared.length ? { undeclared } : {}) };
+			capabilities[id] = await observeCapabilityResponse(capability, await fetch(url, init));
 		}
 		const fingerprint = `sha256:${await sha256(
 			canonicalJson({

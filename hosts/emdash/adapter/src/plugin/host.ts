@@ -30,7 +30,7 @@ const asUser = (viewer: Viewer) => ({ id: viewer.id, role: viewer.role });
 
 /** Whether the viewer's role has any of the EmDash permissions a scope maps to. */
 export function scopeUsable(viewer: Viewer, scope: string, table: Record<string, { host?: string[] }> = scopes): boolean {
-	const host = table[scope]?.host ?? [];
+	const host = Object.hasOwn(table, scope) ? (table[scope]?.host ?? []) : [];
 	return host.length > 0 && host.some((permission) => hasPermission(asUser(viewer), permission as Permission));
 }
 
@@ -119,13 +119,14 @@ type Input = Record<string, unknown>;
  * canary's "statuses" host change).
  */
 export async function runCapability(ctx: PluginContext, viewer: Viewer, name: string, input: Input, options: { statuses?: string[] } = {}): Promise<unknown> {
-	const capability = capabilities[name];
+	const capability = Object.hasOwn(capabilities, name) ? capabilities[name] : undefined;
 	if (!capability) {
 		throw new HostError('graft_unknown_capability', `Unknown capability "${name}".`);
 	}
 	for (const scope of capability.scopes) {
 		if (!scopeUsable(viewer, scope)) {
-			throw new HostError('graft_forbidden', `Your role cannot use "${scopes[scope]?.title ?? scope}".`);
+			const title = Object.hasOwn(scopes, scope) ? (scopes[scope]?.title ?? scope) : scope;
+			throw new HostError('graft_forbidden', `Your role cannot use "${title}".`);
 		}
 	}
 	const collection = typeof input.collection === 'string' ? input.collection : 'posts';

@@ -22,8 +22,14 @@ export interface CanaryCommandOptions {
  * host the surface names, and reports the outcome per tenant and spec.
  */
 export async function canaryCommand(options: CanaryCommandOptions): Promise<CanaryReport> {
+	if (options.to && options.scenario) {
+		throw new Error('Pass either --to or --scenario, not both.');
+	}
 	const from = await loadSurface(options.from);
 	const to = options.to ? await loadSurface(options.to) : undefined;
+	if (to && from.host !== to.host) {
+		throw new Error(`Surface host mismatch: --from is "${from.host}" but --to is "${to.host}".`);
+	}
 	const host = await hostTools(from);
 	const corpus = await host.loadCorpus(options.corpus);
 	const model = options.model;
@@ -45,6 +51,7 @@ export async function canaryCommand(options: CanaryCommandOptions): Promise<Cana
 	});
 
 	if (options.out) {
+		await mkdir(options.out, { recursive: true });
 		for (const entry of report.entries) {
 			if (entry.build && entry.outcome !== 'failed') {
 				await mkdir(join(options.out, entry.tenant), { recursive: true });

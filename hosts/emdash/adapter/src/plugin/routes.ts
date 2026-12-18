@@ -71,13 +71,21 @@ function viewerOf(request: RouteRequest): Viewer {
 	return { id: request.user.id, role: request.user.role };
 }
 
+function versionTarget(raw: unknown): { id: string; version: number | undefined } {
+	const input = (raw ?? {}) as { id?: unknown; version?: unknown };
+	if (typeof input.id !== 'string' || (input.version !== undefined && (typeof input.version !== 'number' || !Number.isInteger(input.version)))) {
+		throw new GraftRouteError('BAD_REQUEST', 'Pass "id" and optional integer "version".');
+	}
+	return { id: input.id, version: input.version };
+}
+
 /** Store and host errors as route errors, with diagnostics for the CLI. */
 async function guarded<T>(run: () => Promise<T>): Promise<T> {
 	try {
 		return await run();
 	} catch (error) {
 		if (error instanceof StoreError) {
-			throw new GraftRouteError('BAD_REQUEST', error.message, 400, { diagnostics: error.diagnostics });
+			throw new GraftRouteError(error.status === 409 ? 'CONFLICT' : 'BAD_REQUEST', error.message, error.status, { diagnostics: error.diagnostics });
 		}
 		if (error instanceof HostError) {
 			throw new GraftRouteError(error.code, error.message, 403);
@@ -158,13 +166,21 @@ export function graftRoutes(options: RouteOptions = {}): Partial<Record<RouteNam
 			return { id: record.id, version: stored.n, state: stored.state };
 		}),
 		approve: route('approve', async (request, ctx) => {
-			const id = (request.input as { id?: unknown } | undefined)?.id;
-			if (typeof id !== 'string') {
-				throw new GraftRouteError('BAD_REQUEST', 'Pass "id".');
-			}
-			const record = await guarded(() => storeFor(ctx).approve(id));
+			const { id, version: versionNumber } = versionTarget(request.input);
+			const record = await guarded(() => storeFor(ctx).approve(id, versionNumber));
 			return { id: record.id, grant: record.grant };
 		}),
+		decline: route('decline', async (request, ctx) => {
+			const { id, version: versionNumber } = versionTarget(request.input);
+			const record = await guarded(() => storeFor(ctx).decline(id, versionNumber));
+			return { id: record.id, state: 'draft' };
+		}),
+		archive: route('archive', async (request, ctx) => {
+			const { id, version: versionNumber } = versionTarget(request.input);
+			const record = await guarded(() => storeFor(ctx).archive(id, versionNumber));
+			return { id: record.id, state: 'archived' };
+		}),
+		audit: route('audit', async (_request, ctx) => ({ entries: await storeFor(ctx).auditLog() })),
 	};
 	if (options.sandbox) {
 		routes.sandbox = route('sandbox', async (request, ctx) => handleSandbox(request.input, ctx, await currentSurface(version)));

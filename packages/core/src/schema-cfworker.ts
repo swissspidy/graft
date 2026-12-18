@@ -15,7 +15,7 @@ import type { SchemaEngine, SchemaError, Validator } from './schema.ts';
  */
 
 /** Entries that only summarize errors reported on their own. */
-const SUMMARIES = new Set(['properties', 'items', 'prefixItems', '$ref', '$dynamicRef', 'allOf', 'false', 'dependentSchemas', 'unevaluatedProperties', 'unevaluatedItems', 'contains', 'then', 'else', 'propertyNames']);
+const SUMMARIES = new Set(['properties', 'items', 'prefixItems', '$ref', '$dynamicRef', 'allOf', 'dependentSchemas', 'unevaluatedProperties', 'unevaluatedItems', 'then', 'else', 'propertyNames']);
 
 const quoted = (text: string, pattern: RegExp) => pattern.exec(text)?.[1];
 
@@ -77,9 +77,87 @@ function isDeclaredProperty(unit: OutputUnit, schema: unknown): boolean {
 	return Object.hasOwn(parent.properties ?? {}, name) || Object.keys(parent.patternProperties ?? {}).some((pattern) => new RegExp(pattern, 'u').test(name));
 }
 
-function toSchemaError(unit: OutputUnit, schema: unknown): SchemaError {
+const COMBINATORS = new Set(['allOf', 'anyOf', 'oneOf']);
+const CHILD_SUBSCHEMA_KEYWORDS = new Set(['items', 'unevaluatedProperties', 'unevaluatedItems', 'propertyNames', 'additionalProperties']);
+
+const encodeFragmentSegment = (segment: string) => encodeURIComponent(segment.replace(/~/g, '~0').replace(/\//g, '~1'));
+
+function isDirectChild(parent: string, child: string): boolean {
+	const prefix = `${parent}/`;
+	return child.startsWith(prefix) && !child.slice(prefix.length).includes('/');
+}
+
+/**
+ * @cfworker/json-schema 4.1.8 copies `instanceLocation` into `keywordLocation`
+ * for `false` boolean schemas. Recover the schema location from the enclosing
+ * output unit (emitted in depth-first pre-order) and append `/false schema` to
+ * match Ajv.
+ */
+function falseSchemaPath(errors: OutputUnit[], index: number, schema: unknown, combinatorCursors: Map<number, number>): string {
+	const unit = errors[index]!;
+	if (unit.keywordLocation !== unit.instanceLocation) {
+		return `${unit.keywordLocation}/false schema`;
+	}
+	const prev = errors[index - 1];
+	if (!prev) {
+		return '#/false schema';
+	}
+	if (isDirectChild(prev.instanceLocation, unit.instanceLocation)) {
+		const child = unit.instanceLocation.slice(prev.instanceLocation.length + 1);
+		if (prev.keyword === 'properties' || prev.keyword === 'prefixItems') {
+			return `${prev.keywordLocation}/${child}/false schema`;
+		}
+		if (prev.keyword === 'patternProperties') {
+			const pattern = quoted(prev.error, /matches pattern "(.*)" but does not match associated schema\.$/);
+			return pattern !== undefined ? `${prev.keywordLocation}/${encodeFragmentSegment(pattern)}/false schema` : `${prev.keywordLocation}/false schema`;
+		}
+		if (CHILD_SUBSCHEMA_KEYWORDS.has(prev.keyword)) {
+			return `${prev.keywordLocation}/false schema`;
+		}
+	}
+	if (prev.instanceLocation === unit.instanceLocation) {
+		if (prev.keyword === 'dependentSchemas') {
+			const dep = quoted(prev.error, /Instance has "(.*)" but does not match/);
+			return dep !== undefined ? `${prev.keywordLocation}/${encodeFragmentSegment(dep)}/false schema` : `${prev.keywordLocation}/false schema`;
+		}
+		if (prev.keyword === 'if') {
+			const branch = quoted(prev.error, /does not match "(then|else)" schema/);
+			if (branch) {
+				return `${prev.keywordLocation.replace(/\/if$/, `/${branch}`)}/false schema`;
+			}
+		}
+		if (prev.keyword === '$ref') {
+			const holder = resolveKeyword(schema, prev.keywordLocation.replace(/\/\$ref$/, ''));
+			const ref = typeof holder === 'object' && holder !== null && Object.hasOwn(holder, '$ref') ? (holder as { $ref?: unknown }).$ref : undefined;
+			return `${typeof ref === 'string' && ref.startsWith('#') ? ref : prev.keywordLocation}/false schema`;
+		}
+		if (prev.keyword === '$dynamicRef') {
+			return `${prev.keywordLocation}/false schema`;
+		}
+	}
+	// Combinators emit one header unit followed by every failing branch's errors,
+	// so earlier branches can sit between the header and a direct `false` branch.
+	for (let j = index - 1; j >= 0; j--) {
+		const candidate = errors[j]!;
+		if (candidate.instanceLocation !== unit.instanceLocation || !COMBINATORS.has(candidate.keyword)) {
+			continue;
+		}
+		const branches = resolveKeyword(schema, candidate.keywordLocation);
+		if (!Array.isArray(branches)) {
+			return `${candidate.keywordLocation}/false schema`;
+		}
+		const branchIndex = branches.indexOf(false, combinatorCursors.get(j) ?? 0);
+		if (branchIndex !== -1) {
+			combinatorCursors.set(j, branchIndex + 1);
+			return `${candidate.keywordLocation}/${branchIndex}/false schema`;
+		}
+	}
+	return `${unit.keywordLocation}/false schema`;
+}
+
+function toSchemaError(unit: OutputUnit, schema: unknown, schemaPath = unit.keywordLocation): SchemaError {
 	const instancePath = unit.instanceLocation.replace(/^#/, '');
-	const base = { keyword: unit.keyword, instancePath, schemaPath: unit.keywordLocation };
+	const base = { keyword: unit.keyword, instancePath, schemaPath };
 	const lower = unit.error.replace(/\.$/, '');
 	switch (unit.keyword) {
 		case 'required': {
@@ -110,6 +188,8 @@ function toSchemaError(unit: OutputUnit, schema: unknown): SchemaError {
 			return { ...base, params: {}, message: 'must match a schema in anyOf' };
 		case 'oneOf':
 			return { ...base, params: {}, message: 'must match exactly one schema in oneOf' };
+		case 'false':
+			return { ...base, keyword: 'false schema', params: {}, message: 'boolean schema is false' };
 		default:
 			return { ...base, params: {}, message: lower.charAt(0).toLowerCase() + lower.slice(1) };
 	}
@@ -129,8 +209,33 @@ export function cfworkerEngine(): SchemaEngine {
 			const validator = new CfValidator(own, '2020-12', false);
 			const validate: Validator = (data: unknown) => {
 				const result = validator.validate(data);
-				validate.errors = result.valid ? null : result.errors.filter((unit) => !SUMMARIES.has(unit.keyword) && !isDeclaredProperty(unit, reference)).map((unit) => toSchemaError(unit, reference));
-				return result.valid;
+				if (result.valid) {
+					validate.errors = null;
+					return true;
+				}
+				const combinatorCursors = new Map<number, number>();
+				const located = result.errors.map((unit, i) => ({
+					unit,
+					schemaPath: unit.keyword === 'false' ? falseSchemaPath(result.errors, i, reference, combinatorCursors) : unit.keywordLocation,
+				}));
+				const filtered = located.filter(({ unit }, i) => {
+					if (SUMMARIES.has(unit.keyword) || isDeclaredProperty(unit, reference)) {
+						return false;
+					}
+					// additionalProperties: false emits a trailing `false` unit for the same property.
+					const prev = result.errors[i - 1];
+					if (unit.keyword === 'false' && prev?.keyword === 'additionalProperties' && isDirectChild(prev.instanceLocation, unit.instanceLocation)) {
+						return false;
+					}
+					return true;
+				});
+				// Never report a failed validation with an empty error list.
+				const kept = filtered.length > 0 ? filtered : located;
+				validate.errors =
+					kept.length > 0
+						? kept.map(({ unit, schemaPath }) => toSchemaError(unit, reference, schemaPath))
+						: [{ keyword: 'schema', instancePath: '', schemaPath: '#', params: {}, message: 'must match schema' }];
+				return false;
 			};
 			validate.errors = null;
 			return validate;
