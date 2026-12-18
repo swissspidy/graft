@@ -55,8 +55,8 @@ export const WORDPRESS_IDEAS: StarterIdea[] = [
 	},
 	{
 		label: 'Pre-publish checklist',
-		slot: 'editor.panel',
-		prompt: 'A block editor sidebar panel checking that the headline is 20 to 70 characters and an excerpt is filled in before publishing.',
+		slot: 'post.editor.panel',
+		prompt: 'A block editor sidebar panel checking the saved headline (20 to 70 characters) and saved excerpt before publishing, noting that writers must save and reload the editor to refresh the check.',
 	},
 	{
 		label: 'Editorial Kanban board',

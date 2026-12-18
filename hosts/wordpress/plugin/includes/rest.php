@@ -165,7 +165,9 @@ function register_routes(): void {
 			array(
 				'methods'             => WP_REST_Server::CREATABLE,
 				'callback'            => static function ( WP_REST_Request $request ) {
-					$stored = store_site_surface( $request['surface'] );
+					$body        = json_decode( $request->get_body() );
+					$raw_surface = is_object( $body ) && isset( $body->surface ) && is_object( $body->surface ) ? $body->surface : null;
+					$stored      = store_site_surface( $request['surface'], $raw_surface );
 					if ( is_wp_error( $stored ) ) {
 						return $stored;
 					}
@@ -189,7 +191,7 @@ function register_routes(): void {
 		array(
 			'methods'             => WP_REST_Server::READABLE,
 			'callback'            => static function ( WP_REST_Request $request ) {
-				$surface = surface_snapshot( (string) $request['hash'] );
+				$surface = surface_snapshot_object( (string) $request['hash'] );
 				return $surface ? new WP_REST_Response( $surface ) : new WP_Error( 'graft_unknown_surface', __( 'No such surface.', 'graft' ), array( 'status' => 404 ) );
 			},
 			'permission_callback' => $manage,
