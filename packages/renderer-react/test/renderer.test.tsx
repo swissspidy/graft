@@ -190,17 +190,27 @@ describe('GraftRoot', () => {
 	it('clears previous build data immediately when build switches and ignores stale errors', async () => {
 		const buildA = makeBuild({
 			spec: { id: 'queue-a', hash: 'sha256:a' },
-			data: { queue: { call: 'items.a', input: null } },
+			data: {
+				queue: { call: 'items.a', input: null },
+				meta: { call: 'items.a.meta', input: null },
+			},
 		});
 		const buildB = makeBuild({
 			spec: { id: 'queue-b', hash: 'sha256:b' },
 			data: { queue: { call: 'items.b', input: null } },
 		});
+		const pendingMetaA = deferred<unknown>();
 		const pendingB = deferred<{ items: Array<{ id: number; title: string }> }>();
 		const gateway: Gateway = {
-			call: vi.fn((capability: string) =>
-				capability === 'items.a' ? Promise.resolve({ items: [{ id: 1, title: 'From A' }] }) : pendingB.promise,
-			),
+			call: vi.fn((capability: string) => {
+				if (capability === 'items.a') {
+					return Promise.resolve({ items: [{ id: 1, title: 'From A' }] });
+				}
+				if (capability === 'items.a.meta') {
+					return pendingMetaA.promise;
+				}
+				return pendingB.promise;
+			}),
 		};
 		const onNotice = vi.fn();
 		const { root } = mountRoot();
@@ -216,10 +226,152 @@ describe('GraftRoot', () => {
 		expect(container.textContent).toBe('Loading');
 
 		await act(async () => {
+			pendingMetaA.reject(new Error('Stale buildA error'));
+			await pendingMetaA.promise.catch(() => {});
+		});
+		expect(onNotice).not.toHaveBeenCalled();
+
+		await act(async () => {
 			pendingB.resolve({ items: [{ id: 2, title: 'From B' }] });
 			await pendingB.promise;
 		});
 		expect(container.textContent).toBe('From BClose');
+		expect(onNotice).not.toHaveBeenCalled();
+	});
+
+	it('never renders a frame with stale data when build or gateway switches', async () => {
+		const buildA = makeBuild({
+			spec: { id: 'queue-a', hash: 'sha256:a' },
+			data: { queue: { call: 'items.a', input: null } },
+		});
+		const buildB = makeBuild({
+			spec: { id: 'queue-b', hash: 'sha256:b' },
+			data: { queue: { call: 'items.b', input: null } },
+		});
+		const frames: Array<{ buildId: string; data: Record<string, unknown> }> = [];
+		function FrameUi({ build: b, data }: UiRootProps) {
+			frames.push({ buildId: b.spec.id, data });
+			return <p>{b.spec.id}</p>;
+		}
+		const pendingB = deferred<{ items: Array<{ id: number; title: string }> }>();
+		const gateway1: Gateway = {
+			call: vi.fn((capability: string) =>
+				capability === 'items.a' ? Promise.resolve({ items: [{ id: 1, title: 'From A' }] }) : pendingB.promise,
+			),
+		};
+		const pendingGateway2 = deferred<{ items: Array<{ id: number; title: string }> }>();
+		const gateway2: Gateway = {
+			call: vi.fn(() => pendingGateway2.promise),
+		};
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<GraftRoot build={buildA} ui={FrameUi} gateway={gateway1} can={() => true} />);
+		});
+		expect(frames.at(-1)?.data).toEqual({ queue: { items: [{ id: 1, title: 'From A' }] } });
+
+		frames.length = 0;
+		await act(async () => {
+			root.render(<GraftRoot build={buildB} ui={FrameUi} gateway={gateway1} can={() => true} />);
+		});
+		expect(frames.length).toBeGreaterThanOrEqual(1);
+		for (const frame of frames) {
+			expect(frame.buildId).toBe('queue-b');
+			expect(frame.data).toEqual({});
+		}
+
+		await act(async () => {
+			pendingB.resolve({ items: [{ id: 2, title: 'From B' }] });
+			await pendingB.promise;
+		});
+		expect(frames.at(-1)?.data).toEqual({ queue: { items: [{ id: 2, title: 'From B' }] } });
+
+		frames.length = 0;
+		await act(async () => {
+			root.render(<GraftRoot build={buildB} ui={FrameUi} gateway={gateway2} can={() => true} />);
+		});
+		expect(frames.length).toBeGreaterThanOrEqual(1);
+		for (const frame of frames) {
+			expect(frame.buildId).toBe('queue-b');
+			expect(frame.data).toEqual({});
+		}
+	});
+
+	it('ignores a retained stale invoke closure after build or gateway switches', async () => {
+		const buildA = makeBuild({
+			spec: { id: 'queue-a', hash: 'sha256:a' },
+			data: { queue: { call: 'items.a', input: null } },
+		});
+		const buildB = makeBuild({
+			spec: { id: 'queue-b', hash: 'sha256:b' },
+			data: { queue: { call: 'items.b', input: null } },
+		});
+		let latestInvoke!: UiRootProps['invoke'];
+		let latestData: Record<string, unknown> = {};
+		function CaptureUi({ data, invoke }: UiRootProps) {
+			latestData = data;
+			latestInvoke = invoke;
+			return <p>ok</p>;
+		}
+		const call1 = vi.fn(async (capability: string) => {
+			if (capability === 'items.a') {
+				return { items: [{ id: 1, title: 'From A' }] };
+			}
+			if (capability === 'items.b') {
+				return { items: [{ id: 2, title: 'From B' }] };
+			}
+			return {};
+		});
+		const gateway1: Gateway = { call: call1 };
+		const call2 = vi.fn(async () => ({ items: [{ id: 3, title: 'From GW2' }] }));
+		const gateway2: Gateway = { call: call2 };
+		const onNotice = vi.fn();
+		const onReload = vi.fn();
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<GraftRoot build={buildA} ui={CaptureUi} gateway={gateway1} can={() => true} onNotice={onNotice} onReload={onReload} />);
+		});
+		const invokeFromA = latestInvoke;
+
+		await act(async () => {
+			root.render(<GraftRoot build={buildB} ui={CaptureUi} gateway={gateway1} can={() => true} onNotice={onNotice} onReload={onReload} />);
+		});
+		expect(latestData.queue).toEqual({ items: [{ id: 2, title: 'From B' }] });
+		const invokeFromB = latestInvoke;
+
+		await act(async () => {
+			await invokeFromA({
+				$action: true,
+				capability: 'items.actA',
+				input: {},
+				then: ['refresh:queue', 'reload:page'],
+				notice: 'Stale A',
+			});
+		});
+		expect(call1).not.toHaveBeenCalledWith('items.actA', expect.anything());
+		expect(latestData.queue).toEqual({ items: [{ id: 2, title: 'From B' }] });
+		expect(onNotice).not.toHaveBeenCalled();
+		expect(onReload).not.toHaveBeenCalled();
+
+		await act(async () => {
+			root.render(<GraftRoot build={buildB} ui={CaptureUi} gateway={gateway2} can={() => true} onNotice={onNotice} onReload={onReload} />);
+		});
+		expect(latestData.queue).toEqual({ items: [{ id: 3, title: 'From GW2' }] });
+
+		await act(async () => {
+			await invokeFromB({
+				$action: true,
+				capability: 'items.actB',
+				input: {},
+				then: ['refresh:queue', 'reload:page'],
+				notice: 'Stale GW1',
+			});
+		});
+		expect(call1).not.toHaveBeenCalledWith('items.actB', expect.anything());
+		expect(latestData.queue).toEqual({ items: [{ id: 3, title: 'From GW2' }] });
+		expect(onNotice).not.toHaveBeenCalled();
+		expect(onReload).not.toHaveBeenCalled();
 	});
 
 	it('does not fire callbacks or update state when unmounted during in-flight initial load', async () => {
@@ -414,7 +566,7 @@ describe('GraftRoot', () => {
 		expect(container.textContent).toBe('NewestClose');
 	});
 
-	it('handles reload:page actions', async () => {
+	it('handles reload:page actions and ignores invalid reload targets', async () => {
 		let capturedInvoke!: UiRootProps['invoke'];
 		function CaptureUi({ invoke }: UiRootProps) {
 			capturedInvoke = invoke;
@@ -424,9 +576,43 @@ describe('GraftRoot', () => {
 		const { onReload } = await render({ call }, () => true, { ui: CaptureUi });
 
 		await act(async () => {
+			await capturedInvoke({ $action: true, capability: 'items.publish', input: { id: 1 }, then: ['reload:', 'reload', 'reload:other'] });
+		});
+		expect(onReload).not.toHaveBeenCalled();
+
+		await act(async () => {
 			await capturedInvoke({ $action: true, capability: 'items.publish', input: { id: 1 }, then: ['reload:page'] });
 		});
 		expect(onReload).toHaveBeenCalledTimes(1);
+	});
+
+	it('stops running action.then ops if onReload unmounts the root synchronously', async () => {
+		let capturedInvoke!: UiRootProps['invoke'];
+		function CaptureUi({ invoke }: UiRootProps) {
+			capturedInvoke = invoke;
+			return <p>ok</p>;
+		}
+		const call = vi.fn(async (capability: string) => (capability === 'items.list' ? { items: [{ id: 1, title: 'One' }] } : {}));
+		const { root } = mountRoot();
+		const onReload = vi.fn(() => {
+			root.unmount();
+		});
+		await act(async () => {
+			root.render(<GraftRoot build={build} ui={CaptureUi} gateway={{ call }} can={() => true} onReload={onReload} />);
+		});
+		expect(call).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			await capturedInvoke({
+				$action: true,
+				capability: 'items.act',
+				input: null,
+				then: ['reload:page', 'remove-row:queue', 'reload:page', 'refresh:queue'],
+				row: { id: 1 },
+			});
+		});
+		expect(onReload).toHaveBeenCalledTimes(1);
+		expect(call).toHaveBeenCalledTimes(2); // initial items.list + items.act only, no refresh
 	});
 
 	it('reports initial load errors with error message or fallback', async () => {

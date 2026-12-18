@@ -41,18 +41,29 @@ export interface UiRootProps {
 	invoke(action: Action): Promise<void>;
 }
 
-const EMPTY_SLOT: Record<string, unknown> = {};
+const EMPTY_SLOT: Record<string, unknown> = Object.freeze({});
+const EMPTY_DATA: Record<string, unknown> = Object.freeze({});
+
+interface DataState {
+	build: Build;
+	gateway: Gateway;
+	data: Record<string, unknown>;
+}
 
 /**
  * Loads the build's data sources through the gateway and draws its UI with
  * the format's renderer, which invokes the actions its events resolve to.
  */
 export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, onReload, ui: Ui }: GraftRootProps) {
-	const [data, setData] = useState<Record<string, unknown>>({});
+	const [state, setState] = useState<DataState>(() => ({ build, gateway, data: EMPTY_DATA }));
 	const mounted = useRef(true);
 	const buildGenRef = useRef(0);
 	const sourceGenRef = useRef(new Map<string, number>());
 
+	const buildRef = useRef(build);
+	buildRef.current = build;
+	const gatewayRef = useRef(gateway);
+	gatewayRef.current = gateway;
 	const slotRef = useRef(slot);
 	slotRef.current = slot;
 	const canRef = useRef(can);
@@ -86,7 +97,10 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 					try {
 						const result = await gateway.call(source.call, evaluate(source.input, base) ?? null);
 						if (mounted.current && gen === buildGenRef.current && sourceGenRef.current.get(name) === reqId) {
-							setData((current) => ({ ...current, [name]: result }));
+							setState((prev) => {
+								const baseData = prev.build === build && prev.gateway === gateway ? prev.data : EMPTY_DATA;
+								return { build, gateway, data: { ...baseData, [name]: result } };
+							});
 						}
 					} catch (error) {
 						if (mounted.current && gen === buildGenRef.current && sourceGenRef.current.get(name) === reqId) {
@@ -102,39 +116,51 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 	useEffect(() => {
 		const gen = buildGenRef.current;
 		sourceGenRef.current.clear();
-		setData((current) => (Object.keys(current).length === 0 ? current : {}));
+		setState((prev) =>
+			prev.build === build && prev.gateway === gateway && Object.keys(prev.data).length === 0
+				? prev
+				: { build, gateway, data: EMPTY_DATA },
+		);
 		void load(Object.keys(build.data), gen);
 		return () => {
 			buildGenRef.current += 1;
 		};
-	}, [build, load]);
+	}, [build, gateway, load]);
 
 	const invoke = useCallback(
 		async (value: unknown) => {
+			if (!mounted.current || build !== buildRef.current || gateway !== gatewayRef.current) {
+				return;
+			}
 			if (!isAction(value)) {
 				return;
 			}
 			const action: Action = value;
 			const gen = buildGenRef.current;
+			const isCurrent = () =>
+				mounted.current && gen === buildGenRef.current && build === buildRef.current && gateway === gatewayRef.current;
 			try {
 				await gateway.call(action.capability, action.input ?? null);
 			} catch (error) {
-				if (mounted.current && gen === buildGenRef.current) {
+				if (isCurrent()) {
 					onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
 				}
 				return;
 			}
-			if (!mounted.current || gen !== buildGenRef.current) {
+			if (!isCurrent()) {
 				return;
 			}
 			if (action.notice) {
 				onNoticeRef.current?.({ status: 'success', message: action.notice });
 			}
-			if (!mounted.current || gen !== buildGenRef.current) {
+			if (!isCurrent()) {
 				return;
 			}
 			const refresh: string[] = [];
 			for (const op of action.then) {
+				if (!isCurrent()) {
+					return;
+				}
 				const sep = op.indexOf(':');
 				const kind = sep === -1 ? op : op.slice(0, sep);
 				const target = sep === -1 ? '' : op.slice(sep + 1);
@@ -144,25 +170,30 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 					}
 				} else if (kind === 'remove-row' && action.row !== undefined) {
 					if (target) {
-						setData((current) => {
-							if (!Object.hasOwn(current, target)) {
-								return current;
+						setState((prev) => {
+							if (prev.build !== build || prev.gateway !== gateway || !Object.hasOwn(prev.data, target)) {
+								return prev;
 							}
-							return { ...current, [target]: removeRow(current[target], action.row) };
+							return { build, gateway, data: { ...prev.data, [target]: removeRow(prev.data[target], action.row) } };
 						});
 					}
-				} else if (kind === 'reload') {
+				} else if (kind === 'reload' && target === 'page') {
 					onReloadRef.current?.();
+					if (!isCurrent()) {
+						return;
+					}
 				}
 			}
-			if (refresh.length > 0 && mounted.current && gen === buildGenRef.current) {
+			if (refresh.length > 0 && isCurrent()) {
 				await load(refresh, gen);
 			}
 		},
-		[gateway, load],
+		[build, gateway, load],
 	);
 
-	return <Ui build={build} data={data} slot={slot} can={can} invoke={invoke} />;
+	const currentData = state.build === build && state.gateway === gateway ? state.data : EMPTY_DATA;
+
+	return <Ui build={build} data={currentData} slot={slot} can={can} invoke={invoke} />;
 }
 
 function errorMessage(error: unknown): string {
