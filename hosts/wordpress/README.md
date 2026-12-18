@@ -2,6 +2,15 @@
 
 Everything Graft needs to target WordPress 7.1+.
 
+Try it in
+[WordPress Playground](https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json),
+or download the latest nightly
+[`graft.zip`](https://swissspidy.github.io/graft/wordpress/graft.zip) and
+upload it under **Plugins → Add Plugin → Upload Plugin**. Nightly builds
+carry an `Update URI` pointing at
+[`update.json`](https://swissspidy.github.io/graft/wordpress/update.json),
+so installed sites can update from the Plugins screen.
+
 | Path          | What                                                                                  |
 | ------------- | ------------------------------------------------------------------------------------- |
 | `plugin/`     | The `graft` plugin: abilities, the host half of the surface, the spec store, lifecycle, REST API, capability gateway and slot mounting. |

@@ -17,8 +17,15 @@ the guarantee, and the platform can change underneath.
 
 [![Try in WordPress Playground](https://img.shields.io/badge/Try%20in%20WordPress%20Playground-3F57E1?style=for-the-badge&logo=WordPress&logoColor=ffffff)](https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json)
 
-This opens a throwaway WordPress in your browser with Graft and the example
-customizations installed, in a small newsroom with pending posts and drafts.
+Nightly builds:
+[WordPress plugin](https://swissspidy.github.io/graft/wordpress/graft.zip) ·
+[Chrome extension](https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip) ·
+[Firefox extension](https://swissspidy.github.io/graft/firefox-extension/graft-firefox-extension.xpi)
+([install notes](#nightly-builds))
+
+The Playground demo opens a throwaway WordPress in your browser with Graft and
+the example customizations installed, in a small newsroom with pending posts
+and drafts.
 The Dashboard shows the headline check, stale drafts and the "Pending by
 author" widget. **Tools → Customizations** lists every customization with
 its checks in plain language, and "Waiting for review" is left for you to
@@ -48,6 +55,23 @@ WordPress and EmDash specs with Gemini models (19/28 verified, including
 `waiting-too-long` from scratch; `kanban-board` 0/2).
 [Compiling with Claude](docs/compiling-with-claude.md) records an earlier
 pre-A2UI run against the tree format.
+
+### Nightly builds
+
+Every push to `main` that passes the demo test publishes nightly builds to
+GitHub Pages ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)).
+Each archive is also kept for 14 days as an artifact on the
+[nightly workflow](https://github.com/swissspidy/graft/actions/workflows/demo.yml).
+
+| Target | Download | Install | Updates |
+| --- | --- | --- | --- |
+| WordPress plugin (7.1+, PHP 7.4+) | [`graft.zip`](https://swissspidy.github.io/graft/wordpress/graft.zip) | Upload under **Plugins → Add Plugin → Upload Plugin** and activate | From the Plugins screen via [`update.json`](https://swissspidy.github.io/graft/wordpress/update.json) (`Update URI`) |
+| Chrome extension (MV3) | [`graft-chrome-extension.zip`](https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip) | Unzip into a folder, open `chrome://extensions`, turn on Developer mode, and click **Load unpacked** | Manual; metadata in [`latest.json`](https://swissspidy.github.io/graft/chrome-extension/latest.json) |
+| Firefox extension (MV3, 140+) | [`graft-firefox-extension.xpi`](https://swissspidy.github.io/graft/firefox-extension/graft-firefox-extension.xpi) | Unsigned. Load temporarily at `about:debugging#/runtime/this-firefox`, or install in Developer Edition / Nightly with `xpinstall.signatures.required` set to `false` | Via [`updates.json`](https://swissspidy.github.io/graft/firefox-extension/updates.json) when installed; metadata in [`latest.json`](https://swissspidy.github.io/graft/firefox-extension/latest.json) |
+
+See the [WordPress](hosts/wordpress/README.md),
+[browser extension](hosts/chrome-extension/README.md) and
+[EmDash](hosts/emdash/README.md) READMEs for host-specific setup.
 
 ## A customization
 
@@ -291,7 +315,7 @@ Later decisions each have their own record:
 | [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | The browser extension's activity log and undo, triggers on `chrome.alarms`, and the browser itself as a surface (exploratory prototype) |
 | [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (exploratory prototype) |
 | [0019](docs/adr/0019-ui-format-upgrades.md) | Upgrading builds through the ladder when their UI format moves on, and WordPress treating a protocol change like a surface change |
-| [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly WordPress plugin builds |
+| [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly WordPress plugin and browser extension builds |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) lists what a full read of the
 code found, what was fixed and what is still open, and compares Graft with
@@ -324,10 +348,11 @@ Known limits:
 
 ## Packages on npm
 
-`@swissspidy/graft-core` and `@swissspidy/graft-a2ui` are published from
-`packages/core` and `packages/a2ui`. In the workspace they export their
-TypeScript sources; `pnpm build:packages` bundles each into `dist/` (ES
-modules and type declarations), which is what `publishConfig.exports`
+[`@swissspidy/graft-core`](https://www.npmjs.com/package/@swissspidy/graft-core)
+and [`@swissspidy/graft-a2ui`](https://www.npmjs.com/package/@swissspidy/graft-a2ui)
+are published from `packages/core` and `packages/a2ui`. In the workspace they
+export their TypeScript sources; `pnpm build:packages` bundles each into `dist/`
+(ES modules and type declarations), which is what `publishConfig.exports`
 points the published packages at. The other packages stay private.
 
 Releases use [changesets](.changeset/README.md): add one to a pull request
