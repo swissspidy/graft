@@ -186,6 +186,29 @@ function wrap_untrusted_text( string $text ): array {
 }
 
 /**
+ * Evicts an option modified via raw SQL from WordPress's option caches
+ * (individual option key, `notoptions`, and `alloptions`).
+ *
+ * @param string $option Option name.
+ * @return void
+ */
+function clear_option_cache( string $option ): void {
+	wp_cache_delete( $option, 'options' );
+
+	$notoptions = wp_cache_get( 'notoptions', 'options' );
+	if ( is_array( $notoptions ) && isset( $notoptions[ $option ] ) ) {
+		unset( $notoptions[ $option ] );
+		wp_cache_set( 'notoptions', $notoptions, 'options' );
+	}
+
+	$alloptions = wp_cache_get( 'alloptions', 'options' );
+	if ( is_array( $alloptions ) && isset( $alloptions[ $option ] ) ) {
+		unset( $alloptions[ $option ] );
+		wp_cache_set( 'alloptions', $alloptions, 'options' );
+	}
+}
+
+/**
  * Atomically reserves one bounded AI capability call against the user's daily
  * limit (for non-administrators) and the site's daily limit.
  *
@@ -196,7 +219,7 @@ function spend_ai_capability_call() {
 
 	$user_id     = get_current_user_id();
 	$user_option = null;
-	if ( $user_id > 0 && ! current_user_can( 'manage_options' ) ) {
+	if ( $user_id > 0 && ! current_user_can( 'manage_options' ) && ! trigger_running() && ! is_service_user( wp_get_current_user() ) ) {
 		/**
 		 * Filters the daily per-user limit on bounded runtime AI capability calls
 		 * for users who are not administrators.
@@ -238,7 +261,7 @@ function spend_ai_capability_call() {
 				$user_limit
 			)
 		);
-		wp_cache_delete( $user_option, 'options' );
+		clear_option_cache( $user_option );
 		if ( 1 !== (int) $user_reserved ) {
 			return new WP_Error(
 				'graft_ai_user_budget_exceeded',
@@ -262,7 +285,7 @@ function spend_ai_capability_call() {
 					$user_option
 				)
 			);
-			wp_cache_delete( $user_option, 'options' );
+			clear_option_cache( $user_option );
 		}
 		return new WP_Error(
 			'graft_ai_budget_exceeded',
@@ -297,7 +320,7 @@ function spend_ai_capability_call() {
 			$limit
 		)
 	);
-	wp_cache_delete( $option, 'options' );
+	clear_option_cache( $option );
 	if ( 1 !== (int) $reserved ) {
 		if ( null !== $user_option ) {
 			$wpdb->query(
@@ -306,7 +329,7 @@ function spend_ai_capability_call() {
 					$user_option
 				)
 			);
-			wp_cache_delete( $user_option, 'options' );
+			clear_option_cache( $user_option );
 		}
 		return new WP_Error(
 			'graft_ai_budget_exceeded',

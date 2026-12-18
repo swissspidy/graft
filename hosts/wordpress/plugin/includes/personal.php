@@ -165,7 +165,7 @@ function spend_generate_call() {
 			$limit
 		)
 	);
-	wp_cache_delete( $option, 'options' );
+	clear_option_cache( $option );
 	if ( 1 !== (int) $reserved ) {
 		return new WP_Error(
 			'graft_generate_limit',

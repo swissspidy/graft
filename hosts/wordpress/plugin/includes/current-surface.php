@@ -110,16 +110,16 @@ function store_site_surface( $surface, ?object $raw_surface = null ) {
 	}
 	$surfaces = array_slice( array_merge( array( $surface ), site_surfaces() ), 0, MAX_SITE_SURFACES );
 	update_option( 'graft_site_surfaces', $surfaces, false );
+	$kept    = array_flip( array_column( $surfaces, 'hash' ) );
+	$raw_map = get_option( 'graft_site_surfaces_raw', array() );
+	$raw_map = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
 	if ( null !== $raw_surface ) {
-		$kept    = array_flip( array_column( $surfaces, 'hash' ) );
-		$raw_map = get_option( 'graft_site_surfaces_raw', array() );
-		$raw_map = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
 		$encoded = wp_json_encode( $raw_surface, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
 		if ( is_string( $encoded ) ) {
 			$raw_map[ $surface['hash'] ] = $encoded;
-			update_option( 'graft_site_surfaces_raw', $raw_map, false );
 		}
 	}
+	update_option( 'graft_site_surfaces_raw', $raw_map, false );
 	current_surface( true );
 	if ( function_exists( __NAMESPACE__ . '\clear_servable_cache' ) ) {
 		clear_servable_cache();
@@ -150,6 +150,10 @@ function surface_snapshot( string $hash ): ?array {
  * @return object|null
  */
 function surface_snapshot_object( string $hash ): ?object {
+	$snapshot = surface_snapshot( $hash );
+	if ( null === $snapshot ) {
+		return null;
+	}
 	$shipped = shipped_snapshot_objects();
 	if ( isset( $shipped[ $hash ] ) ) {
 		return $shipped[ $hash ];
@@ -160,10 +164,6 @@ function surface_snapshot_object( string $hash ): ?object {
 		if ( is_object( $decoded ) ) {
 			return $decoded;
 		}
-	}
-	$snapshot = surface_snapshot( $hash );
-	if ( null === $snapshot ) {
-		return null;
 	}
 	$decoded = json_decode( (string) wp_json_encode( $snapshot ) );
 	return is_object( $decoded ) ? $decoded : null;

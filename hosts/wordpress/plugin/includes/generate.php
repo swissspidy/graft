@@ -505,17 +505,13 @@ function rest_generate( WP_REST_Request $request ) {
 	 * @param array|WP_Error|null  $response Null to use the AI client.
 	 * @param array<string, mixed> $args     purpose, system, prompt, schema.
 	 */
-	$charged = false;
-	if ( has_filter( 'graft_pre_generate' ) ) {
+	$pre = apply_filters( 'graft_pre_generate', null, $args );
+	if ( null !== $pre ) {
 		$spent = spend_generate_call();
 		if ( is_wp_error( $spent ) ) {
 			return $spent;
 		}
-		$charged = true;
-		$pre     = apply_filters( 'graft_pre_generate', null, $args );
-		if ( null !== $pre ) {
-			return is_wp_error( $pre ) ? $pre : new WP_REST_Response( $pre );
-		}
+		return is_wp_error( $pre ) ? $pre : new WP_REST_Response( $pre );
 	}
 
 	if ( ! function_exists( 'wp_ai_client_prompt' ) || ! wp_supports_ai() ) {
@@ -535,11 +531,9 @@ function rest_generate( WP_REST_Request $request ) {
 			array( 'status' => 501 )
 		);
 	}
-	if ( ! $charged ) {
-		$spent = spend_generate_call();
-		if ( is_wp_error( $spent ) ) {
-			return $spent;
-		}
+	$spent = spend_generate_call();
+	if ( is_wp_error( $spent ) ) {
+		return $spent;
 	}
 	apply_ai_request_timeout( $prompt, $args );
 	$result = $prompt->generate_text_result();

@@ -669,7 +669,7 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 	if (
 		$within_grant
 		&& ( $verified || $allowed )
-		&& in_array( $record['state'], array( 'draft', 'building' ), true )
+		&& in_array( $record['state'], array( 'draft', 'building', 'upgrading' ), true )
 		&& null === managed_by( $spec_id )
 	) {
 		$policy_ok = policy_allows_manifest( (array) $record['manifest'] );
@@ -696,6 +696,7 @@ function attach_build( string $spec_id, int $version, $build, ?array $verificati
 		'attached'     => gmdate( 'c' ),
 	);
 	set_json_meta( $post->ID, '_graft_builds', $builds );
+	clear_servable_cache();
 	record_change(
 		'build_attached',
 		$spec_id,

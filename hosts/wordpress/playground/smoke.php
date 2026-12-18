@@ -1726,6 +1726,253 @@ check(
 	array( $m4_promoted, $m4_transitions )
 );
 
+// M5 Iter 2 regression 1: automated triggers / service user are exempt from per-user AI cap and governed by site-wide cap.
+$r2_today_opt = Graft\ai_capability_budget_option();
+delete_option( $r2_today_opt );
+$r2_svc_id = Graft\service_user_id();
+delete_option( Graft\ai_capability_user_budget_option( $r2_svc_id ) );
+$r2_user_limit = static fn() => 2;
+$r2_site_limit = static fn() => 4;
+add_filter( 'graft_ai_capability_user_daily_limit', $r2_user_limit );
+add_filter( 'graft_ai_capability_daily_limit', $r2_site_limit );
+$r2_svc_results = Graft\as_service_user(
+	array( 'ai:read' ),
+	static function (): array {
+		return array(
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+			Graft\spend_ai_capability_call(),
+		);
+	}
+);
+remove_filter( 'graft_ai_capability_user_daily_limit', $r2_user_limit );
+remove_filter( 'graft_ai_capability_daily_limit', $r2_site_limit );
+delete_option( $r2_today_opt );
+delete_option( Graft\ai_capability_user_budget_option( $r2_svc_id ) );
+check(
+	'as_service_user is exempt from per-user AI capability cap and governed by site-wide cap',
+	true === $r2_svc_results[0]
+		&& true === $r2_svc_results[1]
+		&& true === $r2_svc_results[2]
+		&& true === $r2_svc_results[3]
+		&& is_wp_error( $r2_svc_results[4] )
+		&& 'graft_ai_budget_exceeded' === $r2_svc_results[4]->get_error_code(),
+	array_map( static fn( $r ) => is_wp_error( $r ) ? $r->get_error_code() : $r, $r2_svc_results )
+);
+
+// M5 Iter 2 regression 2: raw SQL option writes clear notoptions and alloptions caches so get_option() stays coherent.
+$r2_cache_user    = user_named( 'contributor', 'r2-cache-contrib' );
+$r2_gen_opt       = Graft\generate_budget_option( $r2_cache_user );
+$r2_ai_user_opt   = Graft\ai_capability_user_budget_option( $r2_cache_user );
+$r2_ai_site_opt   = Graft\ai_capability_budget_option();
+delete_option( $r2_gen_opt );
+delete_option( $r2_ai_user_opt );
+delete_option( $r2_ai_site_opt );
+// Prime notoptions cache with misses.
+$r2_gen_miss     = get_option( $r2_gen_opt, false );
+$r2_ai_user_miss = get_option( $r2_ai_user_opt, false );
+$r2_ai_site_miss = get_option( $r2_ai_site_opt, false );
+wp_set_current_user( $r2_cache_user );
+Graft\spend_generate_call();
+Graft\spend_ai_capability_call();
+$r2_gen_after_notopt     = get_option( $r2_gen_opt, false );
+$r2_ai_user_after_notopt = get_option( $r2_ai_user_opt, false );
+$r2_ai_site_after_notopt = get_option( $r2_ai_site_opt, false );
+// Prime alloptions cache with an autoloaded option.
+delete_option( $r2_gen_opt );
+add_option( $r2_gen_opt, '0', '', true );
+wp_load_alloptions( true );
+$r2_gen_before_allopt = get_option( $r2_gen_opt, false );
+Graft\spend_generate_call();
+$r2_gen_after_allopt = get_option( $r2_gen_opt, false );
+delete_option( $r2_gen_opt );
+delete_option( $r2_ai_user_opt );
+delete_option( $r2_ai_site_opt );
+wp_set_current_user( $admin );
+check(
+	'raw SQL budget updates evict notoptions and alloptions caches for coherent get_option reads',
+	false === $r2_gen_miss
+		&& false === $r2_ai_user_miss
+		&& false === $r2_ai_site_miss
+		&& '1' === (string) $r2_gen_after_notopt
+		&& '1' === (string) $r2_ai_user_after_notopt
+		&& '1' === (string) $r2_ai_site_after_notopt
+		&& '0' === (string) $r2_gen_before_allopt
+		&& '1' === (string) $r2_gen_after_allopt,
+	array(
+		$r2_gen_after_notopt,
+		$r2_ai_user_after_notopt,
+		$r2_ai_site_after_notopt,
+		$r2_gen_before_allopt,
+		$r2_gen_after_allopt,
+	)
+);
+
+// M5 Iter 2 regression 3: pass-through graft_pre_generate returning null does not burn quota on 501,
+// while a short-circuiting graft_pre_generate still charges quota.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_pre_user = user_named( 'contributor', 'r2-pre-gen-contrib' );
+$r2_pre_opt  = Graft\generate_budget_option( $r2_pre_user );
+delete_option( $r2_pre_opt );
+wp_set_current_user( $r2_pre_user );
+$r2_passthrough = static fn( $pre ) => $pre;
+add_filter( 'graft_pre_generate', $r2_passthrough );
+$r2_pass_res = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_pass = get_option( $r2_pre_opt, false );
+remove_filter( 'graft_pre_generate', $r2_passthrough );
+$r2_shortcircuit = static fn() => array(
+	'output' => (object) array( 'ok' => true ),
+	'model'  => 'stub',
+);
+add_filter( 'graft_pre_generate', $r2_shortcircuit );
+$r2_short_res = rest(
+	'POST',
+	'/graft/v1/generate',
+	array(
+		'purpose' => 'draft',
+		'system'  => 'sys',
+		'prompt'  => 'ok',
+		'schema'  => array( 'type' => 'object' ),
+	)
+);
+$r2_quota_after_short = get_option( $r2_pre_opt, false );
+remove_filter( 'graft_pre_generate', $r2_shortcircuit );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+delete_option( $r2_pre_opt );
+wp_set_current_user( $admin );
+check(
+	'graft_pre_generate pass-through returning null does not burn quota on 501 while short-circuit charges quota',
+	501 === $r2_pass_res['status']
+		&& false === $r2_quota_after_pass
+		&& 200 === $r2_short_res['status']
+		&& '1' === (string) $r2_quota_after_short,
+	array( $r2_pass_res['status'], $r2_quota_after_pass, $r2_short_res['status'], $r2_quota_after_short )
+);
+
+// M5 Iter 2 regression 4: attach_build in upgrading state enforces tightened graft_policy.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_upg_src                  = str_replace( 'id: waiting-posts', 'id: r2-upgrading-policy', $waiting['source'] );
+$r2_upg_man                  = $waiting['manifest'];
+$r2_upg_man['id']            = 'r2-upgrading-policy';
+$r2_upg_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Upgrading V1' );
+$r2_upg_man['permissions']   = array( 'posts:read' );
+$r2_upg_bld                  = $waiting['build'];
+$r2_upg_bld['spec']          = array( 'id' => 'r2-upgrading-policy', 'hash' => Graft\hash_spec( $r2_upg_src ) );
+$r2_upg_bld['surface']['hash'] = Graft\current_surface()['hash'];
+$r2_upg_bld['mount']         = $r2_upg_man['mount'];
+Graft\create_version( array( 'source' => $r2_upg_src, 'title' => 'Upgrading V1', 'manifest' => $r2_upg_man ) );
+Graft\attach_build( 'r2-upgrading-policy', 1, $r2_upg_bld, array( 'passed' => true ) );
+Graft\approve_version( 'r2-upgrading-policy', 1 );
+Graft\transition( Graft\get_version_post( 'r2-upgrading-policy', 1 ), 'host_changed' );
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_tight_slot_policy = static fn( array $p ): array => array_merge(
+	$p,
+	array(
+		'authoring' => true,
+		'slots'     => array( 'post.editor.panel' ),
+		'scopes'    => array( 'posts:read' ),
+	)
+);
+add_filter( 'graft_policy', $r2_tight_slot_policy, 20 );
+$r2_upg_attach = Graft\attach_build( 'r2-upgrading-policy', 1, $r2_upg_bld, array( 'passed' => true ) );
+$r2_upg_state  = Graft\version_record( Graft\get_version_post( 'r2-upgrading-policy', 1 ) )['state'];
+remove_filter( 'graft_policy', $r2_tight_slot_policy, 20 );
+check(
+	'attach_build refuses auto-activation in upgrading state when policy disallows the slot',
+	is_wp_error( $r2_upg_attach )
+		&& 'graft_policy_slot' === $r2_upg_attach->get_error_code()
+		&& 'upgrading' === $r2_upg_state,
+	array( is_wp_error( $r2_upg_attach ) ? $r2_upg_attach->get_error_code() : $r2_upg_attach, $r2_upg_state )
+);
+
+// M5 Iter 2 regression 5: evicted site surface is pruned from graft_site_surfaces_raw and returns null / 404.
+$r2_orig_surfaces     = get_option( 'graft_site_surfaces', array() );
+$r2_orig_surfaces_raw = get_option( 'graft_site_surfaces_raw', array() );
+$r2_fp                = Graft\host_fingerprint();
+$r2_evicted_hash      = 'sha256:' . hash( 'sha256', 'r2-evict-0' );
+$r2_s1                = array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r2_evicted_hash,
+	'fingerprint' => $r2_fp,
+	'slots'       => array(),
+);
+$r2_s1_raw            = (object) array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r2_evicted_hash,
+	'fingerprint' => $r2_fp,
+	'slots'       => new stdClass(),
+);
+Graft\store_site_surface( $r2_s1, $r2_s1_raw );
+foreach ( array( 1, 2, 3 ) as $r2_idx ) {
+	Graft\store_site_surface(
+		array(
+			'graft'       => 1,
+			'host'        => 'wordpress',
+			'hash'        => 'sha256:' . hash( 'sha256', 'r2-evict-' . $r2_idx ),
+			'fingerprint' => $r2_fp,
+			'slots'       => array(),
+		),
+		null
+	);
+}
+$r2_evicted_arr  = Graft\surface_snapshot( $r2_evicted_hash );
+$r2_evicted_obj  = Graft\surface_snapshot_object( $r2_evicted_hash );
+$r2_evicted_rest = rest( 'GET', '/graft/v1/surfaces/' . $r2_evicted_hash );
+$r2_raw_map_now  = get_option( 'graft_site_surfaces_raw', array() );
+update_option( 'graft_site_surfaces', $r2_orig_surfaces, false );
+update_option( 'graft_site_surfaces_raw', $r2_orig_surfaces_raw, false );
+Graft\current_surface( true );
+Graft\clear_servable_cache();
+check(
+	'evicted site surfaces are pruned from graft_site_surfaces_raw and return null / 404',
+	null === $r2_evicted_arr
+		&& null === $r2_evicted_obj
+		&& 404 === $r2_evicted_rest['status']
+		&& ( ! is_array( $r2_raw_map_now ) || ! isset( $r2_raw_map_now[ $r2_evicted_hash ] ) ),
+	array( $r2_evicted_arr, $r2_evicted_obj, $r2_evicted_rest['status'], is_array( $r2_raw_map_now ) ? array_keys( $r2_raw_map_now ) : $r2_raw_map_now )
+);
+
+// M5 Iter 2 regression 6: attach_build replacing a build on an active version invalidates servable_specs() cache.
+add_filter( 'graft_policy', $h1_open_policy, 20 );
+$r2_rep_src                  = str_replace( 'id: waiting-posts', 'id: r2-active-replace', $waiting['source'] );
+$r2_rep_man                  = $waiting['manifest'];
+$r2_rep_man['id']            = 'r2-active-replace';
+$r2_rep_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Replace V1' );
+$r2_rep_man['permissions']   = array( 'posts:read' );
+$r2_rep_bld1                 = $waiting['build'];
+$r2_rep_bld1['spec']         = array( 'id' => 'r2-active-replace', 'hash' => Graft\hash_spec( $r2_rep_src ) );
+$r2_rep_bld1['surface']['hash'] = Graft\current_surface()['hash'];
+$r2_rep_bld1['mount']        = array( 'slot' => 'dashboard.widget', 'title' => 'Replace V1' );
+Graft\create_version( array( 'source' => $r2_rep_src, 'title' => 'Replace V1', 'manifest' => $r2_rep_man ) );
+Graft\attach_build( 'r2-active-replace', 1, $r2_rep_bld1, array( 'passed' => true ) );
+Graft\approve_version( 'r2-active-replace', 1 );
+$r2_servable_before = Graft\servable_specs();
+$r2_title_before    = $r2_servable_before['r2-active-replace']['build']['mount']['title'] ?? null;
+$r2_rep_bld2        = $r2_rep_bld1;
+$r2_rep_bld2['mount']['title'] = 'Replace V2';
+Graft\attach_build( 'r2-active-replace', 1, $r2_rep_bld2, array( 'passed' => true ) );
+$r2_servable_after  = Graft\servable_specs();
+$r2_title_after     = $r2_servable_after['r2-active-replace']['build']['mount']['title'] ?? null;
+remove_filter( 'graft_policy', $h1_open_policy, 20 );
+check(
+	'attach_build invalidates servable_specs cache when replacing a build on an active version',
+	'Replace V1' === $r2_title_before && 'Replace V2' === $r2_title_after,
+	array( $r2_title_before, $r2_title_after )
+);
+
 global $wp_version;
 echo wp_json_encode(
 	array(
