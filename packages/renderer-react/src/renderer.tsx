@@ -41,41 +41,72 @@ export interface UiRootProps {
 	invoke(action: Action): Promise<void>;
 }
 
+const EMPTY_SLOT: Record<string, unknown> = {};
+
 /**
  * Loads the build's data sources through the gateway and draws its UI with
  * the format's renderer, which invokes the actions its events resolve to.
  */
-export function GraftRoot({ build, gateway, slot = {}, can, onNotice, onReload, ui: Ui }: GraftRootProps) {
+export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, onReload, ui: Ui }: GraftRootProps) {
 	const [data, setData] = useState<Record<string, unknown>>({});
 	const mounted = useRef(true);
-	useEffect(() => () => void (mounted.current = false), []);
+	const buildGenRef = useRef(0);
+	const sourceGenRef = useRef(new Map<string, number>());
+
+	const slotRef = useRef(slot);
+	slotRef.current = slot;
+	const canRef = useRef(can);
+	canRef.current = can;
+	const onNoticeRef = useRef(onNotice);
+	onNoticeRef.current = onNotice;
+	const onReloadRef = useRef(onReload);
+	onReloadRef.current = onReload;
+
+	useEffect(() => {
+		mounted.current = true;
+		return () => {
+			mounted.current = false;
+		};
+	}, []);
 
 	const load = useCallback(
-		async (names: string[]) => {
-			const base: EvalContext = { data: {}, slot, can };
+		async (names: string[], gen = buildGenRef.current) => {
+			const base: EvalContext = { data: {}, slot: slotRef.current, can: canRef.current };
 			await Promise.all(
 				names.map(async (name) => {
+					if (!Object.hasOwn(build.data, name)) {
+						return;
+					}
 					const source = build.data[name];
 					if (!source) {
 						return;
 					}
+					const reqId = (sourceGenRef.current.get(name) ?? 0) + 1;
+					sourceGenRef.current.set(name, reqId);
 					try {
 						const result = await gateway.call(source.call, evaluate(source.input, base) ?? null);
-						if (mounted.current) {
+						if (mounted.current && gen === buildGenRef.current && sourceGenRef.current.get(name) === reqId) {
 							setData((current) => ({ ...current, [name]: result }));
 						}
 					} catch (error) {
-						onNotice?.({ status: 'error', message: errorMessage(error) });
+						if (mounted.current && gen === buildGenRef.current && sourceGenRef.current.get(name) === reqId) {
+							onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
+						}
 					}
 				}),
 			);
 		},
-		// The build and slot are fixed for the lifetime of a root.
 		[build, gateway],
 	);
 
 	useEffect(() => {
-		void load(Object.keys(build.data));
+		const gen = buildGenRef.current;
+		sourceGenRef.current.clear();
+		setData((current) => (Object.keys(current).length === 0 ? current : {}));
+		void load(Object.keys(build.data), gen);
+		return () => {
+			buildGenRef.current += 1;
+		};
 	}, [build, load]);
 
 	const invoke = useCallback(
@@ -84,31 +115,51 @@ export function GraftRoot({ build, gateway, slot = {}, can, onNotice, onReload, 
 				return;
 			}
 			const action: Action = value;
+			const gen = buildGenRef.current;
 			try {
 				await gateway.call(action.capability, action.input ?? null);
 			} catch (error) {
-				onNotice?.({ status: 'error', message: errorMessage(error) });
+				if (mounted.current && gen === buildGenRef.current) {
+					onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
+				}
+				return;
+			}
+			if (!mounted.current || gen !== buildGenRef.current) {
 				return;
 			}
 			if (action.notice) {
-				onNotice?.({ status: 'success', message: action.notice });
+				onNoticeRef.current?.({ status: 'success', message: action.notice });
+			}
+			if (!mounted.current || gen !== buildGenRef.current) {
+				return;
 			}
 			const refresh: string[] = [];
 			for (const op of action.then) {
-				const [kind, target = ''] = op.split(':');
+				const sep = op.indexOf(':');
+				const kind = sep === -1 ? op : op.slice(0, sep);
+				const target = sep === -1 ? '' : op.slice(sep + 1);
 				if (kind === 'refresh') {
-					refresh.push(target);
+					if (target) {
+						refresh.push(target);
+					}
 				} else if (kind === 'remove-row' && action.row !== undefined) {
-					setData((current) => ({ ...current, [target]: removeRow(current[target], action.row) }));
+					if (target) {
+						setData((current) => {
+							if (!Object.hasOwn(current, target)) {
+								return current;
+							}
+							return { ...current, [target]: removeRow(current[target], action.row) };
+						});
+					}
 				} else if (kind === 'reload') {
-					onReload?.();
+					onReloadRef.current?.();
 				}
 			}
-			if (refresh.length > 0) {
-				await load(refresh);
+			if (refresh.length > 0 && mounted.current && gen === buildGenRef.current) {
+				await load(refresh, gen);
 			}
 		},
-		[gateway, load, onNotice, onReload],
+		[gateway, load],
 	);
 
 	return <Ui build={build} data={data} slot={slot} can={can} invoke={invoke} />;
