@@ -31,8 +31,8 @@ export function describeVersion(record: SpecRecord, surface: Surface): Block[] {
 			type: 'fields',
 			fields: [
 				{ label: 'Id', value: record.id },
-				{ label: `Version ${version.n}`, value: states[version.state] ?? version.state },
-				{ label: 'Permissions', value: version.scopes.map((s) => surface.scopes[s]?.title ?? s).join('; ') || 'None' },
+				{ label: `Version ${version.n}`, value: Object.hasOwn(states, version.state) ? states[version.state]! : version.state },
+				{ label: 'Permissions', value: version.scopes.map((s) => (Object.hasOwn(surface.scopes, s) ? (surface.scopes[s]?.title ?? s) : s)).join('; ') || 'None' },
 			],
 		},
 	];

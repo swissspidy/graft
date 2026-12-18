@@ -44,14 +44,75 @@ export class StoreError extends Error {
 	}
 }
 
+export interface AuditEntry {
+	time: string;
+	user: string;
+	role: number;
+	spec: string;
+	capability: string;
+	code: string;
+}
+
 const MAX_SOURCE = 20_000;
 const MAX_VERSIONS = 25;
+export const MAX_AUDIT_ENTRIES = 100;
+const AUDIT_KEY = 'audit:refusals';
 const key = (id: string) => `spec:${id}`;
+
+function isAuditEntry(value: unknown): value is AuditEntry {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const entry = value as Record<string, unknown>;
+	return (
+		Object.hasOwn(entry, 'time') &&
+		typeof entry.time === 'string' &&
+		Object.hasOwn(entry, 'user') &&
+		typeof entry.user === 'string' &&
+		Object.hasOwn(entry, 'role') &&
+		typeof entry.role === 'number' &&
+		Object.hasOwn(entry, 'spec') &&
+		typeof entry.spec === 'string' &&
+		Object.hasOwn(entry, 'capability') &&
+		typeof entry.capability === 'string' &&
+		Object.hasOwn(entry, 'code') &&
+		typeof entry.code === 'string'
+	);
+}
+
+/** Reads the gateway's latest refusals, oldest first. */
+export async function readAuditLog(kv: KV): Promise<AuditEntry[]> {
+	const stored = await kv.get<unknown>(AUDIT_KEY);
+	if (!Array.isArray(stored)) {
+		return [];
+	}
+	return stored.filter(isAuditEntry).slice(-MAX_AUDIT_ENTRIES);
+}
+
+/** Records a gateway refusal in a bounded KV log, evicting the oldest entries past the cap. */
+export async function recordAuditRefusal(
+	kv: KV,
+	entry: Omit<AuditEntry, 'time'> & { time?: string },
+	maxEntries = MAX_AUDIT_ENTRIES,
+): Promise<void> {
+	const limit = Math.max(1, Math.min(maxEntries, MAX_AUDIT_ENTRIES));
+	const next: AuditEntry = {
+		time: entry.time ?? new Date().toISOString(),
+		user: String(entry.user).slice(0, 64),
+		role: entry.role,
+		spec: String(entry.spec).slice(0, 63),
+		capability: String(entry.capability).slice(0, 100),
+		code: String(entry.code).slice(0, 64),
+	};
+	const existing = await readAuditLog(kv);
+	const trimmed = [...existing, next].slice(-limit);
+	await kv.set(AUDIT_KEY, trimmed);
+}
 
 /** Scopes a build needs, from the capabilities it actually uses. */
 export function buildScopes(build: Build, surface: Surface): string[] {
 	const refs = extractRefs(build, surface);
-	return [...new Set(refs.capabilities.flatMap((name) => surface.capabilities[name]?.scopes ?? []))].sort();
+	return [...new Set(refs.capabilities.flatMap((name) => (Object.hasOwn(surface.capabilities, name) ? surface.capabilities[name]!.scopes : [])))].sort();
 }
 
 function transition(version: Version, event: SpecEvent): void {
@@ -179,28 +240,47 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 			return { record, version };
 		},
 
-		/** Approves the pending version: its scopes join the grant and it goes live. */
+		/** Approves the pending version: its scopes become the grant and it goes live. */
 		async approve(id: string): Promise<SpecRecord> {
 			const record = await read(id);
 			const version = record && pendingVersion(record);
 			if (!record || !version) {
 				throw new StoreError(`"${id}" has nothing waiting for approval.`);
 			}
-			record.grant = [...new Set([...record.grant, ...version.scopes])].sort();
+			record.grant = [...new Set(version.scopes)].sort();
 			activate(record, version, 'approve');
+			await kv.set(key(id), record);
+			return record;
+		},
+
+		/** Declines a pending version back to draft without affecting an active version. */
+		async decline(id: string, versionNumber?: number): Promise<SpecRecord> {
+			const record = await read(id);
+			const version =
+				versionNumber !== undefined
+					? record?.versions.find((v) => v.n === versionNumber)
+					: record && pendingVersion(record);
+			if (!record || !version) {
+				throw new StoreError(versionNumber !== undefined ? `"${id}" has no version ${versionNumber}.` : `"${id}" has nothing waiting for approval.`);
+			}
+			transition(version, 'decline');
 			await kv.set(key(id), record);
 			return record;
 		},
 
 		async archive(id: string): Promise<SpecRecord> {
 			const record = await read(id);
-			const version = record && activeVersion(record);
+			const version = record && (activeVersion(record) ?? [...record.versions].reverse().find((v) => v.state === 'suspended'));
 			if (!record || !version) {
 				throw new StoreError(`"${id}" is not active.`);
 			}
 			transition(version, 'archive');
 			await kv.set(key(id), record);
 			return record;
+		},
+
+		async auditLog(): Promise<AuditEntry[]> {
+			return readAuditLog(kv);
 		},
 	};
 }

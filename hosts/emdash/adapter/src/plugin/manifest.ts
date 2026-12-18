@@ -63,6 +63,9 @@ export const routePermissions = {
 	install: 'plugins:manage',
 	attach: 'plugins:manage',
 	approve: 'plugins:manage',
+	decline: 'plugins:manage',
+	archive: 'plugins:manage',
+	audit: 'plugins:manage',
 	sandbox: 'plugins:manage',
 } as const;
 

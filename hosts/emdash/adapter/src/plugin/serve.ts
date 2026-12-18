@@ -5,7 +5,7 @@ import { nextA2UIState, renderA2UI } from '../host/a2ui.ts';
 import { createCan } from '../host/can.ts';
 import { roleName } from '../host/surface.ts';
 import { HostError, runCapability, usableScopes, type Viewer } from './host.ts';
-import { activeVersion, pendingVersion, type SpecRecord, type Store, type Version } from './store.ts';
+import { activeVersion, pendingVersion, recordAuditRefusal, type SpecRecord, type Store, type Version } from './store.ts';
 import { describeVersion } from './describe.ts';
 import { authoringAction, authoringBlocks, type Authoring, type AuthoringResult } from './author-ui.ts';
 import type { PluginContext } from 'emdash';
@@ -63,20 +63,43 @@ export function inAudience(served: Served, viewer: Viewer): boolean {
 /** The gateway for one customization and viewer. */
 export function gateway(ctx: PluginContext, viewer: Viewer, served: Served, surface: Surface): Call {
 	const used = new Set(extractRefs(served.build, surface).capabilities);
+	const refuse = async (capability: string, error: HostError): Promise<never> => {
+		try {
+			if (ctx.kv) {
+				await recordAuditRefusal(ctx.kv, {
+					user: viewer.id,
+					role: viewer.role,
+					spec: served.record.id,
+					capability,
+					code: error.code,
+				});
+			}
+		} catch {
+			// Audit logging failures must never mask or replace the refusal itself.
+		}
+		throw error;
+	};
 	return async (capability, input) => {
-		const declared = surface.capabilities[capability];
+		const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
 		if (!declared || !used.has(capability)) {
-			throw new HostError('graft_capability_not_in_build', `This customization does not use "${capability}".`);
+			return refuse(capability, new HostError('graft_capability_not_in_build', `This customization does not use "${capability}".`));
 		}
 		if (!declared.scopes.every((scope) => served.record.grant.includes(scope))) {
-			throw new HostError('graft_not_granted', `"${capability}" needs a permission that was not approved.`);
+			return refuse(capability, new HostError('graft_not_granted', `"${capability}" needs a permission that was not approved.`));
 		}
 		const validate = compileSchema(declared.input as object);
 		const value = input ?? {};
 		if (!validate(value)) {
-			throw new HostError('graft_invalid_input', `Invalid input for "${capability}".`);
+			return refuse(capability, new HostError('graft_invalid_input', `Invalid input for "${capability}".`));
 		}
-		return runCapability(ctx, viewer, capability, value as Record<string, unknown>);
+		try {
+			return await runCapability(ctx, viewer, capability, value as Record<string, unknown>);
+		} catch (error) {
+			if (error instanceof HostError) {
+				return refuse(capability, error);
+			}
+			throw error;
+		}
 	};
 }
 
@@ -120,7 +143,8 @@ async function renderAll(ctx: PluginContext, viewer: Viewer, instances: Instance
 	const blocks: Block[] = [];
 	const renders = [];
 	for (const instance of instances) {
-		const rendered = await renderInstance(ctx, viewer, instance, surface, states[instance.served.record.id]);
+		const instanceState = Object.hasOwn(states, instance.served.record.id) ? states[instance.served.record.id] : undefined;
+		const rendered = await renderInstance(ctx, viewer, instance, surface, instanceState);
 		renders.push({ instance, rendered });
 		if (titled) {
 			if (blocks.length > 0) {
@@ -198,8 +222,19 @@ async function manage(store: Store, surface: Surface, authoring: Authoring | und
 		}
 		blocks.push(...describeVersion(record, surface));
 		const pending = pendingVersion(record);
+		const archivable = activeVersion(record) ?? [...record.versions].reverse().find((v) => v.state === 'suspended');
+		const elements: Block[] = [];
 		if (pending) {
-			blocks.push({ type: 'actions', elements: [{ type: 'button', action_id: 'graft:approve', value: record.id, label: `Approve version ${pending.n}`, style: 'primary' }] });
+			elements.push(
+				{ type: 'button', action_id: 'graft:approve', value: record.id, label: `Approve version ${pending.n}`, style: 'primary' },
+				{ type: 'button', action_id: 'graft:decline', value: record.id, label: `Decline version ${pending.n}` },
+			);
+		}
+		if (archivable) {
+			elements.push({ type: 'button', action_id: 'graft:archive', value: record.id, label: 'Archive', style: 'danger' });
+		}
+		if (elements.length > 0) {
+			blocks.push({ type: 'actions', elements });
 		}
 	}
 	return blocks;
@@ -239,13 +274,31 @@ export async function serveAdmin({ ctx, viewer, store, surface, authoring }: Ser
 	if (authored) {
 		toast = authored.toast;
 		open = instances.length; // the Manage tab
-	} else if (interaction.type === 'block_action' && interaction.action_id === 'graft:approve') {
+	} else if (
+		interaction.type === 'block_action' &&
+		(interaction.action_id === 'graft:approve' || interaction.action_id === 'graft:decline' || interaction.action_id === 'graft:archive')
+	) {
+		const action = interaction.action_id.slice('graft:'.length) as 'approve' | 'decline' | 'archive';
 		if (!isAdmin(viewer)) {
-			toast = { message: 'Only administrators approve customizations.', type: 'error' };
+			const messages = {
+				approve: 'Only administrators approve customizations.',
+				decline: 'Only administrators decline customizations.',
+				archive: 'Only administrators archive customizations.',
+			};
+			toast = { message: messages[action], type: 'error' };
 		} else {
 			try {
-				await store.approve(String(interaction.value));
-				toast = { message: 'Approved.', type: 'success' };
+				const id = String(interaction.value ?? '');
+				if (action === 'approve') {
+					await store.approve(id);
+					toast = { message: 'Approved.', type: 'success' };
+				} else if (action === 'decline') {
+					await store.decline(id);
+					toast = { message: 'Declined.', type: 'success' };
+				} else {
+					await store.archive(id);
+					toast = { message: 'Archived.', type: 'success' };
+				}
 			} catch (error) {
 				toast = { message: error instanceof Error ? error.message : String(error), type: 'error' };
 			}
