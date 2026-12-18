@@ -313,8 +313,8 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
  */
 function expectRun(expected: unknown, runs: TriggerRun[]): string | undefined {
 	const want = (expected ?? {}) as { trigger?: string; calls?: number; failed?: number; skipped?: number; matched?: number; status?: string };
-	const run = runs.filter((r) => !want.trigger || r.trigger === want.trigger).at(-1);
-	const which = want.trigger ? `"${want.trigger}"` : 'a trigger';
+	const run = runs.filter((r) => want.trigger === undefined || r.trigger === want.trigger).at(-1);
+	const which = want.trigger !== undefined ? `"${want.trigger}"` : 'a trigger';
 	if (!run) {
 		return `Expected ${which} to have run, but it did not.`;
 	}
@@ -581,8 +581,8 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 		if (extra.length > 0) {
 			return `"run" has unexpected ${extra.length === 1 ? 'key' : 'keys'} ${list(extra)} (allowed: ${list(RUN_KEYS)}).`;
 		}
-		if (run.trigger !== undefined && typeof run.trigger !== 'string') {
-			return `"run.trigger" must be a string, not ${canonicalJson(run.trigger)}.`;
+		if (run.trigger !== undefined && !isNonEmptyString(run.trigger)) {
+			return `"run.trigger" must be a non-empty string, not ${canonicalJson(run.trigger)}.`;
 		}
 		for (const key of ['calls', 'failed', 'skipped', 'matched'] as const) {
 			if (run[key] !== undefined && (typeof run[key] !== 'number' || !Number.isFinite(run[key]))) {
