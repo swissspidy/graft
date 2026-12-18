@@ -271,13 +271,20 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		let reload = false;
 		let data = instance.data;
 		for (const op of action.action.then) {
-			const [kind, target = ''] = op.split(':');
+			const sep = op.indexOf(':');
+			if (sep === -1) {
+				continue;
+			}
+			const kind = op.slice(0, sep);
+			const target = op.slice(sep + 1);
 			if (kind === 'refresh') {
 				data = await loadData(instance.slot, [target], data);
 			} else if (kind === 'remove-row') {
 				data = { ...data, [target]: removeRow(data[target], action.action.row) };
 			} else if (kind === 'reload') {
-				reload = true;
+				if (target === 'page') {
+					reload = true;
+				}
 			}
 		}
 		view = reload ? await render() : view.map((item) => (item === instance ? snap({ slot: item.slot, data, entered: item.entered }) : item));

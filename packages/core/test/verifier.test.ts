@@ -165,6 +165,48 @@ describe('verifyBuild', () => {
 		const result = await verifyBuild({ build, spec: narrow, surface, sandbox: fakeSandbox(), createCan: () => () => true });
 		expect(result.results[0]!.failures[0]).toContain('(graft_not_granted)');
 	});
+
+	it('splits then ops at the first colon and only reloads on reload:page', async () => {
+		for (const op of ['remove-row:ns:open', 'refresh:ns:open']) {
+			const build = await pageBuild();
+			build.data = { 'ns:open': { call: 'items.list', input: { status: 'open' } } };
+			(build.ui.components as Array<Record<string, unknown>>)[2]!.rows = { '@path': '/ns:open/items' };
+			build.events.close!.then = [op];
+			build.checks = [build.checks[1]!];
+			build.refs = extractRefs(build, surface);
+			const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+			expect(result.results[0]!.failures).toEqual([]);
+		}
+
+		// Trailing unknown segments, bare ops without a colon, and non-page reload targets must not touch `open` or reload.
+		const ignored = await pageBuild();
+		ignored.data = {
+			open: { call: 'items.list', input: { status: 'open' } },
+			'': { call: 'items.list', input: { status: 'open' } },
+		};
+		ignored.events.close!.then = ['remove-row:open:extra', 'refresh:open:extra', 'refresh', 'remove-row', 'reload', 'reload:other', 'reload:page:extra'];
+		ignored.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ action: 'close', row: { title: 'Open A' } }],
+				expect: [{ rows: ['Open A'] }],
+			},
+		];
+		ignored.refs = extractRefs(ignored, surface);
+		const sandbox = fakeSandbox();
+		const ignoredResult = await verifyBuild({ build: ignored, spec, surface, sandbox, createCan });
+		expect(ignoredResult.results[0]!.failures).toEqual([]);
+		expect(sandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(2); // initial load of `open` and `""` only
+
+		// A present colon with an empty target still refreshes a declared `""` source.
+		const emptyTarget = structuredClone(ignored);
+		emptyTarget.events.close!.then = ['refresh:'];
+		const emptySandbox = fakeSandbox();
+		await verifyBuild({ build: emptyTarget, spec, surface, sandbox: emptySandbox, createCan });
+		expect(emptySandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(3);
+	});
 });
 
 describe('verificationProblem', () => {

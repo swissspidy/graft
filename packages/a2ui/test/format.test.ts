@@ -144,6 +144,30 @@ describe('A2UI builds', () => {
 		expect(format.slotPropsUsed!(build)).toContain('user');
 	});
 
+	it('accepts colon-containing data source names in then ops while refusing extra or missing parts', async () => {
+		const valid = await a2uiBuild((b) => {
+			b.data = { 'ns:open': { call: 'items.list', input: { status: 'open' } } };
+			b.ui.components[2]!.rows = { '@path': '/ns:open/items' };
+			b.events.close!.then = ['remove-row:ns:open', 'refresh:ns:open', 'reload:page'];
+		});
+		expect((await validateBuild(valid, surface)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+
+		const invalid = await a2uiBuild((b) => {
+			b.events.close!.then = ['remove-row:open:extra', 'refresh:open:extra', 'reload:page:extra', 'reload', 'refresh', 'remove-row'];
+		});
+		const thenErrors = (await validateBuild(invalid, surface)).diagnostics
+			.filter((d) => d.code === 'build-unknown-data')
+			.map((d) => d.path);
+		expect(thenErrors).toEqual([
+			'/events/close/then/0',
+			'/events/close/then/1',
+			'/events/close/then/2',
+			'/events/close/then/3',
+			'/events/close/then/4',
+			'/events/close/then/5',
+		]);
+	});
+
 	it('never let what was entered replace what the host loaded', async () => {
 		const build = await a2uiBuild();
 		// However the pointer is spelled: the data model reads "//open" as "/open", and "/" is everything.
