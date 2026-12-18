@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react';
 import { evaluate, isAction, removeRow, type Action, type Build, type EvalContext } from '@swissspidy/graft-core/runtime';
 
 export { removeRow };
@@ -61,17 +61,22 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 	const sourceGenRef = useRef(new Map<string, number>());
 
 	const buildRef = useRef(build);
-	buildRef.current = build;
 	const gatewayRef = useRef(gateway);
-	gatewayRef.current = gateway;
 	const slotRef = useRef(slot);
-	slotRef.current = slot;
 	const canRef = useRef(can);
-	canRef.current = can;
 	const onNoticeRef = useRef(onNotice);
-	onNoticeRef.current = onNotice;
 	const onReloadRef = useRef(onReload);
-	onReloadRef.current = onReload;
+
+	// Sync on commit rather than during render so a suspended or aborted
+	// transition does not invalidate actions or callbacks on the committed UI.
+	useLayoutEffect(() => {
+		buildRef.current = build;
+		gatewayRef.current = gateway;
+		slotRef.current = slot;
+		canRef.current = can;
+		onNoticeRef.current = onNotice;
+		onReloadRef.current = onReload;
+	});
 
 	useEffect(() => {
 		mounted.current = true;

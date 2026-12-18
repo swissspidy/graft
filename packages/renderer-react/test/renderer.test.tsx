@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { StrictMode, act } from 'react';
+import { StrictMode, Suspense, act, startTransition, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Action, Build } from '@swissspidy/graft-core';
@@ -716,6 +716,150 @@ describe('GraftRoot', () => {
 			});
 		});
 		expect(latestData['ns:queue']).toEqual({ items: [{ id: 2, title: 'Two refreshed' }] });
+	});
+
+	it('keeps clicks and in-flight actions working on the committed UI while a transition is suspended', async () => {
+		const buildA = makeBuild({
+			spec: { id: 'a', hash: 'sha256:a' },
+			data: { queue: { call: 'items.list', input: { owner: { $slot: 'user' } } } },
+		});
+		const buildB = makeBuild({
+			spec: { id: 'b', hash: 'sha256:b' },
+			data: { queue: { call: 'items.listB', input: { owner: { $slot: 'user' } } } },
+		});
+		const sibling = deferred<void>();
+		let siblingReady = false;
+		function PendingSibling({ show }: { show: boolean }) {
+			if (show && !siblingReady) {
+				throw sibling.promise;
+			}
+			return <span>{show ? 'ready-b' : 'ready-a'}</span>;
+		}
+		let invokeA!: UiRootProps['invoke'];
+		function ActionUi({ build: current, data, invoke }: UiRootProps) {
+			if (current === buildA) {
+				invokeA = invoke;
+			}
+			const rows = (data.queue as { items: Array<{ id: number; title: string }> } | undefined)?.items ?? [];
+			return (
+				<div>
+					<span data-testid="id">{current.spec.id}</span>
+					<span data-testid="rows">{rows.map((r) => r.title).join(',')}</span>
+					<button
+						onClick={() =>
+							void invoke({
+								$action: true,
+								capability: 'items.save',
+								input: {},
+								then: ['refresh:queue'],
+								notice: 'Saved.',
+							})
+						}
+					>
+						Save
+					</button>
+				</div>
+			);
+		}
+
+		const inFlightClose = deferred<unknown>();
+		const callA = vi.fn((capability: string) => {
+			if (capability === 'items.list') {
+				return Promise.resolve({ items: [{ id: 1, title: 'One' }, { id: 2, title: 'Two' }] });
+			}
+			if (capability === 'items.close') {
+				return inFlightClose.promise;
+			}
+			return Promise.resolve({});
+		});
+		const callB = vi.fn(async () => ({ items: [{ id: 9, title: 'Nine' }] }));
+		const gatewayA: Gateway = { call: callA };
+		const gatewayB: Gateway = { call: callB };
+		const onNoticeA = vi.fn();
+		const onNoticeB = vi.fn();
+		const onReloadA = vi.fn();
+		const onReloadB = vi.fn();
+		let switchToB!: () => void;
+
+		function Host() {
+			const [useB, setUseB] = useState(false);
+			switchToB = () => startTransition(() => setUseB(true));
+			return (
+				<Suspense fallback={<p>fallback</p>}>
+					<GraftRoot
+						build={useB ? buildB : buildA}
+						gateway={useB ? gatewayB : gatewayA}
+						slot={useB ? { user: 'b' } : { user: 'a' }}
+						can={() => true}
+						onNotice={useB ? onNoticeB : onNoticeA}
+						onReload={useB ? onReloadB : onReloadA}
+						ui={ActionUi}
+					/>
+					<PendingSibling show={useB} />
+				</Suspense>
+			);
+		}
+
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<Host />);
+		});
+		expect(container.querySelector('[data-testid="id"]')?.textContent).toBe('a');
+		expect(container.querySelector('[data-testid="rows"]')?.textContent).toBe('One,Two');
+
+		// Start an action on A before starting the transition to B.
+		let closeDone!: Promise<void>;
+		await act(async () => {
+			closeDone = invokeA({
+				$action: true,
+				capability: 'items.close',
+				input: { id: 1 },
+				then: ['remove-row:queue', 'reload:page'],
+				notice: 'Closed.',
+				row: { id: 1 },
+			});
+		});
+
+		// Begin a transition to B that renders GraftRoot with B and then suspends on the sibling.
+		await act(async () => {
+			switchToB();
+		});
+		expect(container.querySelector('[data-testid="id"]')?.textContent).toBe('a');
+
+		// The in-flight A action still completes against A's committed UI and callbacks.
+		await act(async () => {
+			inFlightClose.resolve({});
+			await closeDone;
+		});
+		expect(onNoticeA).toHaveBeenCalledWith({ status: 'success', message: 'Closed.' });
+		expect(onNoticeB).not.toHaveBeenCalled();
+		expect(onReloadA).toHaveBeenCalledTimes(1);
+		expect(onReloadB).not.toHaveBeenCalled();
+		expect(container.querySelector('[data-testid="rows"]')?.textContent).toBe('Two');
+
+		// Clicking a button on the still-committed A UI goes through with A's gateway, slot, and notice callback.
+		callA.mockClear();
+		await act(async () => {
+			container.querySelector('button')!.click();
+		});
+		expect(callA).toHaveBeenCalledWith('items.save', {});
+		expect(callA).toHaveBeenCalledWith('items.list', { owner: 'a' });
+		expect(callB).not.toHaveBeenCalled();
+		expect(onNoticeA).toHaveBeenCalledWith({ status: 'success', message: 'Saved.' });
+		expect(onNoticeB).not.toHaveBeenCalled();
+
+		// Once the transition commits B, stale invokeA is ignored.
+		await act(async () => {
+			siblingReady = true;
+			sibling.resolve();
+			await sibling.promise;
+		});
+		expect(container.querySelector('[data-testid="id"]')?.textContent).toBe('b');
+		callA.mockClear();
+		await act(async () => {
+			await invokeA({ $action: true, capability: 'items.save', input: {}, then: [] });
+		});
+		expect(callA).not.toHaveBeenCalled();
 	});
 });
 
