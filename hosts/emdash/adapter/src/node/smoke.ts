@@ -103,10 +103,10 @@ async function main(): Promise<number> {
 
 		// Approve from the admin screen, as an administrator would.
 		for (const id of ['publish-queue', 'drafts-glance', 'go-live']) {
-			const approved = await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: id });
+			const approved = await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: `${id}:1` });
 			check(`${id}: approved from the Manage tab`, approved.data?.toast?.type === 'success', approved);
 		}
-		const editorApproves = await page(editor.cookie, { type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'publish-queue' });
+		const editorApproves = await page(editor.cookie, { type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'publish-queue:1' });
 		check('editors cannot approve', editorApproves.data?.toast?.type === 'error', editorApproves);
 
 		// Content, through EmDash's own API.
@@ -165,7 +165,7 @@ async function main(): Promise<number> {
 		// A board with local state: drawn on the server, its state travels in the buttons.
 		const board = example('status-board');
 		await pluginRoute(server, 'install', { source: board.source, build: board.build, verification: verification('status-board') });
-		await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'status-board' });
+		await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'status-board:1' });
 		await content.seed([{ title: 'Draft D', status: 'draft' }]);
 		const tab = (blocks: Block[] | undefined, label: string) => (flatten(blocks).find((b) => b.type === 'tab')?.panels as Array<{ label: string; blocks: Block[] }> | undefined)?.find((p) => p.label === label)?.blocks;
 		const buttons = (blocks?: Block[]) => flatten(blocks).flatMap((b) => (b.type === 'actions' ? (b.elements as Block[]) : []));
