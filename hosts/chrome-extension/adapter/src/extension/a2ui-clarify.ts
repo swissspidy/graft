@@ -14,6 +14,9 @@ export const PROTOCOL_VERSION = 'v1.0';
 /** Prefixes question ids so keys like "prototype" or "constructor" never collide with Object.prototype. */
 export const answerKey = (id: string): string => `q_${id}`;
 
+/** Escapes a JSON Pointer reference token per RFC 6901 (`~` before `/`). */
+export const escapePointerSegment = (segment: string): string => segment.replace(/~/g, '~0').replace(/\//g, '~1');
+
 interface A2UIComponent {
 	id: string;
 	component: string;
@@ -45,6 +48,7 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 	questions.forEach((q, index) => {
 		const groupId = `q_${index}`;
 		const key = answerKey(q.id);
+		const pointerKey = escapePointerSegment(key);
 		const groupChildren: string[] = [];
 		const hasOptions = Array.isArray(q.options) && q.options.length > 0;
 		const allowFreeform = q.allowFreeform !== false || !hasOptions;
@@ -60,7 +64,7 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 				variant: q.multiple ? 'multipleSelection' : 'mutuallyExclusive',
 				displayStyle: q.options!.length <= 4 ? 'chips' : 'checkbox',
 				options: q.options!.map((opt) => ({ label: opt, value: opt })),
-				value: { '@path': `/answers/${key}/selected` },
+				value: { '@path': `/answers/${pointerKey}/selected` },
 			});
 			groupChildren.push(choiceId);
 		}
@@ -73,7 +77,7 @@ export function buildClarifyingQuestionsMessages(questions: ClarifyingQuestion[]
 				label: hasOptions ? 'Or write your own answer' : q.question,
 				placeholder: q.placeholder ?? (hasOptions ? 'Custom answer or extra detail…' : 'Your answer…'),
 				variant: 'shortText',
-				value: { '@path': `/answers/${key}/other` },
+				value: { '@path': `/answers/${pointerKey}/other` },
 			});
 			groupChildren.push(otherId);
 		}

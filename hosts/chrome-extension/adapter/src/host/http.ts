@@ -107,6 +107,13 @@ export async function perform(capability: Capability, input: unknown, origin: st
 	if (!response.ok) {
 		throw new CallError('host_error', `The app answered ${response.status}.`);
 	}
+	if (response.status === 204) {
+		const { output, problems } = checkEmptyOutput(capability);
+		if (problems.length > 0) {
+			throw new CallError('graft_drift', `The app's answer no longer matches what this customization expects (${problems.slice(0, 3).join('; ')}).`, problems);
+		}
+		return output;
+	}
 	let body: unknown;
 	try {
 		body = await response.json();
@@ -131,7 +138,22 @@ function describeProblem(error: SchemaError): string {
 export function checkOutput(capability: Capability, body: unknown): { output: unknown; problems: string[] } {
 	const output = project(capability.output, body);
 	const validate = compileSchema(capability.output as object);
-	return { output, problems: validate(output) ? [] : (validate.errors ?? []).map(describeProblem) };
+	if (validate(output)) {
+		return { output, problems: [] };
+	}
+	const problems = (validate.errors ?? []).map(describeProblem);
+	// Some engines (such as cfworker on a `false` schema) can return false with no error units left.
+	return { output, problems: problems.length > 0 ? problems : ['/ does not match the declared output schema'] };
+}
+
+/** An empty (HTTP 204) response checked against a capability's output: accepts `null`, then `{}`. */
+export function checkEmptyOutput(capability: Capability): { output: unknown; problems: string[] } {
+	const asNull = checkOutput(capability, null);
+	if (asNull.problems.length === 0) {
+		return asNull;
+	}
+	const asEmpty = checkOutput(capability, {});
+	return asEmpty.problems.length === 0 ? asEmpty : asNull;
 }
 
 /** The viewer's role from the app's "who am I" endpoint. */
@@ -141,10 +163,15 @@ export async function viewerRole(viewer: { binding: HttpBinding; role: string },
 	if (!response.ok) {
 		return undefined;
 	}
-	const body = (await response.json()) as unknown;
+	let body: unknown;
+	try {
+		body = (await response.json()) as unknown;
+	} catch {
+		return undefined;
+	}
 	const role = viewer.role
 		.replace(/^\//, '')
 		.split('/')
-		.reduce<unknown>((value, key) => (isObject(value) ? value[key] : undefined), body);
+		.reduce<unknown>((value, key) => (isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined), body);
 	return typeof role === 'string' ? role : undefined;
 }

@@ -4,6 +4,7 @@ import type { ClarifyingQuestion } from '@swissspidy/graft-core';
 import {
 	buildClarifyingQuestionsMessages,
 	collectClarifyingAnswers,
+	escapePointerSegment,
 	mountClarifyingQuestions,
 } from '../src/extension/a2ui-clarify.ts';
 
@@ -113,5 +114,57 @@ describe('Chrome extension neutral A2UI clarifying questions', () => {
 		const hint = container.querySelector<HTMLElement>('.a2ui-clarify-hint');
 		expect(hint?.hidden).toBe(false);
 		expect(hint?.textContent).toContain('Select a suggested answer');
+	});
+
+	it('escapes JSON Pointer segments (~ before /) per RFC 6901 and round-trips answers for ids with ~ and /', () => {
+		expect(escapePointerSegment('q_sort/order')).toBe('q_sort~1order');
+		expect(escapePointerSegment('q_a~b')).toBe('q_a~0b');
+		expect(escapePointerSegment('q_a~/b~1~0')).toBe('q_a~0~1b~01~00');
+
+		const specialQuestions: ClarifyingQuestion[] = [
+			{
+				id: 'sort/order',
+				question: 'Sort order?',
+				options: ['Newest', 'Oldest'],
+				multiple: false,
+				allowFreeform: true,
+			},
+			{
+				id: 'filter~scope/mode~1',
+				question: 'Filter mode?',
+				allowFreeform: true,
+				placeholder: 'Enter filter…',
+			},
+		];
+
+		const messages = buildClarifyingQuestionsMessages(specialQuestions);
+		const components = messages[1]!.updateComponents!.components;
+		const choice = components.find((c) => c.id === 'q_0_choice');
+		const other0 = components.find((c) => c.id === 'q_0_other');
+		const other1 = components.find((c) => c.id === 'q_1_other');
+
+		expect(choice?.value).toEqual({ '@path': '/answers/q_sort~1order/selected' });
+		expect(other0?.value).toEqual({ '@path': '/answers/q_sort~1order/other' });
+		expect(other1?.value).toEqual({ '@path': '/answers/q_filter~0scope~1mode~01/other' });
+
+		container = document.createElement('div');
+		document.body.append(container);
+		const onSubmit = vi.fn();
+		mountClarifyingQuestions(container, specialQuestions, { onSubmit, onDismiss: vi.fn() });
+
+		const newestBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Newest')!;
+		newestBtn.click();
+
+		const filterInput = container.querySelector<HTMLInputElement>('input[placeholder="Enter filter…"]')!;
+		filterInput.value = 'only open';
+		filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+		const applyBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Apply answers & re-draft')!;
+		applyBtn.click();
+
+		expect(onSubmit).toHaveBeenCalledWith([
+			{ question: 'Sort order?', answer: 'Newest' },
+			{ question: 'Filter mode?', answer: 'only open' },
+		]);
 	});
 });
