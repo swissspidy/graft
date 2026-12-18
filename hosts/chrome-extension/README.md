@@ -21,6 +21,17 @@ never touch a real site.
 
 ## Try it
 
+Download a nightly build from GitHub Pages (rebuilt on every push to
+`main`):
+
+- **Chrome:** [`graft-chrome-extension.zip`](https://swissspidy.github.io/graft/chrome-extension/graft-chrome-extension.zip)
+  (metadata in [`latest.json`](https://swissspidy.github.io/graft/chrome-extension/latest.json))
+- **Firefox (140+, unsigned):** [`graft-firefox-extension.xpi`](https://swissspidy.github.io/graft/firefox-extension/graft-firefox-extension.xpi)
+  (updates via [`updates.json`](https://swissspidy.github.io/graft/firefox-extension/updates.json);
+  metadata in [`latest.json`](https://swissspidy.github.io/graft/firefox-extension/latest.json))
+
+Or build from source, and start the local Tasklet fixture app:
+
 ```sh
 pnpm install
 pnpm build:extension           # the unpacked Chrome extension in hosts/chrome-extension/adapter/dist/extension
@@ -28,12 +39,15 @@ pnpm build:extension:firefox   # the unpacked Firefox extension in hosts/chrome-
 pnpm serve:extension           # Tasklet on http://127.0.0.1:4490 (--version 2 or 3 for a changed app)
 ```
 
-1. In Chrome, open `chrome://extensions`, turn on Developer mode, and
-   **Load unpacked** `hosts/chrome-extension/adapter/dist/extension`.
+1. In Chrome, open `chrome://extensions`, turn on Developer mode, click
+   **Load unpacked**, and pick the unzipped nightly folder or
+   `hosts/chrome-extension/adapter/dist/extension`.
    In Firefox (140+), open `about:debugging#/runtime/this-firefox`, click
-   **Load Temporary Add-on…**, and pick `hosts/chrome-extension/adapter/dist/firefox-extension/manifest.json`
-   (or install the nightly `.xpi` from GitHub Pages in Firefox Developer
-   Edition / Nightly with `xpinstall.signatures.required` set to `false`).
+   **Load Temporary Add-on…**, and pick the nightly `.xpi` or
+   `hosts/chrome-extension/adapter/dist/firefox-extension/manifest.json`
+   (or install the nightly `.xpi` in Firefox Developer Edition / Nightly
+   with `xpinstall.signatures.required` set to `false` to keep it across
+   restarts and receive updates).
 2. Open the extension's options: **My open tasks** waits for approval,
    with what it may do and the checks it passed. **Preview** shows it
    in Tasklet with your data for ten minutes, without its buttons.
