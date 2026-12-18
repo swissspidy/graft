@@ -50,11 +50,15 @@ function parseRetryAfterMs(header: string | null): number | undefined {
 	if (!header) {
 		return undefined;
 	}
-	const seconds = Number(header);
-	if (Number.isFinite(seconds) && seconds > 0) {
-		return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+	const trimmed = header.trim();
+	if (!trimmed) {
+		return undefined;
 	}
-	const dateMs = Date.parse(header);
+	const seconds = Number(trimmed);
+	if (Number.isFinite(seconds)) {
+		return seconds > 0 ? Math.min(seconds * 1000, MAX_RETRY_AFTER_MS) : undefined;
+	}
+	const dateMs = Date.parse(trimmed);
 	if (Number.isFinite(dateMs)) {
 		const delta = dateMs - Date.now();
 		if (delta > 0) {
@@ -83,6 +87,9 @@ export function geminiModel({
 	}
 	if (!Number.isInteger(retries) || retries < 0) {
 		throw new Error(`Invalid retries (${retries}): expected a non-negative integer.`);
+	}
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+		throw new Error(`Invalid timeoutMs (${timeoutMs}): expected a positive finite number.`);
 	}
 	const endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
 
@@ -136,12 +143,16 @@ export function geminiModel({
 				await sleep(delayMs);
 			}
 
-			let payload: OpenAIChatResponse;
+			let rawPayload: unknown;
 			try {
-				payload = (await response!.json()) as OpenAIChatResponse;
+				rawPayload = await response!.json();
 			} catch (error) {
 				throw new Error(`Gemini returned invalid JSON response for ${model}: ${error instanceof Error ? error.message : String(error)}`);
 			}
+			if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+				throw new Error(`Gemini returned invalid JSON response for ${model}.`);
+			}
+			const payload = rawPayload as OpenAIChatResponse;
 			const elapsedMs = Date.now() - started;
 			const reportedModel = payload.model ?? model;
 			const inputTokens = payload.usage?.prompt_tokens ?? 0;
@@ -171,7 +182,7 @@ export function geminiModel({
 			if (choice.finish_reason && choice.finish_reason !== 'stop') {
 				throw new Error(`The model stopped early (${choice.finish_reason}).`);
 			}
-			const text = choice.message?.content ?? '';
+			const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
 			if (!text.trim()) {
 				throw new Error(`Gemini returned empty output for ${model}.`);
 			}

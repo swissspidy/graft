@@ -70,6 +70,11 @@ describe('CLI main argument parsing and exit codes', () => {
 			await main(['site', 'verify', '--site', 'https://x.test', '--token', 'tok', '--user', 'admin', '--password', 'pw']),
 		).toBe(2);
 		expect(String(err.mock.calls.at(-1)?.[0])).toContain('not both');
+
+		expect(
+			await main(['site', 'install', 'a.md', 'b.json', '--site', 'https://x.test', '--token', 'tok', '--user', 'admin', '--password', 'pw']),
+		).toBe(2);
+		expect(String(err.mock.calls.at(-1)?.[0])).toContain('not both');
 	});
 
 	it('exits 1 when site verify skips a build', async () => {

@@ -86,4 +86,39 @@ describe('graft verify', () => {
 		const [result] = await verifyFiles([badBuild], { surface, spec: reviewQueueSpec });
 		expect(result?.errors[0]).toContain('Could not read the build:');
 	});
+
+	it('rejects null, array, and primitive build JSON as per-file errors without aborting the batch', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'graft-verify-nonobj-'));
+		const nullBuild = join(dir, 'null.json');
+		const arrayBuild = join(dir, 'array.json');
+		const numberBuild = join(dir, 'number.json');
+		writeFileSync(nullBuild, 'null');
+		writeFileSync(arrayBuild, '[]');
+		writeFileSync(numberBuild, '123');
+
+		const results = await verifyFiles([nullBuild, arrayBuild, numberBuild, reviewQueueBuild], {
+			surface,
+			spec: reviewQueueSpec,
+		});
+		expect(results).toHaveLength(4);
+		expect(results[0]?.errors).toEqual(['Not a build object.']);
+		expect(results[1]?.errors).toEqual(['Not a build object.']);
+		expect(results[2]?.errors).toEqual(['Not a build object.']);
+		expect(results[3]?.errors).toEqual([]);
+		expect(results[3]?.verification).toBeDefined();
+	});
+
+	it('rejects missing or non-string spec.id without matching an unrelated invalid spec lacking id', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'graft-verify-noid-'));
+		const unrelatedInvalidSpec = join(dir, 'broken-no-id.md');
+		const missingIdBuild = join(dir, 'empty.json');
+		const nonStringIdBuild = join(dir, 'bad-id.json');
+		writeFileSync(unrelatedInvalidSpec, '---\ngraft: "1"\n---\n');
+		writeFileSync(missingIdBuild, '{}');
+		writeFileSync(nonStringIdBuild, JSON.stringify({ spec: { id: 123 } }));
+
+		const results = await verifyFiles([missingIdBuild, nonStringIdBuild], { surface, spec: dir });
+		expect(results[0]?.errors).toEqual(['Build is missing spec.id.']);
+		expect(results[1]?.errors).toEqual(['Build is missing spec.id.']);
+	});
 });

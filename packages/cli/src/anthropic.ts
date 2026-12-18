@@ -78,7 +78,7 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', timeout
 			if (message.stop_reason && message.stop_reason !== 'end_turn') {
 				throw new Error(`The model stopped early (${message.stop_reason}).`);
 			}
-			const text = message.content
+			const text = (message.content ?? [])
 				.filter((block): block is Anthropic.Beta.BetaTextBlock => block.type === 'text')
 				.map((block) => block.text)
 				.join('');

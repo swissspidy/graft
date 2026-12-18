@@ -54,6 +54,10 @@ describe('anthropicModel', () => {
 		).rejects.toThrow('Anthropic returned empty output for claude-test');
 
 		await expect(
+			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn' }).client, model: 'claude-test' }).generate(request),
+		).rejects.toThrow('Anthropic returned empty output for claude-test');
+
+		await expect(
 			anthropicModel({ client: fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{bad' }] }).client, model: 'claude-test' }).generate(request),
 		).rejects.toThrow('Anthropic returned invalid JSON for claude-test');
 	});

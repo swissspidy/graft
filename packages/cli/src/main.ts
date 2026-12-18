@@ -356,7 +356,7 @@ export async function main(argv: string[]): Promise<number> {
 			console.error('graft site: pass --site and either --token (EmDash) or --user and --password (WordPress).');
 			return 2;
 		}
-		if (action !== 'install' && emdash && wordpress) {
+		if (emdash && wordpress) {
 			console.error('graft site: pass either --token (EmDash) or --user and --password (WordPress), not both.');
 			return 2;
 		}

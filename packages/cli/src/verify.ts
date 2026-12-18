@@ -104,22 +104,31 @@ export async function verifyFiles(files: string[], options: VerifyCommandOptions
 
 	await loadHostFormats(surface.host);
 	for (const file of files) {
-		let build: Build;
+		let raw: unknown;
 		try {
-			build = JSON.parse(await readFile(file, 'utf8')) as Build;
+			raw = JSON.parse(await readFile(file, 'utf8'));
 		} catch (error) {
 			results.push({ file, errors: [`Could not read the build: ${(error as Error).message}`] });
 			continue;
 		}
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			results.push({ file, errors: ['Not a build object.'] });
+			continue;
+		}
+		const build = raw as Build;
 		const id = build.spec?.id;
-		const duplicateFiles = id ? duplicates.get(id) : undefined;
+		if (typeof id !== 'string' || !id) {
+			results.push({ file, errors: ['Build is missing spec.id.'] });
+			continue;
+		}
+		const duplicateFiles = duplicates.get(id);
 		if (duplicateFiles) {
 			results.push({ file, errors: [`Duplicate spec id "${id}" in ${options.spec}: ${duplicateFiles.join(', ')}.`] });
 			continue;
 		}
 		const spec = specs.get(id);
 		if (!spec) {
-			const broken = singleFile ? invalid[0] : invalid.find((entry) => entry.id === id);
+			const broken = singleFile ? invalid[0] : id ? invalid.find((entry) => entry.id === id) : undefined;
 			if (broken) {
 				const details = broken.diagnostics.map((d) => `${d.line !== undefined ? `line ${d.line}: ` : ''}${d.message}`).join('; ');
 				results.push({ file, errors: [`Invalid spec ${broken.file}: ${details}`] });
