@@ -23,5 +23,6 @@ export function formatSpecLocation(location: SpecLocation | undefined, specFile:
 /** One diagnostic of a build, on one line, with the spec line it is about when it has one. */
 export function formatBuildDiagnostic(d: Diagnostic, specFile?: string): string {
 	const spec = formatSpecLocation(d.spec, specFile);
-	return `${d.severity.padEnd(7)} ${d.path ?? ''}  ${d.message}  [${d.code}]${spec ? `  → ${spec}` : ''}`;
+	const where = d.path ?? (d.line !== undefined ? `${specFile ? displayPath(specFile) : 'spec'}:${d.line}` : '');
+	return `${d.severity.padEnd(7)} ${where}  ${d.message}  [${d.code}]${spec ? `  → ${spec}` : ''}`;
 }

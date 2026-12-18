@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { compileSpec, hashSpec, validateSpec, type Build, type Spec, type Surface } from '../packages/core/src/index.ts';
+import { compileSpec, hashSpec, validateSpec, type Build, type ModelRequest, type Spec, type Surface } from '../packages/core/src/index.ts';
 import { anthropicModel } from '../packages/cli/src/anthropic.ts';
 import { geminiModel } from '../packages/cli/src/gemini.ts';
 import { hostTools } from '../packages/cli/src/hosts.ts';
@@ -31,7 +31,7 @@ const HOST_TARGETS: Record<string, HostTarget> = {
 };
 
 interface UsageEvent {
-	purpose: 'checks' | 'ui';
+	purpose: ModelRequest['purpose'];
 	model: string;
 	elapsedMs: number;
 	inputTokens: number | null;
@@ -305,7 +305,7 @@ async function main() {
 			try {
 				const client = job.model.startsWith('gemini-')
 					? geminiModel({ model: job.model, timeoutMs, onUsage: (u) => usages.push(u) })
-					: anthropicModel({ model: job.model, onUsage: (u) => usages.push(u) });
+					: anthropicModel({ model: job.model, timeoutMs, onUsage: (u) => usages.push(u) });
 
 				const result = await compileSpec({
 					spec: job.specEntry.spec,

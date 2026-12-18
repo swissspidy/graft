@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashSpec, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, validateBuild, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { loadHostFormats } from './hosts.ts';
 
 /** A WordPress site with the Graft plugin, reached with an application password. */
 export interface Site {
@@ -24,6 +25,8 @@ interface SpecRecord {
 	versions: VersionRecord[];
 }
 
+const FETCH_TIMEOUT_MS = 30_000;
+
 /** Calls the site's REST API (through ?rest_route=, which works without pretty permalinks). */
 export async function siteFetch<T>(site: Site, route: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
 	const url = `${site.url.replace(/\/$/, '')}/?rest_route=${encodeURIComponent(route)}`;
@@ -34,17 +37,27 @@ export async function siteFetch<T>(site: Site, route: string, init: { method?: s
 			...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
 		},
 		...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
-	const data = (await response.json().catch(() => null)) as T & { code?: string; message?: string };
 	if (!response.ok) {
+		const data = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
 		throw new Error(`${site.url} ${route}: ${response.status} ${data?.code ?? ''} ${data?.message ?? ''}`.trim());
 	}
-	return data;
+	return (await response.json()) as T;
 }
 
 async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {
 	const snapshots = new Map<string, Surface>();
-	for (const file of (await readdir(dir)).filter((f) => f.endsWith('.json'))) {
+	let entries: string[];
+	try {
+		entries = await readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+			return snapshots;
+		}
+		throw error;
+	}
+	for (const file of entries.filter((f) => f.endsWith('.json'))) {
 		const surface = JSON.parse(await readFile(join(dir, file), 'utf8')) as Surface;
 		if (surface.hash) {
 			snapshots.set(surface.hash, surface);
@@ -97,12 +110,20 @@ export async function siteVerify(site: Site, surfacesDir: string, log: (line: st
 			const base = { spec: record.spec_id, version: record.version, surface: hash };
 			const surface = snapshots.get(hash);
 			const { spec } = validateSpec(record.source, surface ? { surface } : {});
+			const specHash = await hashSpec(record.source);
 			if (!surface) {
 				results.push({ ...base, skipped: 'no local snapshot for this surface' });
-			} else if (!spec || (await hashSpec(record.source)) !== entry.build.spec.hash) {
+			} else if (!spec || specHash !== entry.build.spec?.hash) {
 				results.push({ ...base, skipped: 'the stored spec does not match its build' });
 			} else {
-				targets.push({ record, hash, build: entry.build, surface, spec });
+				await loadHostFormats(surface.host);
+				const validation = await validateBuild(entry.build, surface, { spec: { spec, hash: specHash } });
+				if (!validation.ok) {
+					const failures = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `${d.path ?? ''} ${d.message}`.trim());
+					results.push({ ...base, skipped: 'build failed static validation', failures });
+				} else {
+					targets.push({ record, hash, build: entry.build, surface, spec });
+				}
 			}
 		}
 	}
@@ -123,7 +144,7 @@ export async function siteVerify(site: Site, surfacesDir: string, log: (line: st
 			);
 			for (const [i, target] of group.entries()) {
 				const verification = verifications[i]!;
-				const updated = await siteFetch<{ state: string }>(site, `/graft/v1/specs/${target.record.spec_id}/versions/${target.record.version}/builds`, {
+				const updated = await siteFetch<{ state: string }>(site, `/graft/v1/specs/${encodeURIComponent(target.record.spec_id)}/versions/${target.record.version}/builds`, {
 					method: 'POST',
 					body: { build: target.build, verification },
 				});

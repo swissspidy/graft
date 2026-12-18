@@ -1,5 +1,6 @@
-import { readFile, writeFile } from 'node:fs/promises';
-import { createBundle, hashSpec, validateBuild, validateSpec, type Build, type CustomizationBundle, type Surface, type Verification } from '@swissspidy/graft-core';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { createBundle, hashSpec, validateBuild, validateSpec, type Build, type CustomizationBundle, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostTools, loadHostFormats } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 
@@ -20,8 +21,8 @@ export interface BundleResult {
 
 /**
  * Writes a customization bundle: the spec with its parsed manifest, and each
- * build verified against its surface in a sandbox. Only builds that pass
- * go in, so whoever installs the bundle gets verified builds.
+ * build verified against its surface in a sandbox. Only writes the bundle
+ * when every build verifies without problems.
  */
 export async function bundleFiles(options: BundleOptions): Promise<BundleResult> {
 	const source = await readFile(options.spec, 'utf8');
@@ -33,10 +34,22 @@ export async function bundleFiles(options: BundleOptions): Promise<BundleResult>
 	const hash = await hashSpec(source);
 	const problems: string[] = [];
 	const builds: Array<{ build: Build; verification: Verification }> = [];
+	const bySurface = new Map<string, Array<{ file: string; build: Build; spec: Spec; surface: Surface }>>();
 	let parsed: ReturnType<typeof validateSpec>['spec'];
 
 	for (const file of options.builds) {
-		const build = JSON.parse(await readFile(file, 'utf8')) as Build;
+		let raw: unknown;
+		try {
+			raw = JSON.parse(await readFile(file, 'utf8'));
+		} catch (error) {
+			problems.push(`${file}: could not read build (${error instanceof Error ? error.message : String(error)}).`);
+			continue;
+		}
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			problems.push(`${file}: not a build object.`);
+			continue;
+		}
+		const build = raw as Build;
 		const surface = surfaces.get(build.surface?.hash);
 		if (!surface) {
 			problems.push(`${file}: no surface given with hash ${build.surface?.hash}.`);
@@ -58,20 +71,32 @@ export async function bundleFiles(options: BundleOptions): Promise<BundleResult>
 			problems.push(`${file}: ${errors.map((d) => `${d.path ?? ''} ${d.message}`).join('; ')}`);
 			continue;
 		}
-		const host = await hostTools(surface, { verbose: options.verbose ?? false });
-		const [verification] = await host.verify([{ build, spec, surface }]);
-		if (!verification?.passed) {
-			const failed = verification?.results.filter((r) => !r.passed).map((r) => `${r.criterion}: ${r.failures.join(' ')}`) ?? [];
-			problems.push(`${file}: checks fail (${failed.join('; ') || 'unchecked criteria'}).`);
-			continue;
-		}
-		builds.push({ build, verification });
+		const surfaceHash = surface.hash!;
+		bySurface.set(surfaceHash, [...(bySurface.get(surfaceHash) ?? []), { file, build, spec, surface }]);
 	}
 
+	for (const group of bySurface.values()) {
+		const host = await hostTools(group[0]!.surface, { verbose: options.verbose ?? false });
+		const verifications = await host.verify(group.map(({ build, spec, surface }) => ({ build, spec, surface })));
+		for (const [i, item] of group.entries()) {
+			const verification = verifications[i];
+			if (!verification?.passed) {
+				const failed = verification?.results.filter((r) => !r.passed).map((r) => `${r.criterion}: ${r.failures.join(' ')}`) ?? [];
+				problems.push(`${item.file}: checks fail (${failed.join('; ') || 'unchecked criteria'}).`);
+				continue;
+			}
+			builds.push({ build: item.build, verification });
+		}
+	}
+
+	if (problems.length > 0) {
+		return { problems };
+	}
 	if (!parsed || builds.length === 0) {
-		return { problems: [...problems, 'No verified build: nothing written.'] };
+		return { problems: ['No verified build: nothing written.'] };
 	}
 	const bundle = await createBundle(source, parsed, builds);
+	await mkdir(dirname(options.out), { recursive: true });
 	await writeFile(options.out, JSON.stringify(bundle, null, '\t') + '\n');
 	return { bundle, problems };
 }
