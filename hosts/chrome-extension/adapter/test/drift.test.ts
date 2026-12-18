@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { driftedOutput } from '../src/node/drift.ts';
+import type { Capability } from '@swissspidy/graft-core';
+import { tasklet } from '../src/apps/tasklet.ts';
+import { driftedOutput, observeCapabilityResponse } from '../src/node/drift.ts';
 
 const declared = {
 	type: 'object',
@@ -47,5 +49,33 @@ describe('the output a capability has after drift', () => {
 		const one = driftedOutput(declared, { tasks: [{ id: 't1', title: 'A', dueDate: '2026-01-01' }] });
 		const other = driftedOutput(declared, { tasks: [{ id: 't9', title: 'Z', dueDate: '2027-05-05' }, { id: 't8', title: 'Y', dueDate: '2027-05-06' }] });
 		expect(other).toEqual(one);
+	});
+});
+
+describe('observeCapabilityResponse', () => {
+	const base = tasklet.capabilities['tasks.list']!;
+
+	it('matches the gateway on HTTP 204 responses', async () => {
+		const nullCap: Capability = { ...base, output: { type: 'null' } };
+		const emptyObjCap: Capability = { ...base, output: { type: 'object', properties: {} } };
+		const falseCap: Capability = { ...base, output: false as unknown as Capability['output'] };
+
+		expect(await observeCapabilityResponse(nullCap, new Response(null, { status: 204 }))).toEqual({
+			status: 'ok',
+			shape: nullCap.output,
+		});
+		expect(await observeCapabilityResponse(emptyObjCap, new Response(null, { status: 204 }))).toEqual({
+			status: 'ok',
+			shape: emptyObjCap.output,
+		});
+
+		const missing = await observeCapabilityResponse(base, new Response(null, { status: 204 }));
+		expect(missing.status).toBe('broken');
+		expect(missing.shape).toBeUndefined();
+		expect(missing.problems?.length).toBeGreaterThan(0);
+
+		const rejected = await observeCapabilityResponse(falseCap, new Response(null, { status: 204 }));
+		expect(rejected.status).toBe('broken');
+		expect(rejected.problems?.length).toBeGreaterThan(0);
 	});
 });

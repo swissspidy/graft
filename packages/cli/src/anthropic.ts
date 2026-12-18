@@ -13,6 +13,8 @@ export interface AnthropicUsage {
 export interface AnthropicModelOptions {
 	model?: string;
 	effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+	/** Per-request timeout in milliseconds. */
+	timeoutMs?: number;
 	/** Optional hook called after each completed model call with latency and token usage. */
 	onUsage?: (usage: AnthropicUsage) => void;
 	/** Injected for tests; a default client reads credentials from the environment. */
@@ -28,21 +30,45 @@ export const DEFAULT_MODEL = 'claude-opus-5-5';
  * another model, and a final refusal or truncation is an error rather than
  * half an answer.
  */
-export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', onUsage, client }: AnthropicModelOptions = {}): ModelClient {
-	const api = client ?? new Anthropic();
+export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', timeoutMs, onUsage, client }: AnthropicModelOptions = {}): ModelClient {
+	const api = client ?? new Anthropic(timeoutMs !== undefined ? { timeout: timeoutMs } : undefined);
 	return {
 		async generate({ purpose, system, prompt, schema }) {
 			const started = Date.now();
-			const stream = api.beta.messages.stream({
+			const params = {
 				model,
 				max_tokens: 64000,
 				betas: ['server-side-fallback-2026-07-01'],
-				fallbacks: 'default',
-				output_config: { effort, format: { type: 'json_schema', schema } },
-				system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-				messages: [{ role: 'user', content: prompt }],
-			});
-			const message = await stream.finalMessage();
+				fallbacks: 'default' as const,
+				output_config: { effort, format: { type: 'json_schema' as const, schema } },
+				system: [{ type: 'text' as const, text: system, cache_control: { type: 'ephemeral' as const } }],
+				messages: [{ role: 'user' as const, content: prompt }],
+			};
+			// The SDK clears its request timeout once response headers arrive, so
+			// keep an abort timer active until finalMessage() settles.
+			const controller = timeoutMs !== undefined ? new AbortController() : undefined;
+			const timer =
+				controller && timeoutMs !== undefined
+					? setTimeout(() => controller.abort(new DOMException(`Anthropic request timed out after ${timeoutMs}ms.`, 'TimeoutError')), timeoutMs)
+					: undefined;
+			let message: Anthropic.Beta.BetaMessage;
+			try {
+				const stream =
+					controller && timeoutMs !== undefined
+						? api.beta.messages.stream(params, { timeout: timeoutMs, signal: controller.signal })
+						: api.beta.messages.stream(params);
+				message = await stream.finalMessage();
+			} catch (error) {
+				if (controller?.signal.aborted) {
+					throw new Error(`Anthropic request timed out after ${timeoutMs}ms for ${model}.`, { cause: error });
+				}
+				throw error;
+			} finally {
+				if (timer !== undefined) {
+					clearTimeout(timer);
+				}
+			}
+			const reportedModel = message.model ?? model;
 			const usage = (
 				message as {
 					usage?: {
@@ -59,7 +85,7 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', onUsage
 					: null;
 			onUsage?.({
 				purpose,
-				model: message.model ?? model,
+				model: reportedModel,
 				elapsedMs: Date.now() - started,
 				inputTokens,
 				outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null,
@@ -71,11 +97,23 @@ export function anthropicModel({ model = DEFAULT_MODEL, effort = 'high', onUsage
 			if (message.stop_reason === 'max_tokens') {
 				throw new Error('The model ran out of output tokens before finishing the build.');
 			}
-			const text = message.content
+			if (message.stop_reason && message.stop_reason !== 'end_turn') {
+				throw new Error(`The model stopped early (${message.stop_reason}).`);
+			}
+			const text = (message.content ?? [])
 				.filter((block): block is Anthropic.Beta.BetaTextBlock => block.type === 'text')
 				.map((block) => block.text)
 				.join('');
-			return { output: JSON.parse(text) as unknown, model: message.model };
+			if (!text.trim()) {
+				throw new Error(`Anthropic returned empty output for ${reportedModel}.`);
+			}
+			let output: unknown;
+			try {
+				output = JSON.parse(text) as unknown;
+			} catch (error) {
+				throw new Error(`Anthropic returned invalid JSON for ${reportedModel}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			return { output, model: reportedModel };
 		},
 	};
 }

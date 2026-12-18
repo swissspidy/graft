@@ -69,7 +69,7 @@ export async function buildPackage(dir: string): Promise<void> {
 	}
 	for (const file of (await walk(dist)).filter((f) => f.endsWith('.d.ts'))) {
 		const source = await readFile(file, 'utf8');
-		await writeFile(file, source.replace(/((?:from|import)\s+['"]\.{1,2}\/[^'"]+)\.ts(['"])/g, '$1.js$2'));
+		await writeFile(file, source.replace(/((?:from\s+|import\s*\(?\s*)['"]\.{1,2}\/[^'"]+)\.ts(['"])/g, '$1.js$2'));
 	}
 
 	// Every published export must exist.

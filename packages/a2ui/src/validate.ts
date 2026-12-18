@@ -1,4 +1,4 @@
-import { AccessibilityAttributesSchema, isValidUax31Identifier, type Catalog, type ComponentApi } from '@a2ui/web_core/v1_0';
+import { AccessibilityAttributesSchema, ExpressionParser, isValidUax31Identifier, type Catalog, type ComponentApi } from '@a2ui/web_core/v1_0';
 import { compileSchema, type Build, type Diagnostic, type Surface } from '@swissspidy/graft-core';
 import type { z } from 'zod';
 import { createGraftCatalog, INPUT_COMPONENTS, PROTOCOL } from './catalog.ts';
@@ -7,12 +7,79 @@ import { writesLoaded, type A2UIHost } from './walk.ts';
 import type { A2UIBuild, A2UIComponent } from './types.ts';
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isBinding = (value: unknown): value is { '@path': string } => isObject(value) && typeof value['@path'] === 'string' && Object.keys(value).length === 1;
-const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } =>
-	isObject(value) && typeof value['@call'] === 'string' && Object.keys(value).every((k) => ['@call', 'args', 'returnType'].includes(k));
+const CALL_KEYS = new Set(['@call', 'args', 'returnType']);
+const isBinding = (value: unknown): value is { '@path': string } => isObject(value) && typeof value['@path'] === 'string';
+const isCall = (value: unknown): value is { '@call': string; args?: Record<string, unknown> } => isObject(value) && typeof value['@call'] === 'string';
 const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
 /** Envelope keys of a v1.0 component that are not its own properties (`@checks` is one, on the components that take checks). */
 const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
+
+const FORBIDDEN_TEMPLATE_CALLS = new Set(['can', 'regex', 'replace', 'set']);
+const expressionParser = new ExpressionParser();
+
+function findForbiddenTemplateCall(node: unknown): string | undefined {
+	if (Array.isArray(node)) {
+		for (const item of node) {
+			const found = findForbiddenTemplateCall(item);
+			if (found) {
+				return found;
+			}
+		}
+		return undefined;
+	}
+	if (!isObject(node)) {
+		return undefined;
+	}
+	if (typeof node.call === 'string') {
+		if (FORBIDDEN_TEMPLATE_CALLS.has(node.call)) {
+			return node.call;
+		}
+		if (node.call === 'formatString') {
+			const nested = isObject(node.args) ? node.args.value : undefined;
+			if (typeof nested !== 'string') {
+				return 'formatString';
+			}
+			const found = hiddenTemplateCall(nested);
+			if (found) {
+				return found;
+			}
+		}
+	}
+	for (const inner of Object.values(node)) {
+		const found = findForbiddenTemplateCall(inner);
+		if (found) {
+			return found;
+		}
+	}
+	return undefined;
+}
+
+/** First forbidden call (`can`, `regex`, `replace`, `set`, or dynamic nested `formatString`) anywhere inside `${...}` blocks of a template. */
+function hiddenTemplateCall(template: string): string | undefined {
+	try {
+		return findForbiddenTemplateCall(expressionParser.parse(template));
+	} catch {
+		// Single pass so many unmatched "${" openings cannot rescan the remaining suffix.
+		let from = 0;
+		while (from < template.length) {
+			const open = template.indexOf('${', from);
+			if (open === -1) {
+				return undefined;
+			}
+			const close = template.indexOf('}', open + 2);
+			const block = close === -1 ? template.slice(open + 2) : template.slice(open + 2, close);
+			const match = /(?:^|[^\w$])(can|regex|replace|set)\s*\(/.exec(block);
+			if (match) {
+				return match[1];
+			}
+			if (close === -1) {
+				return undefined;
+			}
+			from = close + 1;
+		}
+		return undefined;
+	}
+}
 
 const compiles = (pattern: string): boolean => {
 	try {
@@ -31,25 +98,13 @@ function catalogFor(host: A2UIHost): Catalog<ComponentApi> {
 	return createGraftCatalog({ id: host.catalogId, components: host.components ?? [], without: host.without ?? [], can: () => false, now: new Date(0) });
 }
 
-/** zod issues outside dynamic values: a binding or call stands for anything its schema allows. */
+/** zod issues: dynamic values are accepted only where the schema allows them. */
 function schemaProblems(schema: z.ZodTypeAny, value: Record<string, unknown>): Array<{ path: string; message: string }> {
 	const result = schema.safeParse(value);
 	if (result.success) {
 		return [];
 	}
-	return result.error.issues
-		.filter((issue) => {
-			// Skip issues at or under a dynamic value: its type is only known when drawn.
-			let at: unknown = value;
-			for (const key of issue.path) {
-				if (isDynamic(at)) {
-					return false;
-				}
-				at = isObject(at) || Array.isArray(at) ? (at as Record<string, unknown>)[key as string] : undefined;
-			}
-			return !isDynamic(at) || issue.code === 'unrecognized_keys';
-		})
-		.map((issue) => ({ path: issue.path.map(String).join('/'), message: issue.message }));
+	return result.error.issues.map((issue) => ({ path: issue.path.map(String).join('/'), message: issue.message }));
 }
 
 /**
@@ -168,16 +223,36 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 			return;
 		}
 		if (isCall(item)) {
+			const extraKeys = Object.keys(item).filter((k) => !CALL_KEYS.has(k));
+			if (extraKeys.length > 0) {
+				error('a2ui-props', path, `A "@call" object may only have "@call", "args" and "returnType" (unexpected: ${extraKeys.join(', ')}).`);
+			}
 			const name = item['@call'];
 			const fn = catalog.functions.get(name);
 			if (!fn) {
 				error('a2ui-unknown-function', path, `"${name}" is not a function of the ${host.catalogId} catalog.`);
 			} else {
-				for (const problem of schemaProblems(fn.schema, item.args ?? {})) {
-					error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
+				const args = isObject(item.args) ? item.args : undefined;
+				const explicitDynamic = new Set<string>();
+				if ((name === 'regex' || name === 'replace') && isDynamic(args?.pattern)) {
+					explicitDynamic.add('pattern');
+				}
+				if (name === 'can' && isDynamic(args?.scope)) {
+					explicitDynamic.add('scope');
+				}
+				if (name === 'formatString' && typeof args?.value !== 'string') {
+					explicitDynamic.add('value');
+				}
+				if (name === 'set' && isDynamic(args?.target)) {
+					explicitDynamic.add('target');
+				}
+				for (const problem of schemaProblems(fn.schema, (item.args ?? {}) as Record<string, unknown>)) {
+					if (!explicitDynamic.has(problem.path)) {
+						error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
+					}
 				}
 				// web_core refuses to run a pattern outside A2UI's regex subset or that can backtrack catastrophically; the call would have no value.
-				const pattern = item.args?.pattern;
+				const pattern = args?.pattern;
 				if ((name === 'regex' || name === 'replace') && isDynamic(pattern)) {
 					error('a2ui-function-args', `${path}/args/pattern`, `${name}: "pattern" must be written out as a string, not read from data.`);
 				} else if (name === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
@@ -189,22 +264,43 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 						`${name}: "${pattern}" is outside A2UI's portable regex subset or can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Use plain classes, anchors and quantifiers (no backreferences or lookbehind), anchor it at the start, and avoid quantified parts that can match the same text.`,
 					);
 				}
-				if (name === 'can' && isDynamic(item.args?.scope)) {
+				if (name === 'can' && isDynamic(args?.scope)) {
 					error('a2ui-function-args', `${path}/args/scope`, 'can: "scope" must be written out as a string, not read from data.');
 				}
 				// A template's calls are not objects, so nothing here can check them: keep the ones that need checking out.
-				const template = name === 'formatString' ? item.args?.value : undefined;
-				const hidden = typeof template === 'string' ? /\$\{\s*(can|regex|replace|set)\s*\(/.exec(template) : null;
-				if (hidden) {
-					error('a2ui-template-call', `${path}/args/value`, `formatString: "${hidden[1]}" cannot be called inside a template. Call it as {"@call": "${hidden[1]}", ...} and put the result in the data model ("computed"), then interpolate its path.`);
+				if (name === 'formatString') {
+					const template = args?.value;
+					if (typeof template !== 'string') {
+						error('a2ui-function-args', `${path}/args/value`, 'formatString: "value" must be written out as a string, not read from data.');
+					} else {
+						const hidden = hiddenTemplateCall(template);
+						if (hidden) {
+							error(
+								'a2ui-template-call',
+								`${path}/args/value`,
+								`formatString: "${hidden}" cannot be called inside a template. Call it as {"@call": "${hidden}", ...} and put the result in the data model ("computed"), then interpolate its path.`,
+							);
+						}
+					}
 				}
-				if (name === 'set' && typeof item.args?.target === 'string' && item.args.target.startsWith('/') && writesLoaded(item.args.target, loaded)) {
-					error('a2ui-model-key', `${path}/args/target`, `"${item.args.target}" is loaded by the host (a data source or the slot), so "set" cannot write to it. Use a key of its own, e.g. "/form/...".`);
+				if (name === 'set') {
+					const target = args?.target;
+					if (isDynamic(target)) {
+						error('a2ui-function-args', `${path}/args/target`, 'set: "target" must be written out as a string, not read from data.');
+					} else if (typeof target === 'string' && target.startsWith('/') && writesLoaded(target, loaded)) {
+						error('a2ui-model-key', `${path}/args/target`, `"${target}" is loaded by the host (a data source or the slot), so "set" cannot write to it. Use a key of its own, e.g. "/form/...".`);
+					}
 				}
 			}
 		}
-		if (isBinding(item) && dotted(item['@path'])) {
-			error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
+		if (isBinding(item)) {
+			const extraKeys = Object.keys(item).filter((k) => k !== '@path');
+			if (extraKeys.length > 0) {
+				error('a2ui-props', path, `A "@path" binding may only have "@path" (unexpected: ${extraKeys.join(', ')}).`);
+			}
+			if (dotted(item['@path'])) {
+				error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
+			}
 		}
 		const event = (item as Record<string, unknown>).event;
 		if (isObject(event) && typeof event.name === 'string') {
@@ -268,7 +364,9 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	}
 	const keys = [...Object.keys(build.ui.initial ?? {}), ...Object.keys(build.ui.computed ?? {})];
 	for (const key of keys) {
-		if (key === 'slot' || Object.hasOwn(build.data, key) || keys.indexOf(key) !== keys.lastIndexOf(key)) {
+		if (key === '' || key.includes('/') || key.includes('~')) {
+			error('a2ui-model-key', '/ui', `The data model key ${JSON.stringify(key)} must be a non-empty top-level key without "/" or "~".`);
+		} else if (writesLoaded(`/${key}`, loaded) || keys.indexOf(key) !== keys.lastIndexOf(key)) {
 			error('a2ui-model-key', '/ui', `The data model key "${key}" is used twice: data sources, "slot", "initial" and "computed" share the top level.`);
 		}
 	}

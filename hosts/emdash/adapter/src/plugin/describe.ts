@@ -1,7 +1,7 @@
 import { describeCheck, uiFormatOf, validateSpec, type Surface } from '@swissspidy/graft-core';
 import type { Block } from '../host/blocks.ts';
 import { describers } from '../host/describe.ts';
-import { activeVersion, pendingVersion, type SpecRecord } from './store.ts';
+import { activeVersion, isDeclinedDraft, pendingVersion, type SpecRecord } from './store.ts';
 
 const states: Record<string, string> = {
 	draft: 'Draft (not verified)',
@@ -20,19 +20,26 @@ const states: Record<string, string> = {
  * permissions it needs, and each check next to the criterion it proves.
  */
 export function describeVersion(record: SpecRecord, surface: Surface): Block[] {
-	const version = pendingVersion(record) ?? activeVersion(record) ?? record.versions.at(-1);
+	const active = activeVersion(record);
+	const version = pendingVersion(record) ?? active ?? record.versions.at(-1);
 	if (!version) {
 		return [];
 	}
 	const spec = validateSpec(version.source).spec;
+	const stateLabel = isDeclinedDraft(version)
+		? 'Draft (declined; install a new version)'
+		: Object.hasOwn(states, version.state)
+			? states[version.state]!
+			: version.state;
 	const blocks: Block[] = [
 		{ type: 'header', text: record.title },
 		{
 			type: 'fields',
 			fields: [
 				{ label: 'Id', value: record.id },
-				{ label: `Version ${version.n}`, value: states[version.state] ?? version.state },
-				{ label: 'Permissions', value: version.scopes.map((s) => surface.scopes[s]?.title ?? s).join('; ') || 'None' },
+				{ label: `Version ${version.n}`, value: stateLabel },
+				...(active && active.n !== version.n ? [{ label: 'Live', value: `Version ${active.n}` }] : []),
+				{ label: 'Permissions', value: version.scopes.map((s) => (Object.hasOwn(surface.scopes, s) ? (surface.scopes[s]?.title ?? s) : s)).join('; ') || 'None' },
 			],
 		},
 	];

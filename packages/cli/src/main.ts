@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import { basename, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { anthropicModel, DEFAULT_MODEL } from './anthropic.ts';
 import { checkBuildFile } from './build.ts';
@@ -46,6 +49,7 @@ Commands:
     --spec <file>      The spec the builds implement (required)
     --surface <file>   A surface a build targets (required; repeatable)
     --out <file>       Where to write the bundle (required)
+    --verbose          Show the sandbox's output
   compile <spec>       Compile a spec into a verified build with Claude or Gemini
     --surface <file>   Surface to build for (required)
     --out <file>       Where to write the build (default: <spec id>.build.json)
@@ -61,6 +65,7 @@ Commands:
     --scenario <name>  A synthetic host change (hosts/wordpress/adapter/src/canary.ts,
                        hosts/emdash/adapter/src/node/canary.ts)
     --regenerate       Let a model regenerate builds nothing else can save (needs a key)
+    --model <id>       Model for --regenerate (default: ${DEFAULT_MODEL})
     --out <dir>        Write upgraded builds and report.json
     --json             Print the report as JSON
   site verify          Verify a site's unverified builds (e.g. built in wp-admin) and send the results
@@ -84,10 +89,15 @@ export async function main(argv: string[]): Promise<number> {
 			args: rest,
 			allowPositionals: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				json: { type: 'boolean', default: false },
 				surface: { type: 'string' },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		if (positionals.length === 0) {
 			console.error('graft validate: pass at least one spec file or directory.');
 			return 2;
@@ -109,14 +119,19 @@ export async function main(argv: string[]): Promise<number> {
 			args: rest,
 			allowPositionals: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				surface: { type: 'string' },
 				spec: { type: 'string' },
 				'fix-refs': { type: 'boolean', default: false },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		const [file] = positionals;
-		if (!file || !values.surface) {
-			console.error('graft build: pass a build file and --surface.');
+		if (positionals.length !== 1 || !file || !values.surface) {
+			console.error('graft build: pass one build file and --surface.');
 			return 2;
 		}
 		const result = await checkBuildFile(file, {
@@ -135,10 +150,15 @@ export async function main(argv: string[]): Promise<number> {
 			args: rest,
 			allowPositionals: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				surface: { type: 'string', multiple: true },
 				json: { type: 'boolean', default: false },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		if (positionals.length === 0) {
 			console.error('graft check: pass at least one file or directory.');
 			return 2;
@@ -152,6 +172,7 @@ export async function main(argv: string[]): Promise<number> {
 			args: rest,
 			allowPositionals: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				surface: { type: 'string' },
 				spec: { type: 'string' },
 				out: { type: 'string' },
@@ -159,6 +180,10 @@ export async function main(argv: string[]): Promise<number> {
 				verbose: { type: 'boolean', default: false },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		if (positionals.length === 0 || !values.surface || !values.spec) {
 			console.error('graft verify: pass build files, --surface and --spec.');
 			return 2;
@@ -177,12 +202,17 @@ export async function main(argv: string[]): Promise<number> {
 			args: rest,
 			allowPositionals: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				spec: { type: 'string' },
 				surface: { type: 'string', multiple: true },
 				out: { type: 'string' },
 				verbose: { type: 'boolean', default: false },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		if (positionals.length === 0 || !values.spec || !values.surface?.length || !values.out) {
 			console.error('graft bundle: pass build files, --spec, --surface and --out.');
 			return 2;
@@ -200,6 +230,7 @@ export async function main(argv: string[]): Promise<number> {
 			allowPositionals: true,
 			allowNegative: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				surface: { type: 'string' },
 				out: { type: 'string' },
 				model: { type: 'string', default: DEFAULT_MODEL },
@@ -208,12 +239,16 @@ export async function main(argv: string[]): Promise<number> {
 				verify: { type: 'boolean', default: true },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		const [file] = positionals;
-		if (!file || !values.surface) {
-			console.error('graft compile: pass a spec file and --surface.');
+		if (positionals.length !== 1 || !file || !values.surface) {
+			console.error('graft compile: pass one spec file and --surface.');
 			return 2;
 		}
-		let model;
+		let model: ModelClient;
 		try {
 			model = modelClient(values.model);
 		} catch (error) {
@@ -225,7 +260,7 @@ export async function main(argv: string[]): Promise<number> {
 			console.error(`graft compile: --attempts must be a whole number of at least 1, not "${values.attempts}".`);
 			return 2;
 		}
-		const id = file.replace(/^.*\//, '').replace(/\.md$/, '');
+		const id = basename(file, '.md');
 		const result = await compileFile(file, {
 			surface: values.surface,
 			out: values.out ?? `${id}.build.json`,
@@ -240,6 +275,7 @@ export async function main(argv: string[]): Promise<number> {
 		const { values } = parseArgs({
 			args: rest,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				corpus: { type: 'string' },
 				from: { type: 'string' },
 				to: { type: 'string' },
@@ -250,16 +286,33 @@ export async function main(argv: string[]): Promise<number> {
 				json: { type: 'boolean', default: false },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		if (!values.corpus || !values.from || (!values.to && !values.scenario)) {
 			console.error('graft canary: pass --corpus, --from and --to or --scenario.');
 			return 2;
+		}
+		if (values.to && values.scenario) {
+			console.error('graft canary: pass either --to or --scenario, not both.');
+			return 2;
+		}
+		let model: ModelClient | undefined;
+		if (values.regenerate) {
+			try {
+				model = modelClient(values.model);
+			} catch (error) {
+				console.error(`graft canary: ${error instanceof Error ? error.message : String(error)}`);
+				return 2;
+			}
 		}
 		const report = await canaryCommand({
 			corpus: values.corpus,
 			from: values.from,
 			...(values.to ? { to: values.to } : {}),
 			...(values.scenario ? { scenario: values.scenario } : {}),
-			...(values.regenerate ? { model: modelClient(values.model) } : {}),
+			...(model ? { model } : {}),
 			...(values.out ? { out: values.out } : {}),
 			log: (line) => console.error(line),
 		});
@@ -268,10 +321,20 @@ export async function main(argv: string[]): Promise<number> {
 	}
 	if (command === 'site') {
 		const [action, ...args] = rest;
+		if (action === '--help' || action === '-h') {
+			console.log(USAGE);
+			return 0;
+		}
+		if (action !== 'verify' && action !== 'pull' && action !== 'install') {
+			console.error('graft site: use "verify", "pull" or "install".');
+			return 2;
+		}
 		const { values, positionals } = parseArgs({
 			args,
 			allowPositionals: true,
+			allowNegative: true,
 			options: {
+				help: { type: 'boolean', short: 'h', default: false },
 				site: { type: 'string', default: process.env.GRAFT_SITE },
 				user: { type: 'string', default: process.env.GRAFT_USER },
 				password: { type: 'string', default: process.env.GRAFT_APP_PASSWORD },
@@ -279,9 +342,13 @@ export async function main(argv: string[]): Promise<number> {
 				surfaces: { type: 'string' },
 				out: { type: 'string' },
 				json: { type: 'boolean', default: false },
-				'no-verify': { type: 'boolean', default: false },
+				verify: { type: 'boolean', default: true },
 			},
 		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
 		// A token means EmDash; a user and application password mean WordPress.
 		const emdash = values.site && values.token ? { url: values.site, token: values.token } : undefined;
 		const wordpress: Site | undefined = values.site && values.user && values.password ? { url: values.site, user: values.user, password: values.password } : undefined;
@@ -289,7 +356,15 @@ export async function main(argv: string[]): Promise<number> {
 			console.error('graft site: pass --site and either --token (EmDash) or --user and --password (WordPress).');
 			return 2;
 		}
+		if (values.token && (values.user || values.password)) {
+			console.error('graft site: pass either --token (EmDash) or --user and --password (WordPress), not both.');
+			return 2;
+		}
 		if (action === 'verify') {
+			if (positionals.length > 0) {
+				console.error('graft site verify: unexpected positional arguments.');
+				return 2;
+			}
 			const results = emdash
 				? await emdashSiteVerify(emdash, values.surfaces ?? 'hosts/emdash/adapter/surfaces', (line) => console.error(line))
 				: await siteVerify(wordpress!, values.surfaces ?? 'hosts/wordpress/plugin/surfaces', (line) => console.error(line));
@@ -299,14 +374,19 @@ export async function main(argv: string[]): Promise<number> {
 				console.log('Nothing to verify: every build on the site has a passing verification.');
 			} else {
 				for (const r of results) {
-					const status = r.skipped ? `skipped: ${r.skipped}` : `${r.passed ? '✔ verified' : '✖ failed'} → ${r.state?.replace('_', ' ')}`;
+					const state = r.state ? ` → ${r.state.replace('_', ' ')}` : '';
+					const status = r.skipped ? `skipped: ${r.skipped}` : `${r.passed ? '✔ verified' : '✖ failed'}${state}`;
 					console.log(`${r.spec} v${r.version}  ${status}`);
 					r.failures?.forEach((f) => console.log(`    ${f}`));
 				}
 			}
-			return results.every((r) => r.passed !== false) ? 0 : 1;
+			return results.every((r) => r.passed === true) ? 0 : 1;
 		}
 		if (action === 'pull') {
+			if (positionals.length > 0) {
+				console.error('graft site pull: unexpected positional arguments.');
+				return 2;
+			}
 			if (!values.out) {
 				console.error('graft site pull: pass --out <dir>.');
 				return 2;
@@ -315,24 +395,20 @@ export async function main(argv: string[]): Promise<number> {
 			console.log(`Wrote ${written.length} customization(s) to ${values.out}: ${written.join(', ') || '(none)'}`);
 			return 0;
 		}
-		if (action === 'install') {
-			const [specFile, buildFile] = positionals;
-			if (!emdash || !specFile || !buildFile) {
-				console.error('graft site install: pass --site, --token (EmDash), a spec and a build. On WordPress, install from Tools → Customizations.');
-				return 2;
-			}
-			const result = await emdashSiteInstall(emdash, specFile, buildFile, { verify: !values['no-verify'], log: (line) => console.error(line) });
-			if (values.json) {
-				console.log(JSON.stringify(result, null, 2));
-			} else {
-				const checks = result.verification ? ` (${result.verification.results.filter((r) => r.passed).length}/${result.verification.results.length} checks passed)` : ' (not verified)';
-				console.log(`${result.id} v${result.version}: ${result.state.replace('_', ' ')}${checks}`);
-				result.verification?.results.filter((r) => !r.passed).forEach((r) => r.failures.forEach((f) => console.log(`    ${r.criterion}: ${f}`)));
-			}
-			return result.verification?.passed === false ? 1 : 0;
+		const [specFile, buildFile] = positionals;
+		if (!emdash || positionals.length !== 2 || !specFile || !buildFile) {
+			console.error('graft site install: pass --site, --token (EmDash), a spec and a build. On WordPress, install from Tools → Customizations.');
+			return 2;
 		}
-		console.error('graft site: use "verify", "pull" or "install".');
-		return 2;
+		const result = await emdashSiteInstall(emdash, specFile, buildFile, { verify: values.verify, log: (line) => console.error(line) });
+		if (values.json) {
+			console.log(JSON.stringify(result, null, 2));
+		} else {
+			const checks = result.verification ? ` (${result.verification.results.filter((r) => r.passed).length}/${result.verification.results.length} checks passed)` : ' (not verified)';
+			console.log(`${result.id} v${result.version}: ${result.state.replace('_', ' ')}${checks}`);
+			result.verification?.results.filter((r) => !r.passed).forEach((r) => r.failures.forEach((f) => console.log(`    ${r.criterion}: ${f}`)));
+		}
+		return result.verification?.passed === false ? 1 : 0;
 	}
 	if (command === undefined || command === 'help' || command === '--help' || command === '-h') {
 		console.log(USAGE);
@@ -342,7 +418,20 @@ export async function main(argv: string[]): Promise<number> {
 	return 2;
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('bin/graft.js')) {
+function isMainEntry(): boolean {
+	const entry = process.argv[1];
+	if (!entry) {
+		return false;
+	}
+	try {
+		const resolved = realpathSync(entry);
+		return import.meta.url === pathToFileURL(resolved).href || resolved.endsWith(`${sep}bin${sep}graft.js`) || entry.endsWith('bin/graft.js');
+	} catch {
+		return import.meta.url === pathToFileURL(entry).href || entry.endsWith('bin/graft.js');
+	}
+}
+
+if (isMainEntry()) {
 	main(process.argv.slice(2)).then(
 		(code) => {
 			process.exitCode = code;

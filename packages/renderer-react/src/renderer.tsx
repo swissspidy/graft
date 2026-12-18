@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import { evaluate, isAction, removeRow, type Action, type Build, type EvalContext } from '@swissspidy/graft-core/runtime';
 
 export { removeRow };
@@ -16,7 +16,11 @@ export interface Notice {
 export interface GraftRootProps {
 	build: Build;
 	gateway: Gateway;
-	/** Props the slot provides, e.g. the current post. */
+	/**
+	 * Props the slot provides, e.g. the current post. Updates are read by
+	 * subsequent loads and actions without resetting state; pass a new React
+	 * `key` when switching to a different subject.
+	 */
 	slot?: Record<string, unknown>;
 	/** Host permission check behind `$can`. */
 	can: EvalContext['can'];
@@ -41,77 +45,166 @@ export interface UiRootProps {
 	invoke(action: Action): Promise<void>;
 }
 
+const EMPTY_SLOT: Record<string, unknown> = Object.freeze({});
+const EMPTY_DATA: Record<string, unknown> = Object.freeze({});
+
+interface Activation {
+	build: Build;
+	gateway: Gateway;
+	sourceGen: Map<string, number>;
+	loaded: Set<string>;
+}
+
+interface DataState {
+	activation: Activation;
+	data: Record<string, unknown>;
+}
+
 /**
  * Loads the build's data sources through the gateway and draws its UI with
  * the format's renderer, which invokes the actions its events resolve to.
  */
-export function GraftRoot({ build, gateway, slot = {}, can, onNotice, onReload, ui: Ui }: GraftRootProps) {
-	const [data, setData] = useState<Record<string, unknown>>({});
-	const mounted = useRef(true);
-	useEffect(() => () => void (mounted.current = false), []);
+export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, onReload, ui: Ui }: GraftRootProps) {
+	// A fresh token per (build, gateway) activation, so switching A -> B -> A
+	// keeps callbacks and in-flight work from the first A permanently retired.
+	const activation = useMemo<Activation>(() => ({ build, gateway, sourceGen: new Map(), loaded: new Set() }), [build, gateway]);
+	const [state, setState] = useState<DataState>(() => ({ activation, data: EMPTY_DATA }));
+	const activeRef = useRef<Activation | null>(null);
+
+	const slotRef = useRef(slot);
+	const canRef = useRef(can);
+	const onNoticeRef = useRef(onNotice);
+	const onReloadRef = useRef(onReload);
+
+	// Publish committed refs and the active token in the insertion phase:
+	// suspended or aborted transitions never run it, yet it completes before
+	// descendant or sibling layout effects and clears synchronously on unmount.
+	useInsertionEffect(() => {
+		slotRef.current = slot;
+		canRef.current = can;
+		onNoticeRef.current = onNotice;
+		onReloadRef.current = onReload;
+	});
+
+	useInsertionEffect(() => {
+		activeRef.current = activation;
+		return () => {
+			if (activeRef.current === activation) {
+				activeRef.current = null;
+			}
+		};
+	}, [activation]);
 
 	const load = useCallback(
 		async (names: string[]) => {
-			const base: EvalContext = { data: {}, slot, can };
+			if (activeRef.current !== activation) {
+				return;
+			}
+			const base: EvalContext = { data: {}, slot: slotRef.current, can: canRef.current };
 			await Promise.all(
 				names.map(async (name) => {
-					const source = build.data[name];
+					if (activeRef.current !== activation || !Object.hasOwn(activation.build.data, name)) {
+						return;
+					}
+					const source = activation.build.data[name];
 					if (!source) {
 						return;
 					}
+					const reqId = (activation.sourceGen.get(name) ?? 0) + 1;
+					activation.sourceGen.set(name, reqId);
+					const isCurrent = () => activeRef.current === activation && activation.sourceGen.get(name) === reqId;
 					try {
-						const result = await gateway.call(source.call, evaluate(source.input, base) ?? null);
-						if (mounted.current) {
-							setData((current) => ({ ...current, [name]: result }));
+						const result = await activation.gateway.call(source.call, evaluate(source.input, base) ?? null);
+						if (isCurrent()) {
+							activation.loaded.add(name);
+							setState((prev) => {
+								const baseData = prev.activation === activation ? prev.data : EMPTY_DATA;
+								return { activation, data: { ...baseData, [name]: result } };
+							});
 						}
 					} catch (error) {
-						onNotice?.({ status: 'error', message: errorMessage(error) });
+						if (isCurrent()) {
+							onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
+						}
 					}
 				}),
 			);
 		},
-		// The build and slot are fixed for the lifetime of a root.
-		[build, gateway],
+		[activation],
 	);
 
 	useEffect(() => {
-		void load(Object.keys(build.data));
-	}, [build, load]);
+		setState((prev) => (prev.activation === activation ? prev : { activation, data: EMPTY_DATA }));
+		void load(Object.keys(activation.build.data));
+	}, [activation, load]);
 
 	const invoke = useCallback(
 		async (value: unknown) => {
-			if (!isAction(value)) {
+			const isCurrent = () => activeRef.current === activation;
+			if (!isCurrent() || !isAction(value)) {
 				return;
 			}
 			const action: Action = value;
 			try {
-				await gateway.call(action.capability, action.input ?? null);
+				await activation.gateway.call(action.capability, action.input ?? null);
 			} catch (error) {
-				onNotice?.({ status: 'error', message: errorMessage(error) });
+				if (isCurrent()) {
+					onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
+				}
+				return;
+			}
+			if (!isCurrent()) {
 				return;
 			}
 			if (action.notice) {
-				onNotice?.({ status: 'success', message: action.notice });
+				onNoticeRef.current?.({ status: 'success', message: action.notice });
+			}
+			if (!isCurrent()) {
+				return;
 			}
 			const refresh: string[] = [];
 			for (const op of action.then) {
-				const [kind, target = ''] = op.split(':');
+				if (!isCurrent()) {
+					return;
+				}
+				const sep = op.indexOf(':');
+				const kind = sep === -1 ? op : op.slice(0, sep);
+				const target = sep === -1 ? undefined : op.slice(sep + 1);
 				if (kind === 'refresh') {
-					refresh.push(target);
+					if (target !== undefined) {
+						refresh.push(target);
+					}
 				} else if (kind === 'remove-row' && action.row !== undefined) {
-					setData((current) => ({ ...current, [target]: removeRow(current[target], action.row) }));
-				} else if (kind === 'reload') {
-					onReload?.();
+					if (target !== undefined && Object.hasOwn(activation.build.data, target)) {
+						// Discard earlier in-flight reads only once loaded so an unloaded
+						// source is not left without its initial response.
+						if (activation.loaded.has(target)) {
+							activation.sourceGen.set(target, (activation.sourceGen.get(target) ?? 0) + 1);
+						}
+						setState((prev) => {
+							if (prev.activation !== activation || !Object.hasOwn(prev.data, target)) {
+								return prev;
+							}
+							return { activation, data: { ...prev.data, [target]: removeRow(prev.data[target], action.row) } };
+						});
+					}
+				} else if (kind === 'reload' && target === 'page') {
+					onReloadRef.current?.();
+					if (!isCurrent()) {
+						return;
+					}
 				}
 			}
-			if (refresh.length > 0) {
+			if (refresh.length > 0 && isCurrent()) {
 				await load(refresh);
 			}
 		},
-		[gateway, load, onNotice, onReload],
+		[activation, load],
 	);
 
-	return <Ui build={build} data={data} slot={slot} can={can} invoke={invoke} />;
+	const currentData = state.activation === activation ? state.data : EMPTY_DATA;
+
+	return <Ui build={build} data={currentData} slot={slot} can={can} invoke={invoke} />;
 }
 
 function errorMessage(error: unknown): string {

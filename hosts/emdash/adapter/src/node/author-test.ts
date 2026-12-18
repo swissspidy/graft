@@ -87,7 +87,7 @@ try {
 	);
 	check('graft site verify verifies it; it waits for approval', verified.includes('publish-queue v1  ✔ verified → needs approval'), verified);
 
-	const approved = await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'publish-queue' });
+	const approved = await admin({ type: 'block_action', page: '/customizations', action_id: 'graft:approve', value: 'publish-queue:1' });
 	check('the admin approves it', approved.data?.toast?.message === 'Approved.', approved.data?.toast);
 	const served = await asUser<{ blocks: Block[] }>(site, editor.cookie, '/_emdash/api/plugins/graft/admin', { type: 'page_load', page: '/customizations' });
 	check('editors get the customization', texts(served.data?.blocks).includes('Nothing waiting'), served);

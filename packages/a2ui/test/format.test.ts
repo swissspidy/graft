@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyMigrations, compileSpec, extractRefs, hashSurface, modelAnswers, registerUiFormat, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
 import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
-import { answerA2UI, assembleA2UI, createA2UIFormat, localState, type A2UIBuild } from '../src/index.ts';
+import { answerA2UI, assembleA2UI, createA2UIFormat, localState, outdatedA2UI, type A2UIBuild } from '../src/index.ts';
 
 /** The acme page build (an A2UI surface), changed by `change`. */
 async function a2uiBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
@@ -305,5 +305,153 @@ describe('model answers for an A2UI build', () => {
 			b.ui.computed = { count: { '@call': 'count', args: { items: { '@path': '/open/items' } } } };
 		})) as unknown as A2UIBuild;
 		expect(assembleA2UI(answerA2UI(build), 'graft:acme')).toEqual({ value: { ui: build.ui, data: build.data, events: build.events }, problems: [] });
+	});
+});
+
+describe('A2UI isolation and validation hardening', () => {
+	it('refuses initial and computed keys that are empty, contain "/" or "~", or collide with loaded data', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.initial = { '': { forged: true }, 'slot/post': 'forged', 'a~1b': 'forged' };
+			b.ui.computed = { 'open/items': [] };
+		});
+		const modelKeys = (await validateBuild(build, surface)).diagnostics.filter((d) => d.code === 'a2ui-model-key');
+		expect(modelKeys).toHaveLength(4);
+	});
+
+	it('refuses dynamic formatString templates and nested forbidden calls inside ${...}', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.computed = {
+				dynPath: { '@call': 'formatString', args: { value: { '@path': '/form/template' } } },
+				dynCall: { '@call': 'formatString', args: { value: { '@call': 'lower', args: { value: 'hi' } } } },
+				nestedReplace: { '@call': 'formatString', args: { value: '${lower(value: replace(value: "aaa", pattern: "(a+)+$", with: "x"))}' } },
+				nestedCan: { '@call': 'formatString', args: { value: 'ok ${/slot/user/name} ${not(value: can(scope: "items:write"))}' } },
+				nestedSet: { '@call': 'formatString', args: { value: '${if(condition: true, then: set(target: "/slot", value: 1), else: 0)}' } },
+				nestedFormat: { '@call': 'formatString', args: { value: '${formatString(value: "${can(scope: \'items:write\')}")}' } },
+			};
+		});
+		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(codes).toEqual(
+			expect.arrayContaining([
+				'a2ui-function-args /ui/computed/dynPath/args/value',
+				'a2ui-function-args /ui/computed/dynCall/args/value',
+				'a2ui-template-call /ui/computed/nestedReplace/args/value',
+				'a2ui-template-call /ui/computed/nestedCan/args/value',
+				'a2ui-template-call /ui/computed/nestedSet/args/value',
+				'a2ui-template-call /ui/computed/nestedFormat/args/value',
+			]),
+		);
+	});
+
+	it('scans malformed formatString templates with many unmatched ${ openings in linear time', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.computed = {
+				benign: { '@call': 'formatString', args: { value: '${'.repeat(40_000) } },
+				unclosedCan: { '@call': 'formatString', args: { value: `${'${'.repeat(20_000)}can(scope: "items:write")` } },
+				afterClosed: { '@call': 'formatString', args: { value: '${ok} can(ignored) ${replace(value: "a", pattern: "a", with: "b")' } },
+			};
+		});
+		const started = performance.now();
+		const templateCalls = (await validateBuild(build, surface)).diagnostics
+			.filter((d) => d.code === 'a2ui-template-call')
+			.map((d) => d.path);
+		expect(performance.now() - started).toBeLessThan(250);
+		expect(templateCalls).toEqual(['/ui/computed/unclosedCan/args/value', '/ui/computed/afterClosed/args/value']);
+	});
+
+	it('refuses dynamic set.target and dynamic values on literal-only props', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.components.push({
+				id: 'dyn_path_set',
+				component: 'Button',
+				child: 'dyn_label',
+				action: { functionCall: { '@call': 'set', args: { target: { '@path': '/form/ptr' }, value: 1 } } },
+			});
+			b.ui.components.push({
+				id: 'dyn_call_set',
+				component: 'Button',
+				child: 'dyn_label',
+				action: { functionCall: { '@call': 'set', args: { target: { '@call': 'formatString', args: { value: '/slot' } }, value: 1 } } },
+			});
+			b.ui.components.push({ id: 'dyn_label', component: 'Text', text: 'Go' });
+			b.ui.components[0]!.dropTarget = { '@path': '/form/zone' };
+			(b.ui.components[0]!.children as string[]).push('dyn_path_set', 'dyn_call_set');
+			b.ui.computed = {
+				badFilter: { '@call': 'filter', args: { items: { '@path': '/open/items' }, by: { '@path': '/form/field' }, equals: 'open' } },
+			};
+		});
+		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(codes).toEqual(
+			expect.arrayContaining([
+				'a2ui-function-args /ui/components/3/action/functionCall/args/target',
+				'a2ui-function-args /ui/components/4/action/functionCall/args/target',
+				'a2ui-props /ui/components/0/dropTarget',
+				'a2ui-function-args /ui/computed/badFilter/args/by',
+			]),
+		);
+	});
+
+	it('refuses extra-key @call and @path objects in initial, computed, if.then, and formatString', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.initial = {
+				initBypass: { '@call': 'can', args: { scope: { '@path': '/slot/dynScope' } }, x: 1 },
+			};
+			b.ui.computed = {
+				hiddenCan: { '@call': 'formatString', args: { value: '${can(scope: "secret:admin")}' }, x: 1 },
+				dynTpl: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl' } }, x: 1 },
+				dynSet: { '@call': 'set', args: { target: { '@path': '/slot/target' }, value: 'pwn' }, x: 1 },
+				bothKeys: { '@call': 'lower', args: { value: 'hi' }, '@path': '/slot/name' },
+			};
+			b.ui.components.push({
+				id: 'extra_path_tpl',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl', x: 1 } } },
+			});
+			b.ui.components.push({
+				id: 'non_string_tpl',
+				component: 'Text',
+				text: { '@call': 'formatString', args: { value: 123 } },
+			});
+			b.ui.components.push({
+				id: 'if_then_bypass',
+				component: 'Text',
+				text: {
+					'@call': 'if',
+					args: {
+						condition: true,
+						then: { '@call': 'formatString', args: { value: { '@path': '/slot/tpl' } }, x: 1 },
+						else: 'ok',
+					},
+				},
+			});
+			(b.ui.components[0]!.children as string[]).push('extra_path_tpl', 'non_string_tpl', 'if_then_bypass');
+		});
+		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(codes).toEqual(
+			expect.arrayContaining([
+				'a2ui-props /ui/initial/initBypass',
+				'a2ui-function-args /ui/initial/initBypass/args/scope',
+				'a2ui-props /ui/computed/hiddenCan',
+				'a2ui-template-call /ui/computed/hiddenCan/args/value',
+				'a2ui-props /ui/computed/dynTpl',
+				'a2ui-function-args /ui/computed/dynTpl/args/value',
+				'a2ui-props /ui/computed/dynSet',
+				'a2ui-function-args /ui/computed/dynSet/args/target',
+				'a2ui-props /ui/computed/bothKeys',
+				'a2ui-function-args /ui/components/3/text/args/value',
+				'a2ui-props /ui/components/3/text/args/value',
+				'a2ui-function-args /ui/components/4/text/args/value',
+				'a2ui-props /ui/components/5/text/args/then',
+				'a2ui-function-args /ui/components/5/text/args/then/args/value',
+			]),
+		);
+	});
+
+	it('reports outdated A2UI protocol versions and accepts current ones', async () => {
+		const current = (await a2uiBuild()) as unknown as A2UIBuild;
+		expect(outdatedA2UI(current)).toBeUndefined();
+		const old = { ...current, ui: { ...current.ui, protocol: 'a2ui/v0.9' } };
+		expect(outdatedA2UI(old)).toContain('a2ui/v0.9');
+		expect(outdatedA2UI(old)).toContain('a2ui/v1.0');
+		expect(outdatedA2UI({ ...current, ui: { ...current.ui, protocol: undefined as unknown as string } })).toBeUndefined();
 	});
 });
