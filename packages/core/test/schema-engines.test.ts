@@ -123,29 +123,93 @@ describe('schema engines', () => {
 		expect(JSON.stringify(surface)).toBe(before);
 	});
 
-	it('never reports a failed validation with an empty error list on cfworker', () => {
-		setSchemaEngine(cfworkerEngine());
-		const cases: Array<[object | boolean, unknown, string]> = [
-			[false, null, 'false schema'],
-			[{ type: 'object', properties: { x: false } }, { x: 1 }, 'false schema'],
-			[{ type: 'array', items: false }, [1], 'false schema'],
-			[{ type: 'object', unevaluatedProperties: false }, { x: 1 }, 'false schema'],
-			[{ type: 'array', prefixItems: [{ type: 'string' }], unevaluatedItems: false }, ['a', 1], 'false schema'],
-			[{ type: 'object', dependentSchemas: { a: false } }, { a: 1 }, 'false schema'],
-			[{ type: 'array', contains: { const: 1 } }, [2], 'contains'],
-			[{ type: 'array', contains: { const: 1 } }, [], 'contains'],
+	it('never reports a failed validation with an empty error list on cfworker and matches Ajv schema paths', () => {
+		const ajv = ajvEngine();
+		const cf = cfworkerEngine();
+		const falsePaths = (errors: Array<{ keyword: string; instancePath: string; schemaPath: string }> | null | undefined) =>
+			(errors ?? [])
+				.filter((e) => e.keyword === 'false schema')
+				.map((e) => ({ instancePath: e.instancePath, schemaPath: e.schemaPath }));
+
+		const parityCases: Array<[object | boolean, unknown]> = [
+			[false, null],
+			[{ type: 'object', properties: { x: false } }, { x: 1 }],
+			[{ type: 'object', properties: { 'a/b~c': false } }, { 'a/b~c': 1 }],
+			[{ type: 'object', properties: { '': false } }, { '': 1 }],
+			[{ type: 'object', properties: { a: { type: 'object', properties: { b: false } } } }, { a: { b: 1 } }],
+			[{ type: 'object', properties: { x: { type: 'string' }, y: false } }, { x: 1, y: 2 }],
+			[{ type: 'object', patternProperties: { '^a/b~c$': false } }, { 'a/b~c': 1 }],
+			[{ type: 'object', additionalProperties: { type: 'object', properties: { x: false } } }, { extra: { x: 1 } }],
+			[{ type: 'array', items: false }, [1, 2]],
+			[{ type: 'array', items: { type: 'object', properties: { x: false } } }, [{ x: 1 }]],
+			[{ type: 'array', prefixItems: [{ type: 'string' }, false], minItems: 2, maxItems: 2 }, ['a', 1]],
+			[{ type: 'object', dependentSchemas: { a: false } }, { a: 1 }],
+			[{ type: 'object', dependentSchemas: { 'a/b': false, 'c d': false } }, { 'a/b': 1, 'c d': 2 }],
+			[{ allOf: [true, false] }, 1],
+			[{ allOf: [false, { allOf: [false] }, false] }, 1],
+			[{ allOf: [{ type: 'object', properties: { x: false } }, false] }, { x: 1 }],
+			[{ $defs: { nope: false }, allOf: [{ $ref: '#/$defs/nope' }, false] }, 1],
+			[{ anyOf: [{ type: 'string' }, false] }, 1],
+			[{ oneOf: [false] }, 1],
+			[{ if: { type: 'number' }, then: false }, 1],
+			[{ if: { type: 'string' }, else: false }, 1],
+			[{ $defs: { nope: false }, $ref: '#/$defs/nope' }, 1],
+			[{ $defs: { nope: false }, type: 'object', properties: { x: { $ref: '#/$defs/nope' } } }, { x: 1 }],
 		];
-		for (const [schema, data, expectedKeyword] of cases) {
-			const validate = compileSchema(schema);
-			expect(validate(data)).toBe(false);
-			expect(validate.errors?.length).toBeGreaterThan(0);
-			expect(validate.errors?.map((e) => e.keyword)).toContain(expectedKeyword);
+		for (const [schema, data] of parityCases) {
+			const cfValidate = cf.compile(schema);
+			const ajvValidate = ajv.compile(schema);
+			expect(cfValidate(data)).toBe(false);
+			expect(ajvValidate(data)).toBe(false);
+			expect(falsePaths(cfValidate.errors)).toEqual(falsePaths(ajvValidate.errors));
+			expect(falsePaths(cfValidate.errors).length).toBeGreaterThan(0);
+		}
+
+		// URI-encoded property names and propertyNames match Ajv's schemaPath.
+		const encodedSchema = { type: 'object', properties: { 'a b': false, '^x': false, '10%': false } };
+		const cfEncoded = cf.compile(encodedSchema);
+		const ajvEncoded = ajv.compile(encodedSchema);
+		expect(cfEncoded({ 'a b': 1, '^x': 1, '10%': 1 })).toBe(false);
+		expect(ajvEncoded({ 'a b': 1, '^x': 1, '10%': 1 })).toBe(false);
+		expect(falsePaths(cfEncoded.errors).map((e) => e.schemaPath)).toEqual(falsePaths(ajvEncoded.errors).map((e) => e.schemaPath));
+
+		const propNamesSchema = { type: 'object', propertyNames: false };
+		const cfPropNames = cf.compile(propNamesSchema);
+		const ajvPropNames = ajv.compile(propNamesSchema);
+		expect(cfPropNames({ x: 1 })).toBe(false);
+		expect(ajvPropNames({ x: 1 })).toBe(false);
+		expect(falsePaths(cfPropNames.errors).map((e) => e.schemaPath)).toEqual(falsePaths(ajvPropNames.errors).map((e) => e.schemaPath));
+
+		// Ajv reports unevaluatedProperties/unevaluatedItems directly rather than `false schema`;
+		// cfworker reports the `false schema` child at the enclosing keyword's schema location.
+		const cfUnevalProps = cf.compile({ type: 'object', unevaluatedProperties: false });
+		expect(cfUnevalProps({ x: 1 })).toBe(false);
+		expect(falsePaths(cfUnevalProps.errors)).toEqual([{ instancePath: '/x', schemaPath: '#/unevaluatedProperties/false schema' }]);
+
+		const cfUnevalItems = cf.compile({ type: 'array', prefixItems: [{ type: 'string' }], unevaluatedItems: false });
+		expect(cfUnevalItems(['a', 1])).toBe(false);
+		expect(falsePaths(cfUnevalItems.errors)).toEqual([{ instancePath: '/1', schemaPath: '#/unevaluatedItems/false schema' }]);
+
+		// contains preserves its error and matches Ajv's contains path.
+		for (const data of [[2], []]) {
+			const schema = { type: 'array', contains: { const: 1 } };
+			const cfContains = cf.compile(schema);
+			const ajvContains = ajv.compile(schema);
+			expect(cfContains(data)).toBe(false);
+			expect(ajvContains(data)).toBe(false);
+			const pick = (errs: typeof cfContains.errors) => (errs ?? []).filter((e) => e.keyword === 'contains').map((e) => ({ instancePath: e.instancePath, schemaPath: e.schemaPath }));
+			expect(pick(cfContains.errors)).toEqual(pick(ajvContains.errors));
+			expect(pick(cfContains.errors)).toHaveLength(1);
 		}
 
 		// A declared `false` property is still reported alongside `additionalProperties: false` without duplicating the extra property.
+		setSchemaEngine(cf);
 		const mixed = compileSchema({ type: 'object', properties: { x: false }, additionalProperties: false });
 		expect(mixed({ x: 1, extra: 2 })).toBe(false);
-		expect(mixed.errors?.map((e) => `${e.instancePath}:${e.keyword}`)).toEqual(['/x:false schema', ':additionalProperties']);
+		expect(mixed.errors?.map((e) => `${e.instancePath}:${e.keyword}:${e.schemaPath}`)).toEqual([
+			'/x:false schema:#/properties/x/false schema',
+			':additionalProperties:#/additionalProperties',
+		]);
 	});
 
 describe('a deeply nested expression', () => {
