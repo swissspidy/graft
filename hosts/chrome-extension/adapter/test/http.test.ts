@@ -59,9 +59,22 @@ describe('HTTP bindings', () => {
 			output: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
 		};
 
+		const falseCap: Capability = {
+			...complete,
+			output: false as unknown as Capability['output'],
+		};
+
 		await expect(perform(nullCap, { id: 't1' }, 'https://app.example.com', noContent)).resolves.toBeNull();
 		await expect(perform(emptyObjCap, { id: 't1' }, 'https://app.example.com', noContent)).resolves.toEqual({});
 		await expect(perform(requiredCap, { id: 't1' }, 'https://app.example.com', noContent)).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(perform(falseCap, { id: 't1' }, 'https://app.example.com', noContent)).rejects.toMatchObject({
+			code: 'graft_drift',
+			details: expect.arrayContaining([expect.any(String)]),
+		});
+		await expect(perform(falseCap, { id: 't1' }, 'https://app.example.com', respond(200, null))).rejects.toMatchObject({
+			code: 'graft_drift',
+			details: expect.arrayContaining([expect.any(String)]),
+		});
 	});
 
 	it('returns undefined from viewerRole() when the endpoint returns non-JSON, malformed JSON, or non-ok status', async () => {

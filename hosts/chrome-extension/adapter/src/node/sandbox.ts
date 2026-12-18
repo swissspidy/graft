@@ -27,6 +27,7 @@ export interface FixtureSandbox extends Sandbox {
 export function connectSandbox(url: string, initial?: Surface): FixtureSandbox {
 	let surface = initial;
 	const sessions = new Map<string, string>();
+	const seededRoles = new Map<string, string[]>();
 	const control = async <T>(path: string, body?: unknown): Promise<T> => {
 		const response = await fetch(`${url}/__fixture/${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 		const data = (await response.json()) as T & { error?: string };
@@ -61,14 +62,40 @@ export function connectSandbox(url: string, initial?: Surface): FixtureSandbox {
 		},
 		async reset() {
 			sessions.clear();
+			seededRoles.clear();
 			await control('reset', {});
 		},
 		async seed(fixtures) {
 			const { users } = await control<{ users: Record<string, string[]> }>('seed', fixtures);
-			return { users };
+			seededRoles.clear();
+			for (const [user, roles] of Object.entries(users)) {
+				seededRoles.set(user, roles);
+			}
+			if (!surface) {
+				return { users };
+			}
+			// Report the role the app's viewer endpoint actually establishes, so
+			// audience checks cannot pass when the live gateway would hide the view.
+			const viewer = appModel(surface).viewer;
+			const resolved: Record<string, string[]> = {};
+			for (const [user, expected] of Object.entries(users)) {
+				const role = await viewerRole(viewer, url, await sessionFetch(user));
+				if (role === undefined) {
+					if (expected.length > 0) {
+						throw new FixtureError(`The app did not return a viewer role for "${user}".`);
+					}
+					resolved[user] = [];
+				} else {
+					resolved[user] = [role];
+				}
+			}
+			return { users: resolved };
 		},
 		async scopes(user, scopes) {
 			const role = await viewerRole(appModel(current()).viewer, url, await sessionFetch(user));
+			if (role === undefined && (seededRoles.get(user)?.length ?? 1) > 0) {
+				throw new SandboxCallError('graft_drift', `The app did not return a viewer role for "${user}".`);
+			}
 			return usableScopes(current(), role, scopes, scopes);
 		},
 		async call(user, capability, input) {
