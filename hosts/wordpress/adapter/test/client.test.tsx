@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { formatValue } from '../src/cells.ts';
+
+vi.mock('../src/client/browser-sandbox.ts', () => ({ browserSandbox: vi.fn() }));
+
+import { promoteMessage } from '../src/client/admin.tsx';
 import { createCan } from '../src/client/mount.tsx';
 
 describe('createCan', () => {
@@ -33,5 +37,27 @@ describe('formatValue', () => {
 		expect(formatValue(undefined)).toBe('—');
 		expect(formatValue('2026-09-28T10:00:00Z', 'date')).toMatch(/2026/);
 		expect(formatValue('not a date', 'date')).toBe('not a date');
+	});
+});
+
+describe('promoteMessage', () => {
+	it('prompts for review and approval when the promoted version is ready', () => {
+		const result = promoteMessage('My notes', { spec_id: 'my-notes', version: 2, state: 'needs_approval' }, true);
+		expect(result).toEqual({
+			ready: true,
+			message: 'Promoted "My notes" to a site-wide customization. Review its permissions and approve it to put it live.',
+		});
+	});
+
+	it('explains how to attach a verified build when the promoted version is waiting for a build', () => {
+		const withSurface = promoteMessage('My notes', { spec_id: 'my-notes', version: 2, state: 'building' }, true);
+		expect(withSurface.ready).toBe(false);
+		expect(withSurface.message).toContain('stays off until version 2 has a verified build');
+		expect(withSurface.message).toContain('POST /graft/v1/specs/my-notes/versions/2/builds');
+
+		const withoutSurface = promoteMessage('My notes', { spec_id: 'my-notes', version: 2, state: 'building' }, false);
+		expect(withoutSurface.ready).toBe(false);
+		expect(withoutSurface.message).toContain('surface is recorded');
+		expect(withoutSurface.message).toContain('POST /graft/v1/specs/my-notes/versions/2/builds');
 	});
 });

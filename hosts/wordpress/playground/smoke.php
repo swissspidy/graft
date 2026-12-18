@@ -2014,6 +2014,206 @@ check(
 	array( $r2_title_before, $r2_title_after )
 );
 
+// Review round regressions:
+// 1. Daily counter cleanup deletes only earlier UTC days and preserves newer-day counters.
+$r3_user        = user_named( 'contributor', 'r3-rollover-contrib' );
+$r3_ai_user_old = Graft\ai_capability_user_budget_option( $r3_user, '2020-01-01' );
+$r3_ai_user_new = Graft\ai_capability_user_budget_option( $r3_user, '2099-12-31' );
+$r3_ai_user_now = Graft\ai_capability_user_budget_option( $r3_user );
+$r3_ai_site_old = Graft\ai_capability_budget_option( '2020-01-01' );
+$r3_ai_site_new = Graft\ai_capability_budget_option( '2099-12-31' );
+$r3_ai_site_now = Graft\ai_capability_budget_option();
+$r3_gen_old     = Graft\generate_budget_option( $r3_user, '2026-06-14' );
+$r3_gen_now     = Graft\generate_budget_option( $r3_user, '2026-06-15' );
+$r3_gen_new     = Graft\generate_budget_option( $r3_user, '2026-06-16' );
+foreach ( array( $r3_ai_user_now, $r3_ai_site_now, $r3_gen_now ) as $r3_opt ) {
+	delete_option( $r3_opt );
+}
+foreach ( array( $r3_ai_user_old, $r3_ai_site_old, $r3_gen_old ) as $r3_opt ) {
+	update_option( $r3_opt, '5', false );
+}
+foreach ( array( $r3_ai_user_new, $r3_ai_site_new, $r3_gen_new ) as $r3_opt ) {
+	update_option( $r3_opt, '7', false );
+}
+wp_set_current_user( $r3_user );
+$r3_ai_spent  = Graft\spend_ai_capability_call();
+$r3_gen_spent = Graft\spend_generate_call( '2026-06-15' );
+$r3_state     = array(
+	'ai_user_old' => get_option( $r3_ai_user_old, false ),
+	'ai_user_now' => get_option( $r3_ai_user_now, false ),
+	'ai_user_new' => get_option( $r3_ai_user_new, false ),
+	'ai_site_old' => get_option( $r3_ai_site_old, false ),
+	'ai_site_now' => get_option( $r3_ai_site_now, false ),
+	'ai_site_new' => get_option( $r3_ai_site_new, false ),
+	'gen_old'     => get_option( $r3_gen_old, false ),
+	'gen_now'     => get_option( $r3_gen_now, false ),
+	'gen_new'     => get_option( $r3_gen_new, false ),
+);
+foreach ( array( $r3_ai_user_old, $r3_ai_user_now, $r3_ai_user_new, $r3_ai_site_old, $r3_ai_site_now, $r3_ai_site_new, $r3_gen_old, $r3_gen_now, $r3_gen_new ) as $r3_opt ) {
+	delete_option( $r3_opt );
+}
+check(
+	'daily counter cleanup deletes earlier UTC days and preserves newer-day counters',
+	true === $r3_ai_spent
+		&& true === $r3_gen_spent
+		&& false === $r3_state['ai_user_old'] && '1' === (string) $r3_state['ai_user_now'] && '7' === (string) $r3_state['ai_user_new']
+		&& false === $r3_state['ai_site_old'] && '1' === (string) $r3_state['ai_site_now'] && '7' === (string) $r3_state['ai_site_new']
+		&& false === $r3_state['gen_old'] && '1' === (string) $r3_state['gen_now'] && '7' === (string) $r3_state['gen_new'],
+	$r3_state
+);
+
+// 2. Personal generation quota carries forward same-day legacy _graft_generate_calls user meta on upgrade.
+$r3_leg_day1 = Graft\generate_budget_option( $r3_user, '2026-06-20' );
+$r3_leg_day2 = Graft\generate_budget_option( $r3_user, '2026-06-21' );
+delete_option( $r3_leg_day1 );
+delete_option( $r3_leg_day2 );
+update_user_meta(
+	$r3_user,
+	'_graft_generate_calls',
+	array(
+		'day'   => '2026-06-20',
+		'count' => 2,
+	)
+);
+$r3_limit_three = static fn() => 3;
+add_filter( 'graft_personal_generate_limit', $r3_limit_three );
+$r3_leg_first  = Graft\spend_generate_call( '2026-06-20' );
+$r3_leg_second = Graft\spend_generate_call( '2026-06-20' );
+$r3_leg_count1 = get_option( $r3_leg_day1, false );
+$r3_leg_next   = Graft\spend_generate_call( '2026-06-21' );
+$r3_leg_count2 = get_option( $r3_leg_day2, false );
+remove_filter( 'graft_personal_generate_limit', $r3_limit_three );
+delete_option( $r3_leg_day1 );
+delete_option( $r3_leg_day2 );
+delete_user_meta( $r3_user, '_graft_generate_calls' );
+wp_set_current_user( $admin );
+check(
+	'spend_generate_call carries forward same-day legacy _graft_generate_calls user meta only for that day',
+	true === $r3_leg_first
+		&& is_wp_error( $r3_leg_second ) && 'graft_generate_limit' === $r3_leg_second->get_error_code()
+		&& '3' === (string) $r3_leg_count1
+		&& true === $r3_leg_next
+		&& '1' === (string) $r3_leg_count2,
+	array( $r3_leg_first, is_wp_error( $r3_leg_second ) ? $r3_leg_second->get_error_code() : $r3_leg_second, $r3_leg_count1, $r3_leg_next, $r3_leg_count2 )
+);
+
+// 3. Re-registering a site surface backfills/repairs graft_site_surfaces_raw, and surface_snapshot_object()
+// preserves graft_surface_snapshots filter edits alongside empty JSON objects for shipped and site surfaces.
+$r3_orig_surfaces     = get_option( 'graft_site_surfaces', array() );
+$r3_orig_surfaces_raw = get_option( 'graft_site_surfaces_raw', array() );
+$r3_unfiltered_json   = wp_json_encode( Graft\surface_snapshot_object( $known['hash'] ) );
+$r3_shipped_raw_json  = wp_json_encode( Graft\shipped_snapshot_objects()[ $known['hash'] ] ?? null );
+$r3_site_hash         = 'sha256:' . hash( 'sha256', 'r3-backfill' );
+$r3_site              = array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r3_site_hash,
+	'fingerprint' => Graft\host_fingerprint(),
+	'label'       => 'orig',
+	'extra'       => 'remove-me',
+	'slots'       => array(),
+	'numbered'    => array( '0' => 'zero' ),
+);
+$r3_site_raw          = (object) array(
+	'graft'       => 1,
+	'host'        => 'wordpress',
+	'hash'        => $r3_site_hash,
+	'fingerprint' => Graft\host_fingerprint(),
+	'label'       => 'orig',
+	'extra'       => 'remove-me',
+	'slots'       => new stdClass(),
+	'numbered'    => json_decode( '{"0":"zero"}' ),
+);
+Graft\store_site_surface( $r3_site, null );
+$r3_before_backfill = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+$r3_count_before    = count( Graft\site_surfaces() );
+Graft\store_site_surface( $r3_site, $r3_site_raw );
+$r3_after_backfill  = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+$r3_count_after     = count( Graft\site_surfaces() );
+$r3_corrupt_map     = get_option( 'graft_site_surfaces_raw', array() );
+$r3_corrupt_map[ $r3_site_hash ] = '[]';
+update_option( 'graft_site_surfaces_raw', $r3_corrupt_map, false );
+Graft\store_site_surface( $r3_site, $r3_site_raw );
+$r3_after_repair    = (string) wp_json_encode( Graft\surface_snapshot_object( $r3_site_hash ) );
+
+$r3_filter = static function ( array $snapshots ) use ( $known, $r3_site_hash ): array {
+	foreach ( $snapshots as $key => $surface ) {
+		if ( ( $surface['hash'] ?? null ) === $known['hash'] ) {
+			$snapshots[ $key ]['migrations']  = array(
+				array(
+					'op'   => 'rename',
+					'from' => 'old.cap',
+					'to'   => 'new.cap',
+				),
+			);
+			$snapshots[ $key ]['hostVersion'] = '7.1.99';
+			$snapshots[ $key ]['customEmpty'] = new stdClass();
+		}
+		if ( ( $surface['hash'] ?? null ) === $r3_site_hash ) {
+			$snapshots[ $key ]['migrations'] = array(
+				array(
+					'op'   => 'rename',
+					'from' => 'a',
+					'to'   => 'b',
+				),
+			);
+			$snapshots[ $key ]['label']      = 'filtered';
+			unset( $snapshots[ $key ]['extra'] );
+		}
+	}
+	return $snapshots;
+};
+add_filter( 'graft_surface_snapshots', $r3_filter, 20 );
+$r3_filtered_shipped      = Graft\surface_snapshot_object( $known['hash'] );
+$r3_filtered_shipped_json = (string) wp_json_encode( $r3_filtered_shipped );
+$r3_filtered_rest         = rest( 'GET', '/graft/v1/surfaces/' . $known['hash'] );
+$r3_filtered_rest_json    = (string) wp_json_encode( $r3_filtered_rest['data'] ?? null );
+$r3_filtered_site         = Graft\surface_snapshot_object( $r3_site_hash );
+$r3_filtered_site_json    = (string) wp_json_encode( $r3_filtered_site );
+remove_filter( 'graft_surface_snapshots', $r3_filter, 20 );
+$r3_shipped_after_json = wp_json_encode( Graft\shipped_snapshot_objects()[ $known['hash'] ] ?? null );
+
+update_option( 'graft_site_surfaces', $r3_orig_surfaces, false );
+update_option( 'graft_site_surfaces_raw', $r3_orig_surfaces_raw, false );
+Graft\current_surface( true );
+Graft\clear_servable_cache();
+
+check(
+	'store_site_surface backfills and repairs missing or invalid graft_site_surfaces_raw on re-registration',
+	false !== strpos( $r3_before_backfill, '"slots":[]' )
+		&& false !== strpos( $r3_after_backfill, '"slots":{}' )
+		&& false !== strpos( $r3_after_backfill, '"numbered":{"0":"zero"}' )
+		&& $r3_count_before === $r3_count_after
+		&& false !== strpos( $r3_after_repair, '"slots":{}' ),
+	array( $r3_before_backfill, $r3_after_backfill, $r3_after_repair, $r3_count_before, $r3_count_after )
+);
+check(
+	'surface_snapshot_object preserves graft_surface_snapshots edits and empty JSON objects for shipped and site surfaces',
+	$r3_unfiltered_json === $r3_shipped_raw_json
+		&& $r3_shipped_after_json === $r3_shipped_raw_json
+		&& is_object( $r3_filtered_shipped )
+		&& '7.1.99' === ( $r3_filtered_shipped->hostVersion ?? null )
+		&& 'old.cap' === ( $r3_filtered_shipped->migrations[0]->from ?? null )
+		&& false !== strpos( $r3_filtered_shipped_json, '"properties":{}' )
+		&& false !== strpos( $r3_filtered_shipped_json, '"customEmpty":{}' )
+		&& 200 === $r3_filtered_rest['status']
+		&& false !== strpos( $r3_filtered_rest_json, '"old.cap"' )
+		&& false !== strpos( $r3_filtered_rest_json, '"properties":{}' )
+		&& is_object( $r3_filtered_site )
+		&& 'filtered' === ( $r3_filtered_site->label ?? null )
+		&& 'b' === ( $r3_filtered_site->migrations[0]->to ?? null )
+		&& ! property_exists( $r3_filtered_site, 'extra' )
+		&& false !== strpos( $r3_filtered_site_json, '"slots":{}' )
+		&& false !== strpos( $r3_filtered_site_json, '"numbered":{"0":"zero"}' ),
+	array(
+		$r3_unfiltered_json === $r3_shipped_raw_json,
+		$r3_filtered_shipped->hostVersion ?? null,
+		$r3_filtered_shipped->migrations ?? null,
+		$r3_filtered_rest['status'],
+		$r3_filtered_site_json,
+	)
+);
+
 global $wp_version;
 echo wp_json_encode(
 	array(

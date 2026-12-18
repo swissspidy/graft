@@ -217,6 +217,7 @@ function clear_option_cache( string $option ): void {
 function spend_ai_capability_call() {
 	global $wpdb;
 
+	$day         = gmdate( 'Y-m-d' );
 	$user_id     = get_current_user_id();
 	$user_option = null;
 	if ( $user_id > 0 && ! current_user_can( 'manage_options' ) && ! trigger_running() && ! is_service_user( wp_get_current_user() ) ) {
@@ -235,7 +236,7 @@ function spend_ai_capability_call() {
 				array( 'status' => 429 )
 			);
 		}
-		$user_option   = ai_capability_user_budget_option( $user_id );
+		$user_option   = ai_capability_user_budget_option( $user_id, $day );
 		$user_inserted = $wpdb->query(
 			$wpdb->prepare(
 				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
@@ -245,7 +246,7 @@ function spend_ai_capability_call() {
 		if ( 1 === (int) $user_inserted ) {
 			$old_user_options = $wpdb->get_col(
 				$wpdb->prepare(
-					"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s",
+					"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name < %s",
 					$wpdb->esc_like( 'graft_ai_user_calls_' . $user_id . '_' ) . '%',
 					$user_option
 				)
@@ -294,7 +295,7 @@ function spend_ai_capability_call() {
 		);
 	}
 
-	$option   = ai_capability_budget_option();
+	$option   = ai_capability_budget_option( $day );
 	$inserted = $wpdb->query(
 		$wpdb->prepare(
 			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
@@ -304,7 +305,7 @@ function spend_ai_capability_call() {
 	if ( 1 === (int) $inserted ) {
 		$old_options = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s",
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name < %s",
 				$wpdb->esc_like( 'graft_ai_capability_calls_' ) . '%',
 				$option
 			)

@@ -106,20 +106,42 @@ function store_site_surface( $surface, ?object $raw_surface = null ) {
 		return $invalid( __( 'The surface does not describe this site as it is now.', 'graft' ) );
 	}
 	if ( surface_snapshot( $surface['hash'] ) ) {
+		// Backfill or repair a missing raw shape entry for a retained site surface
+		// (for example, a pre-upgrade snapshot or an interrupted earlier write).
+		if ( null !== $raw_surface && ! isset( shipped_snapshot_objects()[ $surface['hash'] ] ) ) {
+			$kept = array_flip( array_column( site_surfaces(), 'hash' ) );
+			if ( isset( $kept[ $surface['hash'] ] ) ) {
+				$raw_map  = get_option( 'graft_site_surfaces_raw', array() );
+				$raw_map  = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
+				$existing = isset( $raw_map[ $surface['hash'] ] ) && is_string( $raw_map[ $surface['hash'] ] )
+					? json_decode( $raw_map[ $surface['hash'] ] )
+					: null;
+				if ( ! is_object( $existing ) ) {
+					$encoded = wp_json_encode( $raw_surface, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+					if ( is_string( $encoded ) ) {
+						$raw_map[ $surface['hash'] ] = $encoded;
+						update_option( 'graft_site_surfaces_raw', $raw_map, false );
+					}
+				}
+			}
+		}
 		return $surface;
 	}
 	$surfaces = array_slice( array_merge( array( $surface ), site_surfaces() ), 0, MAX_SITE_SURFACES );
-	update_option( 'graft_site_surfaces', $surfaces, false );
-	$kept    = array_flip( array_column( $surfaces, 'hash' ) );
-	$raw_map = get_option( 'graft_site_surfaces_raw', array() );
-	$raw_map = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
+	$kept     = array_flip( array_column( $surfaces, 'hash' ) );
+	$raw_map  = get_option( 'graft_site_surfaces_raw', array() );
+	$raw_map  = is_array( $raw_map ) ? array_intersect_key( $raw_map, $kept ) : array();
 	if ( null !== $raw_surface ) {
 		$encoded = wp_json_encode( $raw_surface, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
 		if ( is_string( $encoded ) ) {
 			$raw_map[ $surface['hash'] ] = $encoded;
 		}
 	}
+	// Write the raw map before the authoritative list so an interrupted request
+	// cannot expose the new surface without its object-shape template; readers
+	// always check surface_snapshot() first, so an orphan entry is ignored.
 	update_option( 'graft_site_surfaces_raw', $raw_map, false );
+	update_option( 'graft_site_surfaces', $surfaces, false );
 	current_surface( true );
 	if ( function_exists( __NAMESPACE__ . '\clear_servable_cache' ) ) {
 		clear_servable_cache();
@@ -143,8 +165,55 @@ function surface_snapshot( string $hash ): ?array {
 }
 
 /**
+ * Converts a decoded associative snapshot value back into JSON-ready objects
+ * and lists, using an object-decoded raw template to keep empty JSON objects
+ * (`{}`) distinct from empty arrays (`[]`) while preserving filtered values.
+ *
+ * @param mixed $value    Value from the filtered associative snapshot.
+ * @param mixed $template Corresponding value from the object-decoded snapshot, or null.
+ * @return mixed
+ */
+function restore_json_objects( $value, $template ) {
+	if ( is_object( $value ) ) {
+		if ( ! ( $value instanceof \stdClass ) ) {
+			return $value;
+		}
+		$object = new \stdClass();
+		foreach ( get_object_vars( $value ) as $key => $item ) {
+			$prop              = (string) $key;
+			$child             = is_object( $template ) && property_exists( $template, $prop ) ? $template->{ $prop } : null;
+			$object->{ $prop } = restore_json_objects( $item, $child );
+		}
+		return $object;
+	}
+	if ( ! is_array( $value ) ) {
+		return $value;
+	}
+	if ( array() === $value ) {
+		return is_object( $template ) ? new \stdClass() : array();
+	}
+	$is_list = array_keys( $value ) === range( 0, count( $value ) - 1 );
+	if ( $is_list && ( ! is_object( $template ) || ! property_exists( $template, '0' ) ) ) {
+		$list = array();
+		foreach ( $value as $index => $item ) {
+			$child  = is_array( $template ) && array_key_exists( $index, $template ) ? $template[ $index ] : null;
+			$list[] = restore_json_objects( $item, $child );
+		}
+		return $list;
+	}
+	$object = new \stdClass();
+	foreach ( $value as $key => $item ) {
+		$prop              = (string) $key;
+		$child             = is_object( $template ) && property_exists( $template, $prop ) ? $template->{ $prop } : null;
+		$object->{ $prop } = restore_json_objects( $item, $child );
+	}
+	return $object;
+}
+
+/**
  * The snapshot with a given surface hash, decoded as an object so empty JSON
- * objects (`{}`) stay objects when serialized back to JSON.
+ * objects (`{}`) stay objects when serialized back to JSON while preserving
+ * changes applied by the `graft_surface_snapshots` filter.
  *
  * @param string $hash Surface hash.
  * @return object|null
@@ -154,19 +223,21 @@ function surface_snapshot_object( string $hash ): ?object {
 	if ( null === $snapshot ) {
 		return null;
 	}
-	$shipped = shipped_snapshot_objects();
+	$template = null;
+	$shipped  = shipped_snapshot_objects();
 	if ( isset( $shipped[ $hash ] ) ) {
-		return $shipped[ $hash ];
-	}
-	$raw_map = get_option( 'graft_site_surfaces_raw', array() );
-	if ( is_array( $raw_map ) && isset( $raw_map[ $hash ] ) && is_string( $raw_map[ $hash ] ) ) {
-		$decoded = json_decode( $raw_map[ $hash ] );
-		if ( is_object( $decoded ) ) {
-			return $decoded;
+		$template = $shipped[ $hash ];
+	} else {
+		$raw_map = get_option( 'graft_site_surfaces_raw', array() );
+		if ( is_array( $raw_map ) && isset( $raw_map[ $hash ] ) && is_string( $raw_map[ $hash ] ) ) {
+			$decoded = json_decode( $raw_map[ $hash ] );
+			if ( is_object( $decoded ) ) {
+				$template = $decoded;
+			}
 		}
 	}
-	$decoded = json_decode( (string) wp_json_encode( $snapshot ) );
-	return is_object( $decoded ) ? $decoded : null;
+	$restored = restore_json_objects( $snapshot, $template );
+	return is_object( $restored ) ? $restored : null;
 }
 
 /**

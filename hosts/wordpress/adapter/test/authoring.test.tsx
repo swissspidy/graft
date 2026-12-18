@@ -159,6 +159,18 @@ describe('Authoring', () => {
 		expect(requestInput?.value.length).toBeGreaterThan(20);
 	});
 
+	it('offers the Pre-publish checklist idea and notes that it checks saved values', () => {
+		const el = render(<Authoring surface={minimalSurface} onSaved={vi.fn()} onCancel={vi.fn()} />);
+		const chip = [...el.querySelectorAll<HTMLButtonElement>('[data-graft-ideas] button')].find((btn) => btn.textContent?.includes('Pre-publish checklist'));
+		expect(chip).toBeDefined();
+		act(() => {
+			chip!.click();
+		});
+		const requestInput = el.querySelector<HTMLTextAreaElement>('#graft-spec-request');
+		expect(requestInput?.value).toContain('saved headline');
+		expect(requestInput?.value).toContain('save and reload');
+	});
+
 	it('shows an AI connector warning with link while still allowing in-place retry', () => {
 		const el = render(
 			<Authoring

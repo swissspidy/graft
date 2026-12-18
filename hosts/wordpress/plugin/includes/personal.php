@@ -140,17 +140,24 @@ function spend_generate_call( ?string $day = null ) {
 			array( 'status' => 429 )
 		);
 	}
-	$option   = generate_budget_option( $user_id, $day );
+	$today   = $day ?? gmdate( 'Y-m-d' );
+	$option  = generate_budget_option( $user_id, $today );
+	// Carry forward same-day usage from the pre-option user meta counter on upgrade.
+	$legacy   = get_user_meta( $user_id, '_graft_generate_calls', true );
+	$initial  = is_array( $legacy ) && ( $legacy['day'] ?? '' ) === $today
+		? max( 0, (int) ( $legacy['count'] ?? 0 ) )
+		: 0;
 	$inserted = $wpdb->query(
 		$wpdb->prepare(
-			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'off')",
-			$option
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')",
+			$option,
+			(string) $initial
 		)
 	);
 	if ( 1 === (int) $inserted ) {
 		$old_options = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s",
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name < %s",
 				$wpdb->esc_like( 'graft_generate_calls_' . $user_id . '_' ) . '%',
 				$option
 			)
