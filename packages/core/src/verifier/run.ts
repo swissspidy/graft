@@ -275,7 +275,9 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			if (kind === 'refresh') {
 				data = await loadData(instance.slot, [target], data);
 			} else if (kind === 'remove-row') {
-				data = { ...data, [target]: removeRow(data[target], action.action.row) };
+				if (Object.hasOwn(data, target)) {
+					data = { ...data, [target]: removeRow(data[target], action.action.row) };
+				}
 			} else if (kind === 'reload') {
 				reload = true;
 			}
@@ -491,6 +493,14 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 		const extra = Object.keys(expectation).filter((key) => !allowed.includes(key));
 		if (extra.length > 0) {
 			return `The "${kind}" expectation has unexpected ${extra.length === 1 ? 'key' : 'keys'} ${list(extra)} (allowed: ${list([...allowed])}).`;
+		}
+	} else {
+		const keys = Object.keys(expectation);
+		if (keys.length === 0) {
+			return `The expectation ${canonicalJson(expectation)} is empty: write one expectation.`;
+		}
+		if (keys.length > 1) {
+			return `The expectation ${canonicalJson(expectation)} names ${list(keys)}: an expectation checks one thing. Write one expectation for each.`;
 		}
 	}
 	if (Object.hasOwn(expectation, 'rows')) {

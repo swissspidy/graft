@@ -139,7 +139,7 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 			refs: { slot: spec.manifest.mount.slot, capabilities: [], scopes: [], catalog: {} },
 			provenance,
 		};
-		if (validateBuildShape(candidate)) {
+		if (validateBuildShape(candidate) && uiFormatOf(candidate)) {
 			candidate.refs = extractRefs(candidate, surface);
 		}
 

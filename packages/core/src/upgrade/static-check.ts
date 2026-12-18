@@ -186,6 +186,13 @@ export function compatibleSchema(before: unknown, after: unknown, mode: 'accepts
 					return false;
 				}
 			}
+			if (isObject(before.additionalProperties)) {
+				for (const [name, schema] of Object.entries(ap)) {
+					if (!Object.hasOwn(bp, name) && !compatibleSchema(before.additionalProperties, schema, mode)) {
+						return false;
+					}
+				}
+			}
 		} else if (key === 'additionalProperties') {
 			const bEff = b === undefined ? true : b;
 			const aEff = a === undefined ? true : a;

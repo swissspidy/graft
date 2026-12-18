@@ -166,6 +166,20 @@ describe('compatibleSchema', () => {
 		expect(compatibleSchema(open, strMap, 'provides')).toBe(true);
 		expect(compatibleSchema(strMap, closed, 'provides')).toBe(true);
 	});
+
+	it('validates newly added properties against schema-valued before.additionalProperties', () => {
+		const before = { type: 'object', properties: { id: { type: 'integer' } }, additionalProperties: { type: 'string' } };
+		const incompatible = { type: 'object', properties: { id: { type: 'integer' }, count: { type: 'integer' } }, additionalProperties: { type: 'string' } };
+		const widened = { type: 'object', properties: { id: { type: 'integer' }, count: { type: ['string', 'integer'] } }, additionalProperties: { type: 'string' } };
+		const matching = { type: 'object', properties: { id: { type: 'integer' }, note: { type: 'string' } }, additionalProperties: { type: 'string' } };
+
+		expect(compatibleSchema(before, incompatible, 'accepts')).toBe(false);
+		expect(compatibleSchema(before, incompatible, 'provides')).toBe(false);
+		expect(compatibleSchema(before, widened, 'accepts')).toBe(true);
+		expect(compatibleSchema(before, widened, 'provides')).toBe(false);
+		expect(compatibleSchema(before, matching, 'accepts')).toBe(true);
+		expect(compatibleSchema(before, matching, 'provides')).toBe(true);
+	});
 });
 
 describe('applyMigrations', () => {
@@ -517,6 +531,31 @@ describe('upgrading a build whose UI format moved on', () => {
 		);
 		expect(badRegen.outcome).toBe('failed');
 		expect(badRegen.path.some((step) => step.state === 'regenerate' && step.note.includes('unsupported UI format (unknown/1.0)'))).toBe(true);
+	});
+
+	it('fails cleanly when a multi-step migration produces an intermediate build with an unregistered UI format', async () => {
+		const to = surfaceB((s) => {
+			s.capabilities['items.query'] = s.capabilities['items.list']!;
+			delete s.capabilities['items.list'];
+			s.capabilities['items.archive'] = s.capabilities['items.close']!;
+			delete s.capabilities['items.close'];
+			s.migrations = [
+				{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' },
+				{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.archive' },
+			];
+		});
+		registerUiFormat({
+			...format,
+			migrate: (build) => ({ ...build, ui: { protocol: 'unknown/2.0', catalogId: 'acme:unknown' } }),
+		});
+		try {
+			const build = await pageBuild();
+			expect(applyMigrations(build, to.migrations!)).toBeUndefined();
+			const result = await upgrade(build, to);
+			expect(result.outcome).toBe('failed');
+		} finally {
+			registerUiFormat(format);
+		}
 	});
 
 	it('ignores prototype property names in reanchorCandidates', async () => {

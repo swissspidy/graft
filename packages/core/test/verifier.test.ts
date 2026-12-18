@@ -282,6 +282,52 @@ describe('matchesRecord', () => {
 		expect(result.results[0]!.failures).toEqual(['The check views as "constructor", who is not in its fixtures.']);
 		expect(result.results[1]!.failures).toEqual(['Step 1: the build has no trigger "constructor".']);
 	});
+
+	it('does not read Object.prototype or pollute data on remove-row with a prototype key', async () => {
+		const build = await pageBuild();
+		build.checks = [
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ action: 'close', row: { title: 'Open A' } }],
+				expect: [{ text: 'ok' }],
+			},
+		];
+		const seenData: Record<string, unknown>[] = [];
+		const result = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: fakeSandbox(),
+			createCan,
+			snapshot: (_build, ctx) => {
+				seenData.push(ctx.data);
+				return {
+					texts: ['ok'],
+					tables: [],
+					actions: [
+						{
+							id: 'close',
+							label: 'Close',
+							available: true,
+							row: { id: 1, title: 'Open A' },
+							action: {
+								$action: true,
+								capability: 'items.close',
+								input: { id: 1 },
+								then: ['remove-row:constructor'],
+								row: { id: 1, title: 'Open A' },
+							},
+						},
+					],
+				};
+			},
+		});
+		expect(result.results[0]!.failures).toEqual([]);
+		expect(seenData).toHaveLength(2);
+		expect(Object.hasOwn(seenData[1]!, 'constructor')).toBe(false);
+	});
 });
 
 describe('expectationProblem', () => {
@@ -334,6 +380,11 @@ describe('expectationProblem', () => {
 		expect(expectationProblem({ refused: 'close', available: false })).toMatch(/unexpected key "available"/);
 		expect(expectationProblem({ cell: { column: 'Status', text: 'Open', color: 'red' } })).toMatch(/"cell" has unexpected key "color"/);
 		expect(expectationProblem({ run: { calls: 1, unknown: true } })).toMatch(/"run" has unexpected key "unknown"/);
+	});
+
+	it('rejects empty and multi-host expectations', () => {
+		expect(expectationProblem({})).toMatch(/empty/);
+		expect(expectationProblem({ item: { title: 'Open A' }, extraHost: { status: 'open' } })).toMatch(/checks one thing/);
 	});
 });
 

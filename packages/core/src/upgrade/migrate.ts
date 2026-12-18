@@ -1,4 +1,4 @@
-import { requireUiFormat } from '../build/format.ts';
+import { uiFormatOf } from '../build/format.ts';
 import type { Build, Value } from '../build/types.ts';
 import type { Migration } from '../surface/types.ts';
 
@@ -53,7 +53,7 @@ function applyOne(build: Build, migration: Migration): Build | undefined {
 	} else if (migration.kind === 'capability' || migration.kind === 'scope') {
 		base = { ...base, data: renameInData(build.data, migration.kind, migration.from, migration.to) };
 	}
-	return requireUiFormat(build).migrate(base, migration);
+	return uiFormatOf(build)?.migrate(base, migration);
 }
 
 /** Renames a capability or event in triggers: what they read and call, and what they run on. */

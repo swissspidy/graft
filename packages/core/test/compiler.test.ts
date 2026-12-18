@@ -8,6 +8,7 @@ import {
 	type Build,
 	type ModelClient,
 	type ModelRequest,
+	type UiFormat,
 } from '../src/index.ts';
 import { answerA2UI, type A2UIBuild } from '../../a2ui/src/index.ts';
 import { createCan, fakeSandbox, fixtures, pageBuild, spec, specSource, surface as baseSurface } from './fixtures/acme.ts';
@@ -219,6 +220,30 @@ describe('compileSpec', () => {
 		]);
 		expect(model.requests[1]!.prompt).toContain('unknown criterion "made-up-criterion"');
 		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
+	});
+
+	it('reports build-unknown-format instead of throwing when assemble produces an unregistered UI format', async () => {
+		const customFormat: UiFormat = {
+			name: 'Custom',
+			host: surface.host,
+			handles: () => false,
+			refs: () => ({ capabilities: [], scopes: [], catalog: {} }),
+			slotPropsUsed: () => [],
+			validate: () => [],
+			snapshot: () => ({ texts: [], tables: [], actions: [] }),
+			migrate: (build) => build,
+			compiler: {
+				system: () => 'system',
+				prompt: () => 'prompt',
+				schema: () => ({ type: 'object' }),
+				assemble: () => ({ value: { ui: { protocol: 'unknown/1', catalogId: 'unknown' }, data: {}, events: {} }, problems: [] }),
+				content: (build) => build.ui,
+			},
+		};
+		const model = scripted({ checks: [goodChecks], ui: [{}] });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format: customFormat, maxAttempts: 1 });
+		expect(result.ok).toBe(false);
+		expect(result.attempts[1]!.diagnostics.some((d) => d.code === 'build-unknown-format')).toBe(true);
 	});
 });
 
