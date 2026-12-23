@@ -52,16 +52,24 @@ export function outdatedA2UI(build: A2UIBuild): string | undefined {
 
 /** What the UI calls (event bindings), the scopes its `can` checks name, and the catalog it uses. */
 export function a2uiRefs(build: A2UIBuild): Pick<Refs, 'capabilities' | 'scopes' | 'catalog'> {
-	const catalog: Record<string, Set<string>> = {};
-	for (const { id: _id, component, ...props } of build.ui.components) {
-		const used = (catalog[component] ??= new Set());
+	const catalog = new Map<string, Set<string>>();
+	for (const item of Array.isArray(build.ui?.components) ? build.ui.components : []) {
+		if (!isObject(item) || typeof item.component !== 'string') {
+			continue;
+		}
+		const { id: _id, component, ...props } = item;
+		let used = catalog.get(component);
+		if (!used) {
+			used = new Set<string>();
+			catalog.set(component, used);
+		}
 		Object.keys(props).forEach((prop) => used.add(prop));
 	}
 	return {
-		capabilities: [...new Set(Object.values(build.events).map((event) => event.call))].sort(),
+		capabilities: [...new Set(Object.values(build.events ?? {}).map((event) => event.call))].sort(),
 		scopes: [...collectScopes(build.ui, new Set())].sort(),
 		catalog: Object.fromEntries(
-			Object.entries(catalog)
+			[...catalog.entries()]
 				.sort(([a], [b]) => a.localeCompare(b))
 				.map(([name, props]) => [name, [...props].sort()]),
 		),

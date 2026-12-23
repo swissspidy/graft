@@ -22,6 +22,9 @@ describe('readPointer', () => {
 		expect(readPointer(data, 'author/missing/deep')).toBeUndefined();
 		expect(readPointer(null, 'a')).toBeUndefined();
 		expect(readPointer('scalar', 'a')).toBeUndefined();
+		expect(readPointer(data, 'constructor')).toBeUndefined();
+		expect(readPointer(data, '__proto__/toString')).toBeUndefined();
+		expect(readPointer(data, 'toString')).toBeUndefined();
 	});
 });
 
@@ -44,16 +47,26 @@ describe('pureFunctions', () => {
 		expect(fns.if!({ condition: 0, then: 'yes', else: 'no' })).toBe('no');
 	});
 
-	it('handles string functions and guards replace against non-string or unsafe patterns', () => {
+	it('handles string functions and guards replace and join against ReDoS and blowup', () => {
 		expect(fns.contains!({ string: 'hello world', substring: 'world' })).toBe(true);
 		expect(fns.startsWith!({ string: 'hello', prefix: 'he' })).toBe(true);
 		expect(fns.endsWith!({ string: 'hello', suffix: 'lo' })).toBe(true);
 		expect(fns.lower!({ value: 'AbC' })).toBe('abc');
 		expect(fns.upper!({ value: 'AbC' })).toBe('ABC');
 		expect(fns.replace!({ value: 'foo-bar-foo', pattern: 'foo', with: 'baz' })).toBe('baz-bar-baz');
+		// Replacement is literal (no $& amplification).
+		expect(fns.replace!({ value: 'foo', pattern: 'foo', with: '$&$&' })).toBe('$&$&');
 		// Unsafe ReDoS or invalid pattern leaves text unchanged.
 		expect(fns.replace!({ value: 'aaaaaa!', pattern: '(a+)+$', with: 'x' })).toBe('aaaaaa!');
+		expect(fns.replace!({ value: 'a'.repeat(700), pattern: '^.*a.*a.*a.*b$', with: 'x' })).toBe('a'.repeat(700));
+		expect(fns.replace!({ value: 'a'.repeat(2_000), pattern: 'a{1,65535}a{1,65535}b', with: 'x' })).toBe('a'.repeat(2_000));
 		expect(fns.replace!({ value: 'abc', pattern: '(', with: 'x' })).toBe('abc');
+		// Inputs longer than MAX_REGEX_VALUE_CODE_POINTS are returned unchanged.
+		const overLimit = 'a'.repeat(4_097);
+		expect(fns.replace!({ value: overLimit, pattern: 'a', with: 'b' })).toBe(overLimit);
+		// Output growth in replace and join is capped.
+		expect((fns.replace!({ value: 'a'.repeat(1_000), pattern: 'a', with: 'b'.repeat(200) }) as string).length).toBeLessThanOrEqual(65_536);
+		expect((fns.join!({ values: Array.from({ length: 1_000 }, () => 'x'.repeat(200)), separator: '' }) as string).length).toBeLessThanOrEqual(65_536);
 		// Non-string pattern must not coerce to "undefined" and replace it.
 		expect(fns.replace!({ value: 'value is undefined here', pattern: undefined, with: 'X' })).toBe('value is undefined here');
 		expect(fns.replace!({ value: 'value is null here', pattern: null, with: 'X' })).toBe('value is null here');

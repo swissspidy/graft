@@ -157,3 +157,68 @@ describe('the extension manifest with the browser surface', () => {
 		});
 	});
 });
+
+describe('chrome sandbox and check describer hardening', () => {
+	it('rejects fixtures.users and null fixture items in the chrome sandbox, and isolates prototype trigger ids', async () => {
+		const { startChromeSandbox } = await import('../src/node/chrome-sandbox.ts');
+		const { FixtureError } = await import('@swissspidy/graft-core');
+		const sandbox = await startChromeSandbox();
+		await sandbox.prepare!(surface);
+		await expect(sandbox.seed({ users: [null] })).rejects.toThrow(FixtureError);
+		await expect(sandbox.seed({ users: [{ as: 'you', role: 'owner' }] })).rejects.toThrow(FixtureError);
+		await expect(sandbox.seed({ tabs: [null] })).rejects.toThrow(FixtureError);
+		await expect(sandbox.seed({ groups: [null] })).rejects.toThrow(FixtureError);
+		await expect(sandbox.seed({ bookmarks: [null] })).rejects.toThrow(FixtureError);
+
+		// A trigger named "constructor" must not read Object.prototype.constructor as TriggerState.
+		await sandbox.reset();
+		await sandbox.seed({ tabs: [{ title: 'Old', unused_days: 10 }] });
+		const staleBuild = JSON.parse(await read('builds/stale-tabs.json')) as Build;
+		const protoBuild: Build = {
+			...staleBuild,
+			triggers: {
+				constructor: {
+					schedule: { every: '1d' },
+					targets: { call: 'tabs.list', input: { unusedForDays: 7 }, items: 'tabs' },
+					call: 'tabs.close',
+					input: { id: { $target: 'id' } },
+				},
+			},
+		};
+		const run = await sandbox.fire!({
+			build: protoBuild,
+			trigger: 'constructor',
+			grant: ['tabs:read', 'tabs:write'],
+			limit: 5,
+			now: Date.now(),
+		});
+		expect(run.status).toBe('ok');
+		expect(run.calls).toHaveLength(1);
+	});
+
+	it('describes chrome and tasklet checks safely without throwing on malformed fixtures', async () => {
+		const { describeCheck } = await import('@swissspidy/graft-core');
+		const { chromeDescribers, describers, describersFor } = await import('../src/host/describe.ts');
+		expect(describersFor('chrome')).toBe(chromeDescribers);
+		expect(describersFor('browser')).toBe(describers);
+
+		for (const fixtures of [
+			{},
+			{ users: [null] },
+			{ users: 'x' },
+			{ users: 42 },
+			{ tasks: [null] },
+			{ tabs: [null] },
+			{ groups: [null, {}] },
+			{ bookmarks: [null, {}] },
+		]) {
+			const check = { criterion: 'c', view_as: 'you', fixtures, expect: [{ text: 'ok' }] };
+			expect(() => describeCheck(check, describers)).not.toThrow();
+			expect(() => describeCheck(check, chromeDescribers)).not.toThrow();
+		}
+		// Empty chrome fixtures must not say "no tasks".
+		expect(chromeDescribers.fixtures!({})).toBeUndefined();
+		expect(describers.fixtures!({})).toBeUndefined();
+		expect(chromeDescribers.fixtures!({ groups: [{}] })).not.toContain('undefined');
+	});
+});

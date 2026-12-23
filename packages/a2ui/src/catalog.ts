@@ -1,6 +1,16 @@
-import { BASIC_FUNCTIONS, Catalog, ChildListSchema, ChildSchema, createFunctionImplementation, type ComponentApi, type DataContext, type FunctionImplementation } from '@a2ui/web_core/v1_0';
+import {
+	A2uiExpressionError,
+	BASIC_FUNCTIONS,
+	Catalog,
+	ChildListSchema,
+	ChildSchema,
+	createFunctionImplementation,
+	type ComponentApi,
+	type DataContext,
+	type FunctionImplementation,
+} from '@a2ui/web_core/v1_0';
 import { z } from 'zod';
-import { pureFunctions, writesLoaded } from './functions.ts';
+import { pureFunctions, safePattern, writesLoaded } from './functions.ts';
 
 export { readPointer } from './functions.ts';
 
@@ -161,6 +171,112 @@ export interface CatalogOptions<T extends ComponentApi = ComponentApi> extends C
 	implement?: (apis: ComponentApi[]) => T[];
 }
 
+/** A2UI basic functions excluded from Graft: every external effect must go through the capability gateway. */
+const BLOCKED_BASIC_FUNCTIONS = new Set(['openUrl']);
+const MAX_CURRENCY_FORMAT_CACHE = 64;
+const MAX_DATE_PATTERN_LENGTH = 256;
+const currencyFormatCache = new Map<string, Intl.NumberFormat>();
+const currencyCodeFormatCache = new Map<string, Intl.NumberFormat>();
+
+function cachedFormatter(cache: Map<string, Intl.NumberFormat>, key: string, create: () => Intl.NumberFormat): Intl.NumberFormat {
+	const existing = cache.get(key);
+	if (existing) {
+		cache.delete(key);
+		cache.set(key, existing);
+		return existing;
+	}
+	const created = create();
+	if (cache.size >= MAX_CURRENCY_FORMAT_CACHE) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) {
+			cache.delete(oldest);
+		}
+	}
+	cache.set(key, created);
+	return created;
+}
+
+function formatCurrencyBounded(value: unknown, currencyInput: unknown, decimals = 2, grouping?: boolean): string {
+	const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+	if (!Number.isFinite(num)) {
+		return '';
+	}
+	const currency = String(currencyInput).toUpperCase();
+	const useGrouping = grouping ?? true;
+	const key = `${currency}:${decimals}:${useGrouping}`;
+	try {
+		const formatter = cachedFormatter(
+			currencyFormatCache,
+			key,
+			() =>
+				new Intl.NumberFormat('en-US', {
+					style: 'currency',
+					currency,
+					minimumFractionDigits: decimals,
+					maximumFractionDigits: decimals,
+					useGrouping,
+				}),
+		);
+		return formatter.format(num);
+	} catch {
+		const fallback = cachedFormatter(
+			currencyCodeFormatCache,
+			`${decimals}:${useGrouping}`,
+			() =>
+				new Intl.NumberFormat('en-US', {
+					style: 'currency',
+					currency: 'USD',
+					currencyDisplay: 'code',
+					minimumFractionDigits: decimals,
+					maximumFractionDigits: decimals,
+					useGrouping,
+				}),
+		);
+		return fallback
+			.formatToParts(num)
+			.map((part) => (part.type === 'currency' ? currency.slice(0, 32) : part.value))
+			.join('');
+	}
+}
+
+function hardenBasicFunction(impl: FunctionImplementation): FunctionImplementation {
+	if (impl.name === 'regex') {
+		return createFunctionImplementation(
+			{ name: impl.name, returnType: impl.returnType, schema: impl.schema },
+			((args: Record<string, unknown>, context: DataContext) => {
+				if (!safePattern(args.pattern)) {
+					throw new A2uiExpressionError(`Invalid or unsafe regex pattern: ${String(args.pattern)}`, 'regex');
+				}
+				return impl.execute(args as never, context);
+			}) as never,
+		);
+	}
+	if (impl.name === 'formatCurrency') {
+		return createFunctionImplementation(
+			{ name: impl.name, returnType: impl.returnType, schema: impl.schema },
+			((args: Record<string, unknown>) =>
+				formatCurrencyBounded(
+					args.value,
+					args.currency,
+					typeof args.decimals === 'number' ? args.decimals : 2,
+					typeof args.grouping === 'boolean' ? args.grouping : undefined,
+				)) as never,
+		);
+	}
+	if (impl.name === 'formatDate') {
+		return createFunctionImplementation(
+			{ name: impl.name, returnType: impl.returnType, schema: impl.schema },
+			((args: Record<string, unknown>, context: DataContext) => {
+				if (typeof args.format === 'string' && args.format.length > MAX_DATE_PATTERN_LENGTH) {
+					return '';
+				}
+				return impl.execute(args as never, context);
+			}) as never,
+		);
+	}
+	return impl;
+}
+
 /** The Graft catalog for one host, viewer and moment. */
 export function createGraftCatalog<T extends ComponentApi = ComponentApi>({ id, components = [], without = [], implement, ...context }: CatalogOptions<T>): Catalog<T> {
 	const byName = new Map(BASE_COMPONENTS.filter((c) => !without.includes(c.name)).map((c) => [c.name, c]));
@@ -170,5 +286,6 @@ export function createGraftCatalog<T extends ComponentApi = ComponentApi>({ id, 
 	const apis = [...byName.values()];
 	const ours = graftFunctions(context);
 	const names = new Set(ours.map((f) => f.name));
-	return new Catalog<T>(id, PROTOCOL_VERSION, implement ? implement(apis) : (apis as T[]), [...BASIC_FUNCTIONS.filter((f) => !names.has(f.name)), ...ours]);
+	const basic = BASIC_FUNCTIONS.filter((f) => !BLOCKED_BASIC_FUNCTIONS.has(f.name) && !names.has(f.name)).map(hardenBasicFunction);
+	return new Catalog<T>(id, PROTOCOL_VERSION, implement ? implement(apis) : (apis as T[]), [...basic, ...ours]);
 }

@@ -69,9 +69,17 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 	}
 
 	// Mount.
-	const slot = Object.hasOwn(surface.slots, build.mount.slot) ? surface.slots[build.mount.slot] : undefined;
+	const { slot: slotId, ...mountOptions } = build.mount;
+	const slot = Object.hasOwn(surface.slots, slotId) ? surface.slots[slotId] : undefined;
 	if (!slot) {
-		error('build-unknown-slot', '/mount/slot', `Unknown slot "${build.mount.slot}".`);
+		error('build-unknown-slot', '/mount/slot', `Unknown slot "${slotId}".`);
+	} else if (slot.options !== undefined) {
+		const validateMountOptions = compileSchema(slot.options);
+		if (!validateMountOptions(mountOptions)) {
+			for (const mountError of validateMountOptions.errors ?? []) {
+				error('build-mount-invalid-options', `/mount${schemaErrorPath(mountError)}`, describeSchemaError(mountError, '/mount', '"mount"'));
+			}
+		}
 	}
 	const slotProps = slot && typeof slot.provides === 'object' ? Object.keys((slot.provides.properties as object | undefined) ?? {}) : [];
 

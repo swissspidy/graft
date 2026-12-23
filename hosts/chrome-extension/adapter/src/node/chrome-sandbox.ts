@@ -69,6 +69,9 @@ export class FakeTabs implements Tabs {
 	seed(fixtures: TabFixture[], now: number): void {
 		const titles = new Set<string>();
 		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+				throw new FixtureError('Every tab must be an object with a "title".');
+			}
 			if (typeof fixture.title !== 'string' || fixture.title === '') {
 				throw new FixtureError('Every tab needs a "title".');
 			}
@@ -90,6 +93,9 @@ export class FakeTabs implements Tabs {
 
 	seedGroups(fixtures: GroupFixture[]): void {
 		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+				throw new FixtureError('Every tab group must be an object.');
+			}
 			const title = typeof fixture.title === 'string' ? fixture.title : '';
 			const color = typeof fixture.color === 'string' && GROUP_COLORS.has(fixture.color) ? (fixture.color as TabGroupColor) : 'grey';
 			const collapsed = fixture.collapsed === true;
@@ -109,6 +115,9 @@ export class FakeTabs implements Tabs {
 
 	seedBookmarks(fixtures: BookmarkFixture[]): void {
 		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+				throw new FixtureError('Every bookmark must be an object with a "title".');
+			}
 			if (typeof fixture.title !== 'string' || fixture.title === '') {
 				throw new FixtureError('Every bookmark needs a "title".');
 			}
@@ -223,7 +232,7 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 	const tabs = new FakeTabs();
 	let surface: Surface | undefined;
 	// What each trigger acted on (`once`), until the next reset.
-	let states: Record<string, TriggerState> = {};
+	const states = new Map<string, TriggerState>();
 	const current = () => {
 		if (!surface) {
 			throw new Error('The sandbox was not prepared with a surface.');
@@ -237,7 +246,7 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 		},
 		async reset() {
 			tabs.reset();
-			states = {};
+			states.clear();
 		},
 		async seed(fixtures) {
 			const { tabs: tabList = [], groups: groupList = [], bookmarks: bookmarkList = [], ...rest } = fixtures as {
@@ -245,7 +254,7 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 				groups?: unknown;
 				bookmarks?: unknown;
 			};
-			const unknown = Object.keys(rest).filter((key) => key !== 'users');
+			const unknown = Object.keys(rest);
 			if (unknown.length > 0) {
 				throw new FixtureError(`The browser has no fixtures called ${unknown.map((k) => `"${k}"`).join(', ')}: only "tabs", "groups", and "bookmarks".`);
 			}
@@ -348,11 +357,11 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 				surface: current(),
 				trigger: options.trigger,
 				perform: tabsPerform(tabs, () => options.now),
-				state: states[key] ?? { specHash: options.build.spec.hash, failures: 0, handled: [] },
+				state: states.get(key) ?? { specHash: options.build.spec.hash, failures: 0, handled: [] },
 				now: options.now,
 				...(subject !== undefined ? { subject } : {}),
 			});
-			states[key] = state;
+			states.set(key, state);
 			return run;
 		},
 		close: async () => {},

@@ -46,6 +46,8 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
 	return new SurfaceModel('graft', catalog, undefined, undefined, false, dataModel, undefined, undefined, PROTOCOL_VERSION);
 }
 
+const MAX_VISITS = 5_000;
+
 /**
  * Sets `initial` (once) or `computed` (on every change) in the model, each
  * key seeing the ones before it. Values are copied: a literal object would
@@ -53,7 +55,10 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
  * Unchanged values are skipped so live subscribers are not notified again.
  */
 export function seed(root: DataContext, values: Record<string, unknown> | undefined, loaded: ReadonlySet<string> = new Set(['slot'])): void {
-	for (const [key, value] of Object.entries(values ?? {})) {
+	if (!values || typeof values !== 'object' || Array.isArray(values)) {
+		return;
+	}
+	for (const [key, value] of Object.entries(values)) {
 		if (key === '' || loaded.has(key)) {
 			continue;
 		}
@@ -124,7 +129,11 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		drawer.problem(`The surface uses the catalog "${build.ui.catalogId}"; this host draws "${host.catalogId}".`);
 		return;
 	}
-	const components = new Map(build.ui.components.map((component) => [component.id, component]));
+	const components = new Map(
+		(Array.isArray(build.ui.components) ? build.ui.components : [])
+			.filter((component): component is A2UIComponent => Boolean(component) && typeof component === 'object' && !Array.isArray(component) && typeof component.id === 'string')
+			.map((component) => [component.id, component]),
+	);
 	const cellOf = host.cell ?? defaultCell;
 	// Every source the build declares, loaded or not: one whose call failed is still the host's to fill.
 	const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(ctx.data)]);
@@ -149,7 +158,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
 			drawer.problem(`"${pointer}" is loaded by the host, so nothing entered or set can write to it.`);
 		} else if (pointer?.startsWith('/')) {
-			dataModel.set(pointer, value ?? null);
+			safely(`Setting "${pointer}"`, () => dataModel.set(pointer, value ?? null));
 		} else {
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}
@@ -158,7 +167,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 
 	const event = (action: { event?: { name?: string; context?: Record<string, unknown> } } | undefined, at: DataContext, row: unknown): Action | undefined => {
 		const name = action?.event?.name;
-		const binding = name ? build.events[name] : undefined;
+		const binding = name && Object.hasOwn(build.events, name) ? build.events[name] : undefined;
 		if (!name || !binding) {
 			drawer.problem(name ? `The action event "${name}" is not bound to a capability.` : 'An action has no event.');
 			return undefined;
@@ -188,7 +197,16 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 
 	const seen = new Set<string>();
 	const seenHidden = new Set<string>();
+	let visits = 0;
+	let budgetReported = false;
 	const visit = (id: string, at: DataContext, row: unknown, hidden = false): void => {
+		if (++visits > MAX_VISITS) {
+			if (!budgetReported) {
+				budgetReported = true;
+				drawer.problem(`The surface exceeded ${MAX_VISITS} rendered components.`);
+			}
+			return;
+		}
 		const component = components.get(id);
 		if (!component) {
 			drawer.problem(`The surface has no component "${id}".`);
@@ -287,7 +305,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		const outer = drawer;
 		for (const { item, at } of items) {
 			const texts: string[] = [];
-			const cells: Record<string, { text: string }> = {};
+			const cells: Record<string, { text: string }> = Object.create(null);
 			const actions: DrawnButton[] = [];
 			let drawn = false;
 			drawer = {

@@ -43,5 +43,23 @@ describe('regex patterns', () => {
 
 	it('accepts an anchored pattern', async () => {
 		expect(unsafe(validateA2UI(await patternBuild('^\\s*\\S+\\s+\\S+\\s+\\S'), surface, host))).toEqual([]);
+		expect(unsafe(validateA2UI(await patternBuild('^[\\s\\S]{71,}$'), surface, host))).toEqual([]);
+		expect(unsafe(validateA2UI(await patternBuild('^[^a-zA-Z]*[A-Z][^a-z]*$'), surface, host))).toEqual([]);
+		expect(unsafe(validateA2UI(await patternBuild('^.*foo$'), surface, host))).toEqual([]);
+	});
+
+	it('refuses polynomial and large bounded-quantifier ReDoS patterns', async () => {
+		for (const pattern of [
+			'^.*a.*a.*a.*b$',
+			'(?:.*a)(?:.*a)b',
+			'a{1,65535}a{1,65535}b',
+			'a{0,65535}b',
+			'(a{1,100}){1,100}',
+			'(a|a){1,100}',
+			'.*b$',
+			'a+b',
+		]) {
+			expect(unsafe(validateA2UI(await patternBuild(pattern), surface, host)), pattern).toHaveLength(1);
+		}
 	});
 });
