@@ -11,9 +11,11 @@ export function toTab(tab: chrome.tabs.Tab): Tab {
 		id: tab.id ?? -1,
 		title: tab.title ?? '',
 		url: tab.url ?? '',
+		...(typeof tab.pendingUrl === 'string' && tab.pendingUrl.length > 0 ? { pendingUrl: tab.pendingUrl } : {}),
 		pinned: tab.pinned,
 		active: tab.active,
 		...(typeof (tab as { lastAccessed?: number }).lastAccessed === 'number' ? { lastAccessed: (tab as { lastAccessed?: number }).lastAccessed! } : {}),
+		...(typeof tab.groupId === 'number' && tab.groupId >= 0 ? { groupId: tab.groupId } : {}),
 	};
 }
 
@@ -83,7 +85,11 @@ export function chromeTabs(): Tabs {
 			await browser.tabs.ungroup(tabIds as [number, ...number[]]);
 		},
 		async listBookmarks(options) {
-			const nodes = options?.query ? await browser.bookmarks.search(options.query) : flattenBookmarks(await browser.bookmarks.getTree());
+			const nodes = options?.url
+				? await browser.bookmarks.search({ url: options.url })
+				: options?.query
+					? await browser.bookmarks.search(options.query)
+					: flattenBookmarks(await browser.bookmarks.getTree());
 			const bookmarks: Bookmark[] = nodes
 				.filter((n): n is chrome.bookmarks.BookmarkTreeNode & { url: string } => typeof n.url === 'string' && n.url.length > 0)
 				.map((n) => ({
@@ -93,6 +99,18 @@ export function chromeTabs(): Tabs {
 					parentId: n.parentId ?? null,
 				}));
 			return options?.limit !== undefined ? bookmarks.slice(0, options.limit) : bookmarks;
+		},
+		async getBookmark(id) {
+			let existing: chrome.bookmarks.BookmarkTreeNode | undefined;
+			try {
+				[existing] = await browser.bookmarks.get(id);
+			} catch {
+				return undefined;
+			}
+			if (!existing || !existing.url) {
+				return undefined;
+			}
+			return { id: existing.id, title: existing.title, url: existing.url, parentId: existing.parentId ?? null };
 		},
 		async createBookmark(title, url) {
 			const created = await browser.bookmarks.create({ title, url });

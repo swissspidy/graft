@@ -52,6 +52,9 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 	}
 	if (browserSurface) {
 		Object.values(browserModel(browserSurface).permissions).flat().forEach((permission) => permissions.add(permission));
+		// On-demand discovery of site-offered <link rel="graft-spec|graft-bundle"> tags (ADR 0021), without <all_urls>.
+		permissions.add('activeTab');
+		permissions.add('scripting');
 		if (target === 'chrome') {
 			permissions.add('sidePanel');
 		}

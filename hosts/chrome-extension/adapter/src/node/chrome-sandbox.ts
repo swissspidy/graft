@@ -130,8 +130,25 @@ export class FakeTabs implements Tabs {
 		}
 	}
 
+	private withGroup(tab: Tab): Tab {
+		const group = this.groups.find((g) => g.tabIds.includes(tab.id));
+		return group ? { ...tab, groupId: group.id } : { ...tab };
+	}
+
+	setPendingUrl(id: number, pendingUrl: string | undefined): void {
+		const tab = this.tabs.find((t) => t.id === id);
+		if (!tab) {
+			return;
+		}
+		if (pendingUrl === undefined) {
+			delete tab.pendingUrl;
+		} else {
+			tab.pendingUrl = pendingUrl;
+		}
+	}
+
 	all(): Tab[] {
-		return [...this.tabs];
+		return this.tabs.map((tab) => this.withGroup(tab));
 	}
 
 	allGroups(): StoredGroup[] {
@@ -147,7 +164,8 @@ export class FakeTabs implements Tabs {
 	}
 
 	async get(id: number): Promise<Tab | undefined> {
-		return this.tabs.find((tab) => tab.id === id);
+		const found = this.tabs.find((tab) => tab.id === id);
+		return found ? this.withGroup(found) : undefined;
 	}
 
 	async remove(id: number): Promise<void> {
@@ -200,10 +218,19 @@ export class FakeTabs implements Tabs {
 		this.groups = this.groups.filter((g) => g.tabIds.length > 0);
 	}
 
-	async listBookmarks(options?: { query?: string; limit?: number }): Promise<Bookmark[]> {
+	async listBookmarks(options?: { query?: string; url?: string; limit?: number }): Promise<Bookmark[]> {
 		const q = options?.query?.toLowerCase();
-		const filtered = q ? this.bookmarks.filter((b) => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q)) : this.bookmarks;
+		const filtered = options?.url !== undefined
+			? this.bookmarks.filter((b) => b.url === options.url)
+			: q
+				? this.bookmarks.filter((b) => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q))
+				: this.bookmarks;
 		return options?.limit !== undefined ? filtered.slice(0, options.limit) : [...filtered];
+	}
+
+	async getBookmark(id: string): Promise<Bookmark | undefined> {
+		const found = this.bookmarks.find((b) => b.id === id);
+		return found ? { ...found } : undefined;
 	}
 
 	async createBookmark(title: string, url: string): Promise<{ id: string; title: string; url: string }> {

@@ -160,9 +160,24 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		section.dataset.id = item.id;
 		const heading = el('h2', item.title);
 		heading.id = `customization-${index}`;
-		const fromLabel = item.from === 'packaged' ? 'shipped with the extension' : item.from === 'user' ? 'installed by you' : item.from;
+		const fromLabel = item.origin
+			? `offered by ${item.origin}`
+			: item.from === 'packaged'
+				? 'shipped with the extension'
+				: item.from === 'user'
+					? 'installed by you'
+					: item.from;
 		section.append(heading, el('p', `In ${item.slot}. From: ${fromLabel}.`));
 		section.append(el('h3', 'It may'));
+		if (item.origin) {
+			section.append(
+				el(
+					'p',
+					`Limited to ${item.origin}: it cannot see or change tabs, tab groups or bookmarks on other sites, and the site cannot read what is shown in the side panel.`,
+					'muted',
+				),
+			);
+		}
 		const permissions = el('ul');
 		item.permissions.forEach((p) => permissions.append(el('li', p.title)));
 		section.append(permissions);
@@ -175,7 +190,12 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			item.triggers.forEach((trigger) => triggers.append(drawTrigger(item, trigger, index)));
 			section.append(triggers);
 		}
-		section.append(el('h3', 'Checked before it was shipped'));
+		section.append(el('h3', item.from === 'packaged' ? 'Checked before it was shipped' : 'Verification checks'));
+		if (item.origin && item.buildSource === 'bundle') {
+			section.append(el('p', 'The site supplied this build and its checks. This extension re-ran the checks in its own sandbox; review them before approving.', 'muted'));
+		} else if (item.origin && item.buildSource === 'compiled') {
+			section.append(el('p', 'This extension built this and wrote its checks from the site’s spec, then ran them in its own sandbox.', 'muted'));
+		}
 		const criteria = el('ul');
 		for (const criterion of item.criteria) {
 			const li = el('li', criterion.text);
@@ -188,7 +208,8 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		if (item.preview) {
 			section.append(drawPreview(item, index));
 		}
-		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : 'Approved: shown in the app.') : 'Waiting for approval.', 'status');
+		const approvedText = item.origin ? `Approved: shown in the side panel for ${item.origin}.` : 'Approved: shown in the app.';
+		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : approvedText) : 'Waiting for approval.', 'status');
 		status.id = `customization-${index}-status`;
 		// Every section has the same button labels: which customization it is for, and its state, describe it.
 		section.append(
@@ -196,11 +217,16 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			button(
 				item.approved ? 'Revoke' : 'Approve',
 				`${item.id}/approval`,
-				() => send(item.approved ? { type: 'revoke', id: item.id } : { type: 'approve', id: item.id, specHash: item.specHash }),
+				() =>
+					send(
+						item.approved
+							? { type: 'revoke', id: item.id }
+							: { type: 'approve', id: item.id, specHash: item.specHash, ...(item.buildHash ? { buildHash: item.buildHash } : {}) },
+					),
 				{ describedBy: `${heading.id} ${status.id}` },
 			),
 		);
-		if (item.from === 'user') {
+		if (item.from !== 'packaged') {
 			section.append(
 				button('Remove', `${item.id}/remove`, () => send({ type: 'remove', id: item.id }), { secondary: true, describedBy: heading.id }),
 			);
@@ -234,7 +260,8 @@ function drawActivity(loaded: ActivityReply | Error): void {
 		li.dataset.entry = entry.id;
 		const who = entry.source.kind === 'trigger' ? `on its own (${entry.source.trigger})` : entry.source.kind === 'undo' ? 'undone by you' : 'by you';
 		const outcome = entry.outcome === 'ok' ? '' : entry.outcome === 'refused' ? ` Refused: ${entry.error ?? entry.code}` : ` Failed: ${entry.error ?? entry.code}`;
-		const text = el('span', `${time(entry.at)}, ${entry.title}, ${who}: ${entry.text}.${outcome}`);
+		const siteNote = entry.customization.startsWith('site:') && entry.origin ? ` On ${entry.origin}.` : '';
+		const text = el('span', `${time(entry.at)}, ${entry.title}, ${who}: ${entry.text}.${siteNote}${outcome}`);
 		text.id = `entry-${entry.id}`;
 		li.append(text);
 		if (entry.undo?.done) {
@@ -938,8 +965,16 @@ function setupAuthoring(): void {
 const load = <M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['type']] | Error> =>
 	send(message).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
 
+let drawSeq = 0;
+let storageTimer: ReturnType<typeof setTimeout> | undefined;
+
 async function draw(fallback?: string): Promise<void> {
+	clearTimeout(storageTimer);
+	const mine = ++drawSeq;
 	const [list, activity] = await Promise.all([load({ type: 'list' }), load({ type: 'activity' })]);
+	if (mine !== drawSeq) {
+		return;
+	}
 	// Read focus just before the controls are replaced, not before the replies were asked for: the person may have
 	// moved it meanwhile. It stays on whichever button has it now; the pressed one gets it back only if focus is on
 	// the page itself.
@@ -952,6 +987,15 @@ async function draw(fallback?: string): Promise<void> {
 		[...document.querySelectorAll<HTMLButtonElement>('button[data-key]')].find((b) => b.dataset.key === wanted)?.focus();
 	}
 }
+
+browser.storage?.onChanged?.addListener((changes, area) => {
+	if (area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs'].some((key) => key in changes)) {
+		clearTimeout(storageTimer);
+		storageTimer = setTimeout(() => {
+			void draw();
+		}, 150);
+	}
+});
 
 // Register WebMCP tools when document.modelContext (or navigator.modelContext) is available.
 const modelContext =

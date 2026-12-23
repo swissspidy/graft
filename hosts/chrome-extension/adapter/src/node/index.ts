@@ -21,4 +21,4 @@ export {
 export { startTasklet, type TaskletServer, type TaskletVersion } from '../../../fixtures/tasklet/server.ts';
 export { upgradeAfterDrift } from './upgrade.ts';
 export { FakeTabs, PERSON, startChromeSandbox, verifyInChrome, type ChromeSandbox } from './chrome-sandbox.ts';
-export type { Build, Surface } from '@swissspidy/graft-core';
+export { buildHash, type Build, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';

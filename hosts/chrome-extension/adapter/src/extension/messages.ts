@@ -1,6 +1,7 @@
 import type { Surface, TriggerRun } from '@swissspidy/graft-core';
 import type { ViewNode } from '../host/a2ui.ts';
 import type { Activity } from '../host/activity.ts';
+import type { OfferErrorCode, OfferKind, OfferProblem } from '../host/offers.ts';
 import type { Anchor } from '../host/surface.ts';
 
 /**
@@ -20,7 +21,9 @@ export type ContentMessage =
 export type PanelMessage =
 	| { type: 'panel-mounts' }
 	| { type: 'panel-render'; id: string; state?: Record<string, unknown> }
-	| { type: 'panel-act'; id: string; key: string; state?: Record<string, unknown> };
+	| { type: 'panel-act'; id: string; key: string; state?: Record<string, unknown> }
+	| { type: 'panel-offers'; tabId?: number }
+	| { type: 'panel-offer-add'; tabId: number; kind: OfferKind; url: string; integrity: string };
 
 export type AuthoringProvider = 'gemini' | 'anthropic' | 'openai';
 
@@ -37,7 +40,7 @@ export type OptionsMessage =
 	| { type: 'remove'; id: string }
 	| { type: 'authoring-config' }
 	| { type: 'save-authoring-config'; config: Partial<AuthoringConfig> }
-	| { type: 'approve'; id: string; specHash?: string }
+	| { type: 'approve'; id: string; specHash?: string; buildHash?: string }
 	| { type: 'revoke'; id: string }
 	| { type: 'activity' }
 	| { type: 'undo'; entry: string }
@@ -61,6 +64,44 @@ export interface PanelInfo {
 	id: string;
 	title: string;
 	preview?: boolean;
+	/** For a site-offered customization (ADR 0021): the origin that offered it. */
+	origin?: string;
+	/** Content hash of the verified build currently mounted, so views reset if replaced. */
+	buildHash?: string;
+}
+
+/** A `<link rel="graft-spec|graft-bundle">` discovered on the active page (ADR 0021). */
+export interface SiteOfferInfo {
+	kind: OfferKind;
+	url: string;
+	integrity: string;
+	title?: string;
+	error?: OfferProblem;
+	/** Whether this exact offer is already added for this origin. */
+	installed?: { id: string; status: 'pending' | 'approved' };
+}
+
+export interface PanelOffersReply {
+	tabId?: number;
+	origin?: string;
+	offers: SiteOfferInfo[];
+	/** True when safe mode suppresses site-offer discovery and installation. */
+	safeMode?: boolean;
+	/** True when the extension needs `activeTab` (toolbar click) to inspect this tab. */
+	needsPermission?: boolean;
+	/** Whether an AI provider API key is configured (boolean only; never the key). */
+	hasModel?: boolean;
+	error?: OfferProblem;
+}
+
+export interface PanelOfferAddReply {
+	id: string;
+	title: string;
+	origin: string;
+	specHash: string;
+	buildSource: 'compiled' | 'bundle';
+	cached: boolean;
+	status: 'pending' | 'already-pending' | 'already-approved';
 }
 
 export interface RenderReply {
@@ -91,9 +132,15 @@ export interface Listed {
 	id: string;
 	/** Hash of the spec version currently shown on the options page (binds Approve to what was reviewed). */
 	specHash: string;
+	/** Content hash of the verified build currently shown (prevents approving a swapped build of the same spec). */
+	buildHash?: string;
 	title: string;
 	/** Where it came from. */
 	from: string;
+	/** For a site-offered customization (ADR 0021): the offering origin it is scoped to. */
+	origin?: string;
+	/** For a site-offered customization: compiled locally from the spec, or a site-supplied bundle. */
+	buildSource?: 'compiled' | 'bundle';
 	slot: string;
 	permissions: Array<{ scope: string; title: string }>;
 	criteria: Array<{ text: string; checks: string[] }>;
@@ -152,4 +199,4 @@ export interface OptionsReplies {
 	preview: null;
 }
 
-export type Reply<T> = { ok: true; value: T } | { ok: false; error: string };
+export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferErrorCode };

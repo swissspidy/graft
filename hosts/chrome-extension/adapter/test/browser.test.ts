@@ -106,9 +106,9 @@ describe('the stale-tabs example', () => {
 });
 
 describe('the extension manifest with the browser surface', () => {
-	it('asks for the tabs, tabGroups, bookmarks, side panel and alarms permissions its surface needs, and the newer Chrome', () => {
+	it('asks for the tabs, tabGroups, bookmarks, side panel, activeTab, scripting and alarms permissions its surface needs, and the newer Chrome', () => {
 		const manifest = extensionManifest([tasklet, surface], '0.0.1');
-		expect(manifest.permissions).toEqual(['alarms', 'bookmarks', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
+		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
 		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(manifest.side_panel).toEqual({ default_path: 'sidepanel.html' });
 		expect(manifest.background).toEqual({ service_worker: 'background.js', type: 'module' });
@@ -124,7 +124,7 @@ describe('the extension manifest with the browser surface', () => {
 			versionName: '0.1.0.20261217-abc',
 			updateUrl: 'https://swissspidy.github.io/graft/firefox-extension/updates.json',
 		});
-		expect(manifest.permissions).toEqual(['alarms', 'bookmarks', 'storage', 'tabGroups', 'tabs']);
+		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'scripting', 'storage', 'tabGroups', 'tabs']);
 		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(manifest.background).toEqual({ scripts: ['background.js'], type: 'module' });
 		expect(manifest.sidebar_action).toEqual({ default_panel: 'sidepanel.html', default_title: 'Graft' });

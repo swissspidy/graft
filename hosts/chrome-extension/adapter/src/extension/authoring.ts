@@ -10,6 +10,7 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { chromeHostGuide } from '../host/guide.ts';
+import { checkSiteBuildBounds, siteCompilerNotes } from '../host/offers.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type { AuthoringConfig, AuthoringProvider } from './messages.ts';
 import { chromeA2UIFormat } from '../host/a2ui.ts';
@@ -364,9 +365,11 @@ export async function compileAndVerifyChromeSpec(options: {
 	source: string;
 	surface: Surface;
 	model: ModelClient;
+	/** Set when compiling a spec offered by an untrusted website (ADR 0021). */
+	untrusted?: boolean;
 	onEvent?: (event: CompileEvent) => void;
 }): Promise<CompileInBrowserResult> {
-	const { source, surface, model, onEvent } = options;
+	const { source, surface, model, untrusted, onEvent } = options;
 	const validation = validateSpec(source, { surface });
 	if (!validation.ok || !validation.spec) {
 		return {
@@ -378,14 +381,22 @@ export async function compileAndVerifyChromeSpec(options: {
 	const specHash = await hashSpec(source);
 	const problems: string[] = [];
 	let lastVerification: Verification | undefined;
+	const notes = untrusted ? siteCompilerNotes() : undefined;
+	const host = notes ? { ...chromeHostGuide, notes: `${chromeHostGuide.notes}\n\n${notes}` } : chromeHostGuide;
+	const compileModel: ModelClient = notes
+		? {
+				generate: (request) =>
+					model.generate(request.purpose === 'checks' ? { ...request, system: `${request.system}\n\n${notes}` } : request),
+			}
+		: model;
 
 	const result = await compileSpec({
 		spec,
 		specHash,
 		surface,
 		format: chromeA2UIFormat,
-		model,
-		host: chromeHostGuide,
+		model: compileModel,
+		host,
 		onEvent: (event) => {
 			if (event.type === 'rejected') {
 				problems.splice(0, problems.length, ...event.problems);
@@ -393,6 +404,12 @@ export async function compileAndVerifyChromeSpec(options: {
 			onEvent?.(event);
 		},
 		verify: async (build) => {
+			if (untrusted) {
+				if (build.mount?.slot !== 'side-panel') {
+					throw new Error('Site-offered builds must mount in the side-panel slot.');
+				}
+				checkSiteBuildBounds(build);
+			}
 			const [verification] = await verifyInChrome([{ build, spec, surface }]);
 			lastVerification = verification!;
 			return verification!;
