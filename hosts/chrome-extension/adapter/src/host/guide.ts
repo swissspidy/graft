@@ -17,6 +17,7 @@ export const hostGuide: HostGuide = {
 export const chromeHostGuide: HostGuide = {
 	ui: 'A2UI',
 	notes: chromeA2UINotes,
+	implicitUsers: ['you'],
 	fixtures: `A JSON object:
 {"tabs": [{"title": "<unique title>", "url": "<http(s) address, default https://example.com/<title>>", "pinned": <true|false, default false>, "active": <true|false, default false>, "unused_days": <days since the tab was last used, default 0>}],
  "groups": [{"title": "<title>", "color": "grey|blue|red|yellow|green|pink|purple|cyan|orange", "collapsed": <true|false>, "tabs": ["<tab title>", ...]}],

@@ -41,6 +41,11 @@ export interface HostGuide {
 	ui: string;
 	/** Anything else the compiler should know about building the UI for this host. */
 	notes?: string;
+	/**
+	 * Viewer aliases the host's sandbox always provides without being listed in
+	 * a check's `fixtures.users` (for example `['you']` on a single-person host).
+	 */
+	implicitUsers?: readonly string[];
 }
 
 export interface CompileOptions {

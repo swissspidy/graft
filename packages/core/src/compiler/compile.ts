@@ -71,7 +71,7 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 			const assembled = assembleChecks(response.output);
 			const problems = [...assembled.problems];
 			if (assembled.value) {
-				problems.push(...checkProblems(assembled.value, spec.criteria.map((c) => c.id)));
+				problems.push(...checkProblems(assembled.value, spec.criteria.map((c) => c.id), host.implicitUsers));
 			}
 			attempts.push({ phase: 'checks', problems, diagnostics: [] });
 			if (problems.length === 0) {
@@ -212,7 +212,7 @@ function assembleTriggers(output: unknown): { value?: NonNullable<Build['trigger
 	}
 }
 
-function checkProblems(checks: Check[], criteria: string[]): string[] {
+function checkProblems(checks: Check[], criteria: string[], implicitUsers: readonly string[] = []): string[] {
 	const problems: string[] = [];
 	checks.forEach((check, i) => {
 		if (!validateCheck(check)) {
@@ -224,12 +224,17 @@ function checkProblems(checks: Check[], criteria: string[]): string[] {
 			return;
 		}
 		// Caught here, a viewer missing from the fixtures costs a checks attempt instead of every UI attempt.
-		// Hosts only render for fixture users, so fixtures without users have no one to view as.
+		// Hosts only render for fixture users (plus any implicit viewer the host sandbox always provides).
 		const users = (check.fixtures as { users?: unknown } | undefined)?.users;
 		if (check.view_as !== undefined) {
 			const aliases = Array.isArray(users) ? users.map((user) => (user as { as?: unknown } | null)?.as) : [];
-			if (!aliases.includes(check.view_as)) {
-				problems.push(`Check ${i + 1} (${check.criterion}) views as "${check.view_as}", who is not in its fixtures' users; add that user or view as one of them.`);
+			if (!aliases.includes(check.view_as) && !implicitUsers.includes(check.view_as)) {
+				if (implicitUsers.length > 0) {
+					const builtIn = implicitUsers.map((user) => `"${user}"`).join(', ');
+					problems.push(`Check ${i + 1} (${check.criterion}) views as "${check.view_as}", who is not in its fixtures' users or the host's implicit users (${builtIn}); view as one of them or add that user to fixtures' users.`);
+				} else {
+					problems.push(`Check ${i + 1} (${check.criterion}) views as "${check.view_as}", who is not in its fixtures' users; add that user or view as one of them.`);
+				}
 			}
 		}
 		for (const expectation of check.expect) {

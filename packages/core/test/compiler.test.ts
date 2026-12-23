@@ -141,6 +141,47 @@ describe('compileSpec', () => {
 		]);
 	});
 
+	it('accepts checks viewing as a host implicitUser without fixtures.users, and still rejects unknown viewers', async () => {
+		const singlePersonHost = { ...host, implicitUsers: ['you'] as const };
+		const unknown = { ...check('empty', [{ text: 'All done' }], [], 'stranger', []), fixtures_json: JSON.stringify({ items: [] }) };
+		const wrongCase = { ...check('empty', [{ text: 'All done' }], [], 'You', []), fixtures_json: JSON.stringify({ items: [] }) };
+		const implicit = { ...check('empty', [{ text: 'All done' }], [], 'you', []), fixtures_json: JSON.stringify({ items: [] }) };
+		const model = scripted({
+			checks: [
+				{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), unknown] },
+				{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), wrongCase] },
+				{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), implicit] },
+			],
+			ui: [ui({ status: 'open' })],
+		});
+		const result = await compileSpec({ spec, specHash, surface, model, host: singlePersonHost });
+		expect(result.ok).toBe(true);
+		expect(result.attempts[0]!.problems).toEqual([
+			'Check 4 (empty) views as "stranger", who is not in its fixtures\' users or the host\'s implicit users ("you"); view as one of them or add that user to fixtures\' users.',
+		]);
+		expect(result.attempts[1]!.problems).toEqual([
+			'Check 4 (empty) views as "You", who is not in its fixtures\' users or the host\'s implicit users ("you"); view as one of them or add that user to fixtures\' users.',
+		]);
+		expect(result.attempts[2]!.problems).toEqual([]);
+	});
+
+	it('treats an empty implicitUsers list the same as omitting it', async () => {
+		const emptyImplicitHost = { ...host, implicitUsers: [] };
+		const unknown = { ...check('empty', [{ text: 'All done' }], [], 'you', []), fixtures_json: JSON.stringify({ items: [] }) };
+		const model = scripted({
+			checks: [
+				{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), unknown] },
+				goodChecks,
+			],
+			ui: [ui({ status: 'open' })],
+		});
+		const result = await compileSpec({ spec, specHash, surface, model, host: emptyImplicitHost, verify });
+		expect(result.ok).toBe(true);
+		expect(result.attempts[0]!.problems).toEqual([
+			'Check 4 (empty) views as "you", who is not in its fixtures\' users; add that user or view as one of them.',
+		]);
+	});
+
 	it('gives up after the attempt budget and returns the last candidate', async () => {
 		const model = scripted({ checks: [goodChecks], ui: [ui({}), ui({})] });
 		const result = await compileSpec({ spec, specHash, surface, model, host, verify, maxAttempts: 2 });
