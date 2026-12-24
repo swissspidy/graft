@@ -1,5 +1,26 @@
 # @swissspidy/graft-a2ui
 
+## 0.3.0
+
+### Minor Changes
+
+- [#118](https://github.com/swissspidy/graft/pull/118) [`07d7082`](https://github.com/swissspidy/graft/commit/07d70829db8e61e43f16938e4d16100146ca2f6d) Thanks [@swissspidy](https://github.com/swissspidy)! - Simplify UI format wiring, JSON Schema validation, and shared runtime helpers:
+  
+  - Remove the global `registerUiFormat` / `uiFormatOf` / `uiFormatNamed` / `requireUiFormat` registry and `HostGuide.ui`. Pass `format: UiFormat` explicitly to `validateBuild`, `extractRefs`, `verifyBuild`, `compileSpec`, `modelAnswers`, `applyMigrations`, `slotPropsUsed`, `reanchor`, `reanchorCandidates`, `upgradeBuild`, and `runCanary`.
+  - Standardize JSON Schema validation on `@cfworker/json-schema` with compile-time malformed-schema checks (`assertValidSchema`). Drop `ajv`, `ajv-formats`, `ajvEngine`, `createAjv`, `setSchemaEngine`, `SchemaEngine`, and the `@swissspidy/graft-core/cfworker` subpath export.
+  - Export shared `createCan` and `rowKey` helpers from `@swissspidy/graft-core` and `@swissspidy/graft-core/runtime`.
+
+### Patch Changes
+
+- [#114](https://github.com/swissspidy/graft/pull/114) [`b866d41`](https://github.com/swissspidy/graft/commit/b866d41a57811f96d743074b43b2e307b48254b9) Thanks [@swissspidy](https://github.com/swissspidy)! - Harden spec, build, and A2UI validation and execution against untrusted inputs:
+  
+  - Remove `openUrl` from the Graft A2UI catalog and forbid it in `formatString` templates so all external navigation stays behind the capability gateway.
+  - Tighten `safePattern` against polynomial/bounded-quantifier ReDoS, enforce code-point and output length caps in `replace` and `join`, bound `formatCurrency` formatter caches and `formatDate` pattern lengths, guard `readPointer` with `Object.hasOwn`, and restrict `set` calls to button and row-action `action.functionCall`.
+  - Guard `validateA2UI`, `a2uiRefs`, and `walkA2UI` against non-object components/`initial`/`computed`, prototype keys, deep recursion/spread stack overflows, and runaway template rendering.
+  - Disable YAML alias resolution (`maxAliasCount: 0`) and catch `toJS()` errors in `parseSpec`, fix O(N²) derived criterion suffix loops, and validate `build.mount` options against `slot.options` in `validateBuild`.
+- Updated dependencies [[`07d7082`](https://github.com/swissspidy/graft/commit/07d70829db8e61e43f16938e4d16100146ca2f6d), [`b866d41`](https://github.com/swissspidy/graft/commit/b866d41a57811f96d743074b43b2e307b48254b9), [`78734c2`](https://github.com/swissspidy/graft/commit/78734c2171565039bdcdc943749f6965999f42a5)]:
+  - @swissspidy/graft-core@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes
