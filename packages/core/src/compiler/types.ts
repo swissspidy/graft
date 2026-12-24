@@ -37,8 +37,6 @@ export interface HostGuide {
 	fixtures: string;
 	/** Host assertions checks may use besides rows/columns/text/action. */
 	assertions: string;
-	/** The UI format builds are compiled in, by name (e.g. "A2UI"), when neither the caller nor a previous build decides. */
-	ui: string;
 	/** Anything else the compiler should know about building the UI for this host. */
 	notes?: string;
 	/**
@@ -55,6 +53,8 @@ export interface CompileOptions {
 	surface: Surface;
 	model: ModelClient;
 	host: HostGuide;
+	/** The UI format to compile the build in (must provide `compiler`). */
+	format: UiFormat;
 	/**
 	 * Runs a candidate build's checks. Without it, candidates are only
 	 * validated statically.
@@ -64,8 +64,6 @@ export interface CompileOptions {
 	checks?: Check[];
 	/** The build being replaced, as a reference for layout and wording (regeneration). */
 	previous?: Build;
-	/** Build the UI in this format. Default: the previous build's, else the host's (`HostGuide.ui`). */
-	format?: UiFormat;
 	/** Attempts per phase. Default 3. */
 	maxAttempts?: number;
 	compilerVersion?: string;

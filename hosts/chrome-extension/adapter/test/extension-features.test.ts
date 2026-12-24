@@ -1,15 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { lintTools } from '@swissspidy/webmcp-lint';
-import { buildHash, hashSpec, validateSpec, type Build, type CustomizationBundle, type ModelClient, type Surface } from '@swissspidy/graft-core';
+import { buildHash, draftSpec, hashSpec, validateSpec, type Build, type CustomizationBundle, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { tabJson, tabsPerform } from '../src/browser/tabs.ts';
-import { createBrowserModel, draftSpecFromDescription, listProviderModels, STARTER_SPEC } from '../src/extension/authoring.ts';
+import { createBrowserModel, listProviderModels, STARTER_SPEC } from '../src/extension/authoring.ts';
 import { registerWebMcpTools, type WebMcpTool } from '../src/extension/webmcp.ts';
 import { fromBundle, type Installed } from '../src/host/gateway.ts';
 import { eventTriggers, runInstalledTrigger, stateFor, stopReason, unrunnable } from '../src/host/runner.ts';
 import { undoCall } from '../src/host/undo.ts';
 import { FakeTabs, startChromeSandbox } from '../src/node/chrome-sandbox.ts';
-import '../src/host/a2ui.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/chrome.json', import.meta.url), 'utf8')) as Surface;
 const staleTabsBundle = JSON.parse(await readFile(new URL('../../../../examples/browser/bundles/stale-tabs.json', import.meta.url), 'utf8')) as CustomizationBundle;
@@ -256,11 +255,12 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 	it('drafts a spec from plain English using a scripted ModelClient', async () => {
 		const model: ModelClient = {
 			async generate() {
-				return { output: { markdown: STARTER_SPEC }, model: 'test-model' };
+				return { output: { spec: STARTER_SPEC, questions: [] }, model: 'test-model' };
 			},
 		};
-		const drafted = await draftSpecFromDescription('Show my open tabs', surface, model);
-		expect(validateSpec(drafted, { surface }).ok).toBe(true);
+		const drafted = await draftSpec({ request: 'Show my open tabs', surface, model });
+		expect(drafted.ok).toBe(true);
+		expect(drafted.ok && validateSpec(drafted.spec, { surface }).ok).toBe(true);
 		expect(() => createBrowserModel({ provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' })).toThrow(/API key/);
 	});
 

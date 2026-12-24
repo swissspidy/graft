@@ -2,7 +2,7 @@ export { appModel, appSurface, HOST, httpBinding, pageProps, type Anchor, type A
 export { matchPage, originMatches, pageMatchPattern, slotProps } from './pages.ts';
 export { buildRequest, CallError, checkOutput, perform, project, viewerRole, type Fetch } from './http.ts';
 export { createCan, usableScopes } from './can.ts';
-export { a2uiNotes, browserA2UI, browserA2UIFormat, chromeA2UI, chromeA2UIFormat, chromeA2UINotes, nextState, renderA2UI, rowKey, type Rendered, type RenderedAction, type Tone, type ViewButton, type ViewNode } from './a2ui.ts';
+export { a2uiNotes, browserA2UI, browserA2UIFormat, chromeA2UI, chromeA2UIFormat, chromeA2UINotes, extensionA2UIFormat, nextState, renderA2UI, rowKey, type Rendered, type RenderedAction, type Tone, type ViewButton, type ViewNode } from './a2ui.ts';
 export {
 	act,
 	asPreview,

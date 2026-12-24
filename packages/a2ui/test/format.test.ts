@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { applyMigrations, compileSpec, extractRefs, hashSurface, modelAnswers, registerUiFormat, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
+import { applyMigrations, compileSpec, extractRefs, hashSurface, modelAnswers, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
 import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
-import { answerA2UI, assembleA2UI, createA2UIFormat, createGraftCatalog, localState, outdatedA2UI, validateA2UI, walkA2UI, type A2UIBuild } from '../src/index.ts';
+import { answerA2UI, assembleA2UI, createGraftCatalog, localState, outdatedA2UI, validateA2UI, walkA2UI, type A2UIBuild } from '../src/index.ts';
 
 /** The acme page build (an A2UI surface), changed by `change`. */
 async function a2uiBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
 	const build = (await pageBuild()) as unknown as A2UIBuild;
 	change?.(build);
 	const result = build as unknown as Build;
-	result.refs = extractRefs(result, surface);
+	result.refs = extractRefs(result, surface, format);
 	return result;
 }
 
@@ -17,7 +17,7 @@ const components = (build: Build) => (build as unknown as A2UIBuild).ui.componen
 describe('A2UI builds', () => {
 	it('validate, with refs from their event bindings and catalog', async () => {
 		const build = await a2uiBuild();
-		const validation = await validateBuild(build, surface);
+		const validation = await validateBuild(build, surface, { format });
 		expect(validation.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 		expect(build.refs).toEqual({
 			slot: 'page',
@@ -31,22 +31,22 @@ describe('A2UI builds', () => {
 		const old = await a2uiBuild((b) => {
 			b.ui.protocol = 'a2ui/v0.9';
 		});
-		expect((await validateBuild(old, surface)).diagnostics.map((d) => d.code)).toContain('a2ui-protocol');
+		expect((await validateBuild(old, surface, { format })).diagnostics.map((d) => d.code)).toContain('a2ui-protocol');
 		const hyphen = await a2uiBuild((b) => {
 			b.ui.components[2]!.id = 'open-items';
 			(b.ui.components[0]!.children as string[]).splice((b.ui.components[0]!.children as string[]).indexOf('list'), 1, 'open-items');
 		});
-		expect((await validateBuild(hyphen, surface)).diagnostics.filter((d) => d.code === 'a2ui-component-id').map((d) => d.path)).toEqual(['/ui/components/2/id']);
+		expect((await validateBuild(hyphen, surface, { format })).diagnostics.filter((d) => d.code === 'a2ui-component-id').map((d) => d.path)).toEqual(['/ui/components/2/id']);
 	});
 
 	it('pass their frozen checks, and fail the one a mistake breaks', async () => {
-		const good = await verifyBuild({ build: await a2uiBuild(), spec, surface, sandbox: fakeSandbox(), createCan });
+		const good = await verifyBuild({ build: await a2uiBuild(), spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(good.results.filter((r) => !r.passed)).toEqual([]);
 
 		const everyone = await a2uiBuild((b) => {
 			delete ((b.ui.components[2]!.rowActions as Array<Record<string, unknown>>)[0]!).visible;
 		});
-		const broken = await verifyBuild({ build: everyone, spec, surface, sandbox: fakeSandbox(), createCan });
+		const broken = await verifyBuild({ build: everyone, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(broken.results.filter((r) => !r.passed).map((r) => [r.criterion, r.failures])).toEqual([
 			['clerks', ['Expected "close" not to be available for title "Open A", but it is.']],
 		]);
@@ -68,8 +68,8 @@ describe('A2UI builds', () => {
 			// Each check starts from the build as written: what one set never leaks into the next.
 			{ criterion: 'open-only', fixtures, view_as: 'm', expect: [{ rows: ['Open A'] }] },
 		];
-		expect((await validateBuild(build, surface)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		expect((await validateBuild(build, surface, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results.flatMap((r) => r.failures)).toEqual([]);
 		expect((build as unknown as A2UIBuild).ui.initial).toEqual({ form: { status: 'open' } });
 	});
@@ -84,7 +84,7 @@ describe('A2UI builds', () => {
 			action.visible = { '@call': 'can', args: { scope: 7 } };
 			action.action = { event: { name: 'finish', context: { id: { '@path': 'item.id' } } } };
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
 			expect.arrayContaining([
 				'a2ui-unknown-component /ui/components/3/component',
@@ -122,7 +122,7 @@ describe('A2UI builds', () => {
 			const fields = b.ui.components[2]!.fields as Array<Record<string, unknown>>;
 			fields.push({ ...fields[0]! });
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
 			expect.arrayContaining([
 				'a2ui-function-args /ui/components/2/rowActions/0/visible/args/scope',
@@ -150,12 +150,12 @@ describe('A2UI builds', () => {
 			b.ui.components[2]!.rows = { '@path': '/ns:open/items' };
 			b.events.close!.then = ['remove-row:ns:open', 'refresh:ns:open', 'reload:page'];
 		});
-		expect((await validateBuild(valid, surface)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect((await validateBuild(valid, surface, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 
 		const invalid = await a2uiBuild((b) => {
 			b.events.close!.then = ['remove-row:open:extra', 'refresh:open:extra', 'reload:page:extra', 'reload', 'refresh', 'remove-row'];
 		});
-		const thenErrors = (await validateBuild(invalid, surface)).diagnostics
+		const thenErrors = (await validateBuild(invalid, surface, { format })).diagnostics
 			.filter((d) => d.code === 'build-unknown-data')
 			.map((d) => d.path);
 		expect(thenErrors).toEqual([
@@ -194,7 +194,7 @@ describe('A2UI builds', () => {
 				action.action = { functionCall: { '@call': 'set', args: { target: '/form/chosen', value: { '@path': 'id' } } } };
 				b.events = {};
 			});
-		const codes = async (initial: unknown) => (await validateBuild(await choose(initial), surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = async (initial: unknown) => (await validateBuild(await choose(initial), surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		// A submit-for-review compile opened at post 41's confirm step wherever post 41 was a draft.
 		expect(await codes(41)).toContain('a2ui-initial-row-value /ui/initial/form/chosen');
 		expect(await codes(null)).not.toContain('a2ui-initial-row-value /ui/initial/form/chosen');
@@ -204,29 +204,33 @@ describe('A2UI builds', () => {
 	it('need approval, not rejection, when an upgrade makes their calls need more scopes', async () => {
 		const build = await a2uiBuild();
 		const narrow = { ...spec, manifest: { ...spec.manifest, permissions: ['items:read'] } };
-		const upgrade = await validateBuild(build, surface, { spec: { spec: narrow, hash: build.spec.hash }, upgrade: true });
+		const upgrade = await validateBuild(build, surface, { format, spec: { spec: narrow, hash: build.spec.hash }, upgrade: true });
 		expect(upgrade.diagnostics.filter((d) => d.code === 'build-scope-not-requested').map((d) => d.severity)).toEqual(['warning']);
-		const fresh = await validateBuild(build, surface, { spec: { spec: narrow, hash: build.spec.hash } });
+		const fresh = await validateBuild(build, surface, { format, spec: { spec: narrow, hash: build.spec.hash } });
 		expect(fresh.diagnostics.filter((d) => d.code === 'build-scope-not-requested').map((d) => d.severity)).toEqual(['error']);
 	});
 
 	it('have a UI', async () => {
 		const { ui: _ui, ...rest } = await a2uiBuild();
-		expect((await validateBuild(rest, surface)).diagnostics.map((d) => d.code)).toContain('build-schema');
+		expect((await validateBuild(rest, surface, { format })).diagnostics.map((d) => d.code)).toContain('build-schema');
 	});
 
 	it('migrate: capability renames reach event bindings, scope renames reach can calls', async () => {
 		const build = await a2uiBuild();
-		const migrated = applyMigrations(build, [
-			{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.finish' },
-			{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' },
-			{ op: 'rename', kind: 'scope', from: 'items:write', to: 'items:manage' },
-		]) as unknown as A2UIBuild;
+		const migrated = applyMigrations(
+			build,
+			[
+				{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.finish' },
+				{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' },
+				{ op: 'rename', kind: 'scope', from: 'items:write', to: 'items:manage' },
+			],
+			format,
+		) as unknown as A2UIBuild;
 		expect(migrated.events.close!.call).toBe('items.finish');
 		expect(migrated.data.open!.call).toBe('items.query');
 		expect((components(migrated as unknown as Build)[2]!.rowActions as Array<{ visible: unknown }>)[0]!.visible).toEqual({ '@call': 'can', args: { scope: 'items:manage' } });
 		// Removing what the build uses cannot be migrated.
-		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }])).toBeUndefined();
+		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }], format)).toBeUndefined();
 	});
 });
 
@@ -250,10 +254,10 @@ describe('compiling to A2UI', () => {
 			specHash: target.spec.hash,
 			surface: { ...surface, hash: await hashSurface(surface) },
 			model,
-			host: { fixtures: '', assertions: '', ui: 'A2UI' },
+			host: { fixtures: '', assertions: '' },
 			checks: target.checks,
 			format,
-			verify: (build) => verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan }),
+			verify: (build) => verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format }),
 		});
 		expect(result.ok).toBe(true);
 		expect(prompts).toHaveLength(2);
@@ -272,29 +276,26 @@ describe('the format a build is compiled in', () => {
 			specHash: target.spec.hash,
 			surface: { ...surface, hash: await hashSurface(surface) },
 			model: { generate: async () => ({ output: answers.shift(), model: 'scripted' }) },
-			host: { fixtures: '', assertions: '', ui: 'A2UI' },
+			host: { fixtures: '', assertions: '' },
+			format,
 			checks: target.checks,
 			...options,
 		});
 		return result.build;
 	};
 
-	it("is the host's when nothing else decides", async () => {
-		const build = await compile([modelAnswers(await a2uiBuild()).ui]);
-		expect((build as unknown as A2UIBuild).ui.catalogId).toBe('graft:acme');
-	});
-
-	it("is the previous build's when regenerating, and the caller's when given", async () => {
+	it('uses the explicit format for fresh compiles and regenerations', async () => {
 		const previous = await a2uiBuild();
-		const regenerated = await compile([modelAnswers(previous).ui], { previous, host: { fixtures: '', assertions: '', ui: 'Nope' } });
+		const build = await compile([modelAnswers(previous, format).ui]);
+		expect((build as unknown as A2UIBuild).ui.catalogId).toBe('graft:acme');
+		const regenerated = await compile([modelAnswers(previous, format).ui], { previous });
 		expect((regenerated as unknown as A2UIBuild).ui.catalogId).toBe('graft:acme');
 		expect(regenerated?.provenance.strategy).toBe('regenerated');
-		const asked = await compile([modelAnswers(previous).ui], { format, host: { fixtures: '', assertions: '', ui: 'Nope' } });
-		expect((asked as unknown as A2UIBuild).ui.catalogId).toBe('graft:acme');
 	});
 
-	it('must be registered', async () => {
-		await expect(compile([], { host: { fixtures: '', assertions: '', ui: 'Nope' } })).rejects.toThrow('No UI format "Nope" is registered for acme.');
+	it('rejects a format without a compiler', async () => {
+		const { compiler: _compiler, ...noCompiler } = format;
+		await expect(compile([], { format: noCompiler })).rejects.toThrow('The A2UI format has no compiler.');
 	});
 });
 
@@ -314,7 +315,7 @@ describe('A2UI isolation and validation hardening', () => {
 			b.ui.initial = { '': { forged: true }, 'slot/post': 'forged', 'a~1b': 'forged' };
 			b.ui.computed = { 'open/items': [] };
 		});
-		const modelKeys = (await validateBuild(build, surface)).diagnostics.filter((d) => d.code === 'a2ui-model-key');
+		const modelKeys = (await validateBuild(build, surface, { format })).diagnostics.filter((d) => d.code === 'a2ui-model-key');
 		expect(modelKeys).toHaveLength(4);
 	});
 
@@ -329,7 +330,7 @@ describe('A2UI isolation and validation hardening', () => {
 				nestedFormat: { '@call': 'formatString', args: { value: '${formatString(value: "${can(scope: \'items:write\')}")}' } },
 			};
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
 			expect.arrayContaining([
 				'a2ui-function-args /ui/computed/dynPath/args/value',
@@ -351,7 +352,7 @@ describe('A2UI isolation and validation hardening', () => {
 			};
 		});
 		const started = performance.now();
-		const templateCalls = (await validateBuild(build, surface)).diagnostics
+		const templateCalls = (await validateBuild(build, surface, { format })).diagnostics
 			.filter((d) => d.code === 'a2ui-template-call')
 			.map((d) => d.path);
 		expect(performance.now() - started).toBeLessThan(250);
@@ -379,7 +380,7 @@ describe('A2UI isolation and validation hardening', () => {
 				badFilter: { '@call': 'filter', args: { items: { '@path': '/open/items' }, by: { '@path': '/form/field' }, equals: 'open' } },
 			};
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
 			expect.arrayContaining([
 				'a2ui-function-args /ui/components/3/action/functionCall/args/target',
@@ -425,7 +426,7 @@ describe('A2UI isolation and validation hardening', () => {
 			});
 			(b.ui.components[0]!.children as string[]).push('extra_path_tpl', 'non_string_tpl', 'if_then_bypass');
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual(
 			expect.arrayContaining([
 				'a2ui-props /ui/initial/initBypass',
@@ -462,13 +463,13 @@ describe('A2UI isolation and validation hardening', () => {
 		const direct = await a2uiBuild((b) => {
 			b.ui.computed = { nav: { '@call': 'openUrl', args: { url: 'https://evil.example/' } } };
 		});
-		const directCodes = (await validateBuild(direct, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const directCodes = (await validateBuild(direct, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(directCodes).toContain('a2ui-unknown-function /ui/computed/nav');
 
 		const templated = await a2uiBuild((b) => {
 			b.ui.computed = { nav: { '@call': 'formatString', args: { value: '${openUrl(url: "https://evil.example/")}' } } };
 		});
-		const templatedCodes = (await validateBuild(templated, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const templatedCodes = (await validateBuild(templated, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(templatedCodes).toContain('a2ui-template-call /ui/computed/nav/args/value');
 	});
 
@@ -476,7 +477,7 @@ describe('A2UI isolation and validation hardening', () => {
 		const build = await a2uiBuild((b) => {
 			b.ui.computed = { sneaky: { '@call': 'set', args: { target: '/flag', value: 'yes' } } };
 		});
-		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		const codes = (await validateBuild(build, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toContain('a2ui-function-args /ui/computed/sneaky');
 	});
 
@@ -496,7 +497,7 @@ describe('A2UI isolation and validation hardening', () => {
 		malformed.ui.components.push({ id: 'null_field_table', component: 'Table', rows: { '@path': '/items/items' }, fields: [null as never] });
 		malformed.ui.components.push({ id: 'proto_comp', component: 'constructor', extra: 1 });
 		expect(() => validateA2UI(malformed as unknown as Build, surface, { catalogId: 'graft:acme' })).not.toThrow();
-		expect(() => extractRefs(malformed as unknown as Build, surface)).not.toThrow();
+		expect(() => extractRefs(malformed as unknown as Build, surface, format)).not.toThrow();
 
 		// 5,000-node component chain must not overflow the call stack.
 		const deep = structuredClone(base);

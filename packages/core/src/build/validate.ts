@@ -1,6 +1,5 @@
 import type { SchemaError as ErrorObject, Validator } from '../schema.ts';
 import buildSchema from '../../../../schemas/build.schema.json' with { type: 'json' };
-import '../ajv.ts';
 import { compileSchema, lazyValidator } from '../schema.ts';
 import { hasErrors, type Diagnostic, type SpecLocation } from '../diagnostics.ts';
 import { specKey } from '../spec/location.ts';
@@ -12,7 +11,7 @@ import { isDynamic, isCan, isDataRef, isSlotRef, isTargetRef, walkValue } from '
 import { canonicalJson } from '../surface/hash.ts';
 import { intervalSeconds, triggerScopes } from './triggers.ts';
 import { extractRefs } from './refs.ts';
-import { uiFormatOf } from './format.ts';
+import type { UiFormat } from './format.ts';
 import type { Build, Refs, Value } from './types.ts';
 
 const validateShape = lazyValidator<Build>(buildSchema);
@@ -27,6 +26,8 @@ export interface BuildValidation {
 }
 
 export interface ValidateBuildOptions {
+	/** The UI format expected for this build (e.g. the host's A2UI format). */
+	format: UiFormat;
 	/**
 	 * The spec version the build claims to implement. When given, the spec
 	 * id, criteria coverage and requested scopes are checked too.
@@ -46,7 +47,7 @@ export interface ValidateBuildOptions {
  * coverage, and that its stored refs match the refs computed from its
  * content.
  */
-export async function validateBuild(value: unknown, surface: Surface, options: ValidateBuildOptions = {}): Promise<BuildValidation> {
+export async function validateBuild(value: unknown, surface: Surface, options: ValidateBuildOptions): Promise<BuildValidation> {
 	if (!validateShape(value)) {
 		return {
 			ok: false,
@@ -84,8 +85,8 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 	const slotProps = slot && typeof slot.provides === 'object' ? Object.keys((slot.provides.properties as object | undefined) ?? {}) : [];
 
 	// The UI, in a format that validates it.
-	const format = uiFormatOf(build);
-	if (!format) {
+	const { format } = options;
+	if (!format.handles(build)) {
 		error('build-unknown-format', '/ui', `The UI is in a format this tool does not support (${build.ui.protocol}, catalog ${build.ui.catalogId}).`);
 		return { ok: false, diagnostics };
 	}
@@ -127,7 +128,7 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 	diagnostics.push(...validateTriggers(build, surface, options));
 
 	// Refs are computed, never trusted.
-	const refs = extractRefs(build, surface);
+	const refs = extractRefs(build, surface, format);
 	if (canonicalJson(refs) !== canonicalJson(build.refs)) {
 		error('build-refs-mismatch', '/refs', 'The stored refs do not match the build content. Recompute them (graft build --fix-refs).');
 	}

@@ -4,7 +4,7 @@ import { emdashSiteVerify } from '../../../../packages/cli/src/site-emdash.ts';
 import type { PluginContext } from 'emdash';
 import { buildHash, extractRefs, hashSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Block } from '../src/host/blocks.ts';
-import '../src/host/a2ui.ts';
+import { emdashA2UIFormat } from '../src/host/a2ui.ts';
 import { describeVersion } from '../src/plugin/describe.ts';
 import { HostError, usableScopes, type Viewer } from '../src/plugin/host.ts';
 import { routePermissions } from '../src/plugin/manifest.ts';
@@ -381,7 +381,7 @@ Editors see the posts that are still drafts, oldest first.
 		};
 		const readOnlyBuild: Build = {
 			...readOnlyBuildBase,
-			refs: extractRefs(readOnlyBuildBase, surface),
+			refs: extractRefs(readOnlyBuildBase, surface, emdashA2UIFormat),
 		};
 		const v2Verification = await verificationFor(readOnlyBuild);
 

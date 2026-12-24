@@ -13,7 +13,6 @@ export default defineConfig({
 	},
 	test: {
 		include: ['packages/*/test/**/*.test.{ts,tsx}', 'hosts/*/adapter/test/**/*.test.{ts,tsx}'],
-		setupFiles: ['packages/core/test/setup/engine.ts'],
 		// Through Vite, so the stand-ins above reach a2ui-wp's own imports too.
 		server: { deps: { inline: ['@swissspidy/a2ui-wp'] } },
 	},

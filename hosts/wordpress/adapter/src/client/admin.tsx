@@ -2,11 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
-import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, uiFormatOf, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { hostGuide } from '../guide.ts';
 import { playgroundVersion } from '../playground-version.ts';
-import '../a2ui.ts';
+import { wordpressA2UIFormat } from '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
 import { parseSpec } from '@swissspidy/graft-core/parse';
 import { describers } from '../describe.ts';
@@ -141,8 +141,7 @@ function Version({
 }) {
 	const Heading = level === 3 ? 'h3' : 'h4';
 	const current = config.surface ? version.builds[config.surface.hash] : undefined;
-	const currentFormat = current ? uiFormatOf(current.build) : undefined;
-	const currentOutdated = Boolean(current && (!currentFormat || currentFormat.outdated?.(current.build)));
+	const currentOutdated = Boolean(current && (!wordpressA2UIFormat.handles(current.build) || wordpressA2UIFormat.outdated?.(current.build)));
 	const granted = version.grant?.scopes ?? [];
 	const needed = [...new Set([...version.manifest.permissions, ...(current?.build.refs.scopes ?? [])])];
 	const criteria = new Map(parseSpec(version.source).criteria.map((c) => [c.id, c.text]));
@@ -337,6 +336,7 @@ function App({ config }: { config: AdminConfig }) {
 				build,
 				spec,
 				surface: config.surface!,
+				format: wordpressA2UIFormat,
 				sandbox,
 				createCan,
 				...(grant ? { grant } : {}),
@@ -377,6 +377,7 @@ function App({ config }: { config: AdminConfig }) {
 					spec,
 					specHash,
 					surface,
+					format: wordpressA2UIFormat,
 					model: restModel,
 					host: hostGuide,
 					...(verify ? { verify } : {}),
@@ -711,7 +712,7 @@ function upgradeCandidates(specs: SpecRecord[], hash: string): UpgradeCandidate[
 			continue;
 		}
 		// A verified build for this surface in the protocol drawn now is checked again as it is; otherwise the latest verified one is carried over.
-		const current = ready?.verification?.passed && !uiFormatOf(ready.build)?.outdated?.(ready.build) ? ready : undefined;
+		const current = ready?.verification?.passed && wordpressA2UIFormat.handles(ready.build) && !wordpressA2UIFormat.outdated?.(ready.build) ? ready : undefined;
 		const previous =
 			current ??
 			Object.values(version.builds)

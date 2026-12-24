@@ -1,18 +1,18 @@
+import type { UiFormat } from '../build/format.ts';
 import type { Build } from '../build/types.ts';
-import '../ajv.ts';
 import { compileSchema } from '../schema.ts';
 import type { Slot, Surface } from '../surface/types.ts';
 import { slotPropsUsed } from './static-check.ts';
 
 /** Slots in `to` that could host this build instead of its current one. */
-export function reanchorCandidates(build: Build, from: Surface, to: Surface): string[] {
+export function reanchorCandidates(build: Build, from: Surface, to: Surface, format: UiFormat): string[] {
 	const current = build.mount.slot;
 	const before = Object.hasOwn(from.slots, current) ? from.slots[current] : undefined;
 	const successor = Object.hasOwn(to.slots, current) ? to.slots[current]?.successor : undefined;
 	if (successor && Object.hasOwn(to.slots, successor)) {
 		return [successor];
 	}
-	const needed = slotPropsUsed(build);
+	const needed = slotPropsUsed(build, format);
 	const { slot: _slot, ...options } = build.mount;
 	return Object.entries(to.slots)
 		.filter(([id, slot]) => id !== current && !slot.deprecated && fits(slot, before, needed, options))
@@ -40,9 +40,10 @@ export async function reanchor(
 	build: Build,
 	from: Surface,
 	to: Surface,
+	format: UiFormat,
 	choose?: (candidates: string[]) => Promise<string | undefined>,
 ): Promise<Build | undefined> {
-	const candidates = reanchorCandidates(build, from, to);
+	const candidates = reanchorCandidates(build, from, to, format);
 	let target: string | undefined;
 	if (candidates.length === 1) {
 		target = candidates[0];

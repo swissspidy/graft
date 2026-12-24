@@ -1,5 +1,3 @@
-import { setSchemaEngine } from '@swissspidy/graft-core';
-import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import type { PluginContext } from 'emdash';
 import { GraftRouteError, graftRoutes, type RouteRequest } from './routes.ts';
 
@@ -9,12 +7,7 @@ import { GraftRouteError, graftRoutes, type RouteRequest } from './routes.ts';
  * into dist/sandbox-entry.mjs by scripts/build-sandboxed.ts; its manifest
  * (capabilities, routes, admin pages, settings) is in ../index.ts
  * (graftSandboxed) and emdash-plugin.jsonc.
- *
- * The sandbox forbids generating code at runtime, so JSON Schema
- * validation runs on the cfworker engine instead of Ajv.
  */
-
-setSchemaEngine(cfworkerEngine());
 
 declare const __GRAFT_EMDASH_VERSION__: string;
 

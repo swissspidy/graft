@@ -1,10 +1,8 @@
-import { draftSpec, setSchemaEngine, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
-import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
+import { draftSpec, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
-import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './a2ui-clarify.ts';
+import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './clarify.ts';
 import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, listProviderModels, STARTER_SPEC } from './authoring.ts';
 import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, OptionsReplies, Reply, RunRecord } from './messages.ts';
-import { renderHighlightedSpec } from './spec-highlight.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
 /**
@@ -15,8 +13,6 @@ import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
  * installing verified bundles, writing and compiling new `host: chrome`
  * specs in-browser, and the activity log.
  */
-
-setSchemaEngine(cfworkerEngine());
 
 async function send<M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['type']]> {
 	const reply = (await browser.runtime.sendMessage(message)) as Reply<OptionsReplies[M['type']]>;
@@ -599,26 +595,12 @@ function setupAuthoring(): void {
 	const editorBadge = el('span', '', 'pill');
 	editorBar.append(specLabel, editorBadge);
 
-	const editorBody = el('div', undefined, 'spec-editor-body');
-	const gutter = el('div', undefined, 'spec-gutter');
-	gutter.setAttribute('aria-hidden', 'true');
-	const gutterInner = el('div', undefined, 'spec-gutter-inner');
-	gutter.append(gutterInner);
-	const codeWrap = el('div', undefined, 'spec-code-wrap');
-	const pre = el('pre', undefined, 'spec-pre');
-	pre.setAttribute('aria-hidden', 'true');
 	const specInput = el('textarea', undefined, 'spec-textarea');
 	specInput.id = 'authoring-spec';
+	specInput.rows = 14;
 	specInput.spellcheck = false;
-	specInput.wrap = 'off';
 	specInput.value = STARTER_SPEC;
-	specInput.addEventListener('scroll', () => {
-		pre.style.transform = `translate3d(${-specInput.scrollLeft}px, ${-specInput.scrollTop}px, 0)`;
-		gutterInner.style.transform = `translateY(${-specInput.scrollTop}px)`;
-	});
-	codeWrap.append(pre, specInput);
-	editorBody.append(gutter, codeWrap);
-	specEditorBox.append(editorBar, editorBody);
+	specEditorBox.append(editorBar, specInput);
 
 	const validationBox = el('div', undefined, 'diagnostics-panel');
 	editorWrap.append(specEditorBox, validationBox);
@@ -725,13 +707,6 @@ function setupAuthoring(): void {
 		try {
 			const surface = await getChromeSurface();
 			const result = validateSpec(specInput.value, { surface });
-			const lineSeverity = new Map<number, 'error' | 'warning'>();
-			for (const d of result.diagnostics) {
-				if (d.line && (d.severity === 'error' || !lineSeverity.has(d.line))) {
-					lineSeverity.set(d.line, d.severity);
-				}
-			}
-			renderHighlightedSpec(specInput.value, pre, gutterInner, lineSeverity);
 			renderSummary(result.spec, surface);
 			const errorCount = result.diagnostics.filter((d) => d.severity === 'error').length;
 			specEditorBox.className = errorCount > 0 ? 'spec-editor has-error' : 'spec-editor';

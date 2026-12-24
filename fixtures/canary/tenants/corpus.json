@@ -1,0 +1,17 @@
+{
+	"campus-blog": [
+		{ "spec": "../../../examples/specs/review-queue.md", "build": "../../../examples/builds/review-queue.json" }
+	],
+	"daily-news": [
+		{ "spec": "../../../examples/specs/quick-approve.md", "build": "../../../examples/builds/quick-approve.json" },
+		{ "spec": "../../../examples/specs/review-queue.md", "build": "../../../examples/builds/review-queue.json" }
+	],
+	"newsdesk": [
+		{ "spec": "../../../examples/specs/headline-check.md", "build": "../../../examples/builds/headline-check.json" },
+		{ "spec": "../../../examples/specs/pending-by-author.md", "build": "../../../examples/builds/pending-by-author.json" },
+		{ "spec": "../../../examples/specs/publish-checklist.md", "build": "../../../examples/builds/publish-checklist.json" }
+	],
+	"solo": [
+		{ "spec": "../../../examples/specs/quick-approve.md", "build": "../../../examples/builds/quick-approve.json" }
+	]
+}

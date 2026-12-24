@@ -1,3 +1,5 @@
+import { createCan as makeCan } from '@swissspidy/graft-core/runtime';
+
 /**
  * The WordPress `$can` check, shared by the browser runtime and the
  * verifier so both judge permissions the same way.
@@ -14,18 +16,4 @@ const objectChecks: Record<string, string> = {
 	'posts.terms:write': 'edit',
 };
 
-export function createCan(usable: Record<string, boolean>) {
-	return (scope: string, on: unknown): boolean => {
-		if (usable[scope] !== true) {
-			return false;
-		}
-		const key = objectChecks[scope];
-		if (key && typeof on === 'object' && on !== null) {
-			const can = (on as { can?: Record<string, unknown> }).can;
-			if (can && key in can) {
-				return can[key] === true;
-			}
-		}
-		return true;
-	};
-}
+export const createCan = (usable: Record<string, boolean>) => makeCan(usable, objectChecks);

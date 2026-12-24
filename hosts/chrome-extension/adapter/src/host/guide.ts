@@ -3,7 +3,6 @@ import { a2uiNotes, chromeA2UINotes } from './a2ui.ts';
 
 /** What the compiler needs to know about the browser host beyond the surface (for the Tasklet fixture app). */
 export const hostGuide: HostGuide = {
-	ui: 'A2UI',
 	notes: a2uiNotes,
 	fixtures: `A JSON object:
 {"users": [{"as": "<alias>", "role": "owner|member|guest"}],
@@ -15,7 +14,6 @@ export const hostGuide: HostGuide = {
 
 /** What the compiler needs to know about the browser's own surface (`host: chrome`), verified in an in-memory browser. */
 export const chromeHostGuide: HostGuide = {
-	ui: 'A2UI',
 	notes: chromeA2UINotes,
 	implicitUsers: ['you'],
 	fixtures: `A JSON object:

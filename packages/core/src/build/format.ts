@@ -12,14 +12,13 @@ import type { Build, Check, Refs } from './types.ts';
  * Graft's: the gateway, grants, verification against frozen checks, the
  * upgrade ladder.
  *
- * Core does not depend on any format. A host or tool that supports one
- * registers it (`registerUiFormat`), and core hands it the build wherever
- * it reads the UI.
+ * Core does not depend on any format. Callers pass a `UiFormat` explicitly
+ * wherever core validates, verifies, compiles, or upgrades a build's UI.
  */
 export interface UiFormat {
 	/** Name for messages, e.g. "A2UI". */
 	name: string;
-	/** The host it draws for (a surface's `host`); one format of a name per host. */
+	/** The host it draws for (a surface's `host`). */
 	host: string;
 	/** Whether the build's UI is in this format. */
 	handles(build: unknown): boolean;
@@ -83,35 +82,4 @@ export interface UiCompiler {
 	 * replaces data source inputs by name.
 	 */
 	answer?(build: Build, dataInput?: Record<string, unknown>): unknown;
-}
-
-const formats: UiFormat[] = [];
-
-/** Makes a UI format known to core (once per name and host; a later one replaces it). */
-export function registerUiFormat(format: UiFormat): void {
-	const i = formats.findIndex((f) => f.name === format.name && f.host === format.host);
-	if (i >= 0) {
-		formats[i] = format;
-	} else {
-		formats.push(format);
-	}
-}
-
-/** A registered format by name (case-insensitive, e.g. "a2ui") for a host. */
-export function uiFormatNamed(name: string, host: string): UiFormat | undefined {
-	return formats.find((format) => format.name.toLowerCase() === name.toLowerCase() && format.host === host);
-}
-
-/** The registered format a build's UI is in, if any. */
-export function uiFormatOf(build: unknown): UiFormat | undefined {
-	return formats.find((format) => format.handles(build));
-}
-
-/** The format of a build's UI, or an error naming what is missing. */
-export function requireUiFormat(build: Build): UiFormat {
-	const format = uiFormatOf(build);
-	if (!format) {
-		throw new Error(`No registered UI format handles this build's UI (${build.ui?.protocol ?? 'none'}, catalog ${build.ui?.catalogId ?? 'none'}).`);
-	}
-	return format;
 }

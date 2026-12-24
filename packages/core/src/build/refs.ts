@@ -1,6 +1,6 @@
 import type { Surface } from '../surface/types.ts';
 import { isCan, walkValue } from './expressions.ts';
-import { requireUiFormat } from './format.ts';
+import type { UiFormat } from './format.ts';
 import { triggerRefs } from './triggers.ts';
 import type { Build, Refs } from './types.ts';
 
@@ -9,9 +9,9 @@ import type { Build, Refs } from './types.ts';
  * static check diffs, so it is always derived from the build's content and
  * never taken from the build's own `refs`.
  */
-export function extractRefs(build: Build, surface: Surface): Refs {
+export function extractRefs(build: Build, surface: Surface, format: UiFormat): Refs {
 	// The UI's format says what it calls, checks and draws.
-	const used = requireUiFormat(build).refs(build, surface);
+	const used = format.refs(build, surface);
 	const capabilities = new Set<string>(used.capabilities);
 	const scopes = new Set<string>(used.scopes);
 	for (const source of Object.values(build.data)) {

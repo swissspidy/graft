@@ -1,4 +1,5 @@
 import type { Surface } from '@swissspidy/graft-core';
+import { createCan as makeCan } from '@swissspidy/graft-core/runtime';
 
 /**
  * Permission checks in the browser host, shared by the gateway and the
@@ -18,6 +19,4 @@ export function usableScopes(surface: Surface, role: string | undefined, granted
 	);
 }
 
-export function createCan(usable: Record<string, boolean>) {
-	return (scope: string): boolean => usable[scope] === true;
-}
+export const createCan = (usable: Record<string, boolean>) => makeCan(usable);

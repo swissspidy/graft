@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { answerA2UI, assembleA2UI, type A2UIBuild } from '@swissspidy/graft-a2ui';
 import { validateBuild, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
-import '../src/a2ui.ts';
+import { wordpressA2UIFormat } from '../src/a2ui.ts';
 
 // Tests run from the repository root.
 const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, 'utf8');
@@ -13,7 +13,7 @@ describe('the example builds', () => {
 	it.each(builds)('%s is valid for its spec', async (file) => {
 		const build = JSON.parse(read(`examples/builds/${file}`)) as Build;
 		const spec = validateSpec(read(`examples/specs/${build.spec.id}.md`), { surface }).spec!;
-		const errors = (await validateBuild(build, surface, { spec: { spec, hash: build.spec.hash } })).diagnostics.filter((d) => d.severity === 'error');
+		const errors = (await validateBuild(build, surface, { format: wordpressA2UIFormat, spec: { spec, hash: build.spec.hash } })).diagnostics.filter((d) => d.severity === 'error');
 		expect(errors).toEqual([]);
 	});
 

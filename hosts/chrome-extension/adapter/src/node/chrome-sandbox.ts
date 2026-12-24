@@ -5,7 +5,7 @@ import { CallError } from '../host/http.ts';
 import { runInstalledTrigger, type TriggerState } from '../host/runner.ts';
 import type { Installed } from '../host/gateway.ts';
 import type { VerifyTarget } from './sandbox.ts';
-import '../host/a2ui.ts';
+import { chromeA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * The verification sandbox of the browser surface: an in-memory browser
@@ -373,7 +373,7 @@ export async function verifyInChrome(targets: VerifyTarget[], options: { sandbox
 	const sandbox = options.sandbox ?? (await startChromeSandbox());
 	const results: Verification[] = [];
 	for (const target of targets) {
-		results.push(await verifyBuild({ ...target, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
+		results.push(await verifyBuild({ ...target, format: chromeA2UIFormat, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
 	}
 	return results;
 }

@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic } from '@swissspidy/graft-core';
-import { loadHostFormats } from './hosts.ts';
+import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type ValidateBuildOptions } from '@swissspidy/graft-core';
+import { hostFormat } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 
 export interface BuildCommandOptions {
@@ -43,28 +43,28 @@ export async function checkBuildFile(file: string, options: BuildCommandOptions)
 			diagnostics: [{ severity: 'error', code: 'build-json', path: '/', message: `Not valid JSON: ${error instanceof Error ? error.message : String(error)}` }],
 		};
 	}
-	await loadHostFormats(surface.host);
+	const format = await hostFormat(surface.host);
 
-	let spec: Parameters<typeof validateBuild>[2] = {};
+	let validateOptions: ValidateBuildOptions = { format };
 	if (options.spec) {
 		const source = await readFile(options.spec, 'utf8');
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
 			return { ok: false, fixed: false, diagnostics: parsed.diagnostics };
 		}
-		spec = { spec: { spec: parsed.spec, hash: await hashSpec(source) } };
+		validateOptions = { format, spec: { spec: parsed.spec, hash: await hashSpec(source) } };
 	}
 
-	let result = await validateBuild(build, surface, spec);
+	let result = await validateBuild(build, surface, validateOptions);
 	let fixed = false;
 	if (options.fixRefs && result.refs) {
 		build = {
 			...build,
-			spec: spec.spec ? { id: spec.spec.spec.manifest.id, hash: spec.spec.hash } : build.spec,
+			spec: validateOptions.spec ? { id: validateOptions.spec.spec.manifest.id, hash: validateOptions.spec.hash } : build.spec,
 			surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash ?? build.surface.hash },
 			refs: result.refs,
 		};
-		result = await validateBuild(build, surface, spec);
+		result = await validateBuild(build, surface, validateOptions);
 		const updated = JSON.stringify(build, null, '\t') + '\n';
 		// Only a build that is valid once re-stamped is written: stamping a broken one would hide that its spec moved on.
 		if (result.ok && updated !== raw) {

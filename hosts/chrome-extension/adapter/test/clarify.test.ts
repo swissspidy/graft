@@ -1,12 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ClarifyingQuestion } from '@swissspidy/graft-core';
-import {
-	buildClarifyingQuestionsMessages,
-	collectClarifyingAnswers,
-	escapePointerSegment,
-	mountClarifyingQuestions,
-} from '../src/extension/a2ui-clarify.ts';
+import { mountClarifyingQuestions } from '../src/extension/clarify.ts';
 
 let container: HTMLDivElement | null = null;
 
@@ -39,28 +34,7 @@ const questions: ClarifyingQuestion[] = [
 	},
 ];
 
-describe('Chrome extension neutral A2UI clarifying questions', () => {
-	it('builds A2UI v1.0 messages with prefixed keys and no media components', () => {
-		const messages = buildClarifyingQuestionsMessages(questions);
-		expect(messages).toHaveLength(3);
-		const components = messages[1]!.updateComponents!.components;
-		expect(components.map((c) => c.component)).toContain('ChoicePicker');
-		expect(components.map((c) => c.component)).toContain('TextField');
-		expect(components.map((c) => c.component)).not.toContain('Image');
-
-		const dataModel = messages[2]!.updateDataModel!.value as Record<string, unknown>;
-		expect(Object.keys(dataModel)).toEqual(['q_grouping', 'q_actions', 'q_prototype']);
-		expect(
-			collectClarifyingAnswers(questions, {
-				q_grouping: { selected: ['By domain'], other: '' },
-				q_prototype: { selected: [], other: 'Nothing here' },
-			}),
-		).toEqual([
-			{ question: 'How should tabs be grouped?', answer: 'By domain' },
-			{ question: 'Empty state text?', answer: 'Nothing here' },
-		]);
-	});
-
+describe('Chrome extension clarifying questions form', () => {
 	it('renders interactive chips and text inputs and submits collected answers', () => {
 		container = document.createElement('div');
 		document.body.append(container);
@@ -111,16 +85,12 @@ describe('Chrome extension neutral A2UI clarifying questions', () => {
 		applyBtn.click();
 
 		expect(onSubmit).not.toHaveBeenCalled();
-		const hint = container.querySelector<HTMLElement>('.a2ui-clarify-hint');
+		const hint = container.querySelector<HTMLElement>('.clarify-hint');
 		expect(hint?.hidden).toBe(false);
 		expect(hint?.textContent).toContain('Select a suggested answer');
 	});
 
-	it('escapes JSON Pointer segments (~ before /) per RFC 6901 and round-trips answers for ids with ~ and /', () => {
-		expect(escapePointerSegment('q_sort/order')).toBe('q_sort~1order');
-		expect(escapePointerSegment('q_a~b')).toBe('q_a~0b');
-		expect(escapePointerSegment('q_a~/b~1~0')).toBe('q_a~0~1b~01~00');
-
+	it('handles special question ids and checkbox lists (>4 options) cleanly', () => {
 		const specialQuestions: ClarifyingQuestion[] = [
 			{
 				id: 'sort/order',
@@ -132,20 +102,12 @@ describe('Chrome extension neutral A2UI clarifying questions', () => {
 			{
 				id: 'filter~scope/mode~1',
 				question: 'Filter mode?',
+				options: ['A', 'B', 'C', 'D', 'E'],
+				multiple: true,
 				allowFreeform: true,
 				placeholder: 'Enter filter…',
 			},
 		];
-
-		const messages = buildClarifyingQuestionsMessages(specialQuestions);
-		const components = messages[1]!.updateComponents!.components;
-		const choice = components.find((c) => c.id === 'q_0_choice');
-		const other0 = components.find((c) => c.id === 'q_0_other');
-		const other1 = components.find((c) => c.id === 'q_1_other');
-
-		expect(choice?.value).toEqual({ '@path': '/answers/q_sort~1order/selected' });
-		expect(other0?.value).toEqual({ '@path': '/answers/q_sort~1order/other' });
-		expect(other1?.value).toEqual({ '@path': '/answers/q_filter~0scope~1mode~01/other' });
 
 		container = document.createElement('div');
 		document.body.append(container);
@@ -154,6 +116,11 @@ describe('Chrome extension neutral A2UI clarifying questions', () => {
 
 		const newestBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Newest')!;
 		newestBtn.click();
+
+		const checkboxes = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+		expect(checkboxes).toHaveLength(5);
+		checkboxes[0]!.checked = true;
+		checkboxes[0]!.dispatchEvent(new Event('change', { bubbles: true }));
 
 		const filterInput = container.querySelector<HTMLInputElement>('input[placeholder="Enter filter…"]')!;
 		filterInput.value = 'only open';
@@ -164,7 +131,7 @@ describe('Chrome extension neutral A2UI clarifying questions', () => {
 
 		expect(onSubmit).toHaveBeenCalledWith([
 			{ question: 'Sort order?', answer: 'Newest' },
-			{ question: 'Filter mode?', answer: 'only open' },
+			{ question: 'Filter mode?', answer: 'A, only open' },
 		]);
 	});
 });

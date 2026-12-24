@@ -11,11 +11,11 @@ import {
 	type UiFormat,
 } from '../src/index.ts';
 import { answerA2UI, type A2UIBuild } from '../../a2ui/src/index.ts';
-import { createCan, fakeSandbox, fixtures, pageBuild, spec, specSource, surface as baseSurface } from './fixtures/acme.ts';
+import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, specSource, surface as baseSurface } from './fixtures/acme.ts';
 
 const surface = { ...baseSurface, hash: await hashSurface(baseSurface) };
 const specHash = await hashSpec(specSource);
-const host = { fixtures: 'users: [{as, role}], items: [{title, status}]', assertions: '{"item": {"title", "status"}}', ui: 'A2UI' };
+const host = { fixtures: 'users: [{as, role}], items: [{title, status}]', assertions: '{"item": {"title", "status"}}' };
 
 /** A model that answers from a script, recording what it was asked. */
 function scripted(answers: Partial<Record<ModelRequest['purpose'], unknown[]>>): ModelClient & { requests: ModelRequest[] } {
@@ -56,7 +56,7 @@ const page = (await pageBuild()) as unknown as A2UIBuild;
 /** The page build as the model's UI answer, with the given data input. */
 const ui = (input: unknown) => answerA2UI(page, { open: input });
 
-const verify = (build: Build) => verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+const verify = (build: Build) => verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 
 describe('compileSpec', () => {
 	it('retries each phase with the problems until the build passes verification', async () => {
@@ -64,7 +64,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: goodChecks.checks.slice(0, 3) }, goodChecks],
 			ui: [{ ...ui({ status: 'open' }), events: [{ name: 'close', call: 'items.delete', input_json: '{}', then: [], notice: null }] }, ui({}), ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts.map((a) => [a.phase, a.problems.length > 0])).toEqual([
 			['checks', true],
@@ -95,7 +95,7 @@ describe('compileSpec', () => {
 
 	it('constrains the output schema to the surface and spec', async () => {
 		const model = scripted({ checks: [goodChecks], ui: [ui({ status: 'open' })] });
-		await compileSpec({ spec, specHash, surface, model, host });
+		await compileSpec({ spec, specHash, surface, model, host, format });
 		const [checksRequest, uiRequest] = model.requests;
 		const items = (checksRequest!.schema as { properties: { checks: { items: { properties: { criterion: { enum: string[] } } } } } }).properties.checks.items;
 		expect(items.properties.criterion.enum).toEqual(['open-only', 'close', 'clerks', 'empty']);
@@ -106,9 +106,9 @@ describe('compileSpec', () => {
 	});
 
 	it('reuses frozen checks and references the previous build when regenerating', async () => {
-		const first = await compileSpec({ spec, specHash, surface, model: scripted({ checks: [goodChecks], ui: [ui({ status: 'open' })] }), host });
+		const first = await compileSpec({ spec, specHash, surface, model: scripted({ checks: [goodChecks], ui: [ui({ status: 'open' })] }), host, format });
 		const model = scripted({ checks: [], ui: [ui({ status: 'open' })] });
-		const result = await compileSpec({ spec, specHash, surface, model, host, checks: first.checks!, previous: first.build! });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, checks: first.checks!, previous: first.build! });
 		expect(model.requests.map((r) => r.purpose)).toEqual(['ui']);
 		expect(model.requests[0]!.prompt).toContain('This replaces an earlier build');
 		expect(result.build!.provenance).toMatchObject({ strategy: 'regenerated', replaces: expect.stringMatching(/^sha256:/) });
@@ -120,7 +120,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), check('empty', [{ text: 'All done' }], [], 'admin', [])] }, goodChecks],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.problems).toEqual([
 			'Check 4 (empty) views as "admin", who is not in its fixtures\' users; add that user or view as one of them.',
@@ -134,7 +134,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 3), noUsers] }, goodChecks],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.problems).toEqual([
 			'Check 4 (empty) views as "m", who is not in its fixtures\' users; add that user or view as one of them.',
@@ -154,7 +154,7 @@ describe('compileSpec', () => {
 			],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host: singlePersonHost });
+		const result = await compileSpec({ spec, specHash, surface, model, host: singlePersonHost, format });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.problems).toEqual([
 			'Check 4 (empty) views as "stranger", who is not in its fixtures\' users or the host\'s implicit users ("you"); view as one of them or add that user to fixtures\' users.',
@@ -175,7 +175,7 @@ describe('compileSpec', () => {
 			],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host: emptyImplicitHost, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host: emptyImplicitHost, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.problems).toEqual([
 			'Check 4 (empty) views as "you", who is not in its fixtures\' users; add that user or view as one of them.',
@@ -184,7 +184,7 @@ describe('compileSpec', () => {
 
 	it('gives up after the attempt budget and returns the last candidate', async () => {
 		const model = scripted({ checks: [goodChecks], ui: [ui({}), ui({})] });
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify, maxAttempts: 2 });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify, maxAttempts: 2 });
 		expect(result.ok).toBe(false);
 		expect(result.build).toBeDefined();
 		expect(result.verification?.passed).toBe(false);
@@ -195,7 +195,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [{ criterion: 'empty', reason: '"say so" does not name the text to show.' }], checks: goodChecks.checks }],
 			ui: [],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format });
 		expect(result.ok).toBe(false);
 		expect(result.unverifiable).toEqual([{ criterion: 'empty', reason: '"say so" does not name the text to show.' }]);
 		expect(result.attempts[0]!.problems).toEqual(['Criterion "empty" cannot be checked: "say so" does not name the text to show.']);
@@ -207,7 +207,7 @@ describe('compileSpec', () => {
 	it('rejects malformed UI output with specific problems', async () => {
 		const bad = { ...ui({ status: 'open' }), data: [{ name: 'Bad Name', call: 'items.list', input_json: 'nope' }] };
 		const model = scripted({ checks: [goodChecks], ui: [bad] });
-		const result = await compileSpec({ spec, specHash, surface, model, host, maxAttempts: 1 });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, maxAttempts: 1 });
 		expect(result.ok).toBe(false);
 		expect(result.attempts[1]!.problems).toEqual([
 			'Data source name "Bad Name" must start with a lowercase letter, use letters, digits, _ or -, and not be "slot".',
@@ -221,7 +221,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: [badCell, ...goodChecks.checks.slice(1)] }, goodChecks],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.phase).toBe('checks');
 		expect(result.attempts[0]!.problems).toEqual([
@@ -237,7 +237,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: [...goodChecks.checks.slice(0, 2), missingDirect, goodChecks.checks[3]!] }, goodChecks],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.phase).toBe('checks');
 		expect(result.attempts[0]!.problems).toEqual([
@@ -253,7 +253,7 @@ describe('compileSpec', () => {
 			checks: [{ unverifiable: [], checks: [unknownCriterion, ...goodChecks.checks] }, goodChecks],
 			ui: [ui({ status: 'open' })],
 		});
-		const result = await compileSpec({ spec, specHash, surface, model, host, verify });
+		const result = await compileSpec({ spec, specHash, surface, model, host, format, verify });
 		expect(result.ok).toBe(true);
 		expect(result.attempts[0]!.phase).toBe('checks');
 		expect(result.attempts[0]!.problems).toEqual([
@@ -263,7 +263,7 @@ describe('compileSpec', () => {
 		expect(result.attempts.filter((a) => a.phase === 'ui')).toHaveLength(1);
 	});
 
-	it('reports build-unknown-format instead of throwing when assemble produces an unregistered UI format', async () => {
+	it('reports build-unknown-format instead of throwing when assemble produces an unhandled UI format', async () => {
 		const customFormat: UiFormat = {
 			name: 'Custom',
 			host: surface.host,

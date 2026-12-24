@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Ajv2020 } from 'ajv/dist/2020.js';
+import { compileSchema } from '../src/index.ts';
 import buildSchema from '../../../schemas/build.schema.json' with { type: 'json' };
 import specSchema from '../../../schemas/spec.schema.json' with { type: 'json' };
 import surfaceSchema from '../../../schemas/surface.schema.json' with { type: 'json' };
@@ -9,12 +9,12 @@ describe('schemas', () => {
 		['spec', specSchema],
 		['surface', surfaceSchema],
 		['build', buildSchema],
-	])('%s schema compiles in strict mode', (_, schema) => {
-		expect(() => new Ajv2020({ strict: true, allowUnionTypes: true }).compile(schema)).not.toThrow();
+	])('%s schema compiles', (_, schema) => {
+		expect(() => compileSchema(schema)).not.toThrow();
 	});
 
 	it('accepts a hand-written review-queue build', () => {
-		const validate = new Ajv2020({ strict: true, allowUnionTypes: true }).compile(buildSchema);
+		const validate = compileSchema(buildSchema);
 		const build = {
 			graft: 1,
 			spec: { id: 'review-queue', hash: 'sha256:spec' },

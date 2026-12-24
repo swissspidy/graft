@@ -1,7 +1,7 @@
 import { FixtureError, SandboxCallError, verifyBuild, type Build, type Sandbox, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { createCan } from '../host/can.ts';
 import type { HostPatch } from '../host/patch.ts';
-import '../host/a2ui.ts';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import { pluginRoute, startEmDash, type EmDashServer, type StartOptions } from './server.ts';
 
 /**
@@ -71,7 +71,7 @@ export async function verifyInEmDash(targets: VerifyTarget[], options: { sandbox
 	try {
 		const results: Verification[] = [];
 		for (const target of targets) {
-			results.push(await verifyBuild({ ...target, sandbox, createCan }));
+			results.push(await verifyBuild({ ...target, format: emdashA2UIFormat, sandbox, createCan }));
 		}
 		return results;
 	} finally {

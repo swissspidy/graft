@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { extractRefs, validateBuild, verifyBuild, type Build } from '@swissspidy/graft-core';
-import { createCan, fakeSandbox, fixtures, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
+import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
 import { snapshotA2UI, validateA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
 
 const host: A2UIHost = { catalogId: 'graft:acme' };
@@ -50,7 +50,7 @@ async function boardBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
 	];
 	change?.(build);
 	const result = build as unknown as Build;
-	result.refs = extractRefs(result, surface);
+	result.refs = extractRefs(result, surface, format);
 	return result;
 }
 
@@ -78,13 +78,13 @@ describe('cards and dragging', () => {
 	});
 
 	it('pass frozen checks that drop cards, and fail the one a mistake breaks', async () => {
-		const good = await verifyBuild({ build: await boardBuild(), spec, surface, sandbox: fakeSandbox(), createCan });
+		const good = await verifyBuild({ build: await boardBuild(), spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(good.results.filter((r) => !r.passed)).toEqual([]);
 
 		const everyone = await boardBuild((b) => {
 			b.ui.components.find((c) => c.id === 'close')!.visible = { '@call': 'equals', args: { a: { '@path': 'status' }, b: 'open' } };
 		});
-		const broken = await verifyBuild({ build: everyone, spec, surface, sandbox: fakeSandbox(), createCan });
+		const broken = await verifyBuild({ build: everyone, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(broken.results.filter((r) => !r.passed).map((r) => [r.criterion, r.failures])).toEqual([['clerks', ['Expected "close" not to be available for title "Open A", but it is.']]]);
 	});
 
@@ -95,13 +95,13 @@ describe('cards and dragging', () => {
 				{ criterion: 'clerks', fixtures, view_as: 'm', steps: [{ drop: { title: 'Open A' }, on: 'open' }], expect: [{ rows: [] }] },
 			];
 		});
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results.map((r) => r.failures)).toEqual([['Step 1: title "Open A" cannot be dropped on "done".'], ['Step 1: title "Open A" cannot be dropped on "open".']]);
 	});
 
 	it('validate, with the drag props in the refs', async () => {
 		const build = await boardBuild();
-		expect((await validateBuild(build, surface)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect((await validateBuild(build, surface, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 		expect(build.refs.catalog).toMatchObject({ Button: ['action', 'child', 'dropTarget', 'visible'], Card: ['child', 'draggable'], Column: ['children', 'dropTarget'] });
 	});
 

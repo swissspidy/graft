@@ -1,4 +1,4 @@
-import { requireUiFormat } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import { isSlotRef, walkValue } from '../build/expressions.ts';
 import type { Build } from '../build/types.ts';
 import { canonicalJson } from '../surface/hash.ts';
@@ -224,14 +224,14 @@ export function compatibleSchema(before: unknown, after: unknown, mode: 'accepts
 }
 
 /** The slot props a build reads (first path segment of every `$slot`). */
-export function slotPropsUsed(build: Build): string[] {
+export function slotPropsUsed(build: Build, format: UiFormat): string[] {
 	const used = new Set<string>();
 	const visit = (value: unknown) => {
 		if (isSlotRef(value)) {
 			used.add(value.$slot.split('.')[0] ?? '');
 		}
 	};
-	requireUiFormat(build).slotPropsUsed(build).forEach((prop) => used.add(prop));
+	format.slotPropsUsed(build).forEach((prop) => used.add(prop));
 	for (const source of Object.values(build.data)) {
 		walkValue(source.input, '', visit);
 	}

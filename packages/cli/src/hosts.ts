@@ -1,17 +1,17 @@
-import type { Build, CanaryOptions, CanaryReport, CorpusEntry, HostGuide, Sandbox, Spec, Surface, Verification } from '@swissspidy/graft-core';
+import type { Build, CanaryOptions, CanaryReport, CorpusEntry, HostGuide, Sandbox, Spec, Surface, UiFormat, Verification } from '@swissspidy/graft-core';
 
 /**
- * The host adapters the CLI can drive: a compiler guide, a verification
- * sandbox and the verifier wired to the host's semantics. Loaded lazily so
- * one host's tooling is only loaded when a surface needs it.
+ * The host adapters the CLI can drive: a compiler guide, UI format,
+ * verification sandbox and the verifier wired to the host's semantics.
+ * Loaded lazily so one host's tooling is only loaded when a surface needs it.
  */
 export interface HostTools {
 	guide: HostGuide;
+	format: UiFormat;
 	startSandbox(): Promise<Sandbox & { close(): Promise<void> }>;
 	verify(targets: Array<{ build: Build; spec: Spec; surface: Surface }>, sandbox?: Sandbox & { close(): Promise<void> }): Promise<Verification[]>;
 	/** Synthetic host changes the canary can apply. */
 	scenarios: string[];
-	loadCorpus(dir: string): Promise<CorpusEntry[]>;
 	canary(options: HostCanaryOptions): Promise<CanaryReport>;
 }
 
@@ -52,18 +52,24 @@ export interface HostToolOptions {
 }
 
 /**
- * Loads a host's adapter, which registers the UI formats its builds may be
- * in (A2UI), so validating a build on that host knows them.
+ * Loads a host's UI format (A2UI) so validation, ref computation, and
+ * inspection know how to read builds targeting that host.
  */
-export async function loadHostFormats(host: string): Promise<void> {
+export async function hostFormat(host: string): Promise<UiFormat> {
 	if (host === 'wordpress') {
-		await import('@graft/wordpress-adapter');
-	} else if (host === 'emdash') {
-		await import('@graft/emdash/node');
-	} else if (host === 'browser' || host === 'chrome') {
-		// Only the format: the node entry also loads Playwright and esbuild, which validating needs none of.
-		await import('@graft/chrome-extension/host');
+		return (await import('@graft/wordpress-adapter')).wordpressA2UIFormat;
 	}
+	if (host === 'emdash') {
+		return (await import('@graft/emdash/host')).emdashA2UIFormat;
+	}
+	if (host === 'browser') {
+		// Only the host entry: the node entry also loads Playwright and esbuild, which validating needs none of.
+		return (await import('@graft/chrome-extension/host')).browserA2UIFormat;
+	}
+	if (host === 'chrome') {
+		return (await import('@graft/chrome-extension/host')).chromeA2UIFormat;
+	}
+	throw new Error(`No UI format for host "${host}".`);
 }
 
 export async function hostTools(surface: Surface, options: HostToolOptions = {}): Promise<HostTools> {
@@ -72,10 +78,10 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		const wp = wordpress.playgroundVersion(surface.hostVersion);
 		return {
 			guide: wordpress.hostGuide,
+			format: wordpress.wordpressA2UIFormat,
 			startSandbox: () => wordpress.startSandbox({ wp, verbose: options.verbose ?? false }),
 			verify: (targets, sandbox) => wordpress.verifyInWordPress(targets, { wp, verbose: options.verbose ?? false, ...(sandbox ? { sandbox: sandbox as never } : {}) }),
 			scenarios: wordpress.scenarios.map((s) => s.name),
-			loadCorpus: wordpress.loadCorpus,
 			canary: async (canary) => {
 				const scenario = findScenario(wordpress.scenarios, canary.scenario);
 				return (await wordpress.runWordPressCanary({ ...canaryOptions(canary), ...(scenario ? { scenario } : {}) })).report;
@@ -87,10 +93,10 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		const log = options.verbose ? (line: string) => process.stderr.write(line) : undefined;
 		return {
 			guide: emdash.hostGuide,
+			format: emdash.emdashA2UIFormat,
 			startSandbox: () => emdash.startSandbox(log ? { log } : {}),
 			verify: (targets, sandbox) => emdash.verifyInEmDash(targets, { ...(sandbox ? { sandbox: sandbox as never } : {}), ...(log ? { log } : {}) }),
 			scenarios: emdash.scenarios.map((s) => s.name),
-			loadCorpus: emdash.loadCorpus,
 			canary: async (canary) => {
 				const scenario = findScenario(emdash.scenarios, canary.scenario);
 				return (await emdash.runEmDashCanary({ ...canaryOptions(canary), ...(scenario ? { scenario } : {}) })).report;
@@ -105,10 +111,10 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		};
 		return {
 			guide: browser.hostGuide,
+			format: browser.browserA2UIFormat,
 			startSandbox: () => browser.startTaskletSandbox(),
 			verify: (targets, sandbox) => browser.verifyInBrowserHost(targets, sandbox ? { sandbox: sandbox as never } : {}),
 			scenarios: [],
-			loadCorpus: unsupported,
 			canary: unsupported,
 		};
 	}
@@ -120,10 +126,10 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		};
 		return {
 			guide: browser.chromeHostGuide,
+			format: browser.chromeA2UIFormat,
 			startSandbox: () => browser.startChromeSandbox(),
 			verify: (targets, sandbox) => browser.verifyInChrome(targets, sandbox ? { sandbox: sandbox as never } : {}),
 			scenarios: [],
-			loadCorpus: unsupported,
 			canary: unsupported,
 		};
 	}

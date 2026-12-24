@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { modelAnswers } from '@swissspidy/graft-core';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import { loadExamples, ROOT } from './examples.ts';
 import { saveSettings, startModelStub } from './model-stub.ts';
 import { asUser, login, pluginRoute, startEmDash } from './server.ts';
@@ -27,8 +28,8 @@ const texts = (blocks?: Block[]) => JSON.stringify(blocks ?? []);
 
 const example = (await loadExamples()).find((e) => e.name === 'publish-queue')!;
 const target = example.build;
-const wrong = modelAnswers(target, { queue: { collection: 'posts', status: 'pending', order: 'asc' } }).ui;
-const outputs = [modelAnswers(target).checks, wrong, modelAnswers(target).ui];
+const wrong = modelAnswers(target, emdashA2UIFormat, { queue: { collection: 'posts', status: 'pending', order: 'asc' } }).ui;
+const outputs = [modelAnswers(target, emdashA2UIFormat).checks, wrong, modelAnswers(target, emdashA2UIFormat).ui];
 
 const stub = await startModelStub(outputs);
 const { requests } = stub;

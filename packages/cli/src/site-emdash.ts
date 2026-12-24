@@ -1,8 +1,8 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type Surface, type Verification } from '@swissspidy/graft-core';
-import { loadHostFormats } from './hosts.ts';
-import type { SiteVerifyResult } from './site.ts';
+import { hostFormat } from './hosts.ts';
+import { loadSnapshots, type SiteVerifyResult } from './site.ts';
 
 /** An EmDash site with the Graft plugin, reached with an API token that has the "admin" scope. */
 export interface EmDashSite {
@@ -47,26 +47,6 @@ export async function emdashRoute<T>(site: EmDashSite, route: string, body: unkn
 	return json?.data as T;
 }
 
-async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {
-	const snapshots = new Map<string, Surface>();
-	let entries: string[];
-	try {
-		entries = await readdir(dir);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-			return snapshots;
-		}
-		throw error;
-	}
-	for (const file of entries.filter((f) => f.endsWith('.json'))) {
-		const surface = JSON.parse(await readFile(join(dir, file), 'utf8')) as Surface;
-		if (surface.hash) {
-			snapshots.set(surface.hash, surface);
-		}
-	}
-	return snapshots;
-}
-
 /**
  * Verifies the drafts on an EmDash site that have a build but no
  * verification, in a local EmDash sandbox, and attaches the results so the
@@ -92,8 +72,8 @@ export async function emdashSiteVerify(site: EmDashSite, surfacesDir: string, lo
 		} else if (!spec || specHash !== version.build.spec?.hash) {
 			results.push({ ...base, skipped: 'the stored spec does not match its build' });
 		} else {
-			await loadHostFormats(surface.host);
-			const validation = await validateBuild(version.build, surface, { spec: { spec, hash: specHash } });
+			const format = await hostFormat(surface.host);
+			const validation = await validateBuild(version.build, surface, { format, spec: { spec, hash: specHash } });
 			if (!validation.ok) {
 				const failures = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `${d.path ?? ''} ${d.message}`.trim());
 				results.push({ ...base, skipped: 'build failed static validation', failures });
@@ -173,8 +153,8 @@ export async function emdashSiteInstall(
 	if (!parsed.spec) {
 		throw new Error(`${specFile} is not valid for this site:${parsed.diagnostics.map((d) => `\n  ${d.line ?? ''} ${d.message}`).join('')}`);
 	}
-	await loadHostFormats(surface.host);
-	const validation = await validateBuild(build, surface, { spec: { spec: parsed.spec, hash: await hashSpec(source) } });
+	const format = await hostFormat(surface.host);
+	const validation = await validateBuild(build, surface, { format, spec: { spec: parsed.spec, hash: await hashSpec(source) } });
 	if (!validation.ok) {
 		throw new Error(`${buildFile} is not valid for this spec and site:${validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `\n  ${d.path ?? ''} ${d.message}`).join('')}`);
 	}

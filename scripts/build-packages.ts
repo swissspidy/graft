@@ -7,9 +7,8 @@ import { build } from 'esbuild';
 
 /**
  * Builds the packages published to npm into their dist/: ES modules
- * bundled per entry point with shared chunks (one module registry, one
- * format registry), the JSON schemas inlined and dependencies left as
- * imports; and type declarations from tsc.
+ * bundled per entry point with shared chunks, the JSON schemas inlined
+ * and dependencies left as imports; and type declarations from tsc.
  *
  * In the workspace, packages export their TypeScript sources; publishing
  * swaps in `publishConfig.exports`, which point here.

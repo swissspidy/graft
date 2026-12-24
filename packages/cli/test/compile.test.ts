@@ -14,6 +14,7 @@ vi.mock('../src/hosts.ts', async (importOriginal) => {
 		...original,
 		hostTools: async () => ({
 			guide: wordpress.hostGuide,
+			format: wordpress.wordpressA2UIFormat,
 			startSandbox,
 			verify: verifyMock,
 		}),

@@ -1,4 +1,4 @@
-import { requireUiFormat } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import type { Build, Check } from '../build/types.ts';
 
 /**
@@ -6,7 +6,7 @@ import type { Build, Check } from '../build/types.ts';
  * its format), for scripted models in tests.
  * `dataInput` replaces data source inputs by name.
  */
-export function modelAnswers(build: Build, dataInput?: Record<string, unknown>) {
+export function modelAnswers(build: Build, format: UiFormat, dataInput?: Record<string, unknown>) {
 	return {
 		checks: {
 			unverifiable: [],
@@ -19,12 +19,11 @@ export function modelAnswers(build: Build, dataInput?: Record<string, unknown>) 
 				expect_json: JSON.stringify(c.expect),
 			})),
 		},
-		ui: formatAnswer(build, dataInput),
+		ui: formatAnswer(build, format, dataInput),
 	};
 }
 
-function formatAnswer(build: Build, dataInput?: Record<string, unknown>): unknown {
-	const format = requireUiFormat(build);
+function formatAnswer(build: Build, format: UiFormat, dataInput?: Record<string, unknown>): unknown {
 	if (!format.compiler?.answer) {
 		throw new Error(`The ${format.name} format cannot express a build as model output.`);
 	}

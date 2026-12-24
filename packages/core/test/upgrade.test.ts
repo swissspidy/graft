@@ -5,7 +5,6 @@ import {
 	extractRefs,
 	hashSpec,
 	reanchorCandidates,
-	registerUiFormat,
 	staticCheck,
 	upgradeBuild,
 	verifyBuild,
@@ -34,7 +33,8 @@ function upgrade(build: Build, to: Surface, host: FakeHostOptions = {}, extra: P
 		grant,
 		from: surface,
 		to,
-		verify: (candidate, g) => verifyBuild({ build: candidate, spec, surface: to, sandbox: fakeSandbox(host), createCan, grant: g }),
+		format,
+		verify: (candidate, g) => verifyBuild({ build: candidate, spec, surface: to, sandbox: fakeSandbox(host), createCan, grant: g, format }),
 		...extra,
 	});
 }
@@ -71,7 +71,7 @@ async function linkBuild(): Promise<Build> {
 	};
 	// One behavioral check, filed under every criterion so none is unchecked.
 	build.checks = spec.criteria.map((c) => ({ ...close, criterion: c.id }));
-	build.refs = extractRefs(build, surface);
+	build.refs = extractRefs(build, surface, format);
 	return build;
 }
 
@@ -185,14 +185,18 @@ describe('compatibleSchema', () => {
 describe('applyMigrations', () => {
 	it('renames capabilities in data and events, and refuses removals the build uses', async () => {
 		const build = await pageBuild();
-		const migrated = applyMigrations(build, [
-			{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.archive' },
-			{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' },
-		])!;
+		const migrated = applyMigrations(
+			build,
+			[
+				{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.archive' },
+				{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' },
+			],
+			format,
+		)!;
 		expect(migrated.events.close!.call).toBe('items.archive');
 		expect(migrated.data.open!.call).toBe('items.query');
-		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }])).toBeUndefined();
-		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'unused' }])).toEqual(build);
+		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }], format)).toBeUndefined();
+		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'unused' }], format)).toEqual(build);
 	});
 });
 
@@ -230,7 +234,8 @@ describe('upgradeBuild', () => {
 			grant,
 			from: typed,
 			to: wider,
-			verify: (candidate, g) => verifyBuild({ build: candidate, spec, surface: wider, sandbox: fakeSandbox(), createCan, grant: g }),
+			format,
+			verify: (candidate, g) => verifyBuild({ build: candidate, spec, surface: wider, sandbox: fakeSandbox(), createCan, grant: g, format }),
 		});
 		expect(result.outcome).toBe('survived');
 		expect(result.path[0]!.note).toBe('capability items.list changed compatibly');
@@ -311,7 +316,7 @@ describe('upgradeBuild', () => {
 		const replaced = await upgrade(await pageBuild(), to, host, {
 			verify: async (candidate, g) => {
 				verified++;
-				return verifyBuild({ build: candidate, spec, surface: to, sandbox: fakeSandbox(host), createCan, grant: g });
+				return verifyBuild({ build: candidate, spec, surface: to, sandbox: fakeSandbox(host), createCan, grant: g, format });
 			},
 			regenerate: async ({ previous, checks }) => {
 				const build = structuredClone(previous);
@@ -359,9 +364,10 @@ describe('runCanary', () => {
 			],
 			from: surface,
 			to,
+			format,
 			verify: (candidate, s, g) => {
 				verifications++;
-				return verifyBuild({ build: candidate, spec: s, surface: to, sandbox: fakeSandbox(), createCan, grant: g });
+				return verifyBuild({ build: candidate, spec: s, surface: to, sandbox: fakeSandbox(), createCan, grant: g, format });
 			},
 		});
 		expect(report.entries.map((e) => [e.tenant, e.outcome, e.shared])).toEqual([
@@ -388,16 +394,6 @@ describe('upgrading a build whose UI format moved on', () => {
 		return build;
 	}
 
-	/** Runs `fn` with the test format given a rewrite from the earlier version. */
-	async function withRewrite<T>(upgrade: (build: Build) => Build | undefined, fn: () => Promise<T>): Promise<T> {
-		registerUiFormat({ ...format, upgrade });
-		try {
-			return await fn();
-		} finally {
-			registerUiFormat(format);
-		}
-	}
-
 	it('never serves the outdated build as it is, and fails without a rewrite or a compiler', async () => {
 		const result = await upgrade(await outdatedBuild(), surface);
 		expect(result.outcome).toBe('failed');
@@ -417,7 +413,8 @@ describe('upgrading a build whose UI format moved on', () => {
 			],
 			from: surface,
 			to: surface,
-			verify: (candidate, s, g) => verifyBuild({ build: candidate, spec: s, surface, sandbox: fakeSandbox(), createCan, grant: g }),
+			format,
+			verify: (candidate, s, g) => verifyBuild({ build: candidate, spec: s, surface, sandbox: fakeSandbox(), createCan, grant: g, format }),
 		});
 		expect(report.entries.map((e) => [e.tenant, e.outcome, e.outdated])).toEqual([
 			['north', 'failed', 'the UI is a2ui/v0.9, and this version of Graft draws a2ui/v1.0'],
@@ -447,10 +444,8 @@ describe('upgrading a build whose UI format moved on', () => {
 
 	it('rewrites it mechanically, verifies it with the frozen checks, and serves it as migrated', async () => {
 		const original = await outdatedBuild();
-		const result = await withRewrite(
-			(build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }),
-			() => upgrade(original, surface),
-		);
+		const rewritable = { ...format, upgrade: (build: Build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }) };
+		const result = await upgrade(original, surface, {}, { format: rewritable });
 		expect(result.outcome).toBe('migrated');
 		expect(result.path.map((p) => p.state)).toEqual(['static_check', 'verify_migrated']);
 		expect(result.build!.ui.protocol).toBe('a2ui/v1.0');
@@ -465,10 +460,8 @@ describe('upgrading a build whose UI format moved on', () => {
 			delete s.capabilities['items.list'];
 			s.migrations = [{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' }];
 		});
-		const result = await withRewrite(
-			(build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }),
-			async () => upgrade(await outdatedBuild(), to, { aliases: { 'items.query': 'items.list' } }),
-		);
+		const rewritable = { ...format, upgrade: (build: Build) => ({ ...build, ui: { ...build.ui, protocol: 'a2ui/v1.0' } }) };
+		const result = await upgrade(await outdatedBuild(), to, { aliases: { 'items.query': 'items.list' } }, { format: rewritable });
 		expect(result.outcome).toBe('migrated');
 		expect(result.build!.ui.protocol).toBe('a2ui/v1.0');
 		expect(result.build!.refs.capabilities).toContain('items.query');
@@ -476,20 +469,18 @@ describe('upgrading a build whose UI format moved on', () => {
 	});
 
 	it('regenerates when the rewrite gives no current build', async () => {
-		const result = await withRewrite(
-			(build) => build,
-			async () =>
-				upgrade(await outdatedBuild(), surface, {}, {
-					regenerate: async ({ previous, checks }) => {
-						expect(previous.ui.protocol).toBe('a2ui/v0.9');
-						const build = structuredClone(previous);
-						build.ui.protocol = 'a2ui/v1.0';
-						build.checks = checks;
-						build.provenance = { compiler: 'test', strategy: 'regenerated' };
-						return build;
-					},
-				}),
-		);
+		const noopRewrite = { ...format, upgrade: (build: Build) => build };
+		const result = await upgrade(await outdatedBuild(), surface, {}, {
+			format: noopRewrite,
+			regenerate: async ({ previous, checks }) => {
+				expect(previous.ui.protocol).toBe('a2ui/v0.9');
+				const build = structuredClone(previous);
+				build.ui.protocol = 'a2ui/v1.0';
+				build.checks = checks;
+				build.provenance = { compiler: 'test', strategy: 'regenerated' };
+				return build;
+			},
+		});
 		expect(result.outcome).toBe('regenerated');
 		expect(result.path[1]).toMatchObject({ state: 'migrate' });
 		expect(result.path[1]!.note).toContain('invalid for the new surface');
@@ -509,7 +500,7 @@ describe('upgrading a build whose UI format moved on', () => {
 		expect(prompt).toContain('written in an earlier version of A2UI (the UI is a2ui/v0.9');
 	});
 
-	it('fails cleanly when the build or regenerated candidate uses an unregistered UI format', async () => {
+	it('fails cleanly when the build or regenerated candidate uses an unhandled UI format', async () => {
 		const unknown: Build = { ...(await pageBuild()), ui: { protocol: 'unknown/1.0', catalogId: 'acme:unknown' } };
 		const result = await upgrade(unknown, surfaceB(() => {}));
 		expect(result.outcome).toBe('failed');
@@ -533,7 +524,7 @@ describe('upgrading a build whose UI format moved on', () => {
 		expect(badRegen.path.some((step) => step.state === 'regenerate' && step.note.includes('unsupported UI format (unknown/1.0)'))).toBe(true);
 	});
 
-	it('fails cleanly when a multi-step migration produces an intermediate build with an unregistered UI format', async () => {
+	it('fails cleanly when a multi-step migration produces an intermediate build with an unhandled UI format', async () => {
 		const to = surfaceB((s) => {
 			s.capabilities['items.query'] = s.capabilities['items.list']!;
 			delete s.capabilities['items.list'];
@@ -544,18 +535,14 @@ describe('upgrading a build whose UI format moved on', () => {
 				{ op: 'rename', kind: 'capability', from: 'items.close', to: 'items.archive' },
 			];
 		});
-		registerUiFormat({
+		const brokenMigrate = {
 			...format,
-			migrate: (build) => ({ ...build, ui: { protocol: 'unknown/2.0', catalogId: 'acme:unknown' } }),
-		});
-		try {
-			const build = await pageBuild();
-			expect(applyMigrations(build, to.migrations!)).toBeUndefined();
-			const result = await upgrade(build, to);
-			expect(result.outcome).toBe('failed');
-		} finally {
-			registerUiFormat(format);
-		}
+			migrate: (build: Build) => ({ ...build, ui: { protocol: 'unknown/2.0', catalogId: 'acme:unknown' } }),
+		};
+		const build = await pageBuild();
+		expect(applyMigrations(build, to.migrations!, brokenMigrate)).toBeUndefined();
+		const result = await upgrade(build, to, {}, { format: brokenMigrate });
+		expect(result.outcome).toBe('failed');
 	});
 
 	it('ignores prototype property names in reanchorCandidates', async () => {
@@ -564,13 +551,13 @@ describe('upgrading a build whose UI format moved on', () => {
 			s.slots.page!.deprecated = true;
 			s.slots.page!.successor = 'constructor';
 		});
-		expect(reanchorCandidates(build, surface, to)).not.toContain('constructor');
+		expect(reanchorCandidates(build, surface, to, format)).not.toContain('constructor');
 
 		const propBuild = await pageBuild();
 		propBuild.data.open!.input = { status: { $slot: 'toString' } };
 		const withOtherSlot = surfaceB((s) => {
 			s.slots.alt = { kind: 'owned', title: 'Alt', provides: { type: 'object', properties: {} } };
 		});
-		expect(reanchorCandidates(propBuild, surface, withOtherSlot)).toEqual([]);
+		expect(reanchorCandidates(propBuild, surface, withOtherSlot, format)).toEqual([]);
 	});
 });

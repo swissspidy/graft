@@ -1,9 +1,7 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { runCanary, validateSpec, verifyBuild, type Build, type CanaryOptions, type CanaryReport, type CorpusEntry, type Migration, type Surface, type UpgradeOutcome } from '@swissspidy/graft-core';
+import { runCanary, verifyBuild, type CanaryOptions, type CanaryReport, type CorpusEntry, type Migration, type Surface, type UpgradeOutcome } from '@swissspidy/graft-core';
 import { createCan } from '../host/can.ts';
 import type { HostPatch } from '../host/patch.ts';
-import '../host/a2ui.ts';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import { startSandbox, type EmDashSandbox } from './sandbox.ts';
 
 /**
@@ -72,33 +70,6 @@ export const scenarios: Scenario[] = [
 	},
 ];
 
-/**
- * Loads a corpus directory: one directory per tenant with spec files and
- * their active builds (`<name>.md` next to `<name>.json`), and optionally the
- * grant (`<name>.grant.json`). Without it, the grant is what the spec
- * requests, as if approved. Same layout as the WordPress corpus.
- */
-export async function loadCorpus(dir: string): Promise<CorpusEntry[]> {
-	const entries: CorpusEntry[] = [];
-	for (const tenant of (await readdir(dir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name).sort()) {
-		for (const file of (await readdir(join(dir, tenant))).filter((f) => f.endsWith('.md')).sort()) {
-			const source = await readFile(join(dir, tenant, file), 'utf8');
-			const build = JSON.parse(await readFile(join(dir, tenant, file.replace(/\.md$/, '.json')), 'utf8')) as Build;
-			let grant = validateSpec(source).spec?.manifest.permissions ?? [];
-			try {
-				grant = (JSON.parse(await readFile(join(dir, tenant, file.replace(/\.md$/, '.grant.json')), 'utf8')) as { scopes: string[] }).scopes;
-			} catch (error) {
-				// No stored grant: assume the requested permissions were approved. A grant file that is there but broken is not that.
-				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-					throw new Error(`${join(dir, tenant, file.replace(/\.md$/, '.grant.json'))}: ${(error as Error).message}`);
-				}
-			}
-			entries.push({ tenant, source, build, grant });
-		}
-	}
-	return entries;
-}
-
 /** Surface B for a scenario: patch the sandbox, then read the surface it reports. */
 export async function scenarioSurface(sandbox: EmDashSandbox, from: Surface, scenario: Scenario): Promise<Surface> {
 	await sandbox.patch(scenario.patch);
@@ -132,7 +103,8 @@ export async function runEmDashCanary(options: EmDashCanaryOptions): Promise<{ r
 			corpus: options.corpus,
 			from,
 			to,
-			verify: (build, spec, grant, triggerGrant) => verifyBuild({ build, spec, surface: to, sandbox, createCan, grant, ...(triggerGrant ? { triggerGrant } : {}) }),
+			format: emdashA2UIFormat,
+			verify: (build, spec, grant, triggerGrant) => verifyBuild({ build, spec, surface: to, format: emdashA2UIFormat, sandbox, createCan, grant, ...(triggerGrant ? { triggerGrant } : {}) }),
 			...(options.regenerate ? { regenerate: options.regenerate } : {}),
 			...(options.chooseSlot ? { chooseSlot: options.chooseSlot } : {}),
 			...(options.onEntry ? { onEntry: options.onEntry } : {}),

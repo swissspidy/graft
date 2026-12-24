@@ -1,5 +1,4 @@
 import specSchema from '../../../../schemas/spec.schema.json' with { type: 'json' };
-import '../ajv.ts';
 import { lazyValidator } from '../schema.ts';
 import { hasErrors, type Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';

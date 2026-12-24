@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { extractRefs, type Build } from '@swissspidy/graft-core';
-import { pageBuild, surface } from '../../core/test/fixtures/acme.ts';
+import { format, pageBuild, surface } from '../../core/test/fixtures/acme.ts';
 import { validateA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
 
 const host: A2UIHost = { catalogId: 'graft:acme' };
@@ -23,7 +23,7 @@ async function patternBuild(pattern: string): Promise<Build> {
 	build.events = {};
 	build.checks = [];
 	const result = build as unknown as Build;
-	result.refs = extractRefs(result, surface);
+	result.refs = extractRefs(result, surface, format);
 	return result;
 }
 

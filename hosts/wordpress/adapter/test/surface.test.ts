@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { hashSpec, validateBuild, validateSpec, validateSurface, type Surface } from '@swissspidy/graft-core';
-import { assembleSurface, paths, type HostDump } from '../src/index.ts';
+import { assembleSurface, paths, wordpressA2UIFormat, type HostDump } from '../src/index.ts';
 
 const examplesDir = join(import.meta.dirname, '../../../../examples/specs');
 const surfaceFiles = readdirSync(paths.surfaces).filter((f) => f.endsWith('.json'));
@@ -33,7 +33,7 @@ describe('checked-in surfaces', () => {
 			const build = JSON.parse(readFileSync(join(buildsDir, file), 'utf8'));
 			const source = readFileSync(join(examplesDir, file.replace(/\.json$/, '.md')), 'utf8');
 			const spec = validateSpec(source, { surface }).spec!;
-			const result = await validateBuild(build, surface, { spec: { spec, hash: await hashSpec(source) } });
+			const result = await validateBuild(build, surface, { format: wordpressA2UIFormat, spec: { spec, hash: await hashSpec(source) } });
 			expect(result.diagnostics, file).toEqual([]);
 		}
 	});
@@ -73,7 +73,7 @@ describe('the agency example (examples/agency)', () => {
 			const build = JSON.parse(readFileSync(join(agencyDir, 'builds', file), 'utf8'));
 			const source = readFileSync(join(agencyDir, 'specs', file.replace(/\.json$/, '.md')), 'utf8');
 			const spec = validateSpec(source, { surface }).spec!;
-			const result = await validateBuild(build, surface, { spec: { spec, hash: await hashSpec(source) } });
+			const result = await validateBuild(build, surface, { format: wordpressA2UIFormat, spec: { spec, hash: await hashSpec(source) } });
 			expect(result.diagnostics, file).toEqual([]);
 		}
 	});

@@ -1,4 +1,4 @@
-import { uiFormatOf } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import type { Build, Check } from '../build/types.ts';
 import { hashSpec } from '../spec/hash.ts';
 import type { Spec } from '../spec/types.ts';
@@ -21,6 +21,8 @@ export interface CanaryOptions {
 	corpus: CorpusEntry[];
 	from: Surface;
 	to: Surface;
+	/** The UI format of the host (e.g. its A2UI format). */
+	format: UiFormat;
 	verify(build: Build, spec: Spec, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
 	regenerate?(args: { spec: Spec; specHash: string; previous: Build; checks: Check[]; surface: Surface }): Promise<Build | undefined>;
 	chooseSlot?(candidates: string[], build: Build): Promise<string | undefined>;
@@ -65,7 +67,7 @@ export const OUTCOMES: UpgradeOutcome[] = ['survived', 'migrated', 'reanchored',
  * cost scales with distinct customizations, not tenants.
  */
 export async function runCanary(options: CanaryOptions): Promise<CanaryReport> {
-	const { from, to } = options;
+	const { from, to, format } = options;
 	const target: Surface = { ...to, hash: to.hash ?? (await hashSurface(to)) };
 	const results = new Map<string, Promise<{ result: UpgradeResult; spec: string; specHash: string }>>();
 	const entries: CanaryEntry[] = [];
@@ -87,7 +89,7 @@ export async function runCanary(options: CanaryOptions): Promise<CanaryReport> {
 			path: result.path,
 			shared,
 		};
-		const outdated = uiFormatOf(item.build)?.outdated?.(item.build);
+		const outdated = format.handles(item.build) ? format.outdated?.(item.build) : undefined;
 		if (outdated) {
 			entry.outdated = outdated;
 		}
@@ -133,6 +135,7 @@ async function upgradeOne(item: CorpusEntry, specHash: string, from: Surface, to
 		grant: item.grant,
 		from,
 		to,
+		format: options.format,
 		verify: (build, grant, triggerGrant) => options.verify(build, spec, grant, triggerGrant),
 		...(options.regenerate
 			? { regenerate: (args: { previous: Build; checks: Check[]; surface: Surface }) => options.regenerate!({ ...args, spec, specHash }) }

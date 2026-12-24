@@ -35,12 +35,13 @@ for (const [name, module] of Object.entries(modules)) {
 	if (Object.keys(module).length === 0) throw new Error(name + ' exports nothing');
 	console.log('✔ ' + name + ' (' + Object.keys(module).length + ' exports)');
 }
-// Shared chunks: the entry points see one registry of UI formats.
-const { registerUiFormat, uiFormatNamed } = modules['@swissspidy/graft-core'];
+// The A2UI format conforms to core's UiFormat contract without global registration.
+const { extractRefs } = modules['@swissspidy/graft-core'];
 const { createA2UIFormat } = modules['@swissspidy/graft-a2ui'];
-registerUiFormat(createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' }));
-if (!uiFormatNamed('A2UI', 'acme')) throw new Error('the A2UI format did not register');
-console.log('✔ the A2UI format registers with core');
+const format = createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' });
+if (format.name !== 'A2UI' || format.host !== 'acme') throw new Error('the A2UI format did not initialize');
+if (typeof extractRefs !== 'function') throw new Error('core did not export extractRefs');
+console.log('✔ the A2UI format works with core');
 `;
 	await writeFile(join(project, 'check.mjs'), script);
 	execFileSync('node', ['check.mjs'], { cwd: project, stdio: 'inherit' });
@@ -77,13 +78,12 @@ console.log('✔ the A2UI format registers with core');
 		}),
 	);
 	const tsCheck = `${imports.map((name, i) => `import * as m${i} from '${name}';`).join('\n')}
-import { registerUiFormat, uiFormatNamed, type Build, type Spec, type Surface } from '@swissspidy/graft-core';
+import { type Build, type Spec, type Surface, type UiFormat } from '@swissspidy/graft-core';
 import { createA2UIFormat } from '@swissspidy/graft-a2ui';
 
 export const loaded = [${imports.map((_, i) => `m${i}`).join(', ')}];
 export type ConsumerTypes = { build: Build; spec: Spec; surface: Surface };
-registerUiFormat(createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' }));
-export const format = uiFormatNamed('A2UI', 'acme');
+export const format: UiFormat = createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' });
 `;
 	await writeFile(join(project, 'check.ts'), tsCheck);
 	execFileSync(join(root, 'node_modules/.bin/tsc'), ['--noEmit'], { cwd: project, stdio: 'inherit' });

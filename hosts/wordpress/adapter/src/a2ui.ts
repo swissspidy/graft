@@ -1,12 +1,9 @@
 import { createA2UIFormat, type A2UIFormatHost } from '@swissspidy/graft-a2ui';
-import { registerUiFormat } from '@swissspidy/graft-core';
 import { cell, type Field } from './cells.ts';
 
 /**
  * A2UI on WordPress: the Graft catalog as `graft:wordpress`, with tables
- * whose cells read as the WordPress table draws them. Registering the
- * format lets validation, verification, upgrades and the compiler take
- * A2UI builds next to trees.
+ * whose cells read as the WordPress table draws them.
  */
 export const wordpressA2UI: A2UIFormatHost = {
 	host: 'wordpress',
@@ -15,8 +12,6 @@ export const wordpressA2UI: A2UIFormatHost = {
 };
 
 export const wordpressA2UIFormat = createA2UIFormat(wordpressA2UI);
-
-registerUiFormat(wordpressA2UIFormat);
 
 /** What the compiler should know about WordPress when building A2UI surfaces. */
 export const a2uiNotes = `WordPress specifics:

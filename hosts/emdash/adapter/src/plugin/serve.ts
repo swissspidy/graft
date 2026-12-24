@@ -1,7 +1,7 @@
 import { hasPermission } from '../host/permissions.ts';
-import { compileSchema, evaluate, extractRefs, uiFormatOf, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
+import { compileSchema, evaluate, extractRefs, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
 import { findAction, readValue, withState, type Block, type Rendered } from '../host/blocks.ts';
-import { nextA2UIState, renderA2UI } from '../host/a2ui.ts';
+import { emdashA2UIFormat, nextA2UIState, renderA2UI } from '../host/a2ui.ts';
 import { createCan } from '../host/can.ts';
 import { roleName } from '../host/surface.ts';
 import { HostError, runCapability, usableScopes, type Viewer } from './host.ts';
@@ -45,7 +45,7 @@ export async function servable(store: Store, surface: Surface): Promise<Served[]
 	const served: Served[] = [];
 	for (const record of await store.list()) {
 		const version = activeVersion(record);
-		if (!version?.build || version.build.surface.hash !== surface.hash || uiFormatOf(version.build)?.outdated?.(version.build)) {
+		if (!version?.build || version.build.surface.hash !== surface.hash || !emdashA2UIFormat.handles(version.build) || emdashA2UIFormat.outdated?.(version.build)) {
 			continue;
 		}
 		const manifest = validateSpec(version.source).spec?.manifest;
@@ -62,7 +62,7 @@ export function inAudience(served: Served, viewer: Viewer): boolean {
 
 /** The gateway for one customization and viewer. */
 export function gateway(ctx: PluginContext, viewer: Viewer, served: Served, surface: Surface): Call {
-	const used = new Set(extractRefs(served.build, surface).capabilities);
+	const used = new Set(extractRefs(served.build, surface, emdashA2UIFormat).capabilities);
 	const refuse = async (capability: string, error: HostError): Promise<never> => {
 		try {
 			if (ctx.kv) {

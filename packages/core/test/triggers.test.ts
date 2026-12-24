@@ -25,7 +25,7 @@ import {
 	type Surface,
 	type Value,
 } from '../src/index.ts';
-import { createCan, fakeSandbox, pageBuild, surface as baseSurface } from './fixtures/acme.ts';
+import { createCan, fakeSandbox, format, pageBuild, surface as baseSurface } from './fixtures/acme.ts';
 
 /** Acme with triggers: a daily sweep may read and close items; an event when an item is reopened. */
 const item = { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' }, status: { type: 'string' }, created: { type: 'string' } } };
@@ -121,7 +121,7 @@ async function triggerBuild(): Promise<Build> {
 			expect: [{ run: { calls: 1 } }, { item: { title: 'Done A', status: 'done' } }],
 		},
 	];
-	build.refs = extractRefs(build, surface);
+	build.refs = extractRefs(build, surface, format);
 	return build;
 }
 
@@ -329,7 +329,7 @@ describe('triggers in specs', () => {
 });
 
 describe('triggers in builds', () => {
-	const codes = async (build: Build, s: Surface = surface) => (await validateBuild(build, s, { spec: { spec, hash: specHash } })).diagnostics.map((d) => d.code);
+	const codes = async (build: Build, s: Surface = surface) => (await validateBuild(build, s, { format, spec: { spec, hash: specHash } })).diagnostics.map((d) => d.code);
 
 	it('accepts a valid build and computes what its triggers use', async () => {
 		const build = await triggerBuild();
@@ -345,7 +345,7 @@ describe('triggers in builds', () => {
 		const mutate = async (change: (b: Build) => void) => {
 			const build = await triggerBuild();
 			change(build);
-			build.refs = extractRefs(build, surface);
+			build.refs = extractRefs(build, surface, format);
 			return codes(build);
 		};
 		expect(await mutate((b) => delete b.triggers!['close-reopened'])).toEqual(['build-trigger-missing']);
@@ -362,8 +362,8 @@ describe('triggers in builds', () => {
 		// Diagnostics about what the spec declares point at it.
 		const missing = await triggerBuild();
 		delete missing.triggers!['close-reopened'];
-		missing.refs = extractRefs(missing, surface);
-		const [diagnostic] = (await validateBuild(missing, surface, { spec: { spec, hash: specHash } })).diagnostics;
+		missing.refs = extractRefs(missing, surface, format);
+		const [diagnostic] = (await validateBuild(missing, surface, { format, spec: { spec, hash: specHash } })).diagnostics;
 		expect(diagnostic?.spec?.path).toBe('/triggers/close-reopened');
 		expect(specSource.split('\n')[diagnostic!.spec!.line! - 1]).toMatch(/^\s+close-reopened:/);
 		const unattended = { ...surface, triggers: { ...surface.triggers!, capabilities: ['items.list'] } };
@@ -375,13 +375,13 @@ describe('triggers in builds', () => {
 
 describe('verifying triggers', () => {
 	it('runs triggers in checks and asserts over what they did', async () => {
-		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: triggerSandbox(), createCan });
+		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: triggerSandbox(), createCan, format });
 		expect(result.results.filter((r) => !r.passed)).toEqual([]);
 		expect(result.passed).toBe(true);
 	});
 
 	it("simulates the trigger's grant, not the viewer's", async () => {
-		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: triggerSandbox(), createCan, triggerGrant: { 'close-stale': ['items:read'] } });
+		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: triggerSandbox(), createCan, format, triggerGrant: { 'close-stale': ['items:read'] } });
 		expect(result.results[1]!.failures).toEqual([
 			'Expected the run of "close-stale" to have calls 2, found calls 0 (Refused items.close).',
 			'Expected rows "Open 3", found "Open 1", "Open 2", "Open 3".',
@@ -390,7 +390,7 @@ describe('verifying triggers', () => {
 	});
 
 	it('fails checks that run triggers on a host that cannot', async () => {
-		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build: await triggerBuild(), spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results[1]!.failures).toEqual(['Step 1: this host\'s sandbox cannot run triggers.']);
 	});
 
@@ -454,10 +454,10 @@ describe('upgrading triggers', () => {
 			];
 		});
 		expect(staticCheck(build, surface, s).start).toBe('migrate');
-		const migrated = applyMigrations(build, s.migrations!)!;
+		const migrated = applyMigrations(build, s.migrations!, format)!;
 		expect(migrated.triggers!['close-stale']!.call).toBe('items.archive');
 		expect(migrated.triggers!['close-reopened']).toMatchObject({ event: 'item.revived', call: 'items.archive' });
-		expect(applyMigrations(build, [{ op: 'remove', kind: 'event', symbol: 'item.reopened' }])).toBeUndefined();
+		expect(applyMigrations(build, [{ op: 'remove', kind: 'event', symbol: 'item.reopened' }], format)).toBeUndefined();
 	});
 
 	it('lets an upgrade change the event only as the surface renames it', async () => {
@@ -469,9 +469,9 @@ describe('upgrading triggers', () => {
 		});
 		renamed.hash = await hashSurface(renamed);
 		build.surface.hash = renamed.hash;
-		build.refs = extractRefs(build, renamed);
+		build.refs = extractRefs(build, renamed, format);
 		const severity = async (s: Surface) =>
-			(await validateBuild(build, s, { spec: { spec, hash: specHash }, upgrade: true })).diagnostics.find((d) => d.code === 'build-trigger-when-mismatch')?.severity;
+			(await validateBuild(build, s, { format, spec: { spec, hash: specHash }, upgrade: true })).diagnostics.find((d) => d.code === 'build-trigger-when-mismatch')?.severity;
 		expect(await severity(renamed)).toBe('warning');
 		// Another event the host offers, with no rename: running on it needs a new spec.
 		const other = { ...renamed, migrations: [] };
@@ -483,7 +483,7 @@ describe('upgrading triggers', () => {
 	it('refuses a trigger that is both scheduled and on an event', async () => {
 		const build = await triggerBuild();
 		build.triggers!['close-stale']!.event = 'item.reopened';
-		const result = await validateBuild(build, surface);
+		const result = await validateBuild(build, surface, { format });
 		expect(result.ok).toBe(false);
 		expect(new Set(result.diagnostics.map((d) => d.code))).toEqual(new Set(['build-schema']));
 	});
@@ -501,6 +501,7 @@ describe('upgrading triggers', () => {
 			grant: ['items:read', 'items:write'],
 			from: surface,
 			to: target,
+			format,
 			verify: async (candidate, grant, triggerGrant) => {
 				expect(triggerGrant).toEqual({ 'close-stale': ['items:read', 'items:write', 'items.close:write'], 'close-reopened': ['items:write', 'items.close:write'] });
 				return { passed: true, results: [], unchecked: [], spec: candidate.spec, surface: { host: 'acme', hostVersion: '2.0', hash: '' }, verifiedAt: '' };
@@ -514,7 +515,7 @@ describe('upgrading triggers', () => {
 describe('compiling triggers', () => {
 	it('asks for the triggers next to the UI, and keeps them in the build', async () => {
 		const build = await triggerBuild();
-		const answers = modelAnswers(build);
+		const answers = modelAnswers(build, format);
 		const requests: Array<{ system: string; schema: Record<string, unknown> }> = [];
 		const model: ModelClient = {
 			async generate(request) {
@@ -527,8 +528,9 @@ describe('compiling triggers', () => {
 			specHash,
 			surface,
 			model,
-			host: { fixtures: '', assertions: '', ui: 'A2UI' },
-			verify: (candidate) => verifyBuild({ build: candidate, spec, surface, sandbox: triggerSandbox(), createCan }),
+			host: { fixtures: '', assertions: '' },
+			format,
+			verify: (candidate) => verifyBuild({ build: candidate, spec, surface, sandbox: triggerSandbox(), createCan, format }),
 		});
 		expect(result.ok).toBe(true);
 		expect(result.build!.triggers).toEqual(build.triggers);
@@ -539,7 +541,7 @@ describe('compiling triggers', () => {
 
 	it('retries cleanly when the model returns a non-object trigger entry in triggers_json', async () => {
 		const build = await triggerBuild();
-		const answers = modelAnswers(build);
+		const answers = modelAnswers(build, format);
 		let uiCalls = 0;
 		const model: ModelClient = {
 			async generate(request) {
@@ -558,8 +560,9 @@ describe('compiling triggers', () => {
 			specHash,
 			surface,
 			model,
-			host: { fixtures: '', assertions: '', ui: 'A2UI' },
-			verify: (candidate) => verifyBuild({ build: candidate, spec, surface, sandbox: triggerSandbox(), createCan }),
+			host: { fixtures: '', assertions: '' },
+			format,
+			verify: (candidate) => verifyBuild({ build: candidate, spec, surface, sandbox: triggerSandbox(), createCan, format }),
 		});
 		expect(result.ok).toBe(true);
 		expect(uiCalls).toBe(2);

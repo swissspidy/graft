@@ -11,7 +11,7 @@ npm install @swissspidy/graft-a2ui @swissspidy/graft-core
 ```
 
 This package has no renderer. It gives core the A2UI format
-(`createA2UIFormat`, registered by each host with `registerUiFormat`):
+(`createA2UIFormat`, passed explicitly by each host to core's functions):
 
 - **The Graft catalog** (`catalog.ts`): the basic catalog's layout, text,
   button and input components and a Table, with `visible` on every

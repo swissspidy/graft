@@ -1,5 +1,4 @@
-import { validateSpec, type Surface } from '@swissspidy/graft-core';
-import { summarizeSurface } from './authoring.ts';
+import { describeSurfaceForDraft, validateSpec, type Surface } from '@swissspidy/graft-core';
 import type { Listed } from './messages.ts';
 
 /**
@@ -50,7 +49,7 @@ export function registerWebMcpTools(modelContext: ModelContext | undefined, hand
 			async execute(input) {
 				const surface = await handlers.getChromeSurface();
 				if (input?.format === 'text') {
-					return { hash: surface.hash, description: summarizeSurface(surface) };
+					return { hash: surface.hash, description: describeSurfaceForDraft(surface) };
 				}
 				return { surface };
 			},

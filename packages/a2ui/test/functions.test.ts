@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { uiFormatOf } from '@swissspidy/graft-core';
-import { isA2UIBuild, pureFunctions, readPointer, tableField, withContext } from '../src/index.ts';
+import { createA2UIFormat, isA2UIBuild, pureFunctions, readPointer, tableField, withContext } from '../src/index.ts';
 
 describe('readPointer', () => {
 	it('returns the root value for empty or slash pointers', () => {
@@ -146,8 +145,9 @@ describe('isA2UIBuild', () => {
 		expect(isA2UIBuild({ ui: null })).toBe(false);
 		expect(isA2UIBuild({ ui: [] })).toBe(false);
 		expect(isA2UIBuild({ ui: 'a2ui/v1.0' })).toBe(false);
-		expect(uiFormatOf({ ui: null })).toBeUndefined();
-		expect(uiFormatOf({ ui: [] })).toBeUndefined();
+		const format = createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' });
+		expect(format.handles({ ui: null })).toBe(false);
+		expect(format.handles({ ui: [] })).toBe(false);
 		expect(isA2UIBuild({ ui: { protocol: 'a2ui/v1.0', catalogId: 'graft:acme', components: [] } })).toBe(true);
 	});
 });

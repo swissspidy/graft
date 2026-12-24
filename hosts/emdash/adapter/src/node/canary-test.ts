@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { formatCanaryReport, type Build, type Surface, type Value } from '@swissspidy/graft-core';
-import { loadCorpus, runEmDashCanary, scenarios } from './canary.ts';
+import { loadCorpus } from '../../../../../packages/cli/src/corpus.ts';
+import { runEmDashCanary, scenarios } from './canary.ts';
 import { loadSurface } from './examples.ts';
 import { startSandbox } from './sandbox.ts';
 

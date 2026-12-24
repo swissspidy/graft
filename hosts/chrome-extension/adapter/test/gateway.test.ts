@@ -6,7 +6,6 @@ import { activityFrom } from '../src/host/activity.ts';
 import { act, fromBundle, gatewayCall, guarded, httpPerform, mountsFor, previewGrant, renderMount, unservable, type CallRecord, type Installed, type PageContext } from '../src/host/gateway.ts';
 import type { Fetch } from '../src/host/http.ts';
 import type { ViewNode } from '../src/host/a2ui.ts';
-import '../src/host/a2ui.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
 const bundle = JSON.parse(await readFile(new URL('../../../../examples/chrome-extension/bundles/my-tasks.json', import.meta.url), 'utf8')) as CustomizationBundle;

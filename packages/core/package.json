@@ -29,8 +29,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./runtime": "./src/runtime.ts",
-    "./parse": "./src/spec/parse.ts",
-    "./cfworker": "./src/schema-cfworker.ts"
+    "./parse": "./src/spec/parse.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -46,10 +45,6 @@
       "./parse": {
         "types": "./dist/spec/parse.d.ts",
         "default": "./dist/spec/parse.js"
-      },
-      "./cfworker": {
-        "types": "./dist/schema-cfworker.d.ts",
-        "default": "./dist/schema-cfworker.js"
       }
     }
   },
@@ -58,8 +53,6 @@
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.8",
-    "ajv": "^8.20.0",
-    "ajv-formats": "^3.0.1",
     "yaml": "^2.9.1"
   }
 }

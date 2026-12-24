@@ -7,7 +7,6 @@ import { afterRun, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, pauseOrResume, ru
 import { createQueue, type Storage } from '../src/extension/queue.ts';
 import type { Tabs } from '../src/browser/tabs.ts';
 import { FakeTabs } from '../src/node/chrome-sandbox.ts';
-import '../src/host/a2ui.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/chrome.json', import.meta.url), 'utf8')) as Surface;
 const bundle = JSON.parse(await readFile(new URL('../../../../examples/browser/bundles/stale-tabs.json', import.meta.url), 'utf8')) as CustomizationBundle;

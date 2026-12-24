@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildHash, expectationProblem, extractRefs, FixtureError, hashSurface, matchesRecord, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
-import { createCan, fakeSandbox, fixtures, pageBuild, spec, specSource, surface } from './fixtures/acme.ts';
+import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, specSource, surface } from './fixtures/acme.ts';
 
 describe('verifyBuild', () => {
 	it('fails a check whose expectation is malformed or names two things, instead of passing part of it or throwing', async () => {
@@ -11,7 +11,7 @@ describe('verifyBuild', () => {
 			// A kind decided before the view is read is one thing too.
 			{ criterion: 'clerks', fixtures, view_as: 'm', expect: [{ refused: 'close', text: 'NOT SHOWN ANYWHERE' } as never] },
 		];
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results.map((r) => [r.criterion, r.passed])).toEqual([
 			['open-only', false],
 			['close', false],
@@ -24,7 +24,7 @@ describe('verifyBuild', () => {
 
 	it('passes a build that meets its criteria', async () => {
 		const sandbox = fakeSandbox();
-		const result = await verifyBuild({ build: await pageBuild(), spec, surface, sandbox, createCan });
+		const result = await verifyBuild({ build: await pageBuild(), spec, surface, sandbox, createCan, format });
 		expect(result.results.filter((r) => !r.passed)).toEqual([]);
 		expect(result.passed).toBe(true);
 		expect(result.unchecked).toEqual([]);
@@ -32,7 +32,7 @@ describe('verifyBuild', () => {
 	});
 
 	it('explains which criteria a wrong build breaks', async () => {
-		const result = await verifyBuild({ build: await pageBuild({}), spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build: await pageBuild({}), spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.passed).toBe(false);
 		const failed = Object.fromEntries(result.results.filter((r) => !r.passed).map((r) => [r.criterion, r.failures]));
 		expect(failed).toEqual({
@@ -51,8 +51,8 @@ describe('verifyBuild', () => {
 		// Make the action visible to everyone so the host has to refuse it.
 		const list = (build.ui.components as Array<Record<string, unknown>>)[2]!;
 		delete (list.rowActions as Array<Record<string, unknown>>)[0]!.visible;
-		build.refs = extractRefs(build, surface);
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		build.refs = extractRefs(build, surface, format);
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results.map((r) => r.failures)).toEqual([
 			['Step 1: "close" was refused: Only managers may close items (forbidden).'],
 			['Step 1: no available "close" action for title "Nope".'],
@@ -72,7 +72,7 @@ describe('verifyBuild', () => {
 			{ criterion: 'clerks', fixtures, view_as: 'c', steps: [{ action: 'nope', direct: true }], expect: [{ rows: [] }] },
 		];
 		const sandbox = fakeSandbox();
-		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
 		expect(result.results.map((r) => r.failures)).toEqual([
 			[],
 			['Expected a direct call of "close" to be refused, but it went through.'],
@@ -93,7 +93,7 @@ describe('verifyBuild', () => {
 			}
 			return seed(f);
 		};
-		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
 		expect(result.results[0]!.failures).toEqual(['The check\'s fixtures cannot be created: Unknown collection "pages".']);
 		expect(result.results.slice(1).every((r) => r.passed)).toBe(true);
 	});
@@ -103,13 +103,13 @@ describe('verifyBuild', () => {
 		sandbox.seed = async () => {
 			throw new Error('sandbox: 500');
 		};
-		await expect(verifyBuild({ build: await pageBuild(), spec, surface, sandbox, createCan })).rejects.toThrow('sandbox: 500');
+		await expect(verifyBuild({ build: await pageBuild(), spec, surface, sandbox, createCan, format })).rejects.toThrow('sandbox: 500');
 	});
 
 	it('renders nothing for users outside the audience', async () => {
 		const build = await pageBuild();
 		build.checks = [{ criterion: 'open-only', fixtures, view_as: 'x', expect: [{ rows: [] }, { text: 'Open items' }] }];
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results[0]!.failures).toEqual(['Expected the text "Open items" to be shown.']);
 	});
 
@@ -153,8 +153,8 @@ describe('verifyBuild', () => {
 				expect: [{ item: { title: 'Open A', status: 'done' } }, { action: 'close', available: false }],
 			},
 		];
-		build.refs = extractRefs(build, surface);
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		build.refs = extractRefs(build, surface, format);
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.results.flatMap((r) => r.failures)).toEqual([]);
 	});
 
@@ -162,7 +162,7 @@ describe('verifyBuild', () => {
 		const narrow = validateSpec(specSource.replace('[items:read, items:write]', '[items:read]')).spec!;
 		const build = await pageBuild();
 		build.checks = [build.checks[1]!];
-		const result = await verifyBuild({ build, spec: narrow, surface, sandbox: fakeSandbox(), createCan: () => () => true });
+		const result = await verifyBuild({ build, spec: narrow, surface, sandbox: fakeSandbox(), createCan: () => () => true, format });
 		expect(result.results[0]!.failures[0]).toContain('(graft_not_granted)');
 	});
 
@@ -173,8 +173,8 @@ describe('verifyBuild', () => {
 			(build.ui.components as Array<Record<string, unknown>>)[2]!.rows = { '@path': '/ns:open/items' };
 			build.events.close!.then = [op];
 			build.checks = [build.checks[1]!];
-			build.refs = extractRefs(build, surface);
-			const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+			build.refs = extractRefs(build, surface, format);
+			const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 			expect(result.results[0]!.failures).toEqual([]);
 		}
 
@@ -194,9 +194,9 @@ describe('verifyBuild', () => {
 				expect: [{ rows: ['Open A'] }],
 			},
 		];
-		ignored.refs = extractRefs(ignored, surface);
+		ignored.refs = extractRefs(ignored, surface, format);
 		const sandbox = fakeSandbox();
-		const ignoredResult = await verifyBuild({ build: ignored, spec, surface, sandbox, createCan });
+		const ignoredResult = await verifyBuild({ build: ignored, spec, surface, sandbox, createCan, format });
 		expect(ignoredResult.results[0]!.failures).toEqual([]);
 		expect(sandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(2); // initial load of `open` and `""` only
 
@@ -204,7 +204,7 @@ describe('verifyBuild', () => {
 		const emptyTarget = structuredClone(ignored);
 		emptyTarget.events.close!.then = ['refresh:'];
 		const emptySandbox = fakeSandbox();
-		await verifyBuild({ build: emptyTarget, spec, surface, sandbox: emptySandbox, createCan });
+		await verifyBuild({ build: emptyTarget, spec, surface, sandbox: emptySandbox, createCan, format });
 		expect(emptySandbox.calls.filter((c) => c === 'm items.list')).toHaveLength(3);
 	});
 
@@ -233,7 +233,7 @@ describe('verifyBuild', () => {
 					expect: [{ rows: [] }],
 				},
 			];
-			build.refs = extractRefs(build, surface);
+			build.refs = extractRefs(build, surface, format);
 			// Server accepts items.close without removing id 1 from the list.
 			const base = fakeSandbox();
 			const sandbox = {
@@ -246,7 +246,7 @@ describe('verifyBuild', () => {
 					return base.call(user, name, input);
 				},
 			};
-			const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+			const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
 			expect(result.results[0]!.failures).toEqual([]);
 			expect(result.results[1]!.passed).toBe(false);
 			expect(result.results[1]!.failures[0]).toContain('found "Open A"');
@@ -258,7 +258,7 @@ describe('verifyBuild', () => {
 describe('verificationProblem', () => {
 	it('accepts the record of the build it verified, and nothing else', async () => {
 		const build = await pageBuild();
-		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(verification.build).toBe(await buildHash(build));
 		expect(await verificationProblem(verification, build)).toBeUndefined();
 
@@ -284,7 +284,7 @@ describe('verificationProblem', () => {
 
 	it('holds a record to the spec and surface its build names', async () => {
 		const build = await pageBuild();
-		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		// Rewriting the record to name another spec or surface does not make it fit.
 		expect(await verificationProblem({ ...verification, spec: { ...verification.spec, hash: 'sha256:other' } }, build)).toMatch(/another version of the spec/);
 		expect(await verificationProblem({ ...verification, surface: { ...verification.surface, hash: 'sha256:other' } }, build)).toMatch(/another surface/);
@@ -293,7 +293,7 @@ describe('verificationProblem', () => {
 	it('records the verified surface hash rather than trusting the build claim', async () => {
 		const build = await pageBuild();
 		build.surface.hash = 'sha256:claimed-by-build';
-		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const verification = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(verification.surface.hash).toBe(await hashSurface(surface));
 		expect(await verificationProblem(verification, build)).toMatch(/another surface/);
 	});
@@ -339,12 +339,12 @@ describe('matchesRecord', () => {
 				],
 			},
 		];
-		build.refs = extractRefs(build, surface);
+		build.refs = extractRefs(build, surface, format);
 		const sandbox = fakeSandbox();
 		const baseSlots = sandbox.slotInstances.bind(sandbox);
 		sandbox.slotInstances = async (user, slot, options) =>
 			(await baseSlots(user, slot, options)).map((s) => (s.item ? { item: { ...(s.item as object), author: { id: 99, name: 'Ada' } } } : s));
-		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
 		expect(result.results[0]!.failures).toEqual([]);
 	});
 
@@ -365,7 +365,7 @@ describe('matchesRecord', () => {
 				expect: [{ rows: [] }],
 			},
 		];
-		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
 		expect(result.passed).toBe(false);
 		expect(result.results[0]!.failures).toEqual(['The check views as "constructor", who is not in its fixtures.']);
 		expect(result.results[1]!.failures).toEqual(['Step 1: the build has no trigger "constructor".']);
@@ -514,7 +514,7 @@ describe('expectationProblem', () => {
 				};
 			},
 		};
-		const result = await verifyBuild({ build, spec, surface, sandbox, createCan });
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
 		expect(result.results[0]!.passed).toBe(false);
 		expect(result.results[0]!.failures[0]).toMatch(/"run\.trigger" must be a non-empty string/);
 		expect(result.results[1]!.failures).toEqual([]);

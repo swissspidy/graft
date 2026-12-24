@@ -1,5 +1,4 @@
 import surfaceSchema from '../../../../schemas/surface.schema.json' with { type: 'json' };
-import '../ajv.ts';
 import { compileSchema, lazyValidator } from '../schema.ts';
 import { hasErrors, type Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';

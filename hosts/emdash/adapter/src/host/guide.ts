@@ -3,7 +3,6 @@ import { a2uiNotes } from './a2ui.ts';
 
 /** What the compiler needs to know about EmDash beyond the surface. */
 export const hostGuide: HostGuide = {
-	ui: 'A2UI',
 	notes: a2uiNotes,
 	fixtures: `A JSON object:
 {"users": [{"as": "<alias>", "role": "admin|editor|author|contributor|subscriber"}],
