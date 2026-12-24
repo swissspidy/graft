@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyMigrations, compileSpec, extractRefs, hashSurface, modelAnswers, registerUiFormat, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
 import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
-import { answerA2UI, assembleA2UI, createA2UIFormat, localState, outdatedA2UI, type A2UIBuild } from '../src/index.ts';
+import { answerA2UI, assembleA2UI, createA2UIFormat, createGraftCatalog, localState, outdatedA2UI, validateA2UI, walkA2UI, type A2UIBuild } from '../src/index.ts';
 
 /** The acme page build (an A2UI surface), changed by `change`. */
 async function a2uiBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
@@ -453,5 +453,91 @@ describe('A2UI isolation and validation hardening', () => {
 		expect(outdatedA2UI(old)).toContain('a2ui/v0.9');
 		expect(outdatedA2UI(old)).toContain('a2ui/v1.0');
 		expect(outdatedA2UI({ ...current, ui: { ...current.ui, protocol: undefined as unknown as string } })).toBeUndefined();
+	});
+
+	it('excludes openUrl from the catalog and rejects it directly or inside formatString', async () => {
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		expect(catalog.functions.has('openUrl')).toBe(false);
+
+		const direct = await a2uiBuild((b) => {
+			b.ui.computed = { nav: { '@call': 'openUrl', args: { url: 'https://evil.example/' } } };
+		});
+		const directCodes = (await validateBuild(direct, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(directCodes).toContain('a2ui-unknown-function /ui/computed/nav');
+
+		const templated = await a2uiBuild((b) => {
+			b.ui.computed = { nav: { '@call': 'formatString', args: { value: '${openUrl(url: "https://evil.example/")}' } } };
+		});
+		const templatedCodes = (await validateBuild(templated, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(templatedCodes).toContain('a2ui-template-call /ui/computed/nav/args/value');
+	});
+
+	it('rejects set outside button or row-action functionCall', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.computed = { sneaky: { '@call': 'set', args: { target: '/flag', value: 'yes' } } };
+		});
+		const codes = (await validateBuild(build, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(codes).toContain('a2ui-function-args /ui/computed/sneaky');
+	});
+
+	it('handles non-object initial/computed, null components/fields, prototype component names, and deep chains without throwing or hanging', async () => {
+		const base = (await a2uiBuild()) as unknown as A2UIBuild;
+
+		const stringInitial = structuredClone(base);
+		stringInitial.ui.initial = 'a'.repeat(50_000) as unknown as Record<string, unknown>;
+		const t0 = performance.now();
+		const stringDiagnostics = validateA2UI(stringInitial as unknown as Build, surface, { catalogId: 'graft:acme' });
+		expect(performance.now() - t0).toBeLessThan(1_000);
+		expect(stringDiagnostics.map((d) => `${d.code} ${d.path}`)).toContain('a2ui-shape /ui/initial');
+
+		const malformed = structuredClone(base);
+		malformed.ui.components.push(null as never);
+		malformed.ui.components.push({ id: 'bad_table', component: 'Table', rows: { '@path': '/items/items' }, fields: 'x' as never });
+		malformed.ui.components.push({ id: 'null_field_table', component: 'Table', rows: { '@path': '/items/items' }, fields: [null as never] });
+		malformed.ui.components.push({ id: 'proto_comp', component: 'constructor', extra: 1 });
+		expect(() => validateA2UI(malformed as unknown as Build, surface, { catalogId: 'graft:acme' })).not.toThrow();
+		expect(() => extractRefs(malformed as unknown as Build, surface)).not.toThrow();
+
+		// 5,000-node component chain must not overflow the call stack.
+		const deep = structuredClone(base);
+		deep.ui.components = Array.from({ length: 5_000 }, (_, i) =>
+			i === 4_999
+				? { id: `n_${i}`, component: 'Text', text: 'end' }
+				: { id: i === 0 ? 'root' : `n_${i}`, component: 'Column', children: [`n_${i + 1}`] },
+		);
+		expect(() => validateA2UI(deep as unknown as Build, surface, { catalogId: 'graft:acme' })).not.toThrow();
+	});
+
+	it('preserves formatCurrency widened runtime schema, bounds caching, and reports invalid entered pointers via drawer.problem instead of throwing', async () => {
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		expect(catalog.invoker('formatCurrency', { value: 12.5, currency: 'USD' }, {} as never)).toBe('$12.50');
+		expect(catalog.invoker('formatCurrency', { value: '12.50', currency: 'USD' }, {} as never)).toBe('$12.50');
+		expect(catalog.invoker('formatCurrency', { value: null, currency: 'USD' }, {} as never)).toBe('');
+		expect(catalog.invoker('formatCurrency', { value: undefined, currency: 'USD' }, {} as never)).toBe('');
+		expect(catalog.invoker('formatCurrency', { value: '0x10', currency: 'USD' }, {} as never)).toBe('');
+		expect(() => catalog.invoker('formatCurrency', { currency: 'USD' }, {} as never)).toThrow(/Validation failed/);
+		for (let i = 0; i < 120; i++) {
+			const code = String.fromCharCode(65 + (i % 26), 65 + (Math.floor(i / 26) % 26), 65 + ((i * 7) % 26));
+			expect(typeof catalog.invoker('formatCurrency', { value: i, currency: code }, {} as never)).toBe('string');
+		}
+
+		const build = (await a2uiBuild()) as unknown as A2UIBuild;
+		const problems: string[] = [];
+		walkA2UI(
+			build,
+			{ data: { items: { items: [] } }, slot: {}, can: () => false, now: Date.parse('2026-12-01T00:00:00Z') },
+			{ surface: { '/__proto__/polluted': 'yes' } },
+			{ catalogId: 'graft:acme' },
+			{
+				text: () => {},
+				button: () => {},
+				input: () => {},
+				table: () => {},
+				group: (_kind, draw) => draw(),
+				problem: (text) => problems.push(text),
+			},
+		);
+		expect(problems.length).toBeGreaterThan(0);
+		expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
 	});
 });

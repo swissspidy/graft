@@ -1,56 +1,139 @@
 import type { CheckDescribers } from '@swissspidy/graft-core/runtime';
 
-/** Plain-language describers for Tasklet fixtures and host assertions. */
+/** Plain-language describers for Tasklet and browser fixtures and host assertions. */
 
-const article = (word: string) => (/^[aeiou]/.test(word) ? 'an' : 'a');
-
-interface TabFixture {
-	title: string;
-	pinned?: boolean;
-	active?: boolean;
-	unused_days?: number;
-}
-
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const article = (word: string) => (/^[aeiou]/i.test(word) ? 'an' : 'a');
 const list = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''));
 
-function describeTabs(tabs: TabFixture[]): string {
-	if (tabs.length === 0) {
+function describeTabs(tabs: unknown[]): string {
+	const items = tabs.filter(isRecord);
+	if (items.length === 0) {
 		return 'no open tabs';
 	}
 	return list(
-		tabs.map((tab) => {
-			const kind = [tab.pinned ? 'pinned' : '', tab.active ? 'active' : ''].filter(Boolean).join(', ');
-			const days = tab.unused_days ? `, unused for ${tab.unused_days} days` : '';
-			return `${kind ? `a ${kind}` : 'a'} tab "${tab.title}"${days}`;
+		items.map((tab) => {
+			const kind = [tab.pinned === true ? 'pinned' : '', tab.active === true ? 'active' : ''].filter(Boolean).join(', ');
+			const days = typeof tab.unused_days === 'number' && Number.isFinite(tab.unused_days) && tab.unused_days !== 0 ? `, unused for ${tab.unused_days} days` : '';
+			const title = typeof tab.title === 'string' && tab.title !== '' ? `"${tab.title}"` : '(untitled)';
+			return `${kind ? `a ${kind}` : 'a'} tab ${title}${days}`;
 		}),
 	);
 }
 
+function describeChromeFixtures(fixtures: Record<string, unknown>): string | undefined {
+	const parts: string[] = [];
+	if (Array.isArray(fixtures.tabs)) {
+		parts.push(describeTabs(fixtures.tabs));
+	}
+	if (Array.isArray(fixtures.groups)) {
+		const groups = fixtures.groups.filter(isRecord);
+		if (groups.length > 0) {
+			parts.push(
+				list(
+					groups.map((group) => {
+						const title = typeof group.title === 'string' && group.title !== '' ? `"${group.title}"` : '(unnamed)';
+						return `a tab group ${title}`;
+					}),
+				),
+			);
+		}
+	}
+	if (Array.isArray(fixtures.bookmarks)) {
+		const bookmarks = fixtures.bookmarks.filter(isRecord);
+		if (bookmarks.length > 0) {
+			parts.push(
+				list(
+					bookmarks.map((bookmark) => {
+						const title = typeof bookmark.title === 'string' && bookmark.title !== '' ? `"${bookmark.title}"` : '(untitled)';
+						return `a bookmark ${title}`;
+					}),
+				),
+			);
+		}
+	}
+	return parts.length > 0 ? list(parts) : undefined;
+}
+
+function describeChromeAssertion(kind: string, expected: unknown): string | undefined {
+	if (!Array.isArray(expected)) {
+		return undefined;
+	}
+	if (kind === 'tabs') {
+		return expected.length === 0 ? 'no tabs are open' : `exactly ${list(expected.map((title) => `"${String(title)}"`))} ${expected.length === 1 ? 'is' : 'are'} open`;
+	}
+	if (kind === 'groups') {
+		return expected.length === 0 ? 'no tab groups exist' : `the tab groups are ${list(expected.map((title) => `"${String(title)}"`))}`;
+	}
+	if (kind === 'bookmarks') {
+		return expected.length === 0 ? 'no bookmarks exist' : `the bookmarks are ${list(expected.map((title) => `"${String(title)}"`))}`;
+	}
+	return undefined;
+}
+
+function describeTaskletFixtures(fixtures: Record<string, unknown>): string | undefined {
+	const hasUsers = Array.isArray(fixtures.users);
+	const hasTasks = Array.isArray(fixtures.tasks);
+	if (!hasUsers && !hasTasks) {
+		return undefined;
+	}
+	const users = hasUsers ? (fixtures.users as unknown[]).filter(isRecord) : [];
+	const tasks = hasTasks ? (fixtures.tasks as unknown[]).filter(isRecord) : [];
+	const parts: string[] = [];
+	for (const user of users) {
+		const role = typeof user.role === 'string' && user.role !== '' ? user.role : 'user';
+		const alias = typeof user.as === 'string' ? user.as : String(user.as ?? '');
+		parts.push(`${article(role)} ${role} "${alias}"`);
+	}
+	if (tasks.length === 0) {
+		parts.push('no tasks');
+	}
+	for (const task of tasks) {
+		const status = typeof task.status === 'string' && task.status !== '' ? task.status : 'open';
+		const title = typeof task.title === 'string' ? task.title : String(task.title ?? '');
+		const due =
+			typeof task.due_in_days !== 'number' || !Number.isFinite(task.due_in_days)
+				? ''
+				: task.due_in_days < 0
+					? `, ${-task.due_in_days} days overdue`
+					: `, due in ${task.due_in_days} days`;
+		const assignee = typeof task.assignee === 'string' && task.assignee !== '' ? ` for "${task.assignee}"` : '';
+		parts.push(`${article(status)} ${status} task "${title}"${assignee}${due}`);
+	}
+	return parts.length > 0 ? list(parts) : undefined;
+}
+
+export const chromeDescribers: CheckDescribers = {
+	fixtures(fixtures) {
+		return isRecord(fixtures) ? describeChromeFixtures(fixtures) : undefined;
+	},
+	assertion: describeChromeAssertion,
+};
+
 export const describers: CheckDescribers = {
 	fixtures(fixtures) {
-		if (Array.isArray(fixtures.tabs)) {
-			return describeTabs(fixtures.tabs as TabFixture[]);
-		}
-		const users = (fixtures.users as Array<{ as: string; role: string }> | undefined) ?? [];
-		const tasks = (fixtures.tasks as Array<{ title: string; status?: string; due_in_days?: number | null; assignee?: string | null }> | undefined) ?? [];
-		const parts = users.map((u) => `${article(u.role)} ${u.role} "${u.as}"`);
-		if (tasks.length === 0) {
-			parts.push('no tasks');
-		}
-		for (const task of tasks) {
-			const due = task.due_in_days === undefined || task.due_in_days === null ? '' : task.due_in_days < 0 ? `, ${-task.due_in_days} days overdue` : `, due in ${task.due_in_days} days`;
-			parts.push(`${article(task.status ?? 'open')} ${task.status ?? 'open'} task "${task.title}"${task.assignee ? ` for "${task.assignee}"` : ''}${due}`);
-		}
-		return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
-	},
-	assertion(kind, expected) {
-		if (kind === 'tabs' && Array.isArray(expected)) {
-			return expected.length === 0 ? 'no tabs are open' : `exactly ${list(expected.map((title) => `"${String(title)}"`))} ${expected.length === 1 ? 'is' : 'are'} open`;
-		}
-		if (kind !== 'task') {
+		if (!isRecord(fixtures)) {
 			return undefined;
 		}
-		const task = expected as { title?: string; status?: string };
-		return `the task "${task.title}" is ${task.status}`;
+		if (Array.isArray(fixtures.tabs) || Array.isArray(fixtures.groups) || Array.isArray(fixtures.bookmarks)) {
+			return describeChromeFixtures(fixtures);
+		}
+		return describeTaskletFixtures(fixtures);
+	},
+	assertion(kind, expected) {
+		const chrome = describeChromeAssertion(kind, expected);
+		if (chrome !== undefined) {
+			return chrome;
+		}
+		if (kind !== 'task' || !isRecord(expected)) {
+			return undefined;
+		}
+		const title = typeof expected.title === 'string' ? expected.title : String(expected.title ?? '');
+		const status = typeof expected.status === 'string' ? expected.status : String(expected.status ?? '');
+		return `the task "${title}" is ${status}`;
 	},
 };
+
+export function describersFor(host: string): CheckDescribers {
+	return host === 'chrome' ? chromeDescribers : describers;
+}

@@ -14,7 +14,7 @@ const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
 /** Envelope keys of a v1.0 component that are not its own properties (`@checks` is one, on the components that take checks). */
 const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
 
-const FORBIDDEN_TEMPLATE_CALLS = new Set(['can', 'regex', 'replace', 'set']);
+const FORBIDDEN_TEMPLATE_CALLS = new Set(['can', 'openUrl', 'regex', 'replace', 'set']);
 const expressionParser = new ExpressionParser();
 
 function findForbiddenTemplateCall(node: unknown): string | undefined {
@@ -54,7 +54,7 @@ function findForbiddenTemplateCall(node: unknown): string | undefined {
 	return undefined;
 }
 
-/** First forbidden call (`can`, `regex`, `replace`, `set`, or dynamic nested `formatString`) anywhere inside `${...}` blocks of a template. */
+/** First forbidden call (`can`, `openUrl`, `regex`, `replace`, `set`, or dynamic nested `formatString`) anywhere inside `${...}` blocks of a template. */
 function hiddenTemplateCall(template: string): string | undefined {
 	try {
 		return findForbiddenTemplateCall(expressionParser.parse(template));
@@ -68,7 +68,7 @@ function hiddenTemplateCall(template: string): string | undefined {
 			}
 			const close = template.indexOf('}', open + 2);
 			const block = close === -1 ? template.slice(open + 2) : template.slice(open + 2, close);
-			const match = /(?:^|[^\w$])(can|regex|replace|set)\s*\(/.exec(block);
+			const match = /(?:^|[^\w$])(can|openUrl|regex|replace|set)\s*\(/.exec(block);
 			if (match) {
 				return match[1];
 			}
@@ -166,14 +166,20 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	// Components: unique ids, a root, references that exist and reach everything.
 	const ids = new Map<string, number>();
 	build.ui.components.forEach((component, i) => {
+		if (!isObject(component)) {
+			error('a2ui-shape', `/ui/components/${i}`, 'Every component must be an object.');
+			return;
+		}
 		if (typeof component.id !== 'string' || !isValidUax31Identifier(component.id)) {
 			const suggestion = typeof component.id === 'string' ? component.id.replace(/[^\p{ID_Continue}]+/gu, '_') : 'a_name';
 			error('a2ui-component-id', `/ui/components/${i}/id`, `Component id ${JSON.stringify(component.id)} is not an identifier: use letters, digits and "_", starting with a letter, e.g. "${suggestion}".`);
 		}
-		if (ids.has(component.id)) {
-			error('a2ui-duplicate-id', `/ui/components/${i}/id`, `Component id "${component.id}" is used twice.`);
+		if (typeof component.id === 'string') {
+			if (ids.has(component.id)) {
+				error('a2ui-duplicate-id', `/ui/components/${i}/id`, `Component id "${component.id}" is used twice.`);
+			}
+			ids.set(component.id, i);
 		}
-		ids.set(component.id, i);
 	});
 	if (!ids.has('root')) {
 		error('a2ui-no-root', '/ui/components', 'No component has id "root".');
@@ -181,7 +187,9 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	const references = (component: A2UIComponent): string[] => {
 		const out: string[] = [];
 		if (Array.isArray(component.children)) {
-			out.push(...component.children.map(String));
+			for (const child of component.children) {
+				out.push(String(child));
+			}
 		} else if (isObject(component.children) && typeof component.children.componentId === 'string') {
 			out.push(component.children.componentId);
 		}
@@ -191,131 +199,154 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 		return out;
 	};
 	const reached = new Set<string>();
-	const walk = (id: string) => {
+	const reachStack: string[] = ['root'];
+	while (reachStack.length > 0) {
+		const id = reachStack.pop()!;
 		if (reached.has(id) || !ids.has(id)) {
-			return;
+			continue;
 		}
 		reached.add(id);
 		const i = ids.get(id)!;
-		for (const ref of references(build.ui.components[i]!)) {
+		const component = build.ui.components[i];
+		if (!isObject(component)) {
+			continue;
+		}
+		const refs = references(component);
+		for (let r = refs.length - 1; r >= 0; r--) {
+			const ref = refs[r]!;
 			if (!ids.has(ref)) {
 				error('a2ui-missing-component', `/ui/components/${i}`, `"${id}" refers to a missing component "${ref}".`);
+			} else if (!reached.has(ref)) {
+				reachStack.push(ref);
 			}
-			walk(ref);
 		}
-	};
-	walk('root');
+	}
 	const unreached = [...ids.keys()].filter((id) => !reached.has(id));
 	if (unreached.length) {
 		error('a2ui-unreachable', '/ui/components', `Components not reachable from "root": ${unreached.join(', ')}.`);
 	}
 
 	const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
+	const SET_ACTION_PATH = /^\/ui\/components\/\d+(?:\/rowActions\/\d+)?\/action\/functionCall$/;
 
 	// Values anywhere: known functions with valid arguments, pointers, events sent.
 	const sent = new Set<string>();
-	const scan = (item: unknown, path: string) => {
-		if (Array.isArray(item)) {
-			item.forEach((inner, i) => scan(inner, `${path}/${i}`));
-			return;
-		}
-		if (!isObject(item)) {
-			return;
-		}
-		if (isCall(item)) {
-			const extraKeys = Object.keys(item).filter((k) => !CALL_KEYS.has(k));
-			if (extraKeys.length > 0) {
-				error('a2ui-props', path, `A "@call" object may only have "@call", "args" and "returnType" (unexpected: ${extraKeys.join(', ')}).`);
+	const scan = (rootItem: unknown, rootPath: string) => {
+		const stack: Array<{ item: unknown; path: string }> = [{ item: rootItem, path: rootPath }];
+		while (stack.length > 0) {
+			const { item, path } = stack.pop()!;
+			if (Array.isArray(item)) {
+				for (let i = item.length - 1; i >= 0; i--) {
+					stack.push({ item: item[i], path: `${path}/${i}` });
+				}
+				continue;
 			}
-			const name = item['@call'];
-			const fn = catalog.functions.get(name);
-			if (!fn) {
-				error('a2ui-unknown-function', path, `"${name}" is not a function of the ${host.catalogId} catalog.`);
-			} else {
-				const args = isObject(item.args) ? item.args : undefined;
-				const explicitDynamic = new Set<string>();
-				if ((name === 'regex' || name === 'replace') && isDynamic(args?.pattern)) {
-					explicitDynamic.add('pattern');
+			if (!isObject(item)) {
+				continue;
+			}
+			if (isCall(item)) {
+				const extraKeys = Object.keys(item).filter((k) => !CALL_KEYS.has(k));
+				if (extraKeys.length > 0) {
+					error('a2ui-props', path, `A "@call" object may only have "@call", "args" and "returnType" (unexpected: ${extraKeys.join(', ')}).`);
 				}
-				if (name === 'can' && isDynamic(args?.scope)) {
-					explicitDynamic.add('scope');
-				}
-				if (name === 'formatString' && typeof args?.value !== 'string') {
-					explicitDynamic.add('value');
-				}
-				if (name === 'set' && isDynamic(args?.target)) {
-					explicitDynamic.add('target');
-				}
-				for (const problem of schemaProblems(fn.schema, (item.args ?? {}) as Record<string, unknown>)) {
-					if (!explicitDynamic.has(problem.path)) {
-						error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
+				const name = item['@call'];
+				const fn = catalog.functions.get(name);
+				if (!fn) {
+					error('a2ui-unknown-function', path, `"${name}" is not a function of the ${host.catalogId} catalog.`);
+				} else {
+					const args = isObject(item.args) ? item.args : undefined;
+					const explicitDynamic = new Set<string>();
+					if ((name === 'regex' || name === 'replace') && isDynamic(args?.pattern)) {
+						explicitDynamic.add('pattern');
 					}
-				}
-				// web_core refuses to run a pattern outside A2UI's regex subset or that can backtrack catastrophically; the call would have no value.
-				const pattern = args?.pattern;
-				if ((name === 'regex' || name === 'replace') && isDynamic(pattern)) {
-					error('a2ui-function-args', `${path}/args/pattern`, `${name}: "pattern" must be written out as a string, not read from data.`);
-				} else if (name === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
-					error('a2ui-function-args', `${path}/args/pattern`, `replace: "${pattern}" is not a regular expression.`);
-				} else if ((name === 'regex' || name === 'replace') && typeof pattern === 'string' && !safePattern(pattern)) {
-					error(
-						'a2ui-unsafe-pattern',
-						`${path}/args/pattern`,
-						`${name}: "${pattern}" is outside A2UI's portable regex subset or can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Use plain classes, anchors and quantifiers (no backreferences or lookbehind), anchor it at the start, and avoid quantified parts that can match the same text.`,
-					);
-				}
-				if (name === 'can' && isDynamic(args?.scope)) {
-					error('a2ui-function-args', `${path}/args/scope`, 'can: "scope" must be written out as a string, not read from data.');
-				}
-				// A template's calls are not objects, so nothing here can check them: keep the ones that need checking out.
-				if (name === 'formatString') {
-					const template = args?.value;
-					if (typeof template !== 'string') {
-						error('a2ui-function-args', `${path}/args/value`, 'formatString: "value" must be written out as a string, not read from data.');
-					} else {
-						const hidden = hiddenTemplateCall(template);
-						if (hidden) {
-							error(
-								'a2ui-template-call',
-								`${path}/args/value`,
-								`formatString: "${hidden}" cannot be called inside a template. Call it as {"@call": "${hidden}", ...} and put the result in the data model ("computed"), then interpolate its path.`,
-							);
+					if (name === 'can' && isDynamic(args?.scope)) {
+						explicitDynamic.add('scope');
+					}
+					if (name === 'formatString' && typeof args?.value !== 'string') {
+						explicitDynamic.add('value');
+					}
+					if (name === 'set' && isDynamic(args?.target)) {
+						explicitDynamic.add('target');
+					}
+					for (const problem of schemaProblems(fn.schema, (item.args ?? {}) as Record<string, unknown>)) {
+						if (!explicitDynamic.has(problem.path)) {
+							error('a2ui-function-args', `${path}/args${problem.path ? `/${problem.path}` : ''}`, `${name}: ${problem.message}.`);
+						}
+					}
+					// web_core refuses to run a pattern outside A2UI's regex subset or that can backtrack catastrophically; the call would have no value.
+					const pattern = args?.pattern;
+					if ((name === 'regex' || name === 'replace') && isDynamic(pattern)) {
+						error('a2ui-function-args', `${path}/args/pattern`, `${name}: "pattern" must be written out as a string, not read from data.`);
+					} else if (name === 'replace' && typeof pattern === 'string' && !compiles(pattern)) {
+						error('a2ui-function-args', `${path}/args/pattern`, `replace: "${pattern}" is not a regular expression.`);
+					} else if ((name === 'regex' || name === 'replace') && typeof pattern === 'string' && !safePattern(pattern)) {
+						error(
+							'a2ui-unsafe-pattern',
+							`${path}/args/pattern`,
+							`${name}: "${pattern}" is outside A2UI's portable regex subset or can backtrack catastrophically (ReDoS), so the renderer refuses to run it. Use plain classes, anchors and quantifiers (no backreferences or lookbehind), anchor it at the start, and avoid quantified parts that can match the same text.`,
+						);
+					}
+					if (name === 'can' && isDynamic(args?.scope)) {
+						error('a2ui-function-args', `${path}/args/scope`, 'can: "scope" must be written out as a string, not read from data.');
+					}
+					// A template's calls are not objects, so nothing here can check them: keep the ones that need checking out.
+					if (name === 'formatString') {
+						const template = args?.value;
+						if (typeof template !== 'string') {
+							error('a2ui-function-args', `${path}/args/value`, 'formatString: "value" must be written out as a string, not read from data.');
+						} else {
+							const hidden = hiddenTemplateCall(template);
+							if (hidden) {
+								error(
+									'a2ui-template-call',
+									`${path}/args/value`,
+									`formatString: "${hidden}" cannot be called inside a template. Call it as {"@call": "${hidden}", ...} and put the result in the data model ("computed"), then interpolate its path.`,
+								);
+							}
+						}
+					}
+					if (name === 'set') {
+						if (!SET_ACTION_PATH.test(path)) {
+							error('a2ui-function-args', path, 'set: "set" can only be used inside a button or row action\'s "action.functionCall".');
+						}
+						const target = args?.target;
+						if (isDynamic(target)) {
+							error('a2ui-function-args', `${path}/args/target`, 'set: "target" must be written out as a string, not read from data.');
+						} else if (typeof target === 'string' && target.startsWith('/') && writesLoaded(target, loaded)) {
+							error('a2ui-model-key', `${path}/args/target`, `"${target}" is loaded by the host (a data source or the slot), so "set" cannot write to it. Use a key of its own, e.g. "/form/...".`);
 						}
 					}
 				}
-				if (name === 'set') {
-					const target = args?.target;
-					if (isDynamic(target)) {
-						error('a2ui-function-args', `${path}/args/target`, 'set: "target" must be written out as a string, not read from data.');
-					} else if (typeof target === 'string' && target.startsWith('/') && writesLoaded(target, loaded)) {
-						error('a2ui-model-key', `${path}/args/target`, `"${target}" is loaded by the host (a data source or the slot), so "set" cannot write to it. Use a key of its own, e.g. "/form/...".`);
-					}
+			}
+			if (isBinding(item)) {
+				const extraKeys = Object.keys(item).filter((k) => k !== '@path');
+				if (extraKeys.length > 0) {
+					error('a2ui-props', path, `A "@path" binding may only have "@path" (unexpected: ${extraKeys.join(', ')}).`);
+				}
+				if (dotted(item['@path'])) {
+					error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
 				}
 			}
-		}
-		if (isBinding(item)) {
-			const extraKeys = Object.keys(item).filter((k) => k !== '@path');
-			if (extraKeys.length > 0) {
-				error('a2ui-props', path, `A "@path" binding may only have "@path" (unexpected: ${extraKeys.join(', ')}).`);
+			const event = (item as Record<string, unknown>).event;
+			if (isObject(event) && typeof event.name === 'string') {
+				sent.add(event.name);
 			}
-			if (dotted(item['@path'])) {
-				error('a2ui-dotted-pointer', path, `"${item['@path']}" is not a JSON Pointer: keys are separated with "/", e.g. "${item['@path'].replace(/\./g, '/')}".`);
+			const entries = Object.entries(item);
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const [key, inner] = entries[i]!;
+				stack.push({ item: inner, path: `${path}/${key}` });
 			}
-		}
-		const event = (item as Record<string, unknown>).event;
-		if (isObject(event) && typeof event.name === 'string') {
-			sent.add(event.name);
-		}
-		for (const [key, inner] of Object.entries(item)) {
-			scan(inner, `${path}/${key}`);
 		}
 	};
 
 	build.ui.components.forEach((component, i) => {
+		if (!isObject(component)) {
+			return;
+		}
 		const path = `/ui/components/${i}`;
-		const api = catalog.components.get(component.component);
+		const api = typeof component.component === 'string' ? catalog.components.get(component.component) : undefined;
 		if (!api) {
-			error('a2ui-unknown-component', `${path}/component`, `"${component.component}" is not in the ${host.catalogId} catalog (${[...catalog.components.keys()].join(', ')}).`);
+			error('a2ui-unknown-component', `${path}/component`, `"${String(component.component)}" is not in the ${host.catalogId} catalog (${[...catalog.components.keys()].join(', ')}).`);
 		} else {
 			const props = Object.fromEntries(Object.entries(component).filter(([key]) => !ENVELOPE.includes(key)));
 			for (const problem of schemaProblems(api.schema, props)) {
@@ -336,9 +367,12 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 				`The input "${component.id}" writes to "${(component.value as { '@path': string })['@path']}", which the host loads (a data source or the slot). Bind it to a key of its own, e.g. {"@path": "/form/${component.id}"}, and start it from the loaded value in "initial".`,
 			);
 		}
-		if (component.component === 'Table') {
+		if (component.component === 'Table' && Array.isArray(component.fields)) {
 			const labels = new Set<unknown>();
-			((component.fields as Array<{ id?: unknown; label?: unknown }> | undefined) ?? []).forEach((field, f) => {
+			component.fields.forEach((field, f) => {
+				if (!isObject(field)) {
+					return;
+				}
 				if (typeof field.id === 'string' && dotted(field.id)) {
 					error('a2ui-dotted-pointer', `${path}/fields/${f}/id`, `Field "${field.id}" is not a JSON Pointer into the row: use "${field.id.replace(/\./g, '/')}".`);
 				}
@@ -348,10 +382,16 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 				labels.add(field.label);
 			});
 		}
-		const listed = Array.isArray(component.children) ? component.children.map(String) : [];
-		const twice = listed.find((child, c) => listed.indexOf(child) !== c);
-		if (twice !== undefined) {
-			error('a2ui-duplicate-reference', `${path}/children`, `"${component.id}" lists the child "${twice}" twice: a component is drawn once in a place.`);
+		if (Array.isArray(component.children)) {
+			const seenChildren = new Set<string>();
+			for (const rawChild of component.children) {
+				const child = String(rawChild);
+				if (seenChildren.has(child)) {
+					error('a2ui-duplicate-reference', `${path}/children`, `"${component.id}" lists the child "${child}" twice: a component is drawn once in a place.`);
+					break;
+				}
+				seenChildren.add(child);
+			}
 		}
 		scan(component, path);
 	});
@@ -359,14 +399,29 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	diagnostics.push(...dragProblems(build.ui.components));
 
 	// The data model's top level: data sources, the slot, `initial` and `computed`.
+	const sectionKeys: string[] = [];
 	for (const section of ['initial', 'computed'] as const) {
-		scan(build.ui[section] ?? {}, `/ui/${section}`);
+		const value = build.ui[section];
+		if (value === undefined) {
+			continue;
+		}
+		if (!isObject(value)) {
+			error('a2ui-shape', `/ui/${section}`, `"${section}" must be an object.`);
+			continue;
+		}
+		scan(value, `/ui/${section}`);
+		for (const key of Object.keys(value)) {
+			sectionKeys.push(key);
+		}
 	}
-	const keys = [...Object.keys(build.ui.initial ?? {}), ...Object.keys(build.ui.computed ?? {})];
-	for (const key of keys) {
+	const keyCounts = new Map<string, number>();
+	for (const key of sectionKeys) {
+		keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+	}
+	for (const key of sectionKeys) {
 		if (key === '' || key.includes('/') || key.includes('~')) {
 			error('a2ui-model-key', '/ui', `The data model key ${JSON.stringify(key)} must be a non-empty top-level key without "/" or "~".`);
-		} else if (writesLoaded(`/${key}`, loaded) || keys.indexOf(key) !== keys.lastIndexOf(key)) {
+		} else if (writesLoaded(`/${key}`, loaded) || (keyCounts.get(key) ?? 0) > 1) {
 			error('a2ui-model-key', '/ui', `The data model key "${key}" is used twice: data sources, "slot", "initial" and "computed" share the top level.`);
 		}
 	}
@@ -402,14 +457,16 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 	}
 
 	// What a row writes cannot start as a literal: `initial` would name a row of some other site's data.
-	for (const target of rowWrittenTargets(build.ui)) {
-		const start = pointerIn(build.ui.initial, target);
-		if (start !== undefined && start !== null && start !== '' && start !== 0 && start !== false) {
-			error(
-				'a2ui-initial-row-value',
-				`/ui/initial${target}`,
-				`"${target}" is set from a row, so it cannot start as ${JSON.stringify(start)}: that value comes from data this build was written against, not the site's. Start it empty (null).`,
-			);
+	if (isObject(build.ui.initial)) {
+		for (const target of rowWrittenTargets(build.ui)) {
+			const start = pointerIn(build.ui.initial, target);
+			if (start !== undefined && start !== null && start !== '' && start !== 0 && start !== false) {
+				error(
+					'a2ui-initial-row-value',
+					`/ui/initial${target}`,
+					`"${target}" is set from a row, so it cannot start as ${JSON.stringify(start)}: that value comes from data this build was written against, not the site's. Start it empty (null).`,
+				);
+			}
 		}
 	}
 
@@ -426,13 +483,21 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 
 /** Scopes named by `can` calls anywhere in a value. */
 export function collectScopes(value: unknown, into: Set<string>): Set<string> {
-	if (Array.isArray(value)) {
-		value.forEach((item) => collectScopes(item, into));
-	} else if (isObject(value)) {
-		if (value['@call'] === 'can' && isObject(value.args) && typeof value.args.scope === 'string') {
-			into.add(value.args.scope);
+	const stack: unknown[] = [value];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (Array.isArray(current)) {
+			for (let i = current.length - 1; i >= 0; i--) {
+				stack.push(current[i]);
+			}
+		} else if (isObject(current)) {
+			if (current['@call'] === 'can' && isObject(current.args) && typeof current.args.scope === 'string') {
+				into.add(current.args.scope);
+			}
+			for (const inner of Object.values(current)) {
+				stack.push(inner);
+			}
 		}
-		Object.values(value).forEach((item) => collectScopes(item, into));
 	}
 	return into;
 }
@@ -444,30 +509,43 @@ export function collectScopes(value: unknown, into: Set<string>): Set<string> {
  */
 export function localState(build: A2UIBuild, state: Record<string, unknown>): Record<string, unknown> {
 	const targets = new Set<string>();
-	const collect = (value: unknown): void => {
+	const stack: unknown[] = [build.ui.components];
+	while (stack.length > 0) {
+		const value = stack.pop();
 		if (Array.isArray(value)) {
-			value.forEach(collect);
+			for (let i = value.length - 1; i >= 0; i--) {
+				stack.push(value[i]);
+			}
 		} else if (isObject(value)) {
 			if (value['@call'] === 'set' && isObject(value.args) && typeof value.args.target === 'string') {
 				targets.add(value.args.target);
 			}
-			Object.values(value).forEach(collect);
+			for (const inner of Object.values(value)) {
+				stack.push(inner);
+			}
 		}
-	};
-	collect(build.ui.components);
+	}
 	return Object.fromEntries(Object.entries(state).filter(([pointer]) => targets.has(pointer)));
 }
 
 /** Pointers a local `set` writes from a row's own field ({"@path": "id"} in a row's scope). */
 function rowWrittenTargets(value: unknown, into = new Set<string>()): Set<string> {
-	if (Array.isArray(value)) {
-		value.forEach((item) => rowWrittenTargets(item, into));
-	} else if (isObject(value)) {
-		const args = value['@call'] === 'set' && isObject(value.args) ? value.args : undefined;
-		if (args && typeof args.target === 'string' && isBinding(args.value) && !args.value['@path'].startsWith('/')) {
-			into.add(args.target);
+	const stack: unknown[] = [value];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (Array.isArray(current)) {
+			for (let i = current.length - 1; i >= 0; i--) {
+				stack.push(current[i]);
+			}
+		} else if (isObject(current)) {
+			const args = current['@call'] === 'set' && isObject(current.args) ? current.args : undefined;
+			if (args && typeof args.target === 'string' && isBinding(args.value) && !args.value['@path'].startsWith('/')) {
+				into.add(args.target);
+			}
+			for (const inner of Object.values(current)) {
+				stack.push(inner);
+			}
 		}
-		Object.values(value).forEach((item) => rowWrittenTargets(item, into));
 	}
 	return into;
 }
@@ -478,7 +556,10 @@ function pointerIn(value: unknown, pointer: string): unknown {
 		.split('/')
 		.slice(1)
 		.map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
-		.reduce<unknown>((at, key) => (isObject(at) || Array.isArray(at) ? (at as Record<string, unknown>)[key] : undefined), value);
+		.reduce<unknown>(
+			(at, key) => ((isObject(at) || Array.isArray(at)) && Object.hasOwn(at, key) ? (at as Record<string, unknown>)[key] : undefined),
+			value,
+		);
 }
 
 /**
@@ -488,18 +569,30 @@ function pointerIn(value: unknown, pointer: string): unknown {
  */
 function dragProblems(components: A2UIComponent[]): Diagnostic[] {
 	const diagnostics: Diagnostic[] = [];
-	const byId = new Map(components.map((component, i) => [component.id, { component, i }]));
-	const zones = new Set(components.filter((c) => c.component !== 'Button' && typeof c.dropTarget === 'string').map((c) => String(c.dropTarget)));
+	const byId = new Map<string, { component: A2UIComponent; i: number }>();
+	const zones = new Set<string>();
+	components.forEach((component, i) => {
+		if (!isObject(component) || typeof component.id !== 'string') {
+			return;
+		}
+		byId.set(component.id, { component, i });
+		if (component.component !== 'Button' && typeof component.dropTarget === 'string') {
+			zones.add(component.dropTarget);
+		}
+	});
 	const error = (i: number, at: string, message: string) => diagnostics.push({ severity: 'error', code: 'a2ui-drag', path: `/ui/components/${i}${at}`, message });
 	const pressed = new Set<string>();
 	const seen = new Set<string>();
 	// From the root, with the draggable Card each component is inside, if any.
-	const walk = (id: string, card: string | undefined) => {
+	const stack: Array<{ id: string; card: string | undefined }> = [{ id: 'root', card: undefined }];
+	while (stack.length > 0) {
+		const { id, card } = stack.pop()!;
 		const entry = byId.get(id);
-		if (!entry || seen.has(`${id}@${card ?? ''}`)) {
-			return;
+		const visitKey = `${id}@${card ?? ''}`;
+		if (!entry || seen.has(visitKey)) {
+			continue;
 		}
-		seen.add(`${id}@${card ?? ''}`);
+		seen.add(visitKey);
 		const { component, i } = entry;
 		const inside = component.component === 'Card' && component.draggable !== undefined && component.draggable !== false ? id : card;
 		if (component.component === 'Button' && typeof component.dropTarget === 'string') {
@@ -513,13 +606,21 @@ function dragProblems(components: A2UIComponent[]): Diagnostic[] {
 			}
 		}
 		const children = component.children;
-		const refs = Array.isArray(children) ? children.map(String) : isObject(children) && typeof children.componentId === 'string' ? [children.componentId] : [];
+		const refs: string[] = [];
+		if (Array.isArray(children)) {
+			for (const child of children) {
+				refs.push(String(child));
+			}
+		} else if (isObject(children) && typeof children.componentId === 'string') {
+			refs.push(children.componentId);
+		}
 		if (typeof component.child === 'string') {
 			refs.push(component.child);
 		}
-		refs.forEach((ref) => walk(ref, inside));
-	};
-	walk('root', undefined);
+		for (let r = refs.length - 1; r >= 0; r--) {
+			stack.push({ id: refs[r]!, card: inside });
+		}
+	}
 	for (const { component, i } of byId.values()) {
 		if (component.component === 'Card' && component.draggable !== undefined && component.draggable !== false && !pressed.has(component.id)) {
 			error(i, '/draggable', `The card "${component.id}" is draggable but has no Button with a "dropTarget": dropping it would do nothing.`);

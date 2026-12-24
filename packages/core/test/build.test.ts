@@ -272,5 +272,39 @@ describe('names every object has', () => {
 		b.refs = Object.fromEntries(Object.entries(b.refs).reverse()) as typeof b.refs;
 		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).not.toContain('build-refs-mismatch');
 	});
+
+	it('validates build.mount options against the slot options schema', async () => {
+		const restricted: Surface = {
+			...surface,
+			slots: {
+				page: {
+					...surface.slots.page!,
+					options: {
+						type: 'object',
+						additionalProperties: false,
+						properties: {
+							title: { type: 'string', maxLength: 20 },
+						},
+					},
+				},
+			},
+		};
+		restricted.hash = await hashSurface(restricted);
+
+		const okBuild = await build();
+		okBuild.surface.hash = restricted.hash;
+		okBuild.mount = { slot: 'page', title: 'Short title' };
+		expect((await validateBuild(okBuild, restricted)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+
+		const tooLong = await build();
+		tooLong.surface.hash = restricted.hash;
+		tooLong.mount = { slot: 'page', title: 'x'.repeat(21) };
+		expect((await validateBuild(tooLong, restricted)).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
+
+		const wrongType = await build();
+		wrongType.surface.hash = restricted.hash;
+		wrongType.mount = { slot: 'page', title: { spoof: true } };
+		expect((await validateBuild(wrongType, restricted)).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
+	});
 });
 });

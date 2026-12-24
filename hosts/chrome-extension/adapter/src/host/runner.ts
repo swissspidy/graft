@@ -74,7 +74,8 @@ export function nextRun(schedule: Schedule, from: number, ranBefore: boolean): n
 
 /** A trigger's state, fresh or carried over from the same spec version. */
 export function stateFor(installed: Installed, trigger: string, states: Record<string, TriggerState>): TriggerState {
-	const previous = states[triggerKey(installed.id, trigger)];
+	const key = triggerKey(installed.id, trigger);
+	const previous = Object.hasOwn(states, key) ? states[key] : undefined;
 	return previous && previous.specHash === installed.specHash ? previous : { specHash: installed.specHash, failures: 0, handled: [] };
 }
 
@@ -83,8 +84,8 @@ export async function unrunnable(installed: Installed, surface: Surface, id: str
 	if (!surface.triggers) {
 		return 'This app does not run customizations on their own.';
 	}
-	const trigger = installed.build.triggers?.[id];
-	if (!trigger || !installed.manifest.triggers?.[id]) {
+	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, id) ? installed.build.triggers[id] : undefined;
+	if (!trigger || !installed.manifest.triggers || !Object.hasOwn(installed.manifest.triggers, id)) {
 		return `It has no trigger "${id}".`;
 	}
 	const blocked = await unservable(installed, surface);
@@ -94,10 +95,10 @@ export async function unrunnable(installed: Installed, surface: Surface, id: str
 	if (!trigger.schedule && !trigger.event) {
 		return 'This trigger has neither a schedule nor an event.';
 	}
-	if (trigger.event && !surface.triggers.events[trigger.event]) {
+	if (trigger.event && !Object.hasOwn(surface.triggers.events, trigger.event)) {
 		return `This host does not fire "${trigger.event}".`;
 	}
-	const grant = installed.triggerGrants?.[id] ?? [];
+	const grant = installed.triggerGrants && Object.hasOwn(installed.triggerGrants, id) ? (installed.triggerGrants[id] ?? []) : [];
 	const missing = triggerScopes(trigger, surface).filter((scope) => !grant.includes(scope));
 	if (missing.length > 0) {
 		return `It needs permissions that were not approved for it: ${missing.join(', ')}.`;
@@ -184,19 +185,24 @@ export interface RunOptions extends GatewayHooks {
 /** Runs a trigger once through the gateway, and returns the run with the trigger's state after it. */
 export async function runInstalledTrigger(options: RunOptions): Promise<{ run: TriggerRun; state: TriggerState }> {
 	const { installed, surface, now } = options;
-	const trigger = installed.build.triggers![options.trigger]!;
-	const grant = installed.triggerGrants?.[options.trigger] ?? [];
+	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, options.trigger) ? installed.build.triggers[options.trigger]! : undefined;
+	if (!trigger) {
+		throw new Error(`It has no trigger "${options.trigger}".`);
+	}
+	const grant = installed.triggerGrants && Object.hasOwn(installed.triggerGrants, options.trigger) ? (installed.triggerGrants[options.trigger] ?? []) : [];
+	const declaredManifest =
+		installed.manifest.triggers && Object.hasOwn(installed.manifest.triggers, options.trigger) ? installed.manifest.triggers[options.trigger] : undefined;
 	const handled = new Set(options.state.handled);
 	const run = await runTrigger({
 		id: options.trigger,
 		trigger,
-		limit: triggerLimit(installed.manifest.triggers?.[options.trigger], surface),
+		limit: triggerLimit(declaredManifest, surface),
 		now,
 		...(options.subject !== undefined ? { subject: options.subject } : {}),
 		handled,
 		...(options.dryRun ? { dryRun: true } : {}),
 		call: (capability, input) => {
-			const declared = surface.capabilities[capability];
+			const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
 			const value = input ?? {};
 			const code = triggerCallRefusal(trigger, capability, surface, grant);
 			const refusal = code
@@ -226,12 +232,12 @@ export async function runInstalledTrigger(options: RunOptions): Promise<{ run: T
 
 /** A trigger as the options page shows it, in plain language. */
 export function describeTrigger(installed: Installed, surface: Surface | undefined, id: string): { when: string; limit: number; may: string[] } {
-	const trigger = installed.build.triggers?.[id];
-	const declared = installed.manifest.triggers?.[id];
+	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, id) ? installed.build.triggers[id] : undefined;
+	const declared = installed.manifest.triggers && Object.hasOwn(installed.manifest.triggers, id) ? installed.manifest.triggers[id] : undefined;
 	return {
 		when: trigger ? describeWhen(trigger, surface) : 'never',
 		limit: surface ? triggerLimit(declared, surface) : (declared?.limit ?? 0),
-		may: (declared?.permissions ?? []).map((scope) => surface?.scopes[scope]?.title ?? scope),
+		may: (declared?.permissions ?? []).map((scope) => (surface && Object.hasOwn(surface.scopes, scope) ? surface.scopes[scope]?.title : undefined) ?? scope),
 	};
 }
 

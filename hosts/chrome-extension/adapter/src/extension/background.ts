@@ -3,7 +3,7 @@ import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
 import { CHROME, browserModel } from '../browser/surface.ts';
 import { tabJson, tabsPerform } from '../browser/tabs.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
-import { describers } from '../host/describe.ts';
+import { describersFor } from '../host/describe.ts';
 import { act, asPreview, fromBundle, guarded, httpPerform, mountsFor, previewGrant, renderMount, unservable, unverified, type CallRecord, type Context, type Installed, type Mount, type PageContext } from '../host/gateway.ts';
 import { CallError } from '../host/http.ts';
 import { originMatches } from '../host/pages.ts';
@@ -564,10 +564,21 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			from: installed.from,
 			slot: surface?.slots[installed.build.mount.slot]?.title ?? installed.build.mount.slot,
 			permissions: installed.manifest.permissions.map((scope) => ({ scope, title: surface?.scopes[scope]?.title ?? scope })),
-			criteria: (validateSpec(installed.source).spec?.criteria ?? []).map((criterion) => ({
-				text: criterion.text,
-				checks: installed.build.checks.filter((c) => c.criterion === criterion.id).map((c) => describeCheck(c, describers)),
-			})),
+			criteria: (validateSpec(installed.source).spec?.criteria ?? []).map((criterion) => {
+				const checkDescribers = describersFor(installed.manifest.host);
+				return {
+					text: criterion.text,
+					checks: installed.build.checks
+						.filter((c) => c.criterion === criterion.id)
+						.map((c) => {
+							try {
+								return describeCheck(c, checkDescribers);
+							} catch {
+								return `Checks "${criterion.id}".`;
+							}
+						}),
+				};
+			}),
 			approved: installed.grant !== null,
 			...(blocked ? { blocked } : {}),
 			...(canPreview && !safe

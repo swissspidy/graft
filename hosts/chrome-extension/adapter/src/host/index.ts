@@ -35,5 +35,5 @@ export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstall
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
 export { listTabs, tabJson, tabsPerform, type Tab, type Tabs } from '../browser/tabs.ts';
 export { isLandmark, nameOf, proposeSelector, resolveAnchor, roleOf, type Resolved } from './anchor.ts';
-export { describers } from './describe.ts';
+export { chromeDescribers, describers, describersFor } from './describe.ts';
 export { chromeHostGuide, hostGuide } from './guide.ts';

@@ -114,10 +114,31 @@ describe('validateSpec', () => {
 		expect(spec!.lines!['/permissions/1']).toBe(spec!.lines!['/permissions']);
 	});
 
-	it('keeps lines for frontmatter that YAML aliases make cyclic', () => {
+	it('rejects YAML aliases (cyclic and amplifying) as frontmatter-yaml without throwing', () => {
 		const cyclic = valid.replace('mount:\n  slot: admin.page\n', 'mount: &m\n  slot: admin.page\n  extra: *m\n');
-		const { spec } = validateSpec(cyclic);
-		expect(spec?.lines?.['/mount/extra']).toBeDefined();
+		const cyclicResult = validateSpec(cyclic);
+		expect(cyclicResult.ok).toBe(false);
+		expect(cyclicResult.spec).toBeUndefined();
+		expect(cyclicResult.diagnostics.map((d) => d.code)).toContain('frontmatter-yaml');
+
+		const aliases = Array.from({ length: 105 }, () => '*a').join(', ');
+		const bomb = valid.replace('permissions: [posts:read, posts.status:write]', `permissions: [&a posts:read, ${aliases}]`);
+		expect(() => parseSpec(bomb)).not.toThrow();
+		const bombResult = validateSpec(bomb);
+		expect(bombResult.ok).toBe(false);
+		expect(bombResult.diagnostics.map((d) => d.code)).toContain('frontmatter-yaml');
+	});
+
+	it('derives ids for thousands of identical unmarked criteria in linear time', () => {
+		const many = Array.from({ length: 2_000 }, () => '- a').join('\n');
+		const source = valid.replace(/- Only[^\n]*\n- "Approve"[^\n]*\n[^\n]*\n/, `${many}\n`);
+		const start = performance.now();
+		const parsed = parseSpec(source);
+		expect(parsed.criteria).toHaveLength(2_000);
+		expect(parsed.criteria[0]!.id).toBe('a');
+		expect(parsed.criteria[1]!.id).toBe('a-2');
+		expect(parsed.criteria[1_999]!.id).toBe('a-2000');
+		expect(performance.now() - start).toBeLessThan(2_000);
 	});
 
 	it('puts a missing title and description on a line', () => {

@@ -144,8 +144,23 @@ function extractFrontmatter(
 			line: (error.linePos?.[0].line ?? 1) + offset,
 		});
 	}
-	const data = doc.errors.length > 0 ? undefined : doc.toJS();
-	if (doc.errors.length === 0 && (data === null || typeof data !== 'object' || Array.isArray(data))) {
+	let data: unknown;
+	let toJsFailed = false;
+	if (doc.errors.length === 0) {
+		try {
+			// Aliases are rejected so frontmatter cannot amplify or form cycles.
+			data = doc.toJS({ maxAliasCount: 0 });
+		} catch (error) {
+			toJsFailed = true;
+			diagnostics.push({
+				severity: 'error',
+				code: 'frontmatter-yaml',
+				message: error instanceof Error ? error.message : String(error),
+				line: 2,
+			});
+		}
+	}
+	if (doc.errors.length === 0 && !toJsFailed && (data === null || typeof data !== 'object' || Array.isArray(data))) {
 		diagnostics.push({
 			severity: 'error',
 			code: 'frontmatter-not-object',
@@ -281,6 +296,7 @@ function parseCriteria(block: Block, diagnostics: Diagnostic[]): Criterion[] {
 
 	const criteria: Criterion[] = [];
 	const seen = new Map<string, number>();
+	const nextSuffix = new Map<string, number>();
 	for (const item of items) {
 		const { text, id } = splitIdMarker(item.text);
 		let criterion: Criterion;
@@ -295,10 +311,13 @@ function parseCriteria(block: Block, diagnostics: Diagnostic[]): Criterion[] {
 			}
 			criterion = { id, text, explicitId: true, line: item.line };
 		} else {
-			let derived = deriveCriterionId(text);
-			for (let n = 2; seen.has(derived); n++) {
-				derived = `${deriveCriterionId(text)}-${n}`;
+			const base = deriveCriterionId(text);
+			let derived = base;
+			let n = nextSuffix.get(base) ?? 2;
+			while (seen.has(derived)) {
+				derived = `${base}-${n++}`;
 			}
+			nextSuffix.set(base, n);
 			diagnostics.push({
 				severity: 'warning',
 				code: 'criterion-id-derived',
