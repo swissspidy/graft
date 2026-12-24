@@ -508,13 +508,17 @@ describe('A2UI isolation and validation hardening', () => {
 		expect(() => validateA2UI(deep as unknown as Build, surface, { catalogId: 'graft:acme' })).not.toThrow();
 	});
 
-	it('bounds formatCurrency caching and reports invalid entered pointers via drawer.problem instead of throwing', async () => {
+	it('preserves formatCurrency widened runtime schema, bounds caching, and reports invalid entered pointers via drawer.problem instead of throwing', async () => {
 		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
-		const formatCurrency = catalog.functions.get('formatCurrency')!;
-		expect(formatCurrency.execute({ value: 12.5, currency: 'USD' }, {} as never)).toContain('12.50');
+		expect(catalog.invoker('formatCurrency', { value: 12.5, currency: 'USD' }, {} as never)).toBe('$12.50');
+		expect(catalog.invoker('formatCurrency', { value: '12.50', currency: 'USD' }, {} as never)).toBe('$12.50');
+		expect(catalog.invoker('formatCurrency', { value: null, currency: 'USD' }, {} as never)).toBe('');
+		expect(catalog.invoker('formatCurrency', { value: undefined, currency: 'USD' }, {} as never)).toBe('');
+		expect(catalog.invoker('formatCurrency', { value: '0x10', currency: 'USD' }, {} as never)).toBe('');
+		expect(() => catalog.invoker('formatCurrency', { currency: 'USD' }, {} as never)).toThrow(/Validation failed/);
 		for (let i = 0; i < 120; i++) {
 			const code = String.fromCharCode(65 + (i % 26), 65 + (Math.floor(i / 26) % 26), 65 + ((i * 7) % 26));
-			expect(typeof formatCurrency.execute({ value: i, currency: code }, {} as never)).toBe('string');
+			expect(typeof catalog.invoker('formatCurrency', { value: i, currency: code }, {} as never)).toBe('string');
 		}
 
 		const build = (await a2uiBuild()) as unknown as A2UIBuild;

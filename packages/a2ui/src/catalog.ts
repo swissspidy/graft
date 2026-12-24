@@ -4,6 +4,7 @@ import {
 	Catalog,
 	ChildListSchema,
 	ChildSchema,
+	createFormatCurrencyImplementation,
 	createFunctionImplementation,
 	type ComponentApi,
 	type DataContext,
@@ -196,8 +197,24 @@ function cachedFormatter(cache: Map<string, Intl.NumberFormat>, key: string, cre
 	return created;
 }
 
+const DECIMAL_NUMBER = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+function parseNumeric(value: unknown): number {
+	if (typeof value === 'number') {
+		return value;
+	}
+	if (typeof value === 'boolean') {
+		return value ? 1 : 0;
+	}
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		return DECIMAL_NUMBER.test(trimmed) ? Number(trimmed) : NaN;
+	}
+	return NaN;
+}
+
 function formatCurrencyBounded(value: unknown, currencyInput: unknown, decimals = 2, grouping?: boolean): string {
-	const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+	const num = parseNumeric(value);
 	if (!Number.isFinite(num)) {
 		return '';
 	}
@@ -252,16 +269,19 @@ function hardenBasicFunction(impl: FunctionImplementation): FunctionImplementati
 		);
 	}
 	if (impl.name === 'formatCurrency') {
-		return createFunctionImplementation(
-			{ name: impl.name, returnType: impl.returnType, schema: impl.schema },
-			((args: Record<string, unknown>) =>
-				formatCurrencyBounded(
-					args.value,
-					args.currency,
-					typeof args.decimals === 'number' ? args.decimals : 2,
-					typeof args.grouping === 'boolean' ? args.grouping : undefined,
-				)) as never,
-		);
+		// Allocate a fresh instance via web_core so its private runtime argument
+		// schema WeakMap (widening `value` for bound strings, null and undefined)
+		// stays attached to this object while keeping `schema` strict and leaving
+		// the shared BASIC_FUNCTIONS entry untouched.
+		const hardened = createFormatCurrencyImplementation();
+		hardened.execute = (args) =>
+			formatCurrencyBounded(
+				args.value,
+				args.currency,
+				typeof args.decimals === 'number' ? args.decimals : 2,
+				typeof args.grouping === 'boolean' ? args.grouping : undefined,
+			);
+		return hardened;
 	}
 	if (impl.name === 'formatDate') {
 		return createFunctionImplementation(
