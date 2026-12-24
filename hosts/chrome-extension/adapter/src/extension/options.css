@@ -71,3 +71,17 @@ details{margin:10px 0}summary{cursor:pointer;font-weight:600;display:flex;align-
 .clarify-field label{font-size:12px;color:var(--muted);font-weight:500}
 .clarify-field input{width:100%}
 .clarify-hint{margin:8px 0 0;font-size:12px}
+
+/* Site-offered customizations in the side panel (ADR 0021) */
+.offers{margin:12px 0;padding:10px 12px;background:var(--surface);font-size:13px}
+.offers h2{font-size:14px;margin:0 0 4px;overflow-wrap:anywhere}
+.offers>p{margin:0 0 8px}
+.offers button.tertiary:hover:not(:disabled){background:var(--bg)}
+.offer-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.offer-card{border:1px solid var(--border);border-radius:6px;padding:8px 10px;background:var(--bg)}
+.offer-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.offer-title{font-weight:600;overflow-wrap:anywhere}
+.offer-url{margin:2px 0 6px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.offer-card .row{margin:6px 0 0}
+.offer-card button{font-size:13px;padding:3px 10px}
+.offer-status{margin:6px 0 0;font-size:12px}

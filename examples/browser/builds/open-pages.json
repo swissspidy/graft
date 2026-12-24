@@ -1,0 +1,356 @@
+{
+	"graft": 1,
+	"spec": {
+		"id": "open-pages",
+		"hash": "sha256:9bd00051b6ebb2de136a8e07c4c01c4be02bd566f9816fb8dcec2cc5759bd440"
+	},
+	"surface": {
+		"host": "chrome",
+		"hostVersion": "121",
+		"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
+	},
+	"mount": {
+		"slot": "side-panel",
+		"title": "Open pages"
+	},
+	"data": {
+		"open_tabs": {
+			"call": "tabs.list",
+			"input": {
+				"pinned": false
+			}
+		}
+	},
+	"ui": {
+		"protocol": "a2ui/v1.0",
+		"catalogId": "graft:browser",
+		"components": [
+			{
+				"id": "root",
+				"component": "Column",
+				"children": [
+					"heading",
+					"tabs_table"
+				]
+			},
+			{
+				"id": "heading",
+				"component": "Text",
+				"text": "## Open pages",
+				"variant": "body"
+			},
+			{
+				"id": "tabs_table",
+				"component": "Table",
+				"rows": {
+					"@path": "/open_tabs/tabs"
+				},
+				"fields": [
+					{
+						"id": "title",
+						"label": "Page",
+						"type": "string",
+						"primary": true
+					}
+				],
+				"rowActions": [
+					{
+						"id": "bookmark",
+						"label": "Bookmark",
+						"variant": "primary",
+						"action": {
+							"event": {
+								"name": "bookmark_tab",
+								"context": {
+									"title": {
+										"@path": "title"
+									},
+									"url": {
+										"@path": "url"
+									}
+								}
+							}
+						}
+					},
+					{
+						"id": "close",
+						"label": "Close",
+						"variant": "default",
+						"action": {
+							"event": {
+								"name": "close_tab",
+								"context": {
+									"id": {
+										"@path": "id"
+									}
+								}
+							}
+						}
+					}
+				],
+				"empty": "No open pages"
+			}
+		]
+	},
+	"events": {
+		"bookmark_tab": {
+			"call": "bookmarks.create",
+			"input": {
+				"title": {
+					"$context": "title"
+				},
+				"url": {
+					"$context": "url"
+				}
+			},
+			"notice": "Bookmarked"
+		},
+		"close_tab": {
+			"call": "tabs.close",
+			"input": {
+				"id": {
+					"$context": "id"
+				}
+			},
+			"then": [
+				"refresh:open_tabs"
+			],
+			"notice": "Tab closed"
+		}
+	},
+	"checks": [
+		{
+			"criterion": "unpinned-only",
+			"expect": [
+				{
+					"rows": [
+						"Design Spec",
+						"Release Notes"
+					]
+				}
+			],
+			"fixtures": {
+				"tabs": [
+					{
+						"title": "Pinned Mail",
+						"url": "https://mail.example.com",
+						"pinned": true
+					},
+					{
+						"title": "Design Spec",
+						"url": "https://docs.example.com/spec",
+						"pinned": false,
+						"active": true
+					},
+					{
+						"title": "Release Notes",
+						"url": "https://docs.example.com/releases",
+						"pinned": false
+					}
+				]
+			},
+			"view_as": "you"
+		},
+		{
+			"criterion": "columns",
+			"expect": [
+				{
+					"columns": [
+						"Page"
+					]
+				},
+				{
+					"cell": {
+						"row": {
+							"title": "Design Spec"
+						},
+						"column": "Page",
+						"text": "Design Spec"
+					}
+				}
+			],
+			"fixtures": {
+				"tabs": [
+					{
+						"title": "Design Spec",
+						"url": "https://docs.example.com/spec",
+						"pinned": false
+					}
+				]
+			},
+			"view_as": "you"
+		},
+		{
+			"criterion": "bookmark",
+			"expect": [
+				{
+					"bookmarks": [
+						"Existing Bookmark",
+						"Design Spec"
+					]
+				},
+				{
+					"tabs": [
+						"Pinned Mail",
+						"Design Spec",
+						"Release Notes"
+					]
+				},
+				{
+					"rows": [
+						"Design Spec",
+						"Release Notes"
+					]
+				}
+			],
+			"fixtures": {
+				"tabs": [
+					{
+						"title": "Pinned Mail",
+						"url": "https://mail.example.com",
+						"pinned": true
+					},
+					{
+						"title": "Design Spec",
+						"url": "https://docs.example.com/spec",
+						"pinned": false
+					},
+					{
+						"title": "Release Notes",
+						"url": "https://docs.example.com/releases",
+						"pinned": false
+					}
+				],
+				"bookmarks": [
+					{
+						"title": "Existing Bookmark",
+						"url": "https://example.com/existing"
+					}
+				]
+			},
+			"view_as": "you",
+			"steps": [
+				{
+					"action": "bookmark",
+					"row": {
+						"title": "Design Spec"
+					}
+				}
+			]
+		},
+		{
+			"criterion": "close",
+			"expect": [
+				{
+					"tabs": [
+						"Pinned Mail",
+						"Release Notes"
+					]
+				},
+				{
+					"rows": [
+						"Release Notes"
+					]
+				}
+			],
+			"fixtures": {
+				"tabs": [
+					{
+						"title": "Pinned Mail",
+						"url": "https://mail.example.com",
+						"pinned": true
+					},
+					{
+						"title": "Design Spec",
+						"url": "https://docs.example.com/spec",
+						"pinned": false
+					},
+					{
+						"title": "Release Notes",
+						"url": "https://docs.example.com/releases",
+						"pinned": false
+					}
+				]
+			},
+			"view_as": "you",
+			"steps": [
+				{
+					"action": "close",
+					"row": {
+						"title": "Design Spec"
+					}
+				}
+			]
+		},
+		{
+			"criterion": "empty",
+			"expect": [
+				{
+					"rows": []
+				},
+				{
+					"text": "No open pages"
+				}
+			],
+			"fixtures": {
+				"tabs": [
+					{
+						"title": "Pinned Mail",
+						"url": "https://mail.example.com",
+						"pinned": true
+					}
+				]
+			},
+			"view_as": "you"
+		},
+		{
+			"criterion": "empty",
+			"expect": [
+				{
+					"rows": []
+				},
+				{
+					"text": "No open pages"
+				}
+			],
+			"fixtures": {
+				"tabs": []
+			},
+			"view_as": "you"
+		}
+	],
+	"refs": {
+		"slot": "side-panel",
+		"capabilities": [
+			"bookmarks.create",
+			"tabs.close",
+			"tabs.list"
+		],
+		"scopes": [
+			"bookmarks:write",
+			"tabs:read",
+			"tabs:write"
+		],
+		"catalog": {
+			"Column": [
+				"children"
+			],
+			"Table": [
+				"empty",
+				"fields",
+				"rowActions",
+				"rows"
+			],
+			"Text": [
+				"text",
+				"variant"
+			]
+		}
+	},
+	"provenance": {
+		"compiler": "graft-compiler/0.1.0",
+		"model": "gemini-4-neon",
+		"promptHash": "sha256:1038491b67852f9a798b21bdd4871648c47f0538abb3c998b900d577839c8c30",
+		"strategy": "compiled"
+	}
+}

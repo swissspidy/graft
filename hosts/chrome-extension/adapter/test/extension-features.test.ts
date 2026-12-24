@@ -389,7 +389,32 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		let redrawCount = 0;
 		const names = registerWebMcpTools(mockModelContext, {
 			getChromeSurface: async () => surface,
-			listCustomizations: async () => [],
+			listCustomizations: async () => [
+				{
+					id: 'stale-tabs',
+					specHash: 'sha256:1',
+					title: 'Stale tabs',
+					from: 'packaged',
+					slot: 'Side panel',
+					permissions: [],
+					criteria: [],
+					approved: true,
+					triggers: [],
+				},
+				{
+					id: 'site:https://docs.example#open-pages',
+					specHash: 'sha256:2',
+					title: 'Open pages',
+					from: 'site:https://docs.example',
+					origin: 'https://docs.example',
+					buildSource: 'bundle',
+					slot: 'Side panel',
+					permissions: [],
+					criteria: [],
+					approved: false,
+					triggers: [],
+				},
+			],
 			installBundle: async (bundle) => {
 				const { installed, problems } = await fromBundle(bundle as CustomizationBundle, surface, 'user');
 				if (!installed) {
@@ -430,8 +455,16 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		expect(described.description).toContain('bookmarks.create');
 		expect(described.description).toContain('tabs.on_created');
 
-		const listed = await registered.get('graft_chrome_list_customizations')!.execute({});
-		expect(listed).toEqual({ customizations: [] });
+		const listed = (await registered.get('graft_chrome_list_customizations')!.execute({})) as {
+			customizations: Array<{ id: string; untrusted?: boolean; provenanceWarning?: string }>;
+		};
+		expect(listed.customizations).toHaveLength(2);
+		expect(listed.customizations[0]).not.toHaveProperty('untrusted');
+		expect(listed.customizations[1]).toMatchObject({
+			id: 'site:https://docs.example#open-pages',
+			untrusted: true,
+			provenanceWarning: expect.stringContaining('https://docs.example'),
+		});
 
 		const valid = (await registered.get('graft_chrome_validate_spec')!.execute({ source: STARTER_SPEC })) as { ok: boolean; spec: { id: string } };
 		expect(valid.ok).toBe(true);

@@ -11,7 +11,8 @@ import type { RenderReply } from './messages.ts';
 
 const STYLE = `:host{all:initial;color-scheme:light;display:block;margin:12px 0;font:14px/1.4 system-ui,sans-serif;color:#1d2327}
 .graft{border:1px solid #c3c4c7;border-radius:6px;padding:10px 12px;background:#fff}
-.graft-title{font-weight:600;margin:0 0 6px}
+.graft-origin{display:block;font-size:11px;font-weight:600;color:#50575e;background:#f0f0f1;border-radius:4px;padding:2px 6px;margin:0 0 6px;overflow-wrap:anywhere;unicode-bidi:isolate}
+.graft-title{font-weight:600;margin:0 0 6px;overflow-wrap:anywhere;unicode-bidi:isolate}
 h1,h2,h3{font-size:15px;margin:6px 0}.caption{color:#646970;font-size:12px}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #f0f0f1;vertical-align:top}
 th{font-weight:600;font-size:12px;color:#50575e}
@@ -63,6 +64,7 @@ export class CustomizationView {
 		readonly id: string,
 		readonly title: string,
 		private readonly transport: Transport,
+		readonly subtitle?: string,
 	) {
 		this.host = document.createElement('graft-customization');
 		this.host.dataset.graft = id;
@@ -109,6 +111,11 @@ export class CustomizationView {
 		const focused = this.root.activeElement instanceof HTMLButtonElement ? this.keys.get(this.root.activeElement) : undefined;
 		const box = el('section', 'graft');
 		box.setAttribute('aria-label', this.title);
+		if (this.subtitle) {
+			const origin = el('p', 'graft-origin', this.subtitle);
+			origin.dir = 'ltr';
+			box.append(origin);
+		}
 		box.append(el('p', 'graft-title', this.title));
 		if (reply.notice) {
 			const notice = el('p', `notice ${reply.notice.tone}`, reply.notice.text);

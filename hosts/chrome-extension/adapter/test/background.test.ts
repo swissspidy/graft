@@ -34,9 +34,13 @@ async function loadBackground(options: HarnessOptions = {}) {
 	const delay = options.storageDelayMs ?? 0;
 	const wait = () => (delay > 0 ? new Promise((resolve) => setTimeout(resolve, delay)) : Promise.resolve());
 
-	const actionClickListeners: Array<() => void> = [];
+	const actionClickListeners: Array<(tab?: chrome.tabs.Tab) => void> = [];
 	const setPanelBehavior = vi.fn(async () => {});
+	const sidePanelOpen = vi.fn(async () => {});
 	const sidebarToggle = vi.fn(async () => {});
+	const sidebarOpen = vi.fn(async () => {});
+	const sendMessage = vi.fn(async () => undefined);
+	const setAccessLevel = vi.fn(async () => {});
 
 	const surfaces = options.surfaces ?? [chromeSurface, taskletSurface];
 	const bundles = options.bundles ?? [staleTabsBundle];
@@ -45,6 +49,7 @@ async function loadBackground(options: HarnessOptions = {}) {
 		runtime: {
 			id: EXT_ID,
 			getURL: (path: string) => `${ORIGIN}/${path.replace(/^\/+/, '')}`,
+			sendMessage,
 			onInstalled: { addListener: vi.fn() },
 			onMessage: { addListener: vi.fn() },
 		},
@@ -60,6 +65,7 @@ async function loadBackground(options: HarnessOptions = {}) {
 						data[k] = structuredClone(v);
 					}
 				}),
+				...(options.target === 'firefox' ? {} : { setAccessLevel }),
 			},
 		},
 		alarms: {
@@ -73,14 +79,14 @@ async function loadBackground(options: HarnessOptions = {}) {
 		},
 		action: {
 			onClicked: {
-				addListener: vi.fn((fn: () => void) => {
+				addListener: vi.fn((fn: (tab?: chrome.tabs.Tab) => void) => {
 					actionClickListeners.push(fn);
 				}),
 			},
 		},
 		...(options.target === 'firefox'
-			? { sidebarAction: { toggle: sidebarToggle, open: vi.fn(async () => {}) } }
-			: { sidePanel: { setPanelBehavior } }),
+			? { sidebarAction: { toggle: sidebarToggle, open: sidebarOpen } }
+			: { sidePanel: { setPanelBehavior, open: sidePanelOpen } }),
 	};
 
 	const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -106,8 +112,13 @@ async function loadBackground(options: HarnessOptions = {}) {
 		graft,
 		data,
 		setPanelBehavior,
+		sidePanelOpen,
 		sidebarToggle,
-		triggerActionClick: () => actionClickListeners.forEach((fn) => fn()),
+		sidebarOpen,
+		sendMessage,
+		setAccessLevel,
+		triggerActionClick: (tab: Partial<chrome.tabs.Tab> = { id: 7, windowId: 42 }) =>
+			actionClickListeners.forEach((fn) => fn(tab as chrome.tabs.Tab)),
 		optionsSender: (suffix = ''): chrome.runtime.MessageSender => ({
 			id: EXT_ID,
 			url: `${ORIGIN}/options.html${suffix}`,
@@ -149,7 +160,7 @@ describe('background script hardening', () => {
 		expect((await graft.stored())['stale-tabs']?.grant).toEqual(['tabs:read', 'tabs:write']);
 	});
 
-	it('refuses installUserBundle() when a customization with the same id is packaged', async () => {
+	it('refuses installUserBundle() when a customization with the same id is packaged or site-offered', async () => {
 		const { graft, optionsSender } = await loadBackground({ bundles: [staleTabsBundle] });
 		await graft.handle({ type: 'list' }, optionsSender());
 
@@ -161,6 +172,15 @@ describe('background script hardening', () => {
 
 		// The packaged customization remains intact with `from: 'packaged'`.
 		expect((await graft.stored())['stale-tabs']?.from).toBe('packaged');
+
+		// Attempting to overwrite a site-offered entry is also refused.
+		const current = await graft.stored();
+		await graft.store({
+			...current,
+			'my-tasks': { ...current['stale-tabs']!, id: 'my-tasks', from: 'site:https://a.example', origin: 'https://a.example' },
+		});
+		await expect(graft.installUserBundle(myTasksBundle)).rejects.toThrow(/site-offered/i);
+		await graft.store(current);
 
 		// Installing a different, non-packaged bundle (`my-tasks`) still succeeds as a user bundle.
 		const userInstall = await graft.handle({ type: 'install-bundle', bundle: myTasksBundle }, optionsSender());
@@ -203,14 +223,22 @@ describe('background script hardening', () => {
 		expect(await graft.handle({ type: 'list' }, { id: EXT_ID, url: `${ORIGIN}/options.html`, frameId: 1 })).toEqual({ ok: false, error: 'Refused.' });
 	});
 
-	it('wires sidebarAction.toggle on Firefox and sidePanel.setPanelBehavior on Chrome', async () => {
+	it('wires synchronous action.onClicked open + panel-rescan on Chrome and Firefox and sets storage accessLevel when supported', async () => {
 		const chrome = await loadBackground({ target: 'chrome' });
-		expect(chrome.setPanelBehavior).toHaveBeenCalledWith({ openPanelOnActionClick: true });
+		expect(chrome.setAccessLevel).toHaveBeenCalledWith({ accessLevel: 'TRUSTED_CONTEXTS' });
+		expect(chrome.setPanelBehavior).toHaveBeenCalledWith({ openPanelOnActionClick: false });
+		expect(chrome.sidePanelOpen).not.toHaveBeenCalled();
+		chrome.triggerActionClick({ id: 7, windowId: 42 });
+		expect(chrome.sidePanelOpen).toHaveBeenCalledWith({ windowId: 42 });
+		expect(chrome.sendMessage).toHaveBeenCalledWith({ type: 'panel-rescan', tabId: 7 });
 
 		const firefox = await loadBackground({ target: 'firefox' });
+		expect(firefox.sidebarOpen).not.toHaveBeenCalled();
 		expect(firefox.sidebarToggle).not.toHaveBeenCalled();
-		firefox.triggerActionClick();
-		expect(firefox.sidebarToggle).toHaveBeenCalledTimes(1);
+		firefox.triggerActionClick({ id: 9, windowId: 1 });
+		expect(firefox.sidebarOpen).toHaveBeenCalledTimes(1);
+		expect(firefox.sidebarToggle).not.toHaveBeenCalled();
+		expect(firefox.sendMessage).toHaveBeenCalledWith({ type: 'panel-rescan', tabId: 9 });
 	});
 
 	it('does not delete a packaged customization when remove races with installPackaged()', async () => {

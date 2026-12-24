@@ -168,6 +168,7 @@ describe('stopping a run while it goes on', () => {
 				groupTabs: (tabIds, opts) => tabs.groupTabs(tabIds, opts),
 				ungroupTabs: (tabIds) => tabs.ungroupTabs(tabIds),
 				listBookmarks: (opts) => tabs.listBookmarks(opts),
+				getBookmark: (id) => tabs.getBookmark(id),
 				createBookmark: (title, url) => tabs.createBookmark(title, url),
 				removeBookmark: (id) => tabs.removeBookmark(id),
 				remove: async (id) => {

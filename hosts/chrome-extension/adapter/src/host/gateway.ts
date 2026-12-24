@@ -3,6 +3,7 @@ import type { Capability } from '@swissspidy/graft-core';
 import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
+import { isSiteFrom, isTrustworthyOrigin, siteOriginOf } from './offers.ts';
 import { originMatches, slotProps } from './pages.ts';
 import { appModel, type Anchor } from './surface.ts';
 
@@ -43,8 +44,14 @@ export interface Installed {
 	/** The scopes approved for each trigger, apart from the viewer's (ADR 0010); set with `grant`. */
 	triggerGrants?: Record<string, string[]>;
 	approvedAt?: string;
-	/** Where it came from: a bundle shipped with the extension, a Graft server, … */
+	/** Where it came from: `packaged`, `user`, or `site:<origin>` (ADR 0021). */
 	from: string;
+	/** For a site-offered customization: the origin that offered it, which its browser calls are scoped to. */
+	origin?: string;
+	/** For a site-offered customization: compiled locally from the spec, or a site-supplied bundle re-verified locally. */
+	buildSource?: 'compiled' | 'bundle';
+	/** For a site-offered customization: the offer link it was added from. */
+	offer?: { kind: 'spec' | 'bundle'; url: string; integrity: string };
 }
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -111,6 +118,21 @@ export async function unservable(installed: Installed, surface: Surface): Promis
  */
 export async function unverified(installed: Installed, surface: Surface): Promise<string | undefined> {
 	const { build, verification } = installed;
+	if (isSiteFrom(installed.from) || installed.origin !== undefined) {
+		const origin = siteOriginOf(installed);
+		if (!origin || !isTrustworthyOrigin(origin)) {
+			return 'It was offered by an origin that is not trustworthy.';
+		}
+		if (surface.host !== 'chrome' || build.mount.slot !== 'side-panel') {
+			return 'Site-offered customizations may only run in the browser side panel.';
+		}
+		if (
+			(installed.manifest.triggers && Object.keys(installed.manifest.triggers).length > 0) ||
+			(build.triggers && Object.keys(build.triggers).length > 0)
+		) {
+			return 'Site-offered customizations cannot run triggers.';
+		}
+	}
 	if (build.surface.hash !== surface.hash) {
 		return 'Its build is for another version of the app.';
 	}
@@ -210,7 +232,18 @@ export interface GatewayHooks {
 	onCall?: (record: CallRecord) => void;
 }
 
-const REFUSALS = new Set(['graft_capability_not_in_build', 'graft_not_granted', 'graft_invalid_input', 'graft_invalid_binding', 'graft_capability_not_in_trigger', 'graft_capability_not_unattended', 'graft_trigger_stopped', 'graft_preview_read_only']);
+const REFUSALS = new Set([
+	'graft_capability_not_in_build',
+	'graft_not_granted',
+	'graft_invalid_input',
+	'graft_invalid_binding',
+	'graft_capability_not_in_trigger',
+	'graft_capability_not_unattended',
+	'graft_trigger_stopped',
+	'graft_preview_read_only',
+	'graft_origin_mismatch',
+	'graft_url_not_allowed',
+]);
 
 /**
  * Runs `perform` behind checks and reports the outcome: what refusal or

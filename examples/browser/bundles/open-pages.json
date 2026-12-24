@@ -1,0 +1,436 @@
+{
+	"graft": 1,
+	"kind": "customization",
+	"title": "Open pages",
+	"spec": {
+		"source": "---\ngraft: 1\nid: open-pages\nhost: chrome\nmount:\n  slot: side-panel\n  title: Open pages\npermissions:\n  - tabs:read\n  - tabs:write\n  - bookmarks:write\n---\n\n# Open pages\n\nThe side panel lists my open unpinned tabs so I can bookmark one for later\n(with its title and address) or close it. Pinned tabs are left alone. Every\nbookmark created and every tab closed can be undone from the extension's\nactivity log.\n\n## Acceptance criteria\n\n- Lists only unpinned open tabs {#unpinned-only}\n- Columns: Page {#columns}\n- \"Bookmark\" creates a bookmark with the tab's title {#bookmark}\n- \"Close\" closes the tab and removes it from the list {#close}\n- When no unpinned tab is open, it says \"No open pages\" {#empty}\n\n## Out of scope\n\n- Grouping or reordering tabs\n- Filtering by site origin (when a website offers this spec, the extension scopes it to that site automatically)\n",
+		"manifest": {
+			"graft": 1,
+			"id": "open-pages",
+			"host": "chrome",
+			"mount": {
+				"slot": "side-panel",
+				"title": "Open pages"
+			},
+			"permissions": [
+				"tabs:read",
+				"tabs:write",
+				"bookmarks:write"
+			]
+		},
+		"hash": "sha256:9bd00051b6ebb2de136a8e07c4c01c4be02bd566f9816fb8dcec2cc5759bd440"
+	},
+	"builds": [
+		{
+			"build": {
+				"graft": 1,
+				"spec": {
+					"id": "open-pages",
+					"hash": "sha256:9bd00051b6ebb2de136a8e07c4c01c4be02bd566f9816fb8dcec2cc5759bd440"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
+				},
+				"mount": {
+					"slot": "side-panel",
+					"title": "Open pages"
+				},
+				"data": {
+					"open_tabs": {
+						"call": "tabs.list",
+						"input": {
+							"pinned": false
+						}
+					}
+				},
+				"ui": {
+					"protocol": "a2ui/v1.0",
+					"catalogId": "graft:browser",
+					"components": [
+						{
+							"id": "root",
+							"component": "Column",
+							"children": [
+								"heading",
+								"tabs_table"
+							]
+						},
+						{
+							"id": "heading",
+							"component": "Text",
+							"text": "## Open pages",
+							"variant": "body"
+						},
+						{
+							"id": "tabs_table",
+							"component": "Table",
+							"rows": {
+								"@path": "/open_tabs/tabs"
+							},
+							"fields": [
+								{
+									"id": "title",
+									"label": "Page",
+									"type": "string",
+									"primary": true
+								}
+							],
+							"rowActions": [
+								{
+									"id": "bookmark",
+									"label": "Bookmark",
+									"variant": "primary",
+									"action": {
+										"event": {
+											"name": "bookmark_tab",
+											"context": {
+												"title": {
+													"@path": "title"
+												},
+												"url": {
+													"@path": "url"
+												}
+											}
+										}
+									}
+								},
+								{
+									"id": "close",
+									"label": "Close",
+									"variant": "default",
+									"action": {
+										"event": {
+											"name": "close_tab",
+											"context": {
+												"id": {
+													"@path": "id"
+												}
+											}
+										}
+									}
+								}
+							],
+							"empty": "No open pages"
+						}
+					]
+				},
+				"events": {
+					"bookmark_tab": {
+						"call": "bookmarks.create",
+						"input": {
+							"title": {
+								"$context": "title"
+							},
+							"url": {
+								"$context": "url"
+							}
+						},
+						"notice": "Bookmarked"
+					},
+					"close_tab": {
+						"call": "tabs.close",
+						"input": {
+							"id": {
+								"$context": "id"
+							}
+						},
+						"then": [
+							"refresh:open_tabs"
+						],
+						"notice": "Tab closed"
+					}
+				},
+				"checks": [
+					{
+						"criterion": "unpinned-only",
+						"expect": [
+							{
+								"rows": [
+									"Design Spec",
+									"Release Notes"
+								]
+							}
+						],
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Pinned Mail",
+									"url": "https://mail.example.com",
+									"pinned": true
+								},
+								{
+									"title": "Design Spec",
+									"url": "https://docs.example.com/spec",
+									"pinned": false,
+									"active": true
+								},
+								{
+									"title": "Release Notes",
+									"url": "https://docs.example.com/releases",
+									"pinned": false
+								}
+							]
+						},
+						"view_as": "you"
+					},
+					{
+						"criterion": "columns",
+						"expect": [
+							{
+								"columns": [
+									"Page"
+								]
+							},
+							{
+								"cell": {
+									"row": {
+										"title": "Design Spec"
+									},
+									"column": "Page",
+									"text": "Design Spec"
+								}
+							}
+						],
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Design Spec",
+									"url": "https://docs.example.com/spec",
+									"pinned": false
+								}
+							]
+						},
+						"view_as": "you"
+					},
+					{
+						"criterion": "bookmark",
+						"expect": [
+							{
+								"bookmarks": [
+									"Existing Bookmark",
+									"Design Spec"
+								]
+							},
+							{
+								"tabs": [
+									"Pinned Mail",
+									"Design Spec",
+									"Release Notes"
+								]
+							},
+							{
+								"rows": [
+									"Design Spec",
+									"Release Notes"
+								]
+							}
+						],
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Pinned Mail",
+									"url": "https://mail.example.com",
+									"pinned": true
+								},
+								{
+									"title": "Design Spec",
+									"url": "https://docs.example.com/spec",
+									"pinned": false
+								},
+								{
+									"title": "Release Notes",
+									"url": "https://docs.example.com/releases",
+									"pinned": false
+								}
+							],
+							"bookmarks": [
+								{
+									"title": "Existing Bookmark",
+									"url": "https://example.com/existing"
+								}
+							]
+						},
+						"view_as": "you",
+						"steps": [
+							{
+								"action": "bookmark",
+								"row": {
+									"title": "Design Spec"
+								}
+							}
+						]
+					},
+					{
+						"criterion": "close",
+						"expect": [
+							{
+								"tabs": [
+									"Pinned Mail",
+									"Release Notes"
+								]
+							},
+							{
+								"rows": [
+									"Release Notes"
+								]
+							}
+						],
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Pinned Mail",
+									"url": "https://mail.example.com",
+									"pinned": true
+								},
+								{
+									"title": "Design Spec",
+									"url": "https://docs.example.com/spec",
+									"pinned": false
+								},
+								{
+									"title": "Release Notes",
+									"url": "https://docs.example.com/releases",
+									"pinned": false
+								}
+							]
+						},
+						"view_as": "you",
+						"steps": [
+							{
+								"action": "close",
+								"row": {
+									"title": "Design Spec"
+								}
+							}
+						]
+					},
+					{
+						"criterion": "empty",
+						"expect": [
+							{
+								"rows": []
+							},
+							{
+								"text": "No open pages"
+							}
+						],
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Pinned Mail",
+									"url": "https://mail.example.com",
+									"pinned": true
+								}
+							]
+						},
+						"view_as": "you"
+					},
+					{
+						"criterion": "empty",
+						"expect": [
+							{
+								"rows": []
+							},
+							{
+								"text": "No open pages"
+							}
+						],
+						"fixtures": {
+							"tabs": []
+						},
+						"view_as": "you"
+					}
+				],
+				"refs": {
+					"slot": "side-panel",
+					"capabilities": [
+						"bookmarks.create",
+						"tabs.close",
+						"tabs.list"
+					],
+					"scopes": [
+						"bookmarks:write",
+						"tabs:read",
+						"tabs:write"
+					],
+					"catalog": {
+						"Column": [
+							"children"
+						],
+						"Table": [
+							"empty",
+							"fields",
+							"rowActions",
+							"rows"
+						],
+						"Text": [
+							"text",
+							"variant"
+						]
+					}
+				},
+				"provenance": {
+					"compiler": "graft-compiler/0.1.0",
+					"model": "gemini-4-neon",
+					"promptHash": "sha256:1038491b67852f9a798b21bdd4871648c47f0538abb3c998b900d577839c8c30",
+					"strategy": "compiled"
+				}
+			},
+			"verification": {
+				"passed": true,
+				"build": "sha256:2b6dbe723b474ddc4c439417201e07e3bcc126152e8f18c495ece144fdc9a546",
+				"spec": {
+					"id": "open-pages",
+					"hash": "sha256:9bd00051b6ebb2de136a8e07c4c01c4be02bd566f9816fb8dcec2cc5759bd440"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
+				},
+				"results": [
+					{
+						"criterion": "unpinned-only",
+						"check": 0,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "columns",
+						"check": 1,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "bookmark",
+						"check": 2,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "close",
+						"check": 3,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "empty",
+						"check": 4,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "empty",
+						"check": 5,
+						"passed": true,
+						"failures": []
+					}
+				],
+				"unchecked": [],
+				"verifiedAt": "2026-12-23T18:56:26.035Z"
+			}
+		}
+	]
+}

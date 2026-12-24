@@ -1,6 +1,7 @@
 import type { Capability } from '@swissspidy/graft-core';
 import type { Perform } from '../host/gateway.ts';
 import { CallError, checkOutput } from '../host/http.ts';
+import { hasUrlCredentials, isTrustworthyOrigin, sameOrigin } from '../host/offers.ts';
 import { tabsBinding } from './surface.ts';
 
 /**
@@ -17,10 +18,14 @@ export interface Tab {
 	id: number;
 	title: string;
 	url: string;
+	/** In-flight navigation URL when the tab is navigating (internal; not exposed in `tabJson`). */
+	pendingUrl?: string;
 	pinned: boolean;
 	active: boolean;
 	/** When it was last active, in ms since the epoch. */
 	lastAccessed?: number;
+	/** The tab group this tab belongs to, when grouped (internal; not exposed in `tabJson`). */
+	groupId?: number;
 }
 
 /** A Chrome tab group color. */
@@ -56,7 +61,9 @@ export interface Tabs {
 	/** Ungroups tab IDs. */
 	ungroupTabs(tabIds: number[]): Promise<void>;
 	/** Lists or searches bookmarks (URL nodes only). */
-	listBookmarks(options?: { query?: string; limit?: number }): Promise<Bookmark[]>;
+	listBookmarks(options?: { query?: string; url?: string; limit?: number }): Promise<Bookmark[]>;
+	/** Reads a single bookmark (URL node only) by id, or undefined when missing. */
+	getBookmark(id: string): Promise<Bookmark | undefined>;
 	/** Creates a bookmark with title and url. */
 	createBookmark(title: string, url: string): Promise<{ id: string; title: string; url: string }>;
 	/** Removes a bookmark by id, returning the removed bookmark, or undefined when missing. */
@@ -192,5 +199,199 @@ export function tabsPerform(tabs: Tabs, now: () => number = Date.now): Perform {
 			throw new CallError('graft_drift', `The browser's answer does not match the surface (${problems.slice(0, 3).join('; ')}).`, problems);
 		}
 		return output;
+	};
+}
+
+export interface OriginScopeOptions {
+	/** Exact `http(s)://` URL literals embedded in the build's static event inputs/contexts. */
+	allowedUrls?: ReadonlySet<string>;
+	/**
+	 * When true (default), `create` and `createBookmark` only accept URLs that
+	 * are either in `allowedUrls` or already exist as an open tab or bookmark
+	 * on `origin`, so a build cannot tuck read data into a fresh query string.
+	 * Pass `false` only for the user's own Undo calls.
+	 */
+	restrictUrls?: boolean;
+	/**
+	 * Granted scopes for this customization. When provided, `checkTargetUrl`
+	 * only checks existing tabs if `tabs:read` is granted and existing
+	 * bookmarks if `bookmarks:read` is granted, preventing a `tabs:write`-only
+	 * build from probing tab or bookmark existence.
+	 */
+	grantedScopes?: ReadonlySet<string>;
+}
+
+/**
+ * Wraps a `Tabs` implementation so every read and write is confined to a
+ * single trustworthy `origin` (ADR 0021).
+ *
+ * - Tabs and bookmarks on other origins (and non-http(s) pages, or tabs
+ *   currently navigating to another origin via `pendingUrl`) are hidden on
+ *   list calls and refused with `graft_origin_mismatch` on targeted calls.
+ * - Tab groups are listed only when they contain at least one tab and every
+ *   tab in the group is on `origin`, so unrelated or mixed group titles stay
+ *   hidden.
+ * - `create` and `createBookmark` must target `origin` (with no credentials)
+ *   and, unless `restrictUrls: false`, must match a literal URL from the build
+ *   or an existing same-origin tab/bookmark URL permitted by `grantedScopes`
+ *   (`graft_url_not_allowed`).
+ */
+export function originScopedTabs(inner: Tabs, origin: string, options: OriginScopeOptions = {}): Tabs {
+	const trustworthy = isTrustworthyOrigin(origin);
+	const restrictUrls = options.restrictUrls !== false;
+	const allowedUrls = options.allowedUrls;
+	const canReadTabs = options.grantedScopes ? options.grantedScopes.has('tabs:read') : true;
+	const canReadBookmarks = options.grantedScopes ? options.grantedScopes.has('bookmarks:read') : true;
+
+	const requireOrigin = (what: string): void => {
+		if (!trustworthy) {
+			throw new CallError('graft_origin_mismatch', `This site-offered customization has no trustworthy origin and cannot access ${what}.`);
+		}
+	};
+
+	const refuse = (what: string): never => {
+		throw new CallError('graft_origin_mismatch', `A customization offered by ${origin} may only access ${what} on that site.`);
+	};
+
+	const tabInOrigin = (tab: Tab): boolean =>
+		sameOrigin(tab.url, origin) && (tab.pendingUrl === undefined || sameOrigin(tab.pendingUrl, origin));
+
+	const getScopedTab = async (id: number): Promise<Tab | undefined> => {
+		requireOrigin('tabs');
+		const tab = await inner.get(id);
+		if (!tab) {
+			return undefined;
+		}
+		if (!tabInOrigin(tab)) {
+			refuse('tabs');
+		}
+		return tab;
+	};
+
+	const requireScopedTab = async (id: number): Promise<Tab> => {
+		const tab = await getScopedTab(id);
+		if (!tab) {
+			throw new CallError('host_not_found', 'That tab is not open any more.');
+		}
+		return tab;
+	};
+
+	const getScopedBookmark = async (id: string): Promise<Bookmark | undefined> => {
+		requireOrigin('bookmarks');
+		const bookmark = await inner.getBookmark(id);
+		if (!bookmark) {
+			return undefined;
+		}
+		if (!sameOrigin(bookmark.url, origin)) {
+			refuse('bookmarks');
+		}
+		return bookmark;
+	};
+
+	const checkTargetUrl = async (url: string, action: string): Promise<void> => {
+		requireOrigin('pages');
+		if (!sameOrigin(url, origin) || hasUrlCredentials(url)) {
+			throw new CallError('graft_origin_mismatch', `A customization offered by ${origin} may only ${action} pages on that site.`);
+		}
+		if (!restrictUrls || allowedUrls?.has(url)) {
+			return;
+		}
+		if (canReadTabs) {
+			const openTabs = await inner.query();
+			if (openTabs.some((tab) => tabInOrigin(tab) && tab.url === url)) {
+				return;
+			}
+		}
+		if (canReadBookmarks) {
+			const bookmarks = await inner.listBookmarks({ url });
+			if (bookmarks.some((bookmark) => sameOrigin(bookmark.url, origin) && bookmark.url === url)) {
+				return;
+			}
+		}
+		throw new CallError(
+			'graft_url_not_allowed',
+			`A customization offered by ${origin} may only ${action} its own fixed links or an existing tab or bookmark on that site.`,
+		);
+	};
+
+	return {
+		async query() {
+			requireOrigin('tabs');
+			return (await inner.query()).filter(tabInOrigin);
+		},
+		get: getScopedTab,
+		async remove(id) {
+			await requireScopedTab(id);
+			await inner.remove(id);
+		},
+		async create(url) {
+			await checkTargetUrl(url, 'open');
+			return inner.create(url);
+		},
+		async focus(id) {
+			await requireScopedTab(id);
+			const focused = await inner.focus(id);
+			if (!tabInOrigin(focused)) {
+				refuse('tabs');
+			}
+			return focused;
+		},
+		async listGroups() {
+			requireOrigin('tab groups');
+			const [allTabs, groups] = await Promise.all([inner.query(), inner.listGroups()]);
+			const own = new Set<number>();
+			const foreign = new Set<number>();
+			for (const tab of allTabs) {
+				if (typeof tab.groupId !== 'number' || tab.groupId < 0) {
+					continue;
+				}
+				if (tabInOrigin(tab)) {
+					own.add(tab.groupId);
+				} else {
+					foreign.add(tab.groupId);
+				}
+			}
+			return groups.filter((group) => own.has(group.id) && !foreign.has(group.id));
+		},
+		async groupTabs(tabIds, groupOptions) {
+			requireOrigin('tab groups');
+			for (const id of tabIds) {
+				await requireScopedTab(id);
+			}
+			return inner.groupTabs(tabIds, groupOptions);
+		},
+		async ungroupTabs(tabIds) {
+			requireOrigin('tab groups');
+			for (const id of tabIds) {
+				await requireScopedTab(id);
+			}
+			await inner.ungroupTabs(tabIds);
+		},
+		async listBookmarks(listOptions) {
+			requireOrigin('bookmarks');
+			// Filter before applying `limit` so bookmarks on other sites cannot crowd out this site's.
+			const all = await inner.listBookmarks({
+				...(listOptions?.url !== undefined ? { url: listOptions.url } : {}),
+				...(listOptions?.query !== undefined ? { query: listOptions.query } : {}),
+			});
+			const scoped = all.filter((bookmark) => sameOrigin(bookmark.url, origin));
+			return listOptions?.limit !== undefined ? scoped.slice(0, listOptions.limit) : scoped;
+		},
+		getBookmark: getScopedBookmark,
+		async createBookmark(title, url) {
+			await checkTargetUrl(url, 'bookmark');
+			return inner.createBookmark(title, url);
+		},
+		async removeBookmark(id) {
+			const existing = await getScopedBookmark(id);
+			if (!existing) {
+				return undefined;
+			}
+			const removed = await inner.removeBookmark(id);
+			if (removed && !sameOrigin(removed.url, origin)) {
+				refuse('bookmarks');
+			}
+			return removed;
+		},
 	};
 }
