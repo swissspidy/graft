@@ -10,7 +10,6 @@ import { appSurface } from '../host/surface.ts';
 import { checkDrift, formatDriftReport, observe, observedVersion, type Probes } from './drift.ts';
 import { connectSandbox, startTaskletSandbox, type FixtureSandbox } from './sandbox.ts';
 import { upgradeAfterDrift } from './upgrade.ts';
-import '../host/a2ui.ts';
 
 /**
  * The browser host's tooling:

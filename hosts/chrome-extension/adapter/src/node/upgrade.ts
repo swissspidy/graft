@@ -1,4 +1,5 @@
 import { hashSpec, upgradeBuild, validateSpec, type Build, type Check, type Surface, type UpgradeResult } from '@swissspidy/graft-core';
+import { extensionA2UIFormat } from '../host/a2ui.ts';
 import type { DriftReport } from './drift.ts';
 import { verifyInBrowserHost, type FixtureSandbox } from './sandbox.ts';
 
@@ -33,6 +34,7 @@ export async function upgradeAfterDrift(options: {
 		grant: options.grant ?? spec.manifest.permissions,
 		from: options.from,
 		to,
+		format: extensionA2UIFormat(to.host),
 		verify: async (candidate, grant) => (await verifyInBrowserHost([{ build: candidate, spec, surface: to }], { sandbox: options.sandbox, grant }))[0]!,
 		...(options.regenerate ? { regenerate: options.regenerate } : {}),
 	});

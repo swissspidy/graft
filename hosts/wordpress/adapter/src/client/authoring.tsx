@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
 import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { wordpressA2UIFormat } from '../a2ui.ts';
 import { hostGuide } from '../guide.ts';
 import { ClarifyingQuestions } from './clarifying-questions.tsx';
 import { SpecEditor } from './spec-editor.tsx';
@@ -9,7 +10,7 @@ import { SpecEditor } from './spec-editor.tsx';
 /**
  * Writing a customization in wp-admin: describe what you want in plain
  * English (or start from an idea chip) to draft a spec, review its plain-
- * language summary or edit the syntax-highlighted spec IR directly with live
+ * language summary or edit the spec directly with live
  * validation against this site's surface, and compile in the browser. Model
  * requests go through the site (POST /graft/v1/generate → the WordPress AI
  * client), so no provider key reaches the browser.
@@ -517,6 +518,7 @@ export function Authoring({
 				spec: parsed.spec,
 				specHash,
 				surface,
+				format: wordpressA2UIFormat,
 				model: restModel,
 				host: hostGuide,
 				...(verify ? { verify: (candidate: Build) => verify(candidate, spec) } : {}),

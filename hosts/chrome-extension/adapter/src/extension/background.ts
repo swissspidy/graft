@@ -1,5 +1,4 @@
-import { compileSchema, describeCheck, setSchemaEngine, validateSpec, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
-import { cfworkerEngine } from '@swissspidy/graft-core/cfworker';
+import { compileSchema, describeCheck, validateSpec, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
 import { CHROME, browserModel } from '../browser/surface.ts';
 import { tabJson, tabsPerform } from '../browser/tabs.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
@@ -12,7 +11,6 @@ import { HOST, appModel } from '../host/surface.ts';
 import type { ActivityReply, AuthoringConfig, ContentMessage, DriftEvent, Listed, MountInfo, OptionsMessage, OptionsReplies, PageMessage, PanelInfo, Reply, RunRecord } from './messages.ts';
 import { createQueue } from './queue.ts';
 import { chromeTabs, toTab } from './tabs.ts';
-import '../host/a2ui.ts';
 
 /**
  * The background script (service worker in Chrome, event page in Firefox):
@@ -24,12 +22,7 @@ import '../host/a2ui.ts';
  * listens to web pages: the manifest has no externally_connectable and no
  * web-accessible resources, so only the extension's own content scripts
  * and pages reach it.
- *
- * Manifest V3 forbids generated code, so schemas are validated with the
- * cfworker engine instead of Ajv.
  */
-
-setSchemaEngine(cfworkerEngine());
 
 const PACKAGED = 'packaged';
 const USER = 'user';

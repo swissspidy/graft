@@ -1,0 +1,12 @@
+{
+	"newsroom": [
+		{ "spec": "../../../examples/emdash/specs/drafts-glance.md", "build": "../../../examples/emdash/builds/drafts-glance.json" },
+		{ "spec": "../../../examples/emdash/specs/go-live.md", "build": "../../../examples/emdash/builds/go-live.json" },
+		{ "spec": "../../../examples/emdash/specs/publish-queue.md", "build": "../../../examples/emdash/builds/publish-queue.json" }
+	],
+	"studio": [
+		{ "spec": "../../../examples/emdash/specs/drafts-glance.md", "build": "../../../examples/emdash/builds/drafts-glance.json" },
+		{ "spec": "../../../examples/emdash/specs/publish-queue.md", "build": "../../../examples/emdash/builds/publish-queue.json" },
+		{ "spec": "../../../examples/emdash/specs/status-board.md", "build": "../../../examples/emdash/builds/status-board.json" }
+	]
+}

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { compileSpec, hashSpec, validateSpec, type Build, type ModelClient } from '@swissspidy/graft-core';
+import { wordpressA2UIFormat } from './a2ui.ts';
 import { examplesDir, modelAnswers } from './fixtures.ts';
 import { hostGuide } from './guide.ts';
 import { paths } from './playground.ts';
@@ -21,8 +22,8 @@ const surface = JSON.parse(await readFile(`${paths.surfaces}/7.1.json`, 'utf8'))
 const spec = validateSpec(source, { surface }).spec!;
 
 const answers: Record<'checks' | 'ui', unknown[]> = {
-	checks: [modelAnswers(handwritten).checks],
-	ui: [modelAnswers(handwritten, { queue: { orderby: 'date', order: 'asc' } }).ui, modelAnswers(handwritten).ui],
+	checks: [modelAnswers(handwritten, wordpressA2UIFormat).checks],
+	ui: [modelAnswers(handwritten, wordpressA2UIFormat, { queue: { orderby: 'date', order: 'asc' } }).ui, modelAnswers(handwritten, wordpressA2UIFormat).ui],
 };
 const prompts: string[] = [];
 const model: ModelClient = {
@@ -39,6 +40,7 @@ try {
 		spec,
 		specHash: await hashSpec(source),
 		surface,
+		format: wordpressA2UIFormat,
 		model,
 		host: hostGuide,
 		verify: async (build) => (await verifyInWordPress([{ build, spec, surface }], { sandbox }))[0]!,

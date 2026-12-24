@@ -2,8 +2,8 @@ import { availableParallelism } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { formatCanaryReport, type Build, type CanaryReport, type Surface, type Value } from '@swissspidy/graft-core';
-import './a2ui.ts';
-import { loadCorpus, runWordPressCanary, scenarios, type Scenario } from './canary.ts';
+import { loadCorpus } from '../../../../packages/cli/src/corpus.ts';
+import { runWordPressCanary, scenarios, type Scenario } from './canary.ts';
 import { paths } from './playground.ts';
 import { startSandbox, type WordPressSandbox } from './sandbox.ts';
 

@@ -1,4 +1,5 @@
 import { compileSpec, hashSpec, modelAnswers, type ModelClient } from '@swissspidy/graft-core';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import { hostGuide } from '../host/guide.ts';
 import { loadExamples } from './examples.ts';
 import { startSandbox, verifyInEmDash } from './sandbox.ts';
@@ -15,8 +16,8 @@ const example = (await loadExamples()).find((e) => e.name === 'publish-queue')!;
 const { source, spec, build: handwritten, surface } = example;
 
 const answers: Record<'checks' | 'ui', unknown[]> = {
-	checks: [modelAnswers(handwritten).checks],
-	ui: [modelAnswers(handwritten, { queue: { collection: 'posts', order: 'asc' } }).ui, modelAnswers(handwritten).ui],
+	checks: [modelAnswers(handwritten, emdashA2UIFormat).checks],
+	ui: [modelAnswers(handwritten, emdashA2UIFormat, { queue: { collection: 'posts', order: 'asc' } }).ui, modelAnswers(handwritten, emdashA2UIFormat).ui],
 };
 const prompts: string[] = [];
 const model: ModelClient = {
@@ -33,6 +34,7 @@ try {
 		spec,
 		specHash: await hashSpec(source),
 		surface,
+		format: emdashA2UIFormat,
 		model,
 		host: hostGuide,
 		verify: async (build) => (await verifyInEmDash([{ build, spec, surface }], { sandbox }))[0]!,

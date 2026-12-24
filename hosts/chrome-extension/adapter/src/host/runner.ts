@@ -11,6 +11,7 @@ import {
 	type Surface,
 	type TriggerRun,
 } from '@swissspidy/graft-core';
+import { extensionA2UIFormat } from './a2ui.ts';
 import { guarded, unservable, type GatewayHooks, type Installed, type Perform } from './gateway.ts';
 import { CallError } from './http.ts';
 
@@ -103,7 +104,7 @@ export async function unrunnable(installed: Installed, surface: Surface, id: str
 	if (missing.length > 0) {
 		return `It needs permissions that were not approved for it: ${missing.join(', ')}.`;
 	}
-	const refs = extractRefs(installed.build, surface).triggers;
+	const refs = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).triggers;
 	const unattended = (refs?.capabilities ?? []).filter((name) => !surface.triggers!.capabilities.includes(name));
 	if (unattended.length > 0) {
 		return `It calls what may not run on its own: ${unattended.join(', ')}.`;

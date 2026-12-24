@@ -16,7 +16,7 @@ export interface A2UIFormatHost extends A2UIHost {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A2UI as a Graft UI format for one host: register it with `registerUiFormat`. */
+/** A2UI as a Graft UI format for one host; pass it explicitly to core's validate/verify/compile/upgrade calls. */
 export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 	const componentNames = [...new Set([...BASE_COMPONENTS.map((c) => c.name).filter((name) => !(host.without ?? []).includes(name)), ...(host.components ?? []).map((c) => c.name)])].sort();
 	return {

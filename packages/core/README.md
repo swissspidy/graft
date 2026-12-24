@@ -19,9 +19,9 @@ No I/O: hosts and tools bring their own storage, sandboxes and models.
 - **Surfaces** (`validateSurface`, `hashSurface`): what a host version
   offers builds: slots, capabilities, scopes.
 - **Builds** (`validateBuild`, `extractRefs`, `evaluate`): an A2UI surface
-  with data sources, frozen checks and refs. Core reads the UI through a
-  registered UI format (`registerUiFormat`); [`@swissspidy/graft-a2ui`](https://www.npmjs.com/package/@swissspidy/graft-a2ui)
-  is the A2UI one.
+  with data sources, frozen checks and refs. Core reads the UI through an
+  explicit `UiFormat` passed by the host; [`@swissspidy/graft-a2ui`](https://www.npmjs.com/package/@swissspidy/graft-a2ui)
+  provides the A2UI one (`createA2UIFormat`).
 - **Triggers** (`runTrigger`, `triggerCallRefusal`, `describeWhen`): what a
   build does without a viewer, on a schedule or a host event, as the
   host's service identity with its own grant
@@ -37,10 +37,9 @@ Entry points:
 
 | Import | What |
 | --- | --- |
-| `@swissspidy/graft-core` | Everything above |
-| `@swissspidy/graft-core/runtime` | What a browser renderer needs: expression evaluation, no schemas or Ajv |
+| `@swissspidy/graft-core` | Everything above (uses `@cfworker/json-schema`, no runtime code generation) |
+| `@swissspidy/graft-core/runtime` | What a browser renderer needs: expression evaluation, `createCan`, `rowKey`, no schemas |
 | `@swissspidy/graft-core/parse` | Spec parsing only |
-| `@swissspidy/graft-core/cfworker` | A JSON Schema engine for runtimes without code generation (`setSchemaEngine(cfworkerEngine())`) |
 
 Pre-1.0: the API follows the repository and may change between minor
 versions. See the [architecture decision records](https://github.com/swissspidy/graft/tree/main/docs/adr)

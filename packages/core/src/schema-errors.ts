@@ -1,7 +1,7 @@
-import type { SchemaError as ErrorObject } from './schema.ts';
+import type { SchemaError } from './schema.ts';
 
-/** JSON pointer of the value an Ajv error is about. */
-export function schemaErrorPath(error: ErrorObject): string {
+/** JSON pointer of the value a schema error is about. */
+export function schemaErrorPath(error: SchemaError): string {
 	if (error.keyword === 'additionalProperties') {
 		const extra = (error.params as { additionalProperty: string }).additionalProperty;
 		return `${error.instancePath}/${extra}`;
@@ -9,8 +9,8 @@ export function schemaErrorPath(error: ErrorObject): string {
 	return error.instancePath;
 }
 
-/** A plain-language message for an Ajv error, `prefix` being the pointer the instance lives at. */
-export function describeSchemaError(error: ErrorObject, prefix = '', subject = 'The frontmatter'): string {
+/** A plain-language message for a schema error, `prefix` being the pointer the instance lives at. */
+export function describeSchemaError(error: SchemaError, prefix = '', subject = 'The frontmatter'): string {
 	const pointer = prefix + error.instancePath;
 	const where = pointer ? `"${pointer.slice(1).replace(/\//g, '.')}"` : subject;
 	switch (error.keyword) {

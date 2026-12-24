@@ -6,7 +6,7 @@ import type { Surface } from '@swissspidy/graft-core';
 import surfaceJson from '../../plugin/surfaces/7.1.json' with { type: 'json' };
 import { Authoring, extractRestError, TEMPLATE } from '../src/client/authoring.tsx';
 import { AdvancedSettings } from '../src/client/advanced-settings.tsx';
-import { SpecEditor, tokenizeSpecLines } from '../src/client/spec-editor.tsx';
+import { SpecEditor } from '../src/client/spec-editor.tsx';
 
 const minimalSurface = surfaceJson as unknown as Surface;
 
@@ -32,26 +32,6 @@ afterEach(() => {
 	}
 	container?.remove();
 	container = null;
-});
-
-describe('tokenizeSpecLines', () => {
-	it('highlights YAML frontmatter, Markdown headings, and criterion anchors', () => {
-		const lines = tokenizeSpecLines(TEMPLATE);
-		expect(lines[0]).toEqual([{ kind: 'delimiter', text: '---' }]);
-		expect(lines[1]?.some((t) => t.kind === 'key' && t.text === 'graft')).toBe(true);
-		expect(lines[1]?.some((t) => t.kind === 'number' && t.text === '1')).toBe(true);
-		const headingLine = lines.find((l) => l.some((t) => t.kind === 'heading'));
-		expect(headingLine?.[0]?.text).toBe('# What it does');
-		const criterionLine = lines.find((l) => l.some((t) => t.kind === 'criterion'));
-		expect(criterionLine?.find((t) => t.kind === 'criterion')?.text).toBe('{#first-behavior}');
-	});
-	it('highlights YAML comments and stays linear on long whitespace runs and escaped quotes', () => {
-		const spec = `---\ntitle: a${' '.repeat(20000)}\nnote: "${'\\"'.repeat(2000)}\ninline: foo  # trailing comment\n---\n`;
-		const start = performance.now();
-		const lines = tokenizeSpecLines(spec);
-		expect(performance.now() - start).toBeLessThan(100);
-		expect(lines[3]?.some((t) => t.kind === 'comment' && t.text === '  # trailing comment')).toBe(true);
-	});
 });
 
 describe('extractRestError', () => {
@@ -190,7 +170,7 @@ describe('Authoring', () => {
 });
 
 describe('SpecEditor', () => {
-	it('marks diagnostic lines in the gutter', () => {
+	it('shows error status badge and marks textarea invalid when diagnostics have errors', () => {
 		const el = render(
 			<SpecEditor
 				id="graft-spec-source"
@@ -200,8 +180,8 @@ describe('SpecEditor', () => {
 				valid={false}
 			/>,
 		);
-		const errorLine = el.querySelector('[data-graft-line-status="error"]');
-		expect(errorLine?.textContent).toBe('10');
+		expect(el.querySelector('[data-graft-editor-status="error"]')?.textContent).toBe('1 error');
+		expect(el.querySelector('#graft-spec-source')?.getAttribute('aria-invalid')).toBe('true');
 	});
 });
 

@@ -5,15 +5,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Build, CanaryReport } from '@swissspidy/graft-core';
 
 const canaryMock = vi.fn();
-const loadCorpusMock = vi.fn(async () => []);
 
 vi.mock('../src/hosts.ts', async (importOriginal) => {
 	const original = await importOriginal<typeof import('../src/hosts.ts')>();
 	return {
 		...original,
 		hostTools: async () => ({
-			guide: { host: 'wordpress', prompt: 'guide', uiFormat: 'A2UI' },
-			loadCorpus: loadCorpusMock,
+			guide: { host: 'wordpress', prompt: 'guide' },
 			canary: canaryMock,
 		}),
 	};

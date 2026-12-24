@@ -2,7 +2,7 @@ import { availableParallelism } from 'node:os';
 import { verifyBuild, type Build, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { createCan } from './can.ts';
 import { startSandbox, type SandboxOptions, type WordPressSandbox } from './sandbox.ts';
-import './a2ui.ts';
+import { wordpressA2UIFormat } from './a2ui.ts';
 
 export interface VerifyTarget {
 	build: Build;
@@ -42,7 +42,7 @@ export async function verifyInWordPress(
 	if (options.sandbox) {
 		const results: Verification[] = [];
 		for (const target of targets) {
-			results.push(await verifyBuild({ ...target, sandbox: options.sandbox, createCan }));
+			results.push(await verifyBuild({ ...target, format: wordpressA2UIFormat, sandbox: options.sandbox, createCan }));
 		}
 		return results;
 	}
@@ -59,7 +59,7 @@ export async function verifyInWordPress(
 	const work = async (sandbox: WordPressSandbox): Promise<void> => {
 		while (!closing && next < targets.length) {
 			const i = next++;
-			results[i] = await verifyBuild({ ...targets[i]!, sandbox, createCan });
+			results[i] = await verifyBuild({ ...targets[i]!, format: wordpressA2UIFormat, sandbox, createCan });
 		}
 	};
 

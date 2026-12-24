@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Notice, Spinner } from '@wordpress/components';
 import { compileSpec, hasErrors, upgradeBuild, validateSpec, validateSurface, type Build, type ModelClient, type Surface, type UpgradeResult, type Verification } from '@swissspidy/graft-core';
+import { wordpressA2UIFormat } from '../a2ui.ts';
 import { hostGuide } from '../guide.ts';
 import { assembleSurface } from '../assemble.ts';
 import type { HostDump } from '../surface-types.ts';
@@ -207,11 +208,12 @@ async function upgradeOne(
 			...(candidate.triggerGrant ? { triggerGrant: candidate.triggerGrant } : {}),
 			from,
 			to,
+			format: wordpressA2UIFormat,
 			verify: (build, grant, triggerGrant) => verify(build, grant, spec, triggerGrant),
 			...(model
 				? {
 						regenerate: async ({ previous, checks, surface: target }: { previous: Build; checks: Build['checks']; surface: Surface }) => {
-							const compiled = await compileSpec({ spec, specHash: candidate.build.spec.hash, surface: target, model, host: hostGuide, previous, checks });
+							const compiled = await compileSpec({ spec, specHash: candidate.build.spec.hash, surface: target, format: wordpressA2UIFormat, model, host: hostGuide, previous, checks });
 							return compiled.ok ? compiled.build : undefined;
 						},
 					}

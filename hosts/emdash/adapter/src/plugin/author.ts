@@ -1,4 +1,5 @@
 import { compileSpec, hashSpec, validateSpec, type Diagnostic, type ModelClient, type ModelResponse, type Surface } from '@swissspidy/graft-core';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import { hostGuide } from '../host/guide.ts';
 import { StoreError, type KV, type Store } from './store.ts';
 
@@ -121,6 +122,7 @@ export async function stepJob(job: Job, deps: { jobs: Jobs; store: Store; surfac
 			spec,
 			specHash: job.specHash,
 			surface: deps.surface,
+			format: emdashA2UIFormat,
 			model,
 			host: hostGuide,
 			onEvent: (event) => {

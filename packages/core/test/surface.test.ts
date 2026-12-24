@@ -88,8 +88,7 @@ describe('validateSurface', () => {
 		]);
 	});
 
-	// Ajv only: the cfworker engine does not reject unknown keywords.
-	it.skipIf(process.env.GRAFT_SCHEMA_ENGINE === 'cfworker')('rejects embedded schemas that do not compile', async () => {
+	it('rejects embedded schemas that do not compile', async () => {
 		const s = surface();
 		s.capabilities['items.list']!.input = { type: 'object', properties: { label: { type: 'strin' } } };
 		expect((await validateSurface(s)).diagnostics).toEqual([

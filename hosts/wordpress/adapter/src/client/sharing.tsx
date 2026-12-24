@@ -13,6 +13,7 @@ import {
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
+import { wordpressA2UIFormat } from '../a2ui.ts';
 
 export interface ParsedImport {
 	kind: 'bundle' | 'spec';
@@ -221,7 +222,7 @@ export function ImportPanel({
 					}
 					if (fromSurface) {
 						// Recompute refs against the source surface so sender-provided refs cannot steer staticCheck().
-						candidate.refs = extractRefs(candidate, fromSurface);
+						candidate.refs = extractRefs(candidate, fromSurface, wordpressA2UIFormat);
 						setLog((lines) => [...lines, 'The bundle was built for another surface; trying the upgrade ladder…']);
 						const upgraded = await upgradeBuild({
 							build: candidate,
@@ -230,6 +231,7 @@ export function ImportPanel({
 							grant: spec.manifest.permissions,
 							from: fromSurface,
 							to: surface,
+							format: wordpressA2UIFormat,
 							verify: (b, g, tg) => verify!(b, spec, g, tg),
 						});
 						const upgradedBuild = upgraded.build;
@@ -237,7 +239,7 @@ export function ImportPanel({
 						// reanchored or needs_approval upgrades require updating the spec in the editor first.
 						const strictCheck =
 							upgradedBuild && upgraded.verification?.passed && (upgraded.outcome === 'survived' || upgraded.outcome === 'migrated')
-								? await validateBuild(upgradedBuild, surface, { spec: { spec, hash: specHash } })
+								? await validateBuild(upgradedBuild, surface, { format: wordpressA2UIFormat, spec: { spec, hash: specHash } })
 								: null;
 						const strictErrors = strictCheck?.diagnostics.filter((d) => d.severity === 'error') ?? [];
 						if (upgradedBuild && upgraded.verification?.passed && strictCheck && strictErrors.length === 0) {
@@ -265,8 +267,8 @@ export function ImportPanel({
 						...candidate,
 						surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash },
 					};
-					candidate.refs = extractRefs(candidate, surface);
-					const check = await validateBuild(candidate, surface, { spec: { spec, hash: specHash } });
+					candidate.refs = extractRefs(candidate, surface, wordpressA2UIFormat);
+					const check = await validateBuild(candidate, surface, { format: wordpressA2UIFormat, spec: { spec, hash: specHash } });
 					const errors = check.diagnostics.filter((d) => d.severity === 'error');
 					if (errors.length > 0) {
 						setError(`The bundled build does not fit this site's surface: ${errors.map((d) => d.message).join(' ')}`);

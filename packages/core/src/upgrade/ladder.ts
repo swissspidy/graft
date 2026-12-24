@@ -1,4 +1,4 @@
-import { uiFormatOf } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import { extractRefs } from '../build/refs.ts';
 import { triggerScopes } from '../build/triggers.ts';
 import type { Build, Check } from '../build/types.ts';
@@ -39,6 +39,8 @@ export interface UpgradeOptions {
 	grant: string[];
 	from: Surface;
 	to: Surface;
+	/** The UI format of the host (e.g. its A2UI format). */
+	format: UiFormat;
 	/** Scopes currently granted to each trigger's service identity. Default: what the spec lists for each. */
 	triggerGrant?: Record<string, string[]>;
 	/** Runs a candidate's frozen checks on the new host, simulating `grant` (and `triggerGrant` for its triggers). */
@@ -77,11 +79,10 @@ export interface UpgradeResult {
  * may then be the same surface.
  */
 export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResult> {
-	const { build, spec, from, to, grant } = options;
+	const { build, spec, from, to, grant, format } = options;
 	const target: Surface = { ...to, hash: to.hash ?? (await hashSurface(to)) };
 	const check = staticCheck(build, from, target);
-	const format = uiFormatOf(build);
-	const outdated = format?.outdated?.(build);
+	const outdated = format.handles(build) ? format.outdated?.(build) : undefined;
 	const notes = [check.changes.length === 0 ? 'no referenced symbol changed' : check.changes.map(describeChange).join('; ')];
 	let start = check.start;
 	// An outdated UI is never served as it is: the ladder starts at the rewrite.
@@ -89,7 +90,7 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 	if (outdated) {
 		notes.push(outdated);
 		start = start === 'reverify' ? 'migrate' : start;
-		rewritten = upgradeFormat(format!, build);
+		rewritten = upgradeFormat(format, build);
 	}
 	const path: UpgradeStep[] = [{ state: 'static_check', note: notes.join('; ') }];
 	const slotAffected = check.changes.some((c) => c.kind === 'slot');
@@ -111,26 +112,26 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 			candidate = structuredClone(build);
 		} else if (rung === 'migrate') {
 			if (outdated && !rewritten) {
-				path.push({ state: rung, note: `no rewrite of the UI into the current ${format!.name}` });
+				path.push({ state: rung, note: `no rewrite of the UI into the current ${format.name}` });
 				continue;
 			}
 			const source = rewritten ?? build;
-			if (!uiFormatOf(source)) {
+			if (!format.handles(source)) {
 				path.push({ state: rung, note: `unsupported UI format (${source.ui?.protocol ?? 'unknown'})` });
 				continue;
 			}
-			candidate = applyMigrations(source, target.migrations ?? []);
+			candidate = applyMigrations(source, target.migrations ?? [], format);
 		} else if (rung === 'reanchor') {
 			if (!base) {
 				path.push({ state: rung, note: 'does not apply' });
 				continue;
 			}
-			if (!uiFormatOf(base)) {
+			if (!format.handles(base)) {
 				path.push({ state: rung, note: `unsupported UI format (${base.ui?.protocol ?? 'unknown'})` });
 				continue;
 			}
 			const anchored = base;
-			candidate = await reanchor(anchored, from, target, options.chooseSlot ? (c) => options.chooseSlot!(c, anchored) : undefined);
+			candidate = await reanchor(anchored, from, target, format, options.chooseSlot ? (c) => options.chooseSlot!(c, anchored) : undefined);
 		} else {
 			candidate = options.regenerate
 				? await options.regenerate({ previous: structuredClone(build), checks: structuredClone(build.checks), surface: target })
@@ -144,12 +145,12 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 			path.push({ state: rung, note: 'checks changed; frozen checks must stay unchanged' });
 			continue;
 		}
-		if (!uiFormatOf(candidate)) {
+		if (!format.handles(candidate)) {
 			path.push({ state: rung, note: `unsupported UI format (${candidate.ui?.protocol ?? 'unknown'})` });
 			continue;
 		}
 
-		candidate = rebase(candidate, target, rung, replaces);
+		candidate = rebase(candidate, target, format, rung, replaces);
 		const key = canonicalJson({ ui: candidate.ui, events: candidate.events, data: candidate.data, mount: candidate.mount, triggers: candidate.triggers ?? null });
 		if (tried.has(key)) {
 			path.push({ state: rung, note: 'same candidate as before' });
@@ -160,7 +161,7 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 			base = candidate;
 		}
 
-		const validation = await validateBuild(candidate, target, { spec: { spec, hash: options.specHash }, upgrade: true });
+		const validation = await validateBuild(candidate, target, { format, spec: { spec, hash: options.specHash }, upgrade: true });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 		if (errors.length > 0) {
 			path.push({ state: rung, note: `invalid for the new surface: ${errors.map((d) => d.message).join(' ')}` });
@@ -207,7 +208,7 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 }
 
 /** The format's rewrite of an outdated build, or undefined when it has none or it fails. */
-function upgradeFormat(format: NonNullable<ReturnType<typeof uiFormatOf>>, build: Build): Build | undefined {
+function upgradeFormat(format: UiFormat, build: Build): Build | undefined {
 	try {
 		return format.upgrade?.(structuredClone(build));
 	} catch {
@@ -215,12 +216,12 @@ function upgradeFormat(format: NonNullable<ReturnType<typeof uiFormatOf>>, build
 	}
 }
 
-function rebase(candidate: Build, to: Surface, rung: LadderStart, replaces: string): Build {
+function rebase(candidate: Build, to: Surface, format: UiFormat, rung: LadderStart, replaces: string): Build {
 	const rebased: Build = {
 		...candidate,
 		surface: { host: to.host, hostVersion: to.hostVersion, hash: to.hash ?? '' },
 	};
-	rebased.refs = extractRefs(rebased, to);
+	rebased.refs = extractRefs(rebased, to, format);
 	if (rung === 'migrate' || rung === 'reanchor') {
 		rebased.provenance = { ...candidate.provenance, strategy: rung === 'migrate' ? 'migrated' : 'reanchored', replaces };
 	}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { describeCheck, evaluate, extractRefs, hashSurface, validateBuild, validateSpec, verifyBuild, type Build, type Sandbox, type Surface, type Value } from '../src/index.ts';
-import './fixtures/acme.ts';
+import { format } from './fixtures/acme.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const now = Date.parse('2026-09-29T12:00:00Z');
@@ -85,7 +85,7 @@ function build(tone: unknown, checks: Build['checks']): Build {
 		refs: { slot: 'page', capabilities: [], scopes: [], catalog: {} },
 		provenance: { compiler: 'handwritten', strategy: 'handwritten' },
 	};
-	b.refs = extractRefs(b, surface);
+	b.refs = extractRefs(b, surface, format);
 	return b;
 }
 
@@ -121,7 +121,7 @@ describe('computed values in builds', () => {
 	it('validate', async () => {
 		const b = build(tone, [{ criterion: 'age', expect: [{ rows: [] }] }, { criterion: 'tone', expect: [{ rows: [] }] }]);
 		b.surface.hash = await hashSurface(surface);
-		const result = await validateBuild(b, surface);
+		const result = await validateBuild(b, surface, { format });
 		expect(result.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 	});
 
@@ -130,10 +130,10 @@ describe('computed values in builds', () => {
 			{ criterion: 'age', fixtures: { items: ['A'] }, view_as: 'v', clock: { advanceDays: 12 }, expect: [{ cell: { row: { title: 'A' }, column: 'Age', text: '12' } }] },
 			{ criterion: 'tone', fixtures: { items: ['A'] }, view_as: 'v', clock: { advanceDays: 45 }, expect: [{ cell: { row: { title: 'A' }, column: 'Age', tone: 'error' } }] },
 		];
-		const pass = await verifyBuild({ build: build(tone, checks), spec, surface, sandbox: sandbox(), createCan: () => () => true });
+		const pass = await verifyBuild({ build: build(tone, checks), spec, surface, sandbox: sandbox(), createCan: () => () => true, format });
 		expect(pass.results.flatMap((r) => r.failures)).toEqual([]);
 
-		const wrong = await verifyBuild({ build: build('success', checks), spec, surface, sandbox: sandbox(), createCan: () => () => true });
+		const wrong = await verifyBuild({ build: build('success', checks), spec, surface, sandbox: sandbox(), createCan: () => () => true, format });
 		expect(wrong.results.flatMap((r) => r.failures)).toEqual(['Expected the "Age" cell for title "A" to be marked "error", found "success".']);
 	});
 

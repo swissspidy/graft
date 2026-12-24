@@ -3,7 +3,7 @@ import { startTasklet, type TaskletServer, type TaskletVersion } from '../../../
 import { createCan, usableScopes } from '../host/can.ts';
 import { CallError, perform, viewerRole, type Fetch } from '../host/http.ts';
 import { appModel } from '../host/surface.ts';
-import '../host/a2ui.ts';
+import { browserA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * The verification sandbox of the browser host: a copy of the app, never
@@ -147,7 +147,7 @@ export async function verifyInBrowserHost(targets: VerifyTarget[], options: { sa
 	try {
 		const results: Verification[] = [];
 		for (const target of targets) {
-			results.push(await verifyBuild({ ...target, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
+			results.push(await verifyBuild({ ...target, format: browserA2UIFormat, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
 		}
 		return results;
 	} finally {

@@ -1,7 +1,6 @@
 export { hasErrors, type Diagnostic, type Severity, type SpecLocation } from './diagnostics.ts';
-export { registerUiFormat, requireUiFormat, uiFormatNamed, uiFormatOf, type UiCompiler, type UiFormat } from './build/format.ts';
-export { ajvEngine, createAjv } from './ajv.ts';
-export { compileSchema, setSchemaEngine, type SchemaEngine, type SchemaError, type Validator } from './schema.ts';
+export { type UiCompiler, type UiFormat } from './build/format.ts';
+export { compileSchema, type SchemaError, type Validator } from './schema.ts';
 export { parseSpec, type ParsedSpec } from './spec/parse.ts';
 export { validateSpec, type SpecValidation, type ValidateSpecOptions } from './spec/validate.ts';
 export { checkManifestAgainstSurface } from './spec/surface.ts';
@@ -30,11 +29,11 @@ export {
 	type TriggerCall,
 	type TriggerRun,
 } from './build/triggers.ts';
-export { evaluate, isAction, type Action, type EvalContext } from './build/evaluate.ts';
+export { createCan, evaluate, isAction, type Action, type EvalContext } from './build/evaluate.ts';
 export { extractRefs } from './build/refs.ts';
 export { validateBuild, type BuildValidation, type ValidateBuildOptions } from './build/validate.ts';
 export { nextSpecState, specEvents, specLifecycle, type SpecEvent, type SpecState } from './lifecycle/spec.ts';
-export { removeRow } from './build/rows.ts';
+export { removeRow, rowKey } from './build/rows.ts';
 export { FixtureError, SandboxCallError, type FireOptions, type Sandbox } from './verifier/sandbox.ts';
 export {
 	allActions,

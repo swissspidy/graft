@@ -1,3 +1,5 @@
+import { createCan as makeCan } from '@swissspidy/graft-core/runtime';
+
 /**
  * The EmDash `$can` check, shared by the plugin's renderer and the verifier
  * so both judge permissions the same way.
@@ -11,18 +13,4 @@ const objectChecks: Record<string, string> = {
 	'content.status:write': 'publish',
 };
 
-export function createCan(usable: Record<string, boolean>) {
-	return (scope: string, on: unknown): boolean => {
-		if (usable[scope] !== true) {
-			return false;
-		}
-		const key = objectChecks[scope];
-		if (key && typeof on === 'object' && on !== null) {
-			const can = (on as { can?: Record<string, unknown> }).can;
-			if (can && key in can) {
-				return can[key] === true;
-			}
-		}
-		return true;
-	};
-}
+export const createCan = (usable: Record<string, boolean>) => makeCan(usable, objectChecks);

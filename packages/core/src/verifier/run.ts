@@ -7,10 +7,12 @@ import { canonicalJson, hashSurface } from '../surface/hash.ts';
 import type { Surface } from '../surface/types.ts';
 import { triggerLimit, type TriggerRun } from '../build/triggers.ts';
 import { FixtureError, SandboxCallError, type Sandbox } from './sandbox.ts';
-import { requireUiFormat } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import { allActions, type Snapshot, type SnapshotAction, type SnapshotInput } from './snapshot.ts';
 
-export interface VerifyOptions {
+type VerifySnapshot = (build: Build, ctx: EvalContext, entered: Record<string, Record<string, unknown>>) => Snapshot;
+
+interface VerifyOptionsBase {
 	build: Build;
 	spec: Spec;
 	surface: Surface;
@@ -24,13 +26,25 @@ export interface VerifyOptions {
 	grant?: string[];
 	/** The grant of each trigger's service identity to simulate. Default: the permissions the spec lists for it. */
 	triggerGrant?: Record<string, string[]>;
-	/**
-	 * Reads the build's UI into a snapshot instead of asking its registered
-	 * UI format. `entered` is what the viewer typed so far: input group,
-	 * then input id, as the snapshot's `inputs` name them.
-	 */
-	snapshot?(build: Build, ctx: EvalContext, entered: Record<string, Record<string, unknown>>): Snapshot;
 }
+
+export type VerifyOptions = VerifyOptionsBase &
+	(
+		| {
+				/** The UI format used to read the build's UI into a snapshot. */
+				format: UiFormat;
+				/**
+				 * Reads the build's UI into a snapshot instead of asking `format`.
+				 * `entered` is what the viewer typed so far: input group, then
+				 * input id, as the snapshot's `inputs` name them.
+				 */
+				snapshot?: VerifySnapshot;
+		  }
+		| {
+				format?: UiFormat;
+				snapshot: VerifySnapshot;
+		  }
+	);
 
 export interface CheckResult {
 	criterion: string;
@@ -156,7 +170,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 
 	const snap = (instance: Omit<Instance, 'snapshot'>): Instance => {
 		const ctx = { data: instance.data, slot: instance.slot, can, now };
-		const snapshot = options.snapshot ? options.snapshot(build, ctx, instance.entered) : requireUiFormat(build).snapshot(build, ctx, instance.entered);
+		const snapshot = options.snapshot ? options.snapshot(build, ctx, instance.entered) : options.format!.snapshot(build, ctx, instance.entered);
 		for (const problem of snapshot.problems ?? []) {
 			if (!failures.includes(problem)) {
 				failures.push(problem);

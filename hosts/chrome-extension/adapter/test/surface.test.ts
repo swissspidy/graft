@@ -4,7 +4,7 @@ import { hashSurface, validateBuild, validateSpec, validateSurface, type Build, 
 import { tasklet } from '../src/apps/tasklet.ts';
 import { extensionManifest } from '../src/extension/manifest.ts';
 import { appSurface } from '../src/host/surface.ts';
-import '../src/host/a2ui.ts';
+import { browserA2UIFormat } from '../src/host/a2ui.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
 const read = (path: string) => readFile(new URL(`../../../../examples/chrome-extension/${path}`, import.meta.url), 'utf8');
@@ -28,7 +28,7 @@ describe('the Tasklet surface', () => {
 		const { spec } = validateSpec(source, { surface });
 		expect(spec?.manifest.id).toBe('my-tasks');
 		const build = JSON.parse(await read('builds/my-tasks.json')) as Build;
-		const validation = await validateBuild(build, surface);
+		const validation = await validateBuild(build, surface, { format: browserA2UIFormat });
 		expect(validation.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 		const bundle = JSON.parse(await read('bundles/my-tasks.json')) as { builds: Array<{ build: Build }> };
 		expect(bundle.builds[0]!.build).toEqual(build);

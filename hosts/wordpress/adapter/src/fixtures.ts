@@ -2,7 +2,6 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashSpec, hashSurface, validateSpec, verificationProblem, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
-import './a2ui.ts';
 import { verifyInWordPress } from './verify.ts';
 
 export const examplesDir = fileURLToPath(new URL('../../../../examples', import.meta.url));

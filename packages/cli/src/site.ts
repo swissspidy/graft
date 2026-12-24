@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hashSpec, validateBuild, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
-import { loadHostFormats } from './hosts.ts';
+import { hostFormat } from './hosts.ts';
 
 /** A WordPress site with the Graft plugin, reached with an application password. */
 export interface Site {
@@ -46,7 +46,7 @@ export async function siteFetch<T>(site: Site, route: string, init: { method?: s
 	return (await response.json()) as T;
 }
 
-async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {
+export async function loadSnapshots(dir: string): Promise<Map<string, Surface>> {
 	const snapshots = new Map<string, Surface>();
 	let entries: string[];
 	try {
@@ -116,8 +116,8 @@ export async function siteVerify(site: Site, surfacesDir: string, log: (line: st
 			} else if (!spec || specHash !== entry.build.spec?.hash) {
 				results.push({ ...base, skipped: 'the stored spec does not match its build' });
 			} else {
-				await loadHostFormats(surface.host);
-				const validation = await validateBuild(entry.build, surface, { spec: { spec, hash: specHash } });
+				const format = await hostFormat(surface.host);
+				const validation = await validateBuild(entry.build, surface, { format, spec: { spec, hash: specHash } });
 				if (!validation.ok) {
 					const failures = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `${d.path ?? ''} ${d.message}`.trim());
 					results.push({ ...base, skipped: 'build failed static validation', failures });

@@ -278,7 +278,6 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:emdash:sandboxed` | The same, with Graft in EmDash's plugin sandbox (workerd) |
 | `pnpm test:author:emdash` | Writing a customization (an A2UI surface) in the EmDash admin, with a stubbed Claude API, natively and sandboxed |
 | `pnpm test:e2e:emdash` | Playwright in the EmDash admin: the page, the widget and the editor panel |
-| `pnpm test:cfworker` | The unit tests again on the schema engine used where code generation is forbidden |
 | `pnpm test:packages` | The npm packages, packed as published, installed outside the workspace and imported |
 | `pnpm verify:extension` | The browser extension example builds' checks: against a copy of the fixture app, and in an in-memory browser |
 | `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, the injected panel under the app's CSP, the gateway's refusals, drift and the upgrade ladder after it, the activity log and undo, the side panel, triggers (dry run, pause, a scheduled run, pause all), previews before approval and safe mode |

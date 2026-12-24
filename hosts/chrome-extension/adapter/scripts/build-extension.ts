@@ -21,7 +21,6 @@ import { extensionManifest, type ExtensionTarget } from '../src/extension/manife
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repo = fileURLToPath(new URL('../../../../', import.meta.url));
-const stub = fileURLToPath(new URL('./ajv-stub.ts', import.meta.url));
 
 const { values } = parseArgs({
 	options: {
@@ -60,8 +59,6 @@ const common = {
 	target: target === 'firefox' ? 'firefox140' : 'chrome148',
 	mainFields: ['module', 'main'],
 	conditions: ['worker', 'browser', 'import'],
-	// Manifest V3 forbids generated code: Ajv is left out, the background script validates with the cfworker engine.
-	alias: { ajv: stub, 'ajv/dist/2020.js': stub, 'ajv-formats': stub },
 	legalComments: 'none' as const,
 	minify: true,
 	keepNames: true,

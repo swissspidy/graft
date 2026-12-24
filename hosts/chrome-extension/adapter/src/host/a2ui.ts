@@ -1,5 +1,7 @@
 import { createA2UIFormat, INPUT_GROUP, localState, walkA2UI, type A2UIBuild, type A2UIFormatHost, type DrawnButton } from '@swissspidy/graft-a2ui';
-import { registerUiFormat, type Action, type Build, type EvalContext } from '@swissspidy/graft-core';
+import { rowKey, type Action, type Build, type EvalContext, type UiFormat } from '@swissspidy/graft-core';
+
+export { rowKey };
 
 /**
  * A2UI in the browser host: the Graft catalog as `graft:browser`, drawn
@@ -23,14 +25,13 @@ export const browserA2UI: A2UIFormatHost = {
 
 export const browserA2UIFormat = createA2UIFormat(browserA2UI);
 
-registerUiFormat(browserA2UIFormat);
-
 /** The same catalog on the browser's own surface (`host: chrome`), drawn in the side panel. */
 export const chromeA2UI: A2UIFormatHost = { ...browserA2UI, host: 'chrome' };
 
 export const chromeA2UIFormat = createA2UIFormat(chromeA2UI);
 
-registerUiFormat(chromeA2UIFormat);
+/** The A2UI format for either extension host (`chrome` or `browser`). */
+export const extensionA2UIFormat = (host: string): UiFormat => (host === chromeA2UI.host ? chromeA2UIFormat : browserA2UIFormat);
 
 export type Tone = 'success' | 'warning' | 'error' | 'info';
 
@@ -69,35 +70,6 @@ export interface Rendered {
 const TONES = new Set(['success', 'warning', 'error', 'info']);
 
 /**
- * The value that identifies a row in a key: its id, else a digest of what
- * the row holds. Never its position: a click on a list that changed
- * meanwhile would then land on whatever row took that place.
- */
-export function rowKey(row: unknown, _index?: number): string {
-	const id = typeof row === 'object' && row !== null ? (row as { id?: unknown }).id : undefined;
-	if (typeof id === 'string' || typeof id === 'number') {
-		// Content keys start with "~". An id that does too (or with the "=" that marks it) is marked, so that
-		// an id which happens to read like a row's content is never that row; every other id is itself.
-		const key = String(id);
-		return key.startsWith('~') || key.startsWith('=') ? `=${key}` : key;
-	}
-	// A short row is its own key. A longer one is cut down to two independent 32-bit hashes (FNV-1a and
-	// djb2) and its length: two different rows sharing all three is not something a list will meet.
-	const text = JSON.stringify(row) ?? '';
-	if (text.length <= 64) {
-		return `~${text}`;
-	}
-	let a = 0x811c9dc5;
-	let b = 5381;
-	for (const char of text) {
-		const code = char.codePointAt(0)!;
-		a = Math.imul(a ^ code, 0x01000193) >>> 0;
-		b = (Math.imul(b, 33) + code) >>> 0;
-	}
-	return `~${a.toString(36)}.${b.toString(36)}.${text.length.toString(36)}`;
-}
-
-/**
  * Renders an A2UI build for a context into a view, with the state its
  * local actions set (pointer to value, in order). Unavailable buttons are
  * not drawn. `prefix` namespaces keys, so several customizations can share
@@ -125,7 +97,7 @@ export function renderA2UI(build: Build, ctx: EvalContext, prefix: string, sent:
 		button: (drawn) => {
 			// One of a list's buttons names its item, so a click on a list that changed meanwhile finds nothing instead of its neighbour.
 			const b = n++;
-			const button = record(drawn, `${prefix}:b${b}${drawn.row === undefined ? '' : `:${rowKey(drawn.row, b)}`}`);
+			const button = record(drawn, `${prefix}:b${b}${drawn.row === undefined ? '' : `:${rowKey(drawn.row)}`}`);
 			if (button) {
 				out.push({ type: 'button', button });
 			}
@@ -137,12 +109,12 @@ export function renderA2UI(build: Build, ctx: EvalContext, prefix: string, sent:
 				type: 'table',
 				columns: table.columns,
 				empty: table.empty,
-				rows: table.rows.map((row, index) => ({
+				rows: table.rows.map((row) => ({
 					cells: table.columns.map((column) => {
 						const cell = row.cells[column] ?? { text: '' };
 						return { text: cell.text, ...(cell.tone && TONES.has(cell.tone) ? { tone: cell.tone as Tone } : {}) };
 					}),
-					buttons: row.actions.flatMap((drawn, i) => record(drawn, `${prefix}:t${t}:${i}:${rowKey(row.record, index)}`) ?? []),
+					buttons: row.actions.flatMap((drawn, i) => record(drawn, `${prefix}:t${t}:${i}:${rowKey(row.record)}`) ?? []),
 				})),
 			});
 		},

@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { compileSpec, type Build, type CanaryReport, type ModelClient, type Spec, type Surface } from '@swissspidy/graft-core';
+import { loadCorpus } from './corpus.ts';
 import { hostTools } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 
@@ -31,7 +32,7 @@ export async function canaryCommand(options: CanaryCommandOptions): Promise<Cana
 		throw new Error(`Surface host mismatch: --from is "${from.host}" but --to is "${to.host}".`);
 	}
 	const host = await hostTools(from);
-	const corpus = await host.loadCorpus(options.corpus);
+	const corpus = await loadCorpus(options.corpus);
 	const model = options.model;
 
 	const report = await host.canary({
@@ -42,7 +43,7 @@ export async function canaryCommand(options: CanaryCommandOptions): Promise<Cana
 		...(model
 			? {
 					regenerate: async ({ spec, specHash, previous, checks, surface }: { spec: Spec; specHash: string; previous: Build; checks: Build['checks']; surface: Surface }) => {
-						const result = await compileSpec({ spec, specHash, surface, model, host: host.guide, previous, checks });
+						const result = await compileSpec({ spec, specHash, surface, model, host: host.guide, format: host.format, previous, checks });
 						return result.ok ? result.build : undefined;
 					},
 				}

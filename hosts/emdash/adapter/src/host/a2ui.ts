@@ -1,5 +1,5 @@
 import { createA2UIFormat, INPUT_GROUP, localState, walkA2UI, type A2UIBuild, type A2UIFormatHost, type DrawnButton } from '@swissspidy/graft-a2ui';
-import { registerUiFormat, type Build, type EvalContext } from '@swissspidy/graft-core';
+import type { Build, EvalContext } from '@swissspidy/graft-core';
 import { button, rowKey, toneMarkers, type Block, type Rendered, type RenderedAction, type Tone } from './blocks.ts';
 
 /**
@@ -21,8 +21,6 @@ export const emdashA2UI: A2UIFormatHost = {
 };
 
 export const emdashA2UIFormat = createA2UIFormat(emdashA2UI);
-
-registerUiFormat(emdashA2UIFormat);
 
 /** What the compiler should know about EmDash when building A2UI surfaces. */
 export const a2uiNotes = `EmDash specifics:
@@ -83,7 +81,7 @@ export function renderA2UI(build: Build, ctx: EvalContext, prefix: string, sent:
 		button: (drawn) => {
 			// One of a list's buttons carries its item, so a click on a list that changed meanwhile finds nothing instead of its neighbour.
 			const n = buttons++;
-			const { element: block, action } = toBlock(drawn, `${prefix}:b${n}`, drawn.row === undefined ? undefined : rowKey(drawn.row, n));
+			const { element: block, action } = toBlock(drawn, `${prefix}:b${n}`, drawn.row === undefined ? undefined : rowKey(drawn.row));
 			rendered.actions.push(action);
 			if (block) {
 				element(block);
@@ -97,7 +95,7 @@ export function renderA2UI(build: Build, ctx: EvalContext, prefix: string, sent:
 			for (const actionId of actionIds) {
 				columns.push({ key: actionId, label: '', format: 'element' } as unknown as Block);
 			}
-			const rows = table.rows.map((row, index) => {
+			const rows = table.rows.map((row) => {
 				const cells: Record<string, unknown> = {};
 				table.fields.forEach((field, i) => {
 					const cell = row.cells[field.label] ?? { text: '' };
@@ -105,7 +103,7 @@ export function renderA2UI(build: Build, ctx: EvalContext, prefix: string, sent:
 					cells[`c${i}`] = tone && Object.hasOwn(toneMarkers, tone) && field.type !== 'relative_time' && cell.text !== '' ? `${toneMarkers[tone]} ${cell.text}` : cell.text;
 				});
 				row.actions.forEach((drawn, i) => {
-					const { element: block, action } = toBlock(drawn, `${id}:${i}`, rowKey(row.record, index));
+					const { element: block, action } = toBlock(drawn, `${id}:${i}`, rowKey(row.record));
 					rendered.actions.push(action);
 					if (block) {
 						cells[`${id}:${i}`] = block;

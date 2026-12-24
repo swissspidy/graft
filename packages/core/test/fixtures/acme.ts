@@ -4,7 +4,6 @@ import {
 	hashSurface,
 	SandboxCallError,
 	validateSpec,
-	registerUiFormat,
 	type Build,
 	type Sandbox,
 	type Surface,
@@ -33,7 +32,6 @@ export const surface: Surface = {
 
 /** Acme draws A2UI surfaces from its own catalog. */
 export const format = createA2UIFormat({ host: 'acme', catalogId: 'graft:acme' });
-registerUiFormat(format);
 
 export interface FakeHostOptions {
 	/** Capability names of the new host mapped to the ones this host implements. */
@@ -170,6 +168,6 @@ export async function pageBuild(input: Build['data'][string]['input'] = { status
 		refs: { slot: 'page', capabilities: [], scopes: [], catalog: {} },
 		provenance: { compiler: 'test' },
 	};
-	build.refs = extractRefs(build, surface);
+	build.refs = extractRefs(build, surface, format);
 	return build;
 }

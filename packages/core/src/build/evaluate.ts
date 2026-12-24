@@ -15,6 +15,26 @@ export interface EvalContext {
 	target?: unknown;
 }
 
+/**
+ * Builds a `$can` checker from a map of usable scopes (granted and permitted
+ * for the viewer) and optional per-scope object flags (`on.can[flag]`).
+ */
+export function createCan(usable: Record<string, boolean>, objectChecks: Record<string, string> = {}) {
+	return (scope: string, on?: unknown): boolean => {
+		if (!Object.hasOwn(usable, scope) || usable[scope] !== true) {
+			return false;
+		}
+		const key = Object.hasOwn(objectChecks, scope) ? objectChecks[scope] : undefined;
+		if (key && typeof on === 'object' && on !== null) {
+			const can = (on as { can?: Record<string, unknown> }).can;
+			if (can && Object.hasOwn(can, key)) {
+				return can[key] === true;
+			}
+		}
+		return true;
+	};
+}
+
 const DAY = 24 * 60 * 60 * 1000;
 
 function compare(op: string, a: unknown, b: unknown): boolean {

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { wordpressA2UIFormat } from '../adapter/src/a2ui.ts';
 import { exampleFixtures, examplesDir, modelAnswers } from '../adapter/src/fixtures.ts';
 import { DEFAULT_PHP, PLAYGROUND_CLI, paths } from '../adapter/src/playground.ts';
 
@@ -28,7 +29,7 @@ await writeFile(
 );
 // The scripted model answers with the waiting-posts build, for authoring tests:
 // an A2UI surface, the format wp-admin builds new customizations in.
-await writeFile(join(dir, 'model.json'), JSON.stringify(modelAnswers(JSON.parse(await readFile(join(examplesDir, 'builds/waiting-posts.json'), 'utf8')))));
+await writeFile(join(dir, 'model.json'), JSON.stringify(modelAnswers(JSON.parse(await readFile(join(examplesDir, 'builds/waiting-posts.json'), 'utf8')), wordpressA2UIFormat)));
 await writeFile(
 	join(dir, 'blueprint.json'),
 	JSON.stringify({

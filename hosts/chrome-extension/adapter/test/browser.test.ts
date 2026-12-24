@@ -7,8 +7,7 @@ import { listTabs, tabsPerform, type Tab } from '../src/browser/tabs.ts';
 import { extensionManifest } from '../src/extension/manifest.ts';
 import { act, fromBundle, renderMount, type Context, type Installed } from '../src/host/gateway.ts';
 import { FakeTabs, verifyInChrome } from '../src/node/chrome-sandbox.ts';
-import type { ViewNode } from '../src/host/a2ui.ts';
-import '../src/host/a2ui.ts';
+import { chromeA2UIFormat, type ViewNode } from '../src/host/a2ui.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/chrome.json', import.meta.url), 'utf8')) as Surface;
 const tasklet = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
@@ -65,7 +64,7 @@ describe('the stale-tabs example', () => {
 		const source = await read('specs/stale-tabs.md');
 		const { spec } = validateSpec(source, { surface });
 		const build = JSON.parse(await read('builds/stale-tabs.json')) as Build;
-		expect((await validateBuild(build, surface)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect((await validateBuild(build, surface, { format: chromeA2UIFormat })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 		const [verification] = await verifyInChrome([{ build, spec: spec as Spec, surface }]);
 		// Every check ran, one result per check, and each passed.
 		expect(verification!.results.map((r) => r.criterion)).toEqual(build.checks.map((c) => c.criterion));

@@ -1,6 +1,6 @@
-import { compileSchema, evaluate, extractRefs, hashSpec, uiFormatOf, validateBuild, validateSpec, verificationProblem, type Build, type CustomizationBundle, type SpecManifest, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSchema, evaluate, extractRefs, hashSpec, validateBuild, validateSpec, verificationProblem, type Build, type CustomizationBundle, type SpecManifest, type Surface, type Verification } from '@swissspidy/graft-core';
 import type { Capability } from '@swissspidy/graft-core';
-import { nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
+import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
 import { originMatches, slotProps } from './pages.ts';
@@ -69,7 +69,7 @@ export async function fromBundle(bundle: CustomizationBundle, surface: Surface, 
 		if (build.surface.hash !== surface.hash) {
 			continue;
 		}
-		const validation = await validateBuild(build, surface, { spec: { spec, hash: specHash } });
+		const validation = await validateBuild(build, surface, { format: extensionA2UIFormat(surface.host), spec: { spec, hash: specHash } });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 		if (errors.length > 0) {
 			problems.push(...errors.map((d) => `${d.path ?? ''} ${d.message}`.trim()));
@@ -97,7 +97,7 @@ export async function unservable(installed: Installed, surface: Surface): Promis
 	if (unchecked) {
 		return unchecked;
 	}
-	const missing = extractRefs(installed.build, surface).scopes.filter((scope) => !installed.grant!.includes(scope));
+	const missing = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).scopes.filter((scope) => !installed.grant!.includes(scope));
 	if (missing.length > 0) {
 		return `It needs permissions that were not approved: ${missing.join(', ')}.`;
 	}
@@ -115,7 +115,8 @@ export async function unverified(installed: Installed, surface: Surface): Promis
 		return 'Its build is for another version of the app.';
 	}
 	// A UI in a format this version of Graft no longer draws (ADR 0019): the next bundle replaces it.
-	if (uiFormatOf(build)?.outdated?.(build)) {
+	const format = extensionA2UIFormat(surface.host);
+	if (format.handles(build) && format.outdated?.(build)) {
 		return 'Its build was made for an earlier version of Graft, which drew customizations differently.';
 	}
 	if (build.spec.hash !== installed.specHash || (await hashSpec(installed.source)) !== installed.specHash) {
@@ -133,7 +134,7 @@ export async function unverified(installed: Installed, surface: Surface): Promis
  * account after they asked for it, and never writes.
  */
 export function previewGrant(installed: Installed, surface: Surface): string[] {
-	const reads = extractRefs(installed.build, surface).capabilities.filter((name) => surface.capabilities[name]?.kind === 'read');
+	const reads = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities.filter((name) => surface.capabilities[name]?.kind === 'read');
 	const scopes = new Set(reads.flatMap((name) => surface.capabilities[name]!.scopes));
 	return installed.manifest.permissions.filter((scope) => scopes.has(scope));
 }
@@ -255,7 +256,7 @@ export async function guarded(
 
 /** The gateway for one customization on one page; read-only for a preview. */
 export function gatewayCall(installed: Installed, surface: Surface, run: Perform, hooks: GatewayHooks = {}, options: { readOnly?: boolean } = {}): Call {
-	const used = new Set(extractRefs(installed.build, surface).capabilities);
+	const used = new Set(extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities);
 	const grant = installed.grant ?? [];
 	return async (capability, input) => {
 		const declared = surface.capabilities[capability];

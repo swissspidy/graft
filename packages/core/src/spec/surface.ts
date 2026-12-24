@@ -1,4 +1,3 @@
-import '../ajv.ts';
 import { compileSchema, type Validator } from '../schema.ts';
 import type { Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';

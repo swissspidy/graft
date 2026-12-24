@@ -21,7 +21,7 @@ stop only when every check passes.
 | What the browser extension offers builds | `hosts/chrome-extension` | `pnpm surface:extension`, `pnpm bundle:extension` | `pnpm surface:extension --check`, `pnpm verify:extension` |
 | An example customization | its spec, `examples/**/specs/*.md` | `pnpm graft compile` (needs `ANTHROPIC_API_KEY`) | `pnpm validate:examples`, `pnpm check:builds`, `pnpm verify:examples` (or `verify:emdash`, `verify:agency`, `verify:extension`) |
 | A build's `refs`, spec hash or surface hash | nothing: they are computed | `pnpm graft build <build> --surface <surface> --spec <spec> --fix-refs` | `pnpm check:builds` |
-| A canary tenant | `fixtures/canary/**` (spec and build together) | as for an example | `pnpm test:canary`, `pnpm test:canary:emdash` |
+| A canary tenant | `fixtures/canary/**` (`corpus.json` references or tenant spec + build) | as for an example | `pnpm test:canary`, `pnpm test:canary:emdash` |
 | A design decision | a new `docs/adr/NNNN-*.md`, linked from the README's ADR table | nothing | review |
 
 Never edit these by hand: `hosts/**/surfaces/*.json`, `examples/agency/surface.json`,
@@ -37,7 +37,7 @@ fields of a build. `hosts/wordpress/plugin/build/` is the output of
 3. Regenerate everything that derives from what you changed.
 4. Run the fast checks:
    ```sh
-   pnpm typecheck && pnpm test && pnpm test:cfworker && pnpm validate:examples && pnpm check:builds
+   pnpm typecheck && pnpm test && pnpm validate:examples && pnpm check:builds
    ```
 5. Run the slow suites for every host you touched, from the README's
    Tests table (for example `pnpm test:wp` and `pnpm verify:examples` for

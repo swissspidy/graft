@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { modelAnswers, type Build } from '../../../packages/core/src/index.ts';
 import { saveSettings, startModelStub } from '../adapter/src/node/model-stub.ts';
 import { pluginRoute } from '../adapter/src/node/server.ts';
-import '../adapter/src/host/a2ui.ts';
+import { emdashA2UIFormat } from '../adapter/src/host/a2ui.ts';
 import { authoredBuildFile } from './authoring.ts';
 
 /**
@@ -25,7 +25,7 @@ const port = Number(process.env.GRAFT_E2E_PORT ?? 4480);
 const marker = await mkdtemp(join(tmpdir(), 'graft-e2e-'));
 const ready = join(marker, 'ready');
 // Writing a customization in the admin talks to this stand-in for the Claude API.
-const authored = modelAnswers(JSON.parse(await readFile(authoredBuildFile, 'utf8')) as Build);
+const authored = modelAnswers(JSON.parse(await readFile(authoredBuildFile, 'utf8')) as Build, emdashA2UIFormat);
 const stub = await startModelStub([authored.checks, authored.ui]);
 const sandbox = await startSandbox({
 	port,

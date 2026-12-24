@@ -10,7 +10,7 @@ import {
 	type EvalContext,
 	type Surface,
 } from '../src/index.ts';
-import './fixtures/acme.ts';
+import { format } from './fixtures/acme.ts';
 
 const surface: Surface = {
 	graft: 1,
@@ -92,7 +92,7 @@ async function build(): Promise<Build> {
 		refs: { slot: 'page', capabilities: [], scopes: [], catalog: {} },
 		provenance: { compiler: 'handwritten', strategy: 'handwritten' },
 	};
-	b.refs = extractRefs(b, surface);
+	b.refs = extractRefs(b, surface, format);
 	return b;
 }
 
@@ -111,13 +111,13 @@ describe('extractRefs', () => {
 
 describe('validateBuild', () => {
 	it('accepts a consistent build', async () => {
-		const result = await validateBuild(await build(), surface, { spec: { spec, hash: await hashSpec(specSource) } });
+		const result = await validateBuild(await build(), surface, { format, spec: { spec, hash: await hashSpec(specSource) } });
 		expect(result.diagnostics).toEqual([]);
 		expect(result.ok).toBe(true);
 	});
 
-	it('refuses a build when no UI format handles it', async () => {
-		const result = await validateBuild({ ...(await build()), ui: { protocol: 'other/1', catalogId: 'x' }, events: {} }, surface);
+	it('refuses a build when the UI format does not handle it', async () => {
+		const result = await validateBuild({ ...(await build()), ui: { protocol: 'other/1', catalogId: 'x' }, events: {} }, surface, { format });
 		expect(result.ok).toBe(false);
 		expect(result.diagnostics.map((d) => d.code)).toEqual(['build-unknown-format']);
 	});
@@ -125,7 +125,7 @@ describe('validateBuild', () => {
 	it('rejects stored refs that do not match the content', async () => {
 		const b = await build();
 		b.refs.scopes = ['items:read'];
-		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).toEqual(['build-refs-mismatch']);
+		expect((await validateBuild(b, surface, { format })).diagnostics.map((d) => d.code)).toEqual(['build-refs-mismatch']);
 	});
 
 	it('reports unknown components, bad inputs and data sources', async () => {
@@ -134,8 +134,8 @@ describe('validateBuild', () => {
 		b.events.close = { call: 'items.close', input: { id: 'seven' }, then: ['refresh:elsewhere'] };
 		b.data.items!.input = { status: 'closed' };
 		b.data.more = { call: 'items.close', input: { id: { $data: 'items.first' } } };
-		b.refs = extractRefs(b, surface);
-		const codes = (await validateBuild(b, surface)).diagnostics.map((d) => `${d.code} ${d.path}`);
+		b.refs = extractRefs(b, surface, format);
+		const codes = (await validateBuild(b, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
 		expect(codes).toEqual([
 			'a2ui-unreachable /ui/components',
 			'a2ui-unknown-component /ui/components/3/component',
@@ -150,15 +150,15 @@ describe('validateBuild', () => {
 		const b = await build();
 		b.mount.slot = 'row.actions';
 		b.surface.hash = 'sha256:other';
-		b.refs = extractRefs(b, surface);
-		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).toEqual(['build-surface-mismatch']);
+		b.refs = extractRefs(b, surface, format);
+		expect((await validateBuild(b, surface, { format })).diagnostics.map((d) => d.code)).toEqual(['build-surface-mismatch']);
 	});
 
 	it('checks the build against its spec', async () => {
 		const b = await build();
 		b.checks = [{ criterion: 'open-only', expect: [{ rows: 1 }] }, { criterion: 'typo', expect: [{ x: 1 }] }];
 		const narrow = validateSpec(specSource.replace('[items:read, items:write]', '[items:read]')).spec!;
-		const result = await validateBuild(b, surface, { spec: { spec: narrow, hash: 'sha256:stale' } });
+		const result = await validateBuild(b, surface, { format, spec: { spec: narrow, hash: 'sha256:stale' } });
 		expect(result.diagnostics.map((d) => d.code)).toEqual([
 			'build-spec-mismatch',
 			'build-scope-not-requested',
@@ -171,9 +171,9 @@ describe('validateBuild', () => {
 		const b = await build();
 		b.checks = [{ criterion: 'open-only', expect: [{ rows: 1 }] }];
 		b.mount.slot = 'row.actions';
-		b.refs = extractRefs(b, surface);
+		b.refs = extractRefs(b, surface, format);
 		const narrow = validateSpec(specSource.replace('[items:read, items:write]', '[items:read]')).spec!;
-		const result = await validateBuild(b, surface, { spec: { spec: narrow, hash: await hashSpec(specSource) } });
+		const result = await validateBuild(b, surface, { format, spec: { spec: narrow, hash: await hashSpec(specSource) } });
 		expect(result.diagnostics.filter((d) => d.spec).map((d) => [d.code, d.spec])).toEqual([
 			['build-spec-mismatch', { path: '/mount/slot', line: 5 }],
 			['build-scope-not-requested', { path: '/permissions', line: 6 }],
@@ -182,7 +182,7 @@ describe('validateBuild', () => {
 	});
 
 	it('rejects malformed builds', async () => {
-		expect((await validateBuild({ graft: 1 }, surface)).diagnostics[0]?.code).toBe('build-schema');
+		expect((await validateBuild({ graft: 1 }, surface, { format })).diagnostics[0]?.code).toBe('build-schema');
 	});
 });
 
@@ -230,14 +230,14 @@ describe('names every object has', () => {
 	it('are not slots, events, capabilities, triggers or scopes of a surface', async () => {
 		const b = await build();
 		b.mount.slot = 'constructor';
-		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).toContain('build-unknown-slot');
+		expect((await validateBuild(b, surface, { format })).diagnostics.map((d) => d.code)).toContain('build-unknown-slot');
 		const mounted = validateSpec(specSource.replace('mount: { slot: page }', 'mount: { slot: constructor }'), { surface });
 		expect(mounted.diagnostics.map((d) => d.code)).toContain('mount-unknown-slot');
 
 		const capBuild = await build();
 		capBuild.data.items = { call: 'constructor', input: {} };
-		capBuild.refs = extractRefs(capBuild, surface);
-		expect((await validateBuild(capBuild, surface)).diagnostics.map((d) => d.code)).toContain('build-unknown-capability');
+		capBuild.refs = extractRefs(capBuild, surface, format);
+		expect((await validateBuild(capBuild, surface, { format })).diagnostics.map((d) => d.code)).toContain('build-unknown-capability');
 
 		const withTriggers: Surface = {
 			...surface,
@@ -249,7 +249,7 @@ describe('names every object has', () => {
 		const missingTrigger = await build();
 		missingTrigger.surface.hash = await hashSurface(withTriggers);
 		expect(
-			(await validateBuild(missingTrigger, withTriggers, { spec: { spec: specWithConstructorTrigger, hash: await hashSpec(specSource) } })).diagnostics.map(
+			(await validateBuild(missingTrigger, withTriggers, { format, spec: { spec: specWithConstructorTrigger, hash: await hashSpec(specSource) } })).diagnostics.map(
 				(d) => d.code,
 			),
 		).toContain('build-trigger-missing');
@@ -259,8 +259,8 @@ describe('names every object has', () => {
 		undeclaredTrigger.triggers = {
 			constructor: { schedule: { every: '1d' }, targets: { call: 'items.list' }, call: 'constructor' },
 		};
-		undeclaredTrigger.refs = extractRefs(undeclaredTrigger, withTriggers);
-		const triggerCodes = (await validateBuild(undeclaredTrigger, withTriggers, { spec: { spec, hash: await hashSpec(specSource) } })).diagnostics.map(
+		undeclaredTrigger.refs = extractRefs(undeclaredTrigger, withTriggers, format);
+		const triggerCodes = (await validateBuild(undeclaredTrigger, withTriggers, { format, spec: { spec, hash: await hashSpec(specSource) } })).diagnostics.map(
 			(d) => d.code,
 		);
 		expect(triggerCodes).toContain('build-trigger-undeclared');
@@ -270,7 +270,7 @@ describe('names every object has', () => {
 	it('does not matter in which order the refs are written', async () => {
 		const b = await build();
 		b.refs = Object.fromEntries(Object.entries(b.refs).reverse()) as typeof b.refs;
-		expect((await validateBuild(b, surface)).diagnostics.map((d) => d.code)).not.toContain('build-refs-mismatch');
+		expect((await validateBuild(b, surface, { format })).diagnostics.map((d) => d.code)).not.toContain('build-refs-mismatch');
 	});
 
 	it('validates build.mount options against the slot options schema', async () => {
@@ -294,17 +294,17 @@ describe('names every object has', () => {
 		const okBuild = await build();
 		okBuild.surface.hash = restricted.hash;
 		okBuild.mount = { slot: 'page', title: 'Short title' };
-		expect((await validateBuild(okBuild, restricted)).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect((await validateBuild(okBuild, restricted, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 
 		const tooLong = await build();
 		tooLong.surface.hash = restricted.hash;
 		tooLong.mount = { slot: 'page', title: 'x'.repeat(21) };
-		expect((await validateBuild(tooLong, restricted)).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
+		expect((await validateBuild(tooLong, restricted, { format })).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
 
 		const wrongType = await build();
 		wrongType.surface.hash = restricted.hash;
 		wrongType.mount = { slot: 'page', title: { spoof: true } };
-		expect((await validateBuild(wrongType, restricted)).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
+		expect((await validateBuild(wrongType, restricted, { format })).diagnostics.map((d) => d.code)).toContain('build-mount-invalid-options');
 	});
 });
 });

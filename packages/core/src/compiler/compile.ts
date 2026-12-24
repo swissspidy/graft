@@ -1,8 +1,7 @@
 import buildSchema from '../../../../schemas/build.schema.json' with { type: 'json' };
-import '../ajv.ts';
 import { describeSchemaError } from '../schema-errors.ts';
 import { lazyValidator, type Validator } from '../schema.ts';
-import { uiFormatNamed, uiFormatOf, type UiFormat } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import { extractRefs } from '../build/refs.ts';
 import type { Build, Check } from '../build/types.ts';
 import { validateBuild } from '../build/validate.ts';
@@ -21,12 +20,8 @@ const validateCheck: Validator = lazyValidator({ $defs: buildSchema.$defs, $ref:
 
 const validateBuildShape: Validator = lazyValidator(buildSchema);
 
-/** The format to build the UI in: the caller's, else the previous build's, else the host's. */
-function compileFormat(options: CompileOptions): UiFormat {
-	const format = options.format ?? (options.previous ? uiFormatOf(options.previous) : undefined) ?? uiFormatNamed(options.host.ui, options.surface.host);
-	if (!format) {
-		throw new Error(`No UI format "${options.host.ui}" is registered for ${options.surface.host}.`);
-	}
+/** Ensures the caller's UI format supports compiling. */
+function compileFormat(format: UiFormat): UiFormat {
 	if (!format.compiler) {
 		throw new Error(`The ${format.name} format has no compiler.`);
 	}
@@ -48,6 +43,7 @@ function compileFormat(options: CompileOptions): UiFormat {
  */
 export async function compileSpec(options: CompileOptions): Promise<CompileResult> {
 	const { spec, surface, model, host } = options;
+	const format = compileFormat(options.format);
 	const maxAttempts = options.maxAttempts ?? 3;
 	const attempts: CompileAttempt[] = [];
 
@@ -55,7 +51,7 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 	let checks = options.checks;
 	if (!checks) {
 		const base = checksSystem(spec, surface, host);
-		const system = compileFormat(options).compiler!.checksSystem?.(base, spec, surface) ?? base;
+		const system = format.compiler!.checksSystem?.(base, spec, surface) ?? base;
 		const schema = checksOutputSchema(spec);
 		let feedback: string[] = [];
 		for (let attempt = 1; attempt <= maxAttempts && !checks; attempt++) {
@@ -87,7 +83,7 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 	}
 
 	// Phase 2: the UI and data against the frozen checks.
-	const ui = compileFormat(options).compiler!;
+	const ui = format.compiler!;
 	// Triggers belong to the envelope, like data sources: core asks for them next to the format's UI.
 	const triggers = Object.keys(spec.manifest.triggers ?? {}).length > 0;
 	const system = triggers ? [ui.system(spec, surface, host.notes), TRIGGER_VOCABULARY, describeTriggers(spec, surface)].join('\n\n') : ui.system(spec, surface, host.notes);
@@ -139,11 +135,11 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 			refs: { slot: spec.manifest.mount.slot, capabilities: [], scopes: [], catalog: {} },
 			provenance,
 		};
-		if (validateBuildShape(candidate) && uiFormatOf(candidate)) {
-			candidate.refs = extractRefs(candidate, surface);
+		if (validateBuildShape(candidate) && format.handles(candidate)) {
+			candidate.refs = extractRefs(candidate, surface, format);
 		}
 
-		const validation = await validateBuild(candidate, surface, { spec: { spec, hash: options.specHash } });
+		const validation = await validateBuild(candidate, surface, { format, spec: { spec, hash: options.specHash } });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 		if (errors.length > 0) {
 			const problems = errors.map((d) => `${d.path ?? ''}: ${d.message}`);

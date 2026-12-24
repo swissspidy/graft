@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { findAction, readValue, withState, type Block } from '../src/host/blocks.ts';
 import { createCan } from '../src/host/can.ts';
-import { nextA2UIState, renderA2UI } from '../src/host/a2ui.ts';
+import { emdashA2UIFormat, nextA2UIState, renderA2UI } from '../src/host/a2ui.ts';
 
 const entry = (id: string, title: string, publish: boolean) => ({ id, collection: 'posts', title, status: 'draft', author: { id: 'u1', name: 'Ada' }, can: { publish } });
 
@@ -116,7 +116,7 @@ describe('examples', () => {
 		const surface = JSON.parse(await readFile(new URL('../surfaces/1.7.json', import.meta.url), 'utf8'));
 		for (const name of ['publish-queue', 'go-live', 'drafts-glance', 'stale-drafts', 'status-board']) {
 			const build = JSON.parse(await readFile(new URL(`../../../../examples/emdash/builds/${name}.json`, import.meta.url), 'utf8')) as Build;
-			const result = await validateBuild(build, surface);
+			const result = await validateBuild(build, surface, { format: emdashA2UIFormat });
 			expect(result.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
 		}
 	});

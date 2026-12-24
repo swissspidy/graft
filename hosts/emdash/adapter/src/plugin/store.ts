@@ -1,4 +1,5 @@
 import { extractRefs, hashSpec, nextSpecState, validateBuild, validateSpec, verificationProblem, type Build, type Diagnostic, type SpecEvent, type SpecState, type Surface, type Verification } from '@swissspidy/graft-core';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * Customizations, stored in the plugin's KV. One record per spec id, with
@@ -128,7 +129,7 @@ export async function recordAuditRefusal(
 
 /** Scopes a build needs, from the capabilities it actually uses. */
 export function buildScopes(build: Build, surface: Surface): string[] {
-	const refs = extractRefs(build, surface);
+	const refs = extractRefs(build, surface, emdashA2UIFormat);
 	return [...new Set(refs.capabilities.flatMap((name) => (Object.hasOwn(surface.capabilities, name) ? surface.capabilities[name]!.scopes : [])))].sort();
 }
 
@@ -245,7 +246,7 @@ export function createStore(kv: KV, surface: () => Promise<Surface>) {
 			let scopes: string[] = [];
 			let verified = false;
 			if (input.build !== undefined) {
-				const result = await validateBuild(input.build, current, { spec: { spec, hash: specHash } });
+				const result = await validateBuild(input.build, current, { format: emdashA2UIFormat, spec: { spec, hash: specHash } });
 				if (!result.ok || !result.build) {
 					throw new StoreError('The build is not valid for this spec and site.', result.diagnostics);
 				}

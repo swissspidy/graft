@@ -12,7 +12,7 @@ import {
 import { chromeHostGuide } from '../host/guide.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type { AuthoringConfig, AuthoringProvider } from './messages.ts';
-import '../host/a2ui.ts';
+import { chromeA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * In-extension authoring for `host: chrome`:
@@ -236,18 +236,6 @@ Lists your open tabs in the side panel.
 - Shows a message when there are no open tabs.
 `;
 
-const DRAFT_SCHEMA: Record<string, unknown> = {
-	type: 'object',
-	properties: {
-		markdown: {
-			type: 'string',
-			description: 'Complete Graft Markdown spec with YAML frontmatter, title, What it does, and objectively checkable Acceptance criteria.',
-		},
-	},
-	required: ['markdown'],
-	additionalProperties: false,
-};
-
 /** Creates a browser-safe ModelClient for the configured provider. */
 export function createBrowserModel(
 	config: AuthoringConfig,
@@ -363,70 +351,6 @@ export function createBrowserModel(
 	};
 }
 
-/** Plain-language summary of a surface's slots, scopes, capabilities, and trigger events. */
-export function summarizeSurface(surface: Surface): string {
-	const lines: string[] = [`Host: ${surface.host} (${surface.hostVersion})`];
-	lines.push('Slots:');
-	for (const [id, slot] of Object.entries(surface.slots)) {
-		lines.push(`- ${id} (${slot.kind}): ${slot.title}${slot.description ? ` — ${slot.description}` : ''}`);
-	}
-	lines.push('Scopes:');
-	for (const [id, scope] of Object.entries(surface.scopes)) {
-		lines.push(`- ${id}: ${scope.title}`);
-	}
-	lines.push('Capabilities:');
-	for (const [id, cap] of Object.entries(surface.capabilities)) {
-		lines.push(`- ${id} [${cap.kind}, scopes: ${cap.scopes.join(', ')}]: ${cap.description ?? ''}`);
-	}
-	if (surface.triggers) {
-		lines.push(`Triggers (capabilities: ${surface.triggers.capabilities.join(', ')}):`);
-		for (const [id, ev] of Object.entries(surface.triggers.events)) {
-			lines.push(`- event ${id}: ${ev.title}${ev.description ? ` — ${ev.description}` : ''}`);
-		}
-	}
-	return lines.join('\n');
-}
-
-/** Drafts a Graft Markdown spec for `host: chrome` from a plain-English description. */
-export async function draftSpecFromDescription(description: string, surface: Surface, model: ModelClient): Promise<string> {
-	const trimmed = description.trim();
-	if (!trimmed) {
-		throw new Error('Describe what you want the customization to do first.');
-	}
-	const system = [
-		'You write Graft customization specs in Markdown for the Chrome browser host (`host: chrome`).',
-		'Return a JSON object `{ "markdown": "..." }` with a valid Graft Markdown spec.',
-		'Frontmatter format:',
-		'```yaml',
-		'---',
-		'graft: 1',
-		'id: lowercase-kebab-id',
-		'host: chrome',
-		'mount:',
-		'  slot: side-panel',
-		'  title: Short title',
-		'permissions:',
-		'  - <only the scopes needed>',
-		'---',
-		'```',
-		'Body must include `# <Title>`, `## What it does`, and `## Acceptance criteria` with bulleted, concrete, objectively verifiable criteria (never vague criteria like "looks clean").',
-		'Only use slots, scopes, capabilities, and trigger events declared on this surface:',
-		summarizeSurface(surface),
-	].join('\n\n');
-
-	const response = await model.generate({
-		purpose: 'checks',
-		system,
-		prompt: `Draft a Graft spec for: ${trimmed}`,
-		schema: DRAFT_SCHEMA,
-	});
-	const output = response.output as { markdown?: unknown } | null;
-	if (!output || typeof output.markdown !== 'string' || !output.markdown.trim()) {
-		throw new Error('The model did not return a Markdown spec.');
-	}
-	return output.markdown.trim();
-}
-
 export interface CompileInBrowserResult {
 	ok: boolean;
 	bundle?: CustomizationBundle;
@@ -459,6 +383,7 @@ export async function compileAndVerifyChromeSpec(options: {
 		spec,
 		specHash,
 		surface,
+		format: chromeA2UIFormat,
 		model,
 		host: chromeHostGuide,
 		onEvent: (event) => {

@@ -1,4 +1,5 @@
-import { describeCheck, uiFormatOf, validateSpec, type Surface } from '@swissspidy/graft-core';
+import { describeCheck, validateSpec, type Surface } from '@swissspidy/graft-core';
+import { emdashA2UIFormat } from '../host/a2ui.ts';
 import type { Block } from '../host/blocks.ts';
 import { describers } from '../host/describe.ts';
 import { activeVersion, isDeclinedDraft, pendingVersion, type SpecRecord } from './store.ts';
@@ -45,7 +46,7 @@ export function describeVersion(record: SpecRecord, surface: Surface): Block[] {
 	];
 	if (version.build && version.build.surface.hash !== surface.hash) {
 		blocks.push({ type: 'banner', variant: 'alert', description: 'Built for another EmDash surface: not served until it is upgraded.' });
-	} else if (version.build && uiFormatOf(version.build)?.outdated?.(version.build)) {
+	} else if (version.build && emdashA2UIFormat.handles(version.build) && emdashA2UIFormat.outdated?.(version.build)) {
 		blocks.push({ type: 'banner', variant: 'alert', description: 'Built for an earlier version of Graft, which drew customizations differently: not served until it is upgraded.' });
 	}
 	if (spec && version.build) {

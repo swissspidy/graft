@@ -1,4 +1,4 @@
-import { uiFormatOf } from '../build/format.ts';
+import type { UiFormat } from '../build/format.ts';
 import type { Build, Value } from '../build/types.ts';
 import type { Migration } from '../surface/types.ts';
 
@@ -21,10 +21,10 @@ function mapValue(value: Value | undefined, fn: (value: Value) => Value): Value 
  * model. Returns undefined when a migration cannot be applied (a removal:
  * there is nothing to rename to).
  */
-export function applyMigrations(build: Build, migrations: Migration[]): Build | undefined {
+export function applyMigrations(build: Build, migrations: Migration[], format: UiFormat): Build | undefined {
 	let result: Build = structuredClone(build);
 	for (const migration of migrations) {
-		const next = applyOne(result, migration);
+		const next = applyOne(result, migration, format);
 		if (!next) {
 			return undefined;
 		}
@@ -33,7 +33,7 @@ export function applyMigrations(build: Build, migrations: Migration[]): Build | 
 	return result;
 }
 
-function applyOne(build: Build, migration: Migration): Build | undefined {
+function applyOne(build: Build, migration: Migration, format: UiFormat): Build | undefined {
 	if (migration.op === 'remove') {
 		const used =
 			(migration.kind === 'slot' && build.mount.slot === migration.symbol) ||
@@ -53,7 +53,7 @@ function applyOne(build: Build, migration: Migration): Build | undefined {
 	} else if (migration.kind === 'capability' || migration.kind === 'scope') {
 		base = { ...base, data: renameInData(build.data, migration.kind, migration.from, migration.to) };
 	}
-	return uiFormatOf(build)?.migrate(base, migration);
+	return format.handles(build) ? format.migrate(base, migration) : undefined;
 }
 
 /** Renames a capability or event in triggers: what they read and call, and what they run on. */

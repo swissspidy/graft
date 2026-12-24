@@ -4,7 +4,6 @@ import { hashSpec, type Build, type Surface } from '@swissspidy/graft-core';
 import { describeVersion } from '../src/plugin/describe.ts';
 import { servable } from '../src/plugin/serve.ts';
 import type { SpecRecord, Store } from '../src/plugin/store.ts';
-import '../src/host/a2ui.ts';
 
 // Tests run from the repository root.
 const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, 'utf8');
