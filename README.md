@@ -251,6 +251,7 @@ pnpm surface:generate [--wp nightly] [--check]
 pnpm surface:generate --site <mu-plugin.php> --name <site> --out-dir <dir>   # a site with its own content model
 
 # A live site: WordPress (application password) or EmDash (API token with the admin scope)
+pnpm graft site discover --site <url> --user <admin> --password <app password>
 pnpm graft site verify --site <url> --user <admin> --password <app password>
 pnpm graft site pull --site <url> --user <admin> --password <app password> --out corpus/<tenant>
 pnpm graft site install examples/emdash/specs/publish-queue.md examples/emdash/builds/publish-queue.json --site <url> --token <token>

@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashSpec, validateBuild, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, validateBuild, validateSpec, type Build, type DiscoveryDocument, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostFormat } from './hosts.ts';
 
 /** A WordPress site with the Graft plugin, reached with an application password. */
@@ -188,3 +188,12 @@ export async function sitePull(site: Site, dir: string): Promise<string[]> {
 	}
 	return written;
 }
+
+/**
+ * Fetches the authenticated agent discovery document from a WordPress site
+ * (`GET /graft/v1/discover`, ADR 0022).
+ */
+export async function siteDiscover(site: Site): Promise<DiscoveryDocument & { help?: string }> {
+	return siteFetch<DiscoveryDocument & { help?: string }>(site, '/graft/v1/discover');
+}
+

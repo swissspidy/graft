@@ -71,7 +71,10 @@ describe('CLI main argument parsing and exit codes', () => {
 		delete process.env.GRAFT_TOKEN;
 
 		expect(await main(['site', 'unknown'])).toBe(2);
-		expect(String(err.mock.calls.at(-1)?.[0])).toContain('use "verify", "pull" or "install"');
+		expect(String(err.mock.calls.at(-1)?.[0])).toContain('use "discover", "verify", "pull" or "install"');
+
+		expect(await main(['site', 'discover', 'extra', '--site', 'https://x.test', '--user', 'admin', '--password', 'pw'])).toBe(2);
+		expect(await main(['site', 'discover', '--site', 'https://x.test', '--token', 'tok'])).toBe(2);
 
 		expect(
 			await main(['site', 'verify', '--site', 'https://x.test', '--token', 'tok', '--user', 'admin', '--password', 'pw']),

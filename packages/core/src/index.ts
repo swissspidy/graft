@@ -77,3 +77,12 @@ export { reanchor, reanchorCandidates } from './upgrade/reanchor.ts';
 export { describeChange, UPGRADE_LADDER, upgradeBuild, type UpgradeOptions, type UpgradeOutcome, type UpgradeResult, type UpgradeStep } from './upgrade/ladder.ts';
 export { formatCanaryReport, OUTCOMES, runCanary, type CanaryEntry, type CanaryOptions, type CanaryReport, type CorpusEntry } from './upgrade/canary.ts';
 export { describeCheck, type CheckDescribers } from './verifier/describe.ts';
+export {
+	formatDiscoveryGuide,
+	type DiscoveryAbility,
+	type DiscoveryDocument,
+	type DiscoveryEndpoint,
+	type DiscoveryPolicy,
+	type DiscoverySurface,
+	type DiscoveryUser,
+} from './discovery.ts';

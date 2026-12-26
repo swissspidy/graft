@@ -23,7 +23,7 @@ vi.mock('@graft/emdash/node', async (importOriginal) => {
 	};
 });
 
-const { siteFetch, sitePull, siteVerify } = await import('../src/site.ts');
+const { siteDiscover, siteFetch, sitePull, siteVerify } = await import('../src/site.ts');
 const { emdashRoute, emdashSiteInstall, emdashSitePull, emdashSiteVerify } = await import('../src/site-emdash.ts');
 
 const root = join(import.meta.dirname, '../../..');
@@ -71,6 +71,20 @@ describe('site commands (WordPress)', () => {
 		);
 		fetchMock.mockResolvedValueOnce(aborted);
 		await expect(siteFetch(site, '/graft/v1/specs')).rejects.toThrow('timeout');
+	});
+
+	it('siteDiscover fetches /graft/v1/discover with Basic auth', async () => {
+		const doc = {
+			graft: 1,
+			host: 'wordpress',
+			hostVersion: '7.1.5',
+			policy: { authoring: true },
+			endpoints: [{ method: 'GET', path: '/graft/v1/discover', description: 'Discovery guide' }],
+			help: 'Graft on wordpress 7.1.5\n',
+		};
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse(doc));
+		await expect(siteDiscover(site)).resolves.toEqual(doc);
+		expect(String(fetchMock.mock.calls[0]?.[0])).toContain(encodeURIComponent('/graft/v1/discover'));
 	});
 
 	it('siteVerify handles missing surfacesDir (ENOENT), validates builds before sandbox boot, and encodes spec_id', async () => {
