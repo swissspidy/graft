@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
-import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type DraftContext, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { hostGuide } from '../guide.ts';
 import { playgroundVersion } from '../playground-version.ts';
@@ -10,7 +10,7 @@ import { wordpressA2UIFormat } from '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
 import { parseSpec } from '@swissspidy/graft-core/parse';
 import { describers } from '../describe.ts';
-import { Authoring, restModel } from './authoring.tsx';
+import { Authoring, parseAuthoringParams, restModel, type AuthoringUrlIntent } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
@@ -118,6 +118,7 @@ function Version({
 	version,
 	config,
 	onEvent,
+	onEdit,
 	onExport,
 	onPromote,
 	busy,
@@ -129,6 +130,7 @@ function Version({
 	version: VersionRecord;
 	config: AdminConfig;
 	onEvent(event: string): void;
+	onEdit?: () => void;
 	onExport(): void;
 	onPromote?: () => void;
 	busy: boolean;
@@ -260,6 +262,11 @@ function Version({
 						{action.label}
 					</Button>
 				))}
+				{onEdit ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onEdit}>
+						Edit
+					</Button>
+				) : null}
 				{onPromote ? (
 					<Button variant="secondary" isBusy={busy} disabled={busy} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
 						Promote to site-wide
@@ -297,17 +304,46 @@ export function promoteMessage(
 	};
 }
 
+function clearAuthoringUrlParams(): void {
+	if (typeof window === 'undefined' || !window.history?.replaceState) {
+		return;
+	}
+	const url = new URL(window.location.href);
+	let changed = false;
+	for (const key of ['action', 'slot', 'post_type', 'parent', 'spec']) {
+		if (url.searchParams.has(key)) {
+			url.searchParams.delete(key);
+			changed = true;
+		}
+	}
+	if (changed) {
+		window.history.replaceState(null, '', url.toString());
+	}
+}
+
 function App({ config }: { config: AdminConfig }) {
 	// Older plugin code sent no flag: this screen was the administrator's alone.
 	const admin = config.admin !== false;
+	const [initialIntent] = useState<AuthoringUrlIntent | null>(() =>
+		config.policy.authoring && config.surface && typeof window !== 'undefined' ? parseAuthoringParams(window.location.search, config.surface) : null,
+	);
 	const [specs, setSpecs] = useState<SpecRecord[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
-	const [authoring, setAuthoring] = useState(false);
-	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
+	const [authoring, setAuthoring] = useState(() => initialIntent?.action === 'new');
+	const [authoringHandoff, setAuthoringHandoff] = useState<{ source?: string; personal?: boolean; imported?: boolean; context?: DraftContext; editing?: string } | undefined>(() =>
+		initialIntent?.action === 'new' && initialIntent.context ? { context: initialIntent.context } : undefined,
+	);
+	const [pendingEditSpec, setPendingEditSpec] = useState<string | null>(() => (initialIntent?.action === 'edit' ? initialIntent.specId : null));
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
+
+	useEffect(() => {
+		if (initialIntent?.action === 'new') {
+			clearAuthoringUrlParams();
+		}
+	}, [initialIntent]);
 
 	const notify = useCallback((content: string, status: 'error' | 'success' | 'info' = 'info') => {
 		const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -327,6 +363,33 @@ function App({ config }: { config: AdminConfig }) {
 		}
 	}, [notify]);
 	useEffect(() => void load(), [load]);
+
+	useEffect(() => {
+		if (!pendingEditSpec || !specs) {
+			return;
+		}
+		clearAuthoringUrlParams();
+		const target = specs.find((item) => item.spec_id === pendingEditSpec);
+		setPendingEditSpec(null);
+		if (!target || target.managed_by !== null) {
+			return;
+		}
+		const version =
+			target.versions.find((v) => v.version === target.active_version) ??
+			target.versions.find((v) => !['archived', 'superseded'].includes(v.state)) ??
+			target.versions[0];
+		if (!version) {
+			return;
+		}
+		setImporting(false);
+		setAuthoringHandoff({
+			source: version.source,
+			personal: target.scope?.type === 'user',
+			imported: false,
+			editing: target.title,
+		});
+		setAuthoring(true);
+	}, [pendingEditSpec, specs]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
 	const startVerifier = useCallback(async () => {
@@ -559,7 +622,7 @@ function App({ config }: { config: AdminConfig }) {
 			{config.surface && authoring ? (
 				<Card>
 					<CardHeader>
-						<h2 style={{ margin: 0, fontSize: 'inherit' }}>New customization</h2>
+						<h2 style={{ margin: 0, fontSize: 'inherit' }}>{authoringHandoff?.editing ? `Edit customization: ${authoringHandoff.editing}` : 'New customization'}</h2>
 					</CardHeader>
 					<CardBody>
 						<Authoring
@@ -572,9 +635,10 @@ function App({ config }: { config: AdminConfig }) {
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
-							{...(authoringHandoff
-								? { initialSource: authoringHandoff.source, initialPersonal: authoringHandoff.personal, imported: authoringHandoff.imported }
-								: {})}
+							{...(authoringHandoff?.source !== undefined ? { initialSource: authoringHandoff.source } : {})}
+							{...(authoringHandoff?.personal !== undefined ? { initialPersonal: authoringHandoff.personal } : {})}
+							{...(authoringHandoff?.imported !== undefined ? { imported: authoringHandoff.imported } : {})}
+							{...(authoringHandoff?.context ? { initialContext: authoringHandoff.context } : {})}
 							{...(config.browserVerification
 								? {
 										startVerifier: async () => {
@@ -635,6 +699,20 @@ function App({ config }: { config: AdminConfig }) {
 											managed={spec.managed_by !== null}
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
+											{...(config.surface && config.policy.authoring && spec.managed_by === null
+												? {
+														onEdit: () => {
+															setImporting(false);
+															setAuthoringHandoff({
+																source: version.source,
+																personal: spec.scope?.type === 'user',
+																imported: false,
+																editing: spec.title,
+															});
+															setAuthoring(true);
+														},
+													}
+												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
 												? { onPromote: () => void onPromote(spec) }

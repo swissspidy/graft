@@ -269,4 +269,39 @@ describe('draftSpec', () => {
 		expect(model.requests[0]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
 		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
 	});
+
+	it('includes authoring screen, slot, and mountOptions context in the prompt and ignores unknown slots', async () => {
+		const model = scripted([
+			{ spec: validSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const withContext = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			context: {
+				screen: 'Items screen',
+				slot: 'page',
+				mountOptions: { tab: 'open' },
+			},
+		});
+		expect(withContext.ok).toBe(true);
+		expect(model.requests[0]!.prompt).toContain('Authoring context:');
+		expect(model.requests[0]!.prompt).toContain('Items screen');
+		expect(model.requests[0]!.prompt).toContain('Target mount.slot "page"');
+		expect(model.requests[0]!.prompt).toContain('{"tab":"open"}');
+
+		const unknownSlot = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			context: {
+				slot: 'nonexistent.slot',
+				mountOptions: { post_type: 'post' },
+			},
+		});
+		expect(unknownSlot.ok).toBe(true);
+		expect(model.requests[1]!.prompt).not.toContain('nonexistent.slot');
+		expect(model.requests[1]!.prompt).not.toContain('Authoring context:');
+	});
 });

@@ -22,7 +22,7 @@ export interface RuntimeConfig {
 	 * In the block editor: the panels to add to the sidebar, the slot (the
 	 * post being edited), and the capabilities that only read.
 	 */
-	editor?: { panels: Array<{ spec: string; title: string }>; slot: Record<string, unknown>; reads?: string[] };
+	editor?: { panels: Array<{ spec: string; title: string; editUrl?: string }>; slot: Record<string, unknown>; reads?: string[] };
 }
 
 /** The block editor's globals, present on its screen only (the runtime does not bundle them). */
@@ -125,11 +125,22 @@ export function registerEditorPanels(): void {
 		render: () =>
 			panels
 				.filter(({ spec }) => config.specs[spec])
-				.map(({ spec, title }) =>
+				.map(({ spec, title, editUrl }) =>
 					createElement(
 						Panel,
 						{ key: spec, name: `graft-${spec}`, title },
-						createElement('div', { 'data-graft-spec': spec, className: 'graft-editor-panel' }, createElement(Mounted, { spec, config: config.specs[spec]!, slot, inEditor: true })),
+						createElement(
+							'div',
+							{ 'data-graft-spec': spec, className: 'graft-editor-panel' },
+							createElement(Mounted, { spec, config: config.specs[spec]!, slot, inEditor: true }),
+							editUrl
+								? createElement(
+										'p',
+										{ className: 'graft-context-link', style: { marginTop: 10, marginBottom: 0, fontSize: 12 } },
+										createElement('a', { href: editUrl, 'data-graft-edit-spec': spec }, 'Edit customization'),
+									)
+								: null,
+						),
 					),
 				),
 	});

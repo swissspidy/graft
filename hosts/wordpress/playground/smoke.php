@@ -2214,6 +2214,55 @@ check(
 	)
 );
 
+// Contextual authoring (ADR 0022).
+require_once ABSPATH . 'wp-admin/includes/class-wp-screen.php';
+require_once ABSPATH . 'wp-admin/includes/screen.php';
+require_once ABSPATH . 'wp-admin/includes/plugin.php';
+wp_set_current_user( $admin );
+$ctx_dash = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check(
+	'contextual_target maps Dashboard to dashboard.widget for admin',
+	is_array( $ctx_dash ) && 'new' === $ctx_dash['action'] && 'dashboard.widget' === ( $ctx_dash['slot'] ?? '' ) && false !== strpos( $ctx_dash['url'], 'slot=dashboard.widget' ),
+	$ctx_dash
+);
+$ctx_posts = Graft\contextual_target( WP_Screen::get( 'edit-post' ) );
+check(
+	'contextual_target maps Posts list to posts.list.row-actions',
+	is_array( $ctx_posts ) && 'posts.list.row-actions' === ( $ctx_posts['slot'] ?? '' ) && 'post' === ( $ctx_posts['post_type'] ?? '' ),
+	$ctx_posts
+);
+$ctx_editor_screen = WP_Screen::get( 'post' );
+$ctx_editor_screen->is_block_editor( true );
+$ctx_editor = Graft\contextual_target( $ctx_editor_screen );
+check(
+	'contextual_target maps block editor to post.editor.panel',
+	is_array( $ctx_editor ) && 'post.editor.panel' === ( $ctx_editor['slot'] ?? '' ) && 'post' === ( $ctx_editor['post_type'] ?? '' ),
+	$ctx_editor
+);
+$ctx_policy_block = static function ( array $p ): array {
+	$p['slots'] = array( 'admin.page' );
+	return $p;
+};
+add_filter( 'graft_policy', $ctx_policy_block, 99 );
+$ctx_blocked = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+remove_filter( 'graft_policy', $ctx_policy_block, 99 );
+check( 'contextual_target respects policy slot restrictions', null === $ctx_blocked, $ctx_blocked );
+
+add_filter( 'graft_safe_mode', '__return_true', 99 );
+$ctx_safe = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+remove_filter( 'graft_safe_mode', '__return_true', 99 );
+check( 'contextual_target returns null in safe mode', null === $ctx_safe, $ctx_safe );
+
+wp_set_current_user( $subscriber );
+$ctx_sub = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check( 'contextual_target returns null for subscriber', null === $ctx_sub, $ctx_sub );
+
+wp_set_current_user( $editor );
+$ctx_ed_dash = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check( 'contextual_target allows personal authoring for editor on Dashboard', is_array( $ctx_ed_dash ) && 'dashboard.widget' === ( $ctx_ed_dash['slot'] ?? '' ), $ctx_ed_dash );
+
+wp_set_current_user( $admin );
+
 global $wp_version;
 echo wp_json_encode(
 	array(

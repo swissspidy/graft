@@ -2,9 +2,9 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Surface } from '@swissspidy/graft-core';
+import { validateSpec, type Surface } from '@swissspidy/graft-core';
 import surfaceJson from '../../plugin/surfaces/7.1.json' with { type: 'json' };
-import { Authoring, extractRestError, TEMPLATE } from '../src/client/authoring.tsx';
+import { Authoring, extractRestError, parseAuthoringParams, TEMPLATE, templateForContext } from '../src/client/authoring.tsx';
 import { AdvancedSettings } from '../src/client/advanced-settings.tsx';
 import { SpecEditor } from '../src/client/spec-editor.tsx';
 
@@ -278,4 +278,67 @@ describe('AdvancedSettings', () => {
 		expect(el.querySelector('[data-graft-discovery-errors]')?.textContent).toContain('Google');
 	});
 });
+
+describe('contextual authoring (ADR 0022)', () => {
+	it('generates valid starter templates for each supported slot context', () => {
+		for (const ctx of [
+			{ slot: 'dashboard.widget' },
+			{ slot: 'posts.list.row-actions', mountOptions: { post_type: 'post' } },
+			{ slot: 'post.editor.panel', mountOptions: { post_type: 'post' } },
+			{ slot: 'admin.page', mountOptions: { menu: { parent: 'tools' } } },
+		]) {
+			const spec = templateForContext(ctx);
+			const result = validateSpec(spec, { surface: minimalSurface });
+			expect(result.ok, `Expected valid template for ${ctx.slot}: ${JSON.stringify(result.diagnostics)}`).toBe(true);
+			expect(result.spec?.manifest.mount.slot).toBe(ctx.slot);
+		}
+	});
+
+	it('shows the context banner, prioritizes matching ideas, and seeds the manual editor template', () => {
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialContext={{ slot: 'post.editor.panel', screen: 'Post editor', mountOptions: { post_type: 'post' } }}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		const banner = el.querySelector('[data-graft-context-banner="post.editor.panel"]');
+		expect(banner).not.toBeNull();
+		expect(banner?.textContent).toContain('Targeting');
+
+		const chips = Array.from(el.querySelectorAll('[data-graft-ideas] button')).map((btn) => btn.textContent);
+		expect(chips[0]).toBe('Pre-publish checklist');
+
+		act(() => {
+			el.querySelector<HTMLButtonElement>('[data-graft-open-spec]')!.click();
+		});
+		const textarea = el.querySelector<HTMLTextAreaElement>('#graft-spec-source');
+		expect(textarea?.value).toContain('slot: post.editor.panel');
+	});
+
+	it('parses deep-link query params for new and edit intents and ignores unknown slots', () => {
+		expect(parseAuthoringParams('?page=graft-customizations&action=new&slot=dashboard.widget', minimalSurface)).toEqual({
+			action: 'new',
+			context: { slot: 'dashboard.widget', screen: minimalSurface.slots['dashboard.widget']?.title },
+		});
+		expect(parseAuthoringParams('?action=new&slot=posts.list.row-actions&post_type=event', minimalSurface)).toEqual({
+			action: 'new',
+			context: {
+				slot: 'posts.list.row-actions',
+				screen: minimalSurface.slots['posts.list.row-actions']?.title,
+				mountOptions: { post_type: 'event' },
+			},
+		});
+		expect(parseAuthoringParams('?action=new&slot=unknown.slot', minimalSurface)).toEqual({
+			action: 'new',
+		});
+		expect(parseAuthoringParams('?action=edit&spec=review-queue', minimalSurface)).toEqual({
+			action: 'edit',
+			specId: 'review-queue',
+		});
+		expect(parseAuthoringParams('?action=edit&spec=../bad', minimalSurface)).toBeNull();
+	});
+});
+
 

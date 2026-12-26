@@ -26,6 +26,16 @@ export interface DraftAnswer {
 	answer: string;
 }
 
+/** Host screen context where the author initiated customization (ADR 0022). */
+export interface DraftContext {
+	/** Preferred mount slot id from the host screen (e.g. "dashboard.widget"). */
+	slot?: string;
+	/** Optional slot mount options implied by the host screen (e.g. { post_type: "event" }). */
+	mountOptions?: Record<string, unknown>;
+	/** Short plain-language label of the screen the author started on (e.g. "Dashboard"). */
+	screen?: string;
+}
+
 export interface DraftSpecOptions {
 	/** Plain-language description of the customization the author wants. */
 	request: string;
@@ -35,6 +45,8 @@ export interface DraftSpecOptions {
 	scope?: 'org' | 'user';
 	/** The author's roles on the host (checked when scope is 'user' so the audience includes them). */
 	roles?: string[];
+	/** Optional host screen context where authoring was started. */
+	context?: DraftContext;
 	/** Answers to clarifying questions from a previous draft turn. */
 	answers?: DraftAnswer[];
 	/** The previously drafted spec source, when refining it with clarifying answers. */
@@ -197,8 +209,39 @@ function draftSystem(surface: Surface, scope?: 'org' | 'user', roles?: string[])
 	return rules.join('\n\n');
 }
 
-function draftPrompt(request: string, feedback: string[], answers?: DraftAnswer[], previousSpec?: string, previousId?: string): string {
+function describeDraftContext(surface: Surface, context?: DraftContext): string | undefined {
+	if (!context) {
+		return undefined;
+	}
+	const parts: string[] = [];
+	const screen = context.screen?.trim();
+	const slot = context.slot && Object.prototype.hasOwnProperty.call(surface.slots, context.slot) ? context.slot : undefined;
+	if (screen) {
+		parts.push(`The author opened customization from "${screen}".`);
+	}
+	if (slot) {
+		const slotTitle = surface.slots[slot]?.title;
+		const label = slotTitle ? `"${slot}" (${slotTitle})` : `"${slot}"`;
+		parts.push(`Target mount.slot ${label} unless the request explicitly asks for a different location.`);
+		if (context.mountOptions && Object.keys(context.mountOptions).length > 0) {
+			parts.push(`Default mount options for this screen: ${json(context.mountOptions)}.`);
+		}
+	}
+	return parts.length > 0 ? parts.join(' ') : undefined;
+}
+
+function draftPrompt(
+	request: string,
+	feedback: string[],
+	answers?: DraftAnswer[],
+	previousSpec?: string,
+	previousId?: string,
+	contextNote?: string,
+): string {
 	const lines = ['Draft a valid Graft spec for this request:', '', request.trim()];
+	if (contextNote) {
+		lines.push('', `Authoring context: ${contextNote}`);
+	}
 	if (previousSpec && previousSpec.trim()) {
 		lines.push('', 'Previous draft spec to refine:', '', previousSpec.trim());
 	}
@@ -300,10 +343,11 @@ function extractPreviousId(previousSpec: string, surface: Surface): string | und
  * feeding the diagnostics back to the model.
  */
 export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecResult> {
-	const { request, surface, model, scope, roles, answers, previousSpec } = options;
+	const { request, surface, model, scope, roles, context, answers, previousSpec } = options;
 	const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
 	const system = draftSystem(surface, scope, roles);
 	const previousId = previousSpec ? extractPreviousId(previousSpec, surface) : undefined;
+	const contextNote = describeDraftContext(surface, context);
 
 	let feedback: string[] = [];
 	let lastErrors: string[] = [];
@@ -316,7 +360,7 @@ export async function draftSpec(options: DraftSpecOptions): Promise<DraftSpecRes
 		const response = await model.generate({
 			purpose: 'draft',
 			system,
-			prompt: draftPrompt(request, feedback, answers, previousSpec, previousId),
+			prompt: draftPrompt(request, feedback, answers, previousSpec, previousId, contextNote),
 			schema: DRAFT_SCHEMA,
 		});
 		lastModel = response.model;

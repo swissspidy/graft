@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type DraftContext, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { wordpressA2UIFormat } from '../a2ui.ts';
 import { hostGuide } from '../guide.ts';
 import { ClarifyingQuestions } from './clarifying-questions.tsx';
@@ -36,6 +36,131 @@ Who sees it, what they see, and what they can do.
 
 - One observable behavior per line {#first-behavior}
 `;
+
+/** Builds a valid starter spec template tailored to a contextual screen/slot. */
+export function templateForContext(context?: DraftContext): string {
+	const slot = context?.slot;
+	if (!slot || slot === 'admin.page') {
+		const parent = typeof (context?.mountOptions?.menu as { parent?: unknown } | undefined)?.parent === 'string'
+			? (context!.mountOptions!.menu as { parent: string }).parent
+			: 'posts';
+		if (parent === 'posts') {
+			return TEMPLATE;
+		}
+		return TEMPLATE.replace('menu: { parent: posts, title: My page }', `menu: { parent: ${parent}, title: My page }`);
+	}
+	const postType = typeof context?.mountOptions?.post_type === 'string' && /^[a-z0-9_-]{1,64}$/.test(context.mountOptions.post_type)
+		? context.mountOptions.post_type
+		: undefined;
+	if (slot === 'dashboard.widget') {
+		return `---
+graft: 1
+id: my-dashboard-widget
+host: wordpress
+mount:
+  slot: dashboard.widget
+  title: My widget
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+What this Dashboard widget shows and what people can do from it.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	if (slot === 'posts.list.row-actions') {
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: ${postType}` : '';
+		return `---
+graft: 1
+id: my-row-action
+host: wordpress
+mount:
+  slot: posts.list.row-actions${postTypeLine}
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+When this row action appears on a row and what clicking it does.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	if (slot === 'post.editor.panel') {
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: ${postType}` : '';
+		return `---
+graft: 1
+id: my-editor-panel
+host: wordpress
+mount:
+  slot: post.editor.panel
+  title: My checklist${postTypeLine}
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+What this block editor sidebar panel checks or lets the writer do.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	return TEMPLATE;
+}
+
+export type AuthoringUrlIntent =
+	| { action: 'new'; context?: DraftContext }
+	| { action: 'edit'; specId: string };
+
+const SAFE_SLUG = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const SAFE_OPT = /^[a-z0-9_-]{1,64}$/;
+
+/** Parses contextual deep-link params (?action=new&slot=... or ?action=edit&spec=...) for Tools → Customizations. */
+export function parseAuthoringParams(search: string, surface: Surface | null): AuthoringUrlIntent | null {
+	const params = new URLSearchParams(search);
+	const action = params.get('action');
+	if (action === 'edit') {
+		const spec = params.get('spec') ?? '';
+		return SAFE_SLUG.test(spec) ? { action: 'edit', specId: spec } : null;
+	}
+	if (action === 'new') {
+		const rawSlot = params.get('slot') ?? '';
+		const slot = rawSlot && surface && Object.prototype.hasOwnProperty.call(surface.slots, rawSlot) ? rawSlot : undefined;
+		const postType = params.get('post_type') ?? '';
+		const parent = params.get('parent') ?? '';
+		const mountOptions: Record<string, unknown> = {};
+		if (slot && (slot === 'posts.list.row-actions' || slot === 'post.editor.panel') && SAFE_OPT.test(postType)) {
+			mountOptions.post_type = postType;
+		}
+		if (slot === 'admin.page' && SAFE_OPT.test(parent)) {
+			mountOptions.menu = { parent };
+		}
+		const screen = slot ? (surface?.slots[slot]?.title ?? slot) : undefined;
+		const context: DraftContext | undefined = slot
+			? {
+					slot,
+					...(screen ? { screen } : {}),
+					...(Object.keys(mountOptions).length > 0 ? { mountOptions } : {}),
+				}
+			: undefined;
+		return { action: 'new', ...(context ? { context } : {}) };
+	}
+	return null;
+}
 
 export interface StarterIdea {
 	label: string;
@@ -358,12 +483,14 @@ export interface AuthoringProps {
 	selfService?: string[];
 	/** The author's roles on the site: a customization of their own is shown to them as one of its audience. */
 	roles?: string[];
-	/** Optional starting spec source (e.g. from importing a spec-only file). */
+	/** Optional starting spec source (e.g. from importing a spec-only file or editing an existing customization). */
 	initialSource?: string;
-	/** Optional starting "Only for me" selection (preserved from import handoff). */
+	/** Optional starting "Only for me" selection (preserved from import/edit handoff). */
 	initialPersonal?: boolean;
 	/** Whether this spec was imported from outside (preserves import provenance in the change log). */
 	imported?: boolean;
+	/** Optional screen/slot context where the author clicked "Customize" (ADR 0022). */
+	initialContext?: DraftContext;
 }
 
 export function Authoring({
@@ -382,13 +509,15 @@ export function Authoring({
 	initialSource,
 	initialPersonal = false,
 	imported = false,
+	initialContext,
 }: AuthoringProps) {
+	const [activeContext, setActiveContext] = useState<DraftContext | undefined>(initialContext);
 	const [request, setRequest] = useState('');
 	const [drafting, setDrafting] = useState(false);
 	const [questions, setQuestions] = useState<ClarifyingQuestion[]>([]);
 	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
 	const [sourceVisible, setSourceVisible] = useState(Boolean(initialSource));
-	const [source, setSource] = useState(initialSource ?? TEMPLATE);
+	const [source, setSource] = useState(() => initialSource ?? templateForContext(initialContext));
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
@@ -424,7 +553,14 @@ export function Authoring({
 	// A customization for oneself is shown to its author as one of the roles its spec names: its checks ran as those.
 	const audience = validation.spec?.manifest.audience ?? [];
 	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
-	const ideas = useMemo(() => WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots), [surface.slots]);
+	const ideas = useMemo(() => {
+		const available = WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots);
+		const targetSlot = activeContext?.slot;
+		if (!targetSlot) {
+			return available;
+		}
+		return [...available.filter((idea) => idea.slot === targetSlot), ...available.filter((idea) => idea.slot !== targetSlot)];
+	}, [surface.slots, activeContext?.slot]);
 
 	const draft = async (answers?: DraftAnswer[]) => {
 		const isRefinement = Boolean(answers && answers.length > 0);
@@ -444,6 +580,7 @@ export function Authoring({
 				surface,
 				model: restModel,
 				...(personal ? { scope: 'user' as const, roles } : {}),
+				...(activeContext ? { context: activeContext } : {}),
 				...(isRefinement ? { answers, ...(hasSpec ? { previousSpec: previousSource } : {}) } : {}),
 			});
 			markAiReady();
@@ -625,6 +762,42 @@ export function Authoring({
 						)}
 					</span>
 				</Notice>
+			) : null}
+			{activeContext?.slot && Object.prototype.hasOwnProperty.call(surface.slots, activeContext.slot) ? (
+				<div
+					data-graft-context-banner={activeContext.slot}
+					style={{
+						display: 'flex',
+						alignItems: 'center',
+						justifyContent: 'space-between',
+						gap: 8,
+						padding: '8px 12px',
+						background: '#f0f6fc',
+						border: '1px solid #c5d9ed',
+						borderRadius: 6,
+						fontSize: 13,
+						color: '#0a4b78',
+					}}
+				>
+					<span>
+						Targeting <strong>{surface.slots[activeContext.slot]?.title ?? activeContext.slot}</strong>
+						{typeof activeContext.mountOptions?.post_type === 'string' ? ` (${activeContext.mountOptions.post_type})` : ''}
+					</span>
+					<Button
+						variant="tertiary"
+						size="compact"
+						disabled={working}
+						onClick={() => {
+							setActiveContext(undefined);
+							if (!hasSpec) {
+								setSource(TEMPLATE);
+								setDebounced(TEMPLATE);
+							}
+						}}
+					>
+						Any location
+					</Button>
+				</div>
 			) : null}
 			<div
 				data-graft-describe-box=""
