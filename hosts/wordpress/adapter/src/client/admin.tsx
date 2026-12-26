@@ -16,6 +16,7 @@ import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
 import { AdvancedSettings } from './advanced-settings.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
+import { forkSpecSource, ProposalsPanel, ProposeForm } from './proposals.tsx';
 import { registerGraftWebMcp } from './webmcp.ts';
 
 /**
@@ -118,6 +119,8 @@ function Version({
 	version,
 	config,
 	onEvent,
+	onFork,
+	onPropose,
 	onExport,
 	onPromote,
 	busy,
@@ -129,6 +132,8 @@ function Version({
 	version: VersionRecord;
 	config: AdminConfig;
 	onEvent(event: string): void;
+	onFork?: () => void;
+	onPropose?: () => void;
 	onExport(): void;
 	onPromote?: () => void;
 	busy: boolean;
@@ -260,6 +265,16 @@ function Version({
 						{action.label}
 					</Button>
 				))}
+				{onFork ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onFork}>
+						Fork
+					</Button>
+				) : null}
+				{onPropose ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onPropose}>
+						Propose for site
+					</Button>
+				) : null}
 				{onPromote ? (
 					<Button variant="secondary" isBusy={busy} disabled={busy} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
 						Promote to site-wide
@@ -305,6 +320,8 @@ function App({ config }: { config: AdminConfig }) {
 	const [busy, setBusy] = useState<string | null>(null);
 	const [authoring, setAuthoring] = useState(false);
 	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
+	const [proposing, setProposing] = useState<{ source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
+	const [proposalsRefresh, setProposalsRefresh] = useState(0);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
@@ -598,6 +615,38 @@ function App({ config }: { config: AdminConfig }) {
 					</CardBody>
 				</Card>
 			) : null}
+			{config.surface && proposing ? (
+				<ProposeForm
+					surface={config.surface}
+					initialSource={proposing.source}
+					heading={proposing.heading}
+					{...(proposing.targetSpecId ? { targetSpecId: proposing.targetSpecId } : {})}
+					{...(proposing.fromSpecId ? { fromSpecId: proposing.fromSpecId } : {})}
+					onCancel={() => setProposing(null)}
+					onSubmitted={(proposal) => {
+						setProposing(null);
+						setProposalsRefresh((n) => n + 1);
+						const message = `Submitted proposal for "${proposal.title}". An administrator will review it.`;
+						setSaved({ message, status: 'success' });
+						notify(message, 'success');
+					}}
+				/>
+			) : null}
+			{config.surface && config.policy.authoring ? (
+				<ProposalsPanel
+					admin={admin}
+					scopes={config.scopes}
+					refreshKey={proposalsRefresh}
+					onNotify={notify}
+					onAccepted={({ version }) => {
+						void load();
+						if (version.state === 'draft') {
+							setAuthoringHandoff({ source: version.source, personal: false, imported: false });
+							setAuthoring(true);
+						}
+					}}
+				/>
+			) : null}
 			{specs === null ? <Spinner /> : null}
 			{specs?.length === 0 ? <p>{admin ? 'No customizations yet.' : 'You have not written any yet.'}</p> : null}
 			{specs?.map((spec) => {
@@ -635,6 +684,33 @@ function App({ config }: { config: AdminConfig }) {
 											managed={spec.managed_by !== null}
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
+											{...(config.surface && config.policy.authoring && spec.managed_by === null
+												? {
+														onFork: () => {
+															setImporting(false);
+															setProposing(null);
+															setAuthoringHandoff({
+																source: forkSpecSource(version.source, (specs ?? []).map((s) => s.spec_id)),
+																personal: !admin || spec.scope?.type === 'user',
+																imported: false,
+															});
+															setAuthoring(true);
+														},
+													}
+												: {})}
+											{...(!admin && config.surface && config.policy.authoring && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
+												? {
+														onPropose: () => {
+															setImporting(false);
+															setAuthoring(false);
+															setProposing({
+																source: version.source,
+																heading: `Propose "${spec.title}" for the site`,
+																fromSpecId: spec.spec_id,
+															});
+														},
+													}
+												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
 												? { onPromote: () => void onPromote(spec) }

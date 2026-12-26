@@ -35,6 +35,9 @@ const verbs: Record<string, string> = {
 	submit: 'submitted',
 	imported: 'imported',
 	promoted: 'promoted to site-wide',
+	proposal_submitted: 'proposed a change to',
+	proposal_accepted: 'accepted a proposal for',
+	proposal_declined: 'declined a proposal for',
 };
 
 /** What an entry says, in one sentence. */

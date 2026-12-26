@@ -2214,6 +2214,167 @@ check(
 	)
 );
 
+// Forking visible specs and spec proposals (ADR 0022).
+wp_set_current_user( $admin );
+$prop_target_source = "---\ngraft: 1\nid: prop-target\nhost: wordpress\nmount:\n  slot: dashboard.widget\n  title: Prop target\naudience: [editor, administrator]\npermissions:\n  - posts:read\n---\n\n# Prop target\n\nLists pending posts.\n\n## Acceptance criteria\n\n- Pending posts are shown {#pending}\n";
+$prop_target_manifest = array(
+	'graft'       => 1,
+	'id'          => 'prop-target',
+	'host'        => 'wordpress',
+	'mount'       => array(
+		'slot'  => 'dashboard.widget',
+		'title' => 'Prop target',
+	),
+	'audience'    => array( 'editor', 'administrator' ),
+	'permissions' => array( 'posts:read' ),
+);
+$prop_target_v1 = Graft\create_version(
+	array(
+		'source'   => $prop_target_source,
+		'manifest' => $prop_target_manifest,
+		'title'    => 'Prop target',
+	)
+);
+$prop_target_build = array(
+	'graft'      => 1,
+	'spec'       => array(
+		'id'   => 'prop-target',
+		'hash' => $prop_target_v1['hash'],
+	),
+	'surface'    => array(
+		'host'        => 'wordpress',
+		'hostVersion' => $known['hostVersion'],
+		'hash'        => $known['hash'],
+	),
+	'mount'      => $prop_target_manifest['mount'],
+	'data'       => (object) array(),
+	'ui'         => array(
+		'protocol'   => Graft\UI_PROTOCOL,
+		'catalogId'  => 'graft:wordpress',
+		'components' => array(),
+	),
+	'events'     => (object) array(),
+	'checks'     => array(),
+	'refs'       => array(
+		'slot'         => 'dashboard.widget',
+		'capabilities' => array(),
+		'scopes'       => array( 'posts:read' ),
+		'catalog'      => (object) array(),
+	),
+	'provenance' => array( 'compiler' => 'smoke' ),
+);
+Graft\attach_build( 'prop-target', 1, $prop_target_build, array( 'passed' => true ) );
+Graft\approve_version( 'prop-target', 1 );
+
+// Editor in audience can read active site-wide spec for forking; contributor outside audience cannot.
+wp_set_current_user( $editor );
+$prop_read_ed = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check(
+	'editor in audience can read active site-wide spec source without builds or grants',
+	200 === $prop_read_ed['status'] && $prop_target_source === ( $prop_read_ed['data']['source'] ?? '' ) && ! isset( $prop_read_ed['data']['builds'] ) && ! isset( $prop_read_ed['data']['grant'] ),
+	$prop_read_ed
+);
+
+wp_set_current_user( $contributor );
+$prop_read_contrib = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check( 'contributor outside audience cannot read site-wide spec', 403 === $prop_read_contrib['status'], $prop_read_contrib );
+
+wp_set_current_user( $subscriber );
+$prop_read_sub = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check( 'subscriber cannot read specs or submit proposals', 403 === $prop_read_sub['status'], $prop_read_sub );
+
+// Editor submits an edit proposal requesting a new scope (posts.status:write).
+wp_set_current_user( $editor );
+$prop_edited_source = str_replace( "  - posts:read\n", "  - posts:read\n  - posts.status:write\n", $prop_target_source );
+$prop_edited_manifest = $prop_target_manifest;
+$prop_edited_manifest['permissions'] = array( 'posts:read', 'posts.status:write' );
+$prop_created = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Add one-click approval for editors.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_id = (int) ( $prop_created['data']['id'] ?? 0 );
+check(
+	'editor submits edit proposal with new_scopes computed and nothing activated',
+	201 === $prop_created['status']
+		&& $prop_id > 0
+		&& 'open' === ( $prop_created['data']['status'] ?? '' )
+		&& array( 'posts.status:write' ) === ( $prop_created['data']['new_scopes'] ?? array() )
+		&& 1 === (int) ( $prop_created['data']['base_version'] ?? 0 ),
+	$prop_created
+);
+
+// Contributor sees none of editor's proposals; editor cannot accept own proposal.
+wp_set_current_user( $contributor );
+$prop_list_contrib = rest( 'GET', '/graft/v1/proposals' );
+check( 'other non-admins do not see another user proposals', 200 === $prop_list_contrib['status'] && array() === $prop_list_contrib['data'], $prop_list_contrib );
+
+wp_set_current_user( $editor );
+$prop_ed_accept = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check( 'non-admin cannot accept a proposal', 403 === $prop_ed_accept['status'], $prop_ed_accept );
+
+// Admin sees and accepts the proposal: creates draft v2 on prop-target, keeping v1 active until compiled/verified/approved.
+wp_set_current_user( $admin );
+$prop_list_admin = rest( 'GET', '/graft/v1/proposals' );
+check( 'admin lists submitted proposals', 200 === $prop_list_admin['status'] && count( $prop_list_admin['data'] ) >= 1, $prop_list_admin );
+
+$prop_accepted = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check(
+	'admin accepting proposal creates site-wide draft version without granting newly requested scopes',
+	200 === $prop_accepted['status']
+		&& 'accepted' === ( $prop_accepted['data']['proposal']['status'] ?? '' )
+		&& 'draft' === ( $prop_accepted['data']['version']['state'] ?? '' )
+		&& 2 === (int) ( $prop_accepted['data']['version']['version'] ?? 0 )
+		&& ! in_array( 'posts.status:write', (array) ( $prop_accepted['data']['version']['grant']['scopes'] ?? array() ), true ),
+	$prop_accepted
+);
+
+$prop_accept_twice = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check( 'decided proposal cannot be accepted again', 409 === $prop_accept_twice['status'], $prop_accept_twice );
+
+// Editor submits a second proposal and withdraws it; submits a third and admin declines it.
+wp_set_current_user( $editor );
+$prop_w = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Withdraw test.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_w_id = (int) ( $prop_w['data']['id'] ?? 0 );
+$prop_withdrawn = rest( 'POST', '/graft/v1/proposals/' . $prop_w_id . '/withdraw' );
+check( 'author can withdraw own open proposal', 200 === $prop_withdrawn['status'] && 'withdrawn' === ( $prop_withdrawn['data']['status'] ?? '' ), $prop_withdrawn );
+
+$prop_d = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Decline test.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_d_id = (int) ( $prop_d['data']['id'] ?? 0 );
+wp_set_current_user( $admin );
+$prop_declined = rest( 'POST', '/graft/v1/proposals/' . $prop_d_id . '/decline', array( 'reason' => 'Not needed yet.' ) );
+check(
+	'admin can decline a proposal with a reason',
+	200 === $prop_declined['status'] && 'declined' === ( $prop_declined['data']['status'] ?? '' ) && 'Not needed yet.' === ( $prop_declined['data']['decision_note'] ?? '' ),
+	$prop_declined
+);
+
 global $wp_version;
 echo wp_json_encode(
 	array(
