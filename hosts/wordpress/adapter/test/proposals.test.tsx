@@ -103,6 +103,11 @@ describe('forkSpecSource', () => {
 		const commented = forkSpecSource(baseSpec.replace('id: review-queue', 'id: review-queue # shared'));
 		expect(commented).toContain('id: review-queue-fork # shared');
 
+		const withBom = forkSpecSource(`\uFEFF${baseSpec}`);
+		expect(withBom).not.toBeNull();
+		expect(withBom?.startsWith('---\n')).toBe(true);
+		expect(withBom).toContain('id: review-queue-fork');
+
 		expect(forkSpecSource('no frontmatter here')).toBeNull();
 		expect(forkSpecSource('---\ngraft: 1\n---\n# Missing id\n')).toBeNull();
 	});

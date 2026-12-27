@@ -358,7 +358,7 @@ function create_version( array $args ) {
 		$stored = get_json_meta( $spec->ID, '_graft_scope' );
 		$mine   = 'user' === ( $stored['type'] ?? '' ) && (int) $spec->post_author === get_current_user_id();
 		if ( ! $admin && ! $mine ) {
-			return new WP_Error( 'graft_forbidden', __( 'You cannot change this customization.', 'graft' ), array( 'status' => 403 ) );
+			return new WP_Error( 'graft_forbidden', __( 'This customization id is unavailable or cannot be changed by your account. Choose a different id in the spec frontmatter and try again.', 'graft' ), array( 'status' => 403 ) );
 		}
 		if ( ( $stored['type'] ?? 'org' ) !== $scope['type'] ) {
 			return new WP_Error( 'graft_id_in_use', __( 'This id is already used by a customization with another scope.', 'graft' ), array( 'status' => 409 ) );
