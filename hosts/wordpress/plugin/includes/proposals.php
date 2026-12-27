@@ -460,6 +460,8 @@ function release_proposal_submit_lock( int $owner ): void {
 /**
  * Atomically transitions a pending proposal to 'open' in a single SQL UPDATE
  * only if the author currently has fewer than $limit open proposals.
+ * On MySQL, also requires IS_USED_LOCK() = CONNECTION_ID() inside the UPDATE
+ * so a silent wpdb reconnect (which drops GET_LOCK) cannot open a proposal.
  *
  * @param int $post_id Proposal post id.
  * @param int $owner   Author user id.
@@ -468,6 +470,15 @@ function release_proposal_submit_lock( int $owner ): void {
  */
 function open_proposal_within_limit( int $post_id, int $owner, int $limit ): bool {
 	global $wpdb;
+	$lock_clause = '';
+	$args        = array( $post_id );
+	if ( $wpdb->dbh instanceof \mysqli ) {
+		$lock_clause = 'AND IS_USED_LOCK(%s) = CONNECTION_ID()';
+		$args[]      = proposal_submit_lock_name( $owner );
+	}
+	$args[]  = PROPOSAL_POST_TYPE;
+	$args[]  = $owner;
+	$args[]  = $limit;
 	$updated = $wpdb->query(
 		$wpdb->prepare(
 			"UPDATE {$wpdb->postmeta}
@@ -475,6 +486,7 @@ function open_proposal_within_limit( int $post_id, int $owner, int $limit ): boo
 			WHERE post_id = %d
 				AND meta_key = '_graft_proposal_status'
 				AND meta_value = 'pending'
+				{$lock_clause}
 				AND (
 					SELECT cnt FROM (
 						SELECT COUNT(*) AS cnt
@@ -487,10 +499,7 @@ function open_proposal_within_limit( int $post_id, int $owner, int $limit ): boo
 							AND pm.meta_value = 'open'
 					) AS graft_open_count
 				) < %d",
-			$post_id,
-			PROPOSAL_POST_TYPE,
-			$owner,
-			$limit
+			...$args
 		)
 	);
 	wp_cache_delete( $post_id, 'post_meta' );
