@@ -57,8 +57,9 @@ export function diffSpecLines(before: string, after: string): DiffLine[] {
  * Returns null if the spec has no valid frontmatter id to rewrite.
  */
 export function forkSpecSource(source: string, takenIds: Iterable<string> = []): string | null {
+	const normalized = source.replace(/^\uFEFF/, '');
 	const taken = new Set(takenIds);
-	const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+	const match = normalized.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 	if (!match) {
 		return null;
 	}
@@ -81,7 +82,7 @@ export function forkSpecSource(source: string, takenIds: Iterable<string> = []):
 	if (updatedFrontmatter === frontmatter) {
 		return null;
 	}
-	return source.replace(match[0], `---\n${updatedFrontmatter}\n---`);
+	return normalized.replace(match[0], `---\n${updatedFrontmatter}\n---`);
 }
 
 export interface ProposalRecord {

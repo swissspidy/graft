@@ -377,12 +377,22 @@ function App({ config }: { config: AdminConfig }) {
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
 
+	const cancelPendingFork = useCallback(() => {
+		setPendingForkSpec((current) => {
+			if (current !== null) {
+				clearAuthoringUrlParams();
+			}
+			return null;
+		});
+	}, []);
+
 	const openEdit = useCallback(
 		(target: SpecRecord, version: VersionRecord) => {
 			const otherOwner =
 				target.scope?.type === 'user' && target.owner !== undefined && config.userId !== undefined && target.owner !== config.userId
 					? target.owner_name || 'its owner'
 					: undefined;
+			cancelPendingFork();
 			setImporting(false);
 			setProposing(null);
 			setAuthoringHandoff({
@@ -397,7 +407,7 @@ function App({ config }: { config: AdminConfig }) {
 			});
 			setAuthoring(true);
 		},
-		[config.userId],
+		[cancelPendingFork, config.userId],
 	);
 
 	useEffect(() => {
@@ -416,6 +426,7 @@ function App({ config }: { config: AdminConfig }) {
 
 	const openFork = useCallback(
 		(source: string, personal: boolean, extraTaken: string[] = []) => {
+			cancelPendingFork();
 			const taken = [...(specs ?? []).map((s) => s.spec_id), ...extraTaken];
 			const forked = forkSpecSource(source, taken);
 			if (!forked) {
@@ -434,7 +445,7 @@ function App({ config }: { config: AdminConfig }) {
 			});
 			setAuthoring(true);
 		},
-		[notify, specs],
+		[cancelPendingFork, notify, specs],
 	);
 
 	const load = useCallback(async () => {
@@ -479,19 +490,20 @@ function App({ config }: { config: AdminConfig }) {
 			return;
 		}
 		let cancelled = false;
+		const startSession = sessionRef.current;
 		void (async () => {
 			try {
 				const record = await apiFetch<{ spec_id: string; source: string; scope?: SpecScope }>({
 					path: `/graft/v1/specs/${encodeURIComponent(pendingForkSpec)}/spec`,
 				});
-				if (cancelled) {
+				if (cancelled || sessionRef.current !== startSession) {
 					return;
 				}
 				clearAuthoringUrlParams();
 				setPendingForkSpec(null);
 				openFork(record.source, !admin || record.scope?.type === 'user', [record.spec_id]);
 			} catch (e) {
-				if (cancelled) {
+				if (cancelled || sessionRef.current !== startSession) {
 					return;
 				}
 				clearAuthoringUrlParams();
@@ -692,6 +704,7 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
+							cancelPendingFork();
 							setProposing(null);
 							setAuthoringHandoff({ session: nextSession() });
 							setAuthoring(true);
@@ -700,7 +713,13 @@ function App({ config }: { config: AdminConfig }) {
 						New customization
 					</Button>
 					{importsAllowed ? (
-						<Button variant="secondary" onClick={() => setImporting(true)}>
+						<Button
+							variant="secondary"
+							onClick={() => {
+								cancelPendingFork();
+								setImporting(true);
+							}}
+						>
 							Import
 						</Button>
 					) : null}
@@ -720,6 +739,7 @@ function App({ config }: { config: AdminConfig }) {
 							roles={config.roles ?? []}
 							{...(config.browserVerification ? { startVerifier } : {})}
 							onOpenInEditor={(source, personal) => {
+								cancelPendingFork();
 								setImporting(false);
 								setProposing(null);
 								setAuthoringHandoff({ session: nextSession(), source, personal, imported: true });
@@ -810,6 +830,7 @@ function App({ config }: { config: AdminConfig }) {
 					onAccepted={({ version }) => {
 						void load();
 						if (version.state === 'draft') {
+							cancelPendingFork();
 							setImporting(false);
 							setProposing(null);
 							setAuthoringHandoff({
@@ -829,6 +850,7 @@ function App({ config }: { config: AdminConfig }) {
 					onNotify={notify}
 					onFork={(shared) => openFork(shared.source, true, [shared.spec_id])}
 					onProposeEdit={(shared) => {
+						cancelPendingFork();
 						setImporting(false);
 						setAuthoring(false);
 						setProposing({
@@ -887,6 +909,7 @@ function App({ config }: { config: AdminConfig }) {
 											{...(!admin && config.surface && config.policy.authoring && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
 												? {
 														onPropose: () => {
+															cancelPendingFork();
 															setImporting(false);
 															setAuthoring(false);
 															setProposing({
