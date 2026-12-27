@@ -2214,6 +2214,137 @@ check(
 	)
 );
 
+// Agent-readable plain-text and JSON discovery (ADR 0022).
+wp_set_current_user( 0 );
+$disc_anon = rest( 'GET', '/graft/v1/discover' );
+check( 'unauthenticated visitor cannot reach /graft/v1/discover', 401 === $disc_anon['status'] || 403 === $disc_anon['status'], $disc_anon );
+
+wp_set_current_user( $subscriber );
+$disc_sub = rest( 'GET', '/graft/v1/discover' );
+check( 'subscriber cannot reach /graft/v1/discover and gets no discovery link', 403 === $disc_sub['status'] && null === Graft\discovery_link_url(), $disc_sub );
+
+wp_set_current_user( $admin );
+$disc_admin = rest( 'GET', '/graft/v1/discover' );
+$disc_admin_paths = array_map(
+	static function ( array $ep ): string {
+		return (string) ( $ep['path'] ?? '' );
+	},
+	(array) ( $disc_admin['data']['endpoints'] ?? array() )
+);
+$disc_current_hash = (string) ( Graft\current_surface()['hash'] ?? '' );
+check(
+	'admin receives structured discovery JSON with surface, admin endpoints, MCP abilities, and plain-English help',
+	200 === $disc_admin['status']
+		&& 1 === ( $disc_admin['data']['graft'] ?? null )
+		&& 'wordpress' === ( $disc_admin['data']['host'] ?? '' )
+		&& '' !== $disc_current_hash
+		&& $disc_current_hash === ( $disc_admin['data']['surface']['hash'] ?? '' )
+		&& 'admin' === ( $disc_admin['data']['user']['role'] ?? '' )
+		&& in_array( '/graft/v1/audit', $disc_admin_paths, true )
+		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'Site-wide activation and non-self-service permission grants require human approval' )
+		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'activate automatically when a verified build is attached' )
+		&& null !== Graft\discovery_link_url(),
+	$disc_admin
+);
+
+wp_set_current_user( $editor );
+$disc_editor = rest( 'GET', '/graft/v1/discover' );
+$disc_editor_paths = array_map(
+	static function ( array $ep ): string {
+		return (string) ( $ep['path'] ?? '' );
+	},
+	(array) ( $disc_editor['data']['endpoints'] ?? array() )
+);
+check(
+	'editor receives personal discovery JSON with selfServiceScopes, dailyGenerateRemaining, and no admin-only endpoints',
+	200 === $disc_editor['status']
+		&& 'personal' === ( $disc_editor['data']['user']['role'] ?? '' )
+		&& is_array( $disc_editor['data']['user']['selfServiceScopes'] ?? null )
+		&& is_int( $disc_editor['data']['user']['dailyGenerateRemaining'] ?? null )
+		&& ! in_array( '/graft/v1/audit', $disc_editor_paths, true )
+		&& false !== strpos( (string) ( $disc_editor['data']['help'] ?? '' ), 'site administrators can still inspect stored specs and builds' )
+		&& null !== Graft\discovery_link_url(),
+	$disc_editor
+);
+
+$disc_text_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_text_req->set_header( 'Accept', 'text/plain' );
+$disc_text_res = rest_do_request( $disc_text_req );
+check(
+	'Accept: text/plain returns plain-English discovery guide with text/plain header',
+	200 === $disc_text_res->get_status()
+		&& is_string( $disc_text_res->get_data() )
+		&& false !== strpos( (string) $disc_text_res->get_data(), 'Graft on wordpress' )
+		&& false !== strpos( (string) ( $disc_text_res->get_headers()['Content-Type'] ?? '' ), 'text/plain' ),
+	array( $disc_text_res->get_status(), $disc_text_res->get_headers(), $disc_text_res->get_data() )
+);
+
+$disc_param_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_param_req->set_header( 'Accept', 'application/json' );
+$disc_param_req->set_param( 'format', 'text' );
+$disc_param_res = rest_do_request( $disc_param_req );
+$disc_json_override_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_json_override_req->set_header( 'Accept', 'text/plain' );
+$disc_json_override_req->set_param( 'format', 'json' );
+$disc_json_override_res = rest_do_request( $disc_json_override_req );
+check(
+	'?format=text and ?format=json override Accept headers',
+	200 === $disc_param_res->get_status()
+		&& is_string( $disc_param_res->get_data() )
+		&& false !== strpos( (string) $disc_param_res->get_data(), 'Signed in as: personal author' )
+		&& 200 === $disc_json_override_res->get_status()
+		&& is_array( $disc_json_override_res->get_data() ),
+	array( $disc_param_res->get_status(), $disc_json_override_res->get_status() )
+);
+
+$disc_q0_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_req->set_header( 'Accept', 'text/plain;q=0, application/json;q=1' );
+$disc_q0_res = rest_do_request( $disc_q0_req );
+
+$disc_q0_wild_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_wild_req->set_header( 'Accept', 'text/plain;q=0, */*;q=0.5' );
+$disc_q0_wild_res = rest_do_request( $disc_q0_wild_req );
+
+$disc_q0_md_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_md_req->set_header( 'Accept', 'text/plain;q=0, text/markdown;q=1' );
+$disc_q0_md_res = rest_do_request( $disc_q0_md_req );
+
+$disc_md_only_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_md_only_req->set_header( 'Accept', 'text/markdown' );
+$disc_md_only_res = rest_do_request( $disc_md_only_req );
+
+$disc_md_excl_wild_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_md_excl_wild_req->set_header( 'Accept', 'text/markdown;q=0, text/*;q=0.8' );
+$disc_md_excl_wild_res = rest_do_request( $disc_md_excl_wild_req );
+
+$disc_q_text_hi_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q_text_hi_req->set_header( 'Accept', 'application/json;q=0.5, text/plain;q=0.9' );
+$disc_q_text_hi_res = rest_do_request( $disc_q_text_hi_req );
+
+$disc_q_json_hi_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q_json_hi_req->set_header( 'Accept', 'text/plain;q=0.5, application/json;q=0.9' );
+$disc_q_json_hi_res = rest_do_request( $disc_q_json_hi_req );
+
+check(
+	'Accept negotiation honors RFC 9110 quality values and excludes q=0',
+	200 === $disc_q0_res->get_status() && is_array( $disc_q0_res->get_data() )
+		&& 200 === $disc_q0_wild_res->get_status() && is_array( $disc_q0_wild_res->get_data() )
+		&& 200 === $disc_q0_md_res->get_status() && is_array( $disc_q0_md_res->get_data() )
+		&& 200 === $disc_md_only_res->get_status() && is_string( $disc_md_only_res->get_data() )
+		&& 200 === $disc_md_excl_wild_res->get_status() && is_string( $disc_md_excl_wild_res->get_data() )
+		&& 200 === $disc_q_text_hi_res->get_status() && is_string( $disc_q_text_hi_res->get_data() )
+		&& 200 === $disc_q_json_hi_res->get_status() && is_array( $disc_q_json_hi_res->get_data() ),
+	array(
+		gettype( $disc_q0_res->get_data() ),
+		gettype( $disc_q0_wild_res->get_data() ),
+		gettype( $disc_q0_md_res->get_data() ),
+		gettype( $disc_md_only_res->get_data() ),
+		gettype( $disc_md_excl_wild_res->get_data() ),
+		gettype( $disc_q_text_hi_res->get_data() ),
+		gettype( $disc_q_json_hi_res->get_data() ),
+	)
+);
+
 // Contextual authoring (ADR 0022).
 require_once ABSPATH . 'wp-admin/includes/class-wp-screen.php';
 require_once ABSPATH . 'wp-admin/includes/screen.php';

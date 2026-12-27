@@ -1,6 +1,6 @@
 # ADR 0022: Contextual authoring, spec proposals, and agent discovery
 
-- Status: Accepted (sections 1 and 2 implemented; section 3 planned in follow-up PR #121)
+- Status: Accepted
 - Date: 2026-12-26
 - Builds on: [ADR 0002](0002-authoring-and-operations.md), [ADR 0014](0014-customizations-of-ones-own.md), [ADR 0020](0020-mcp-ai-capabilities-and-nightly.md), [ADR 0021](0021-site-offered-customizations.md)
 
@@ -34,7 +34,7 @@ None of these require giving up Graft's invariants: builds stay declarative A2UI
   - Proposers can list their own proposals and statuses (`open`, `accepted`, `declined`); administrators see all open proposals in **Tools → Customizations** with a line diff against the current spec and a highlight of any newly requested scopes.
   - Accepting a proposal (`POST /graft/v1/proposals/:id/accept`) creates a new draft version on the target site-wide customization (or a new site-wide spec) and opens it for the administrator's normal compile, verify, and human approval flow. Declining (`POST /graft/v1/proposals/:id/decline`) records an optional reason. Both are written to `graft_change_log`.
 
-### 3. Agent-readable plain-text and JSON discovery (planned follow-up)
+### 3. Agent-readable plain-text and JSON discovery
 
 - **Host-agnostic guide formatter in `@swissspidy/graft-core`.** `formatDiscoveryGuide()` renders a concise plain-English orientation document from a structured `DiscoveryDocument` (host, surface hash, slots, scopes, policy summary, endpoints, MCP abilities, and current user role/limits), so every host and the CLI present the same structure.
 - **Authenticated discovery endpoint in WordPress (`GET /graft/v1/discover`).**

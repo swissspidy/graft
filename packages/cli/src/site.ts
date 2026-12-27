@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashSpec, validateBuild, validateSpec, type Build, type Surface, type Verification } from '@swissspidy/graft-core';
+import { hashSpec, validateBuild, validateSpec, type Build, type DiscoveryDocument, type Surface, type Verification } from '@swissspidy/graft-core';
 import { hostFormat } from './hosts.ts';
 
 /** A WordPress site with the Graft plugin, reached with an application password. */
@@ -27,8 +27,33 @@ interface SpecRecord {
 
 const FETCH_TIMEOUT_MS = 30_000;
 
+function isLoopbackHost(hostname: string): boolean {
+	const host = hostname.toLowerCase();
+	if (host === 'localhost' || host === '::1' || host === '[::1]') {
+		return true;
+	}
+	return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function assertSafeSiteUrl(rawUrl: string): void {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error(`Invalid site URL: ${rawUrl}`);
+	}
+	if (parsed.protocol === 'https:') {
+		return;
+	}
+	if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) {
+		return;
+	}
+	throw new Error(`Refusing to send WordPress credentials over insecure URL (${rawUrl}). Use https:// (http:// is only allowed for localhost/loopback).`);
+}
+
 /** Calls the site's REST API (through ?rest_route=, which works without pretty permalinks). */
 export async function siteFetch<T>(site: Site, route: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+	assertSafeSiteUrl(site.url);
 	const url = `${site.url.replace(/\/$/, '')}/?rest_route=${encodeURIComponent(route)}`;
 	const response = await fetch(url, {
 		method: init.method ?? 'GET',
@@ -188,3 +213,12 @@ export async function sitePull(site: Site, dir: string): Promise<string[]> {
 	}
 	return written;
 }
+
+/**
+ * Fetches the authenticated agent discovery document from a WordPress site
+ * (`GET /graft/v1/discover`, ADR 0022).
+ */
+export async function siteDiscover(site: Site): Promise<DiscoveryDocument & { help?: string }> {
+	return siteFetch<DiscoveryDocument & { help?: string }>(site, '/graft/v1/discover');
+}
+

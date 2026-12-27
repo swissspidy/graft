@@ -10,8 +10,8 @@ import { canaryCommand } from './canary.ts';
 import { compileFile } from './compile.ts';
 import { geminiModel } from './gemini.ts';
 import { emdashSiteInstall, emdashSitePull, emdashSiteVerify } from './site-emdash.ts';
-import { sitePull, siteVerify, type Site } from './site.ts';
-import { formatCanaryReport, type ModelClient } from '@swissspidy/graft-core';
+import { siteDiscover, sitePull, siteVerify, type Site } from './site.ts';
+import { formatCanaryReport, formatDiscoveryGuide, type ModelClient } from '@swissspidy/graft-core';
 import { formatBuildDiagnostic } from './format.ts';
 import { formatVerification, verifyFiles } from './verify.ts';
 import { formatResults, loadSurface, validateFiles } from './validate.ts';
@@ -68,6 +68,7 @@ Commands:
     --model <id>       Model for --regenerate (default: ${DEFAULT_MODEL})
     --out <dir>        Write upgraded builds and report.json
     --json             Print the report as JSON
+  site discover        Print a WordPress site's plain-English or JSON Graft discovery guide
   site verify          Verify a site's unverified builds (e.g. built in wp-admin) and send the results
   site pull            Export a site's active customizations as a canary corpus tenant
   site install <spec> <build>
@@ -325,8 +326,8 @@ export async function main(argv: string[]): Promise<number> {
 			console.log(USAGE);
 			return 0;
 		}
-		if (action !== 'verify' && action !== 'pull' && action !== 'install') {
-			console.error('graft site: use "verify", "pull" or "install".');
+		if (action !== 'discover' && action !== 'verify' && action !== 'pull' && action !== 'install') {
+			console.error('graft site: use "discover", "verify", "pull" or "install".');
 			return 2;
 		}
 		const { values, positionals } = parseArgs({
@@ -359,6 +360,19 @@ export async function main(argv: string[]): Promise<number> {
 		if (values.token && (values.user || values.password)) {
 			console.error('graft site: pass either --token (EmDash) or --user and --password (WordPress), not both.');
 			return 2;
+		}
+		if (action === 'discover') {
+			if (positionals.length > 0) {
+				console.error('graft site discover: unexpected positional arguments.');
+				return 2;
+			}
+			if (!wordpress) {
+				console.error('graft site discover: pass --site, --user and --password (WordPress).');
+				return 2;
+			}
+			const doc = await siteDiscover(wordpress);
+			console.log(values.json ? JSON.stringify(doc, null, 2) : (doc.help ?? formatDiscoveryGuide(doc)).trimEnd());
+			return 0;
 		}
 		if (action === 'verify') {
 			if (positionals.length > 0) {
