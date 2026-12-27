@@ -125,6 +125,7 @@ function Version({
 	editDisabled = false,
 	onExport,
 	onPromote,
+	promoteDisabled = false,
 	busy,
 	managed,
 	own = false,
@@ -138,6 +139,7 @@ function Version({
 	editDisabled?: boolean;
 	onExport(): void;
 	onPromote?: () => void;
+	promoteDisabled?: boolean;
 	busy: boolean;
 	managed: boolean;
 	own?: boolean;
@@ -273,7 +275,7 @@ function Version({
 					</Button>
 				) : null}
 				{onPromote ? (
-					<Button variant="secondary" isBusy={busy} disabled={busy} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
+					<Button variant="secondary" isBusy={busy} disabled={busy || promoteDisabled} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
 						Promote to site-wide
 					</Button>
 				) : null}
@@ -411,7 +413,12 @@ function App({ config }: { config: AdminConfig }) {
 		clearAuthoringUrlParams();
 		const target = specs.find((item) => item.spec_id === pendingEditSpec);
 		setPendingEditSpec(null);
-		if (!target || target.managed_by !== null) {
+		if (!target) {
+			notify(`Could not open "${pendingEditSpec}" for editing: customization not found.`, 'info');
+			return;
+		}
+		if (target.managed_by !== null) {
+			notify(`Cannot edit "${target.title}": it is managed by ${target.managed_by}.`, 'info');
 			return;
 		}
 		const version =
@@ -419,10 +426,11 @@ function App({ config }: { config: AdminConfig }) {
 			target.versions.find((v) => !['archived', 'superseded'].includes(v.state)) ??
 			target.versions[0];
 		if (!version) {
+			notify(`Could not open "${target.title}" for editing: no editable version was found.`, 'info');
 			return;
 		}
 		openEdit(target, version);
-	}, [openEdit, pendingEditSpec, specs]);
+	}, [notify, openEdit, pendingEditSpec, specs]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
 	const startVerifier = useCallback(async () => {
@@ -741,7 +749,7 @@ function App({ config }: { config: AdminConfig }) {
 												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
-												? { onPromote: () => void onPromote(spec) }
+												? { onPromote: () => void onPromote(spec), promoteDisabled: authoring && authoringHandoff?.editingSpecId === spec.spec_id }
 												: {})}
 										/>
 									</div>

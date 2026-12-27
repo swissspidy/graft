@@ -50,12 +50,13 @@ function can_edit_spec( string $spec_id ): bool {
 		$versions = get_version_posts( $spec );
 		$version  = $versions[0] ?? null;
 	}
-	if ( $version ) {
-		$manifest = get_json_meta( $version->ID, '_graft_manifest' );
-		$slot     = (string) ( $manifest['mount']['slot'] ?? '' );
-		if ( '' !== $slot && ! policy_allows_slot( $slot ) ) {
-			return false;
-		}
+	if ( ! $version ) {
+		return false;
+	}
+	$manifest = get_json_meta( $version->ID, '_graft_manifest' );
+	$slot     = (string) ( $manifest['mount']['slot'] ?? '' );
+	if ( '' !== $slot && ! policy_allows_slot( $slot ) ) {
+		return false;
 	}
 	return true;
 }

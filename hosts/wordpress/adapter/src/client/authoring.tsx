@@ -399,14 +399,17 @@ function SpecSummaryCard({
 	onToggleSource(): void;
 }) {
 	const slotTitle = surface.slots[spec.manifest.mount.slot]?.title ?? spec.manifest.mount.slot;
+	const manifestAudience = spec.manifest.audience ?? [];
 	const audienceLabel = editingOtherOwner
 		? `Only ${editingOtherOwner}`
 		: personal
 			? 'Only you'
 			: scope?.type === 'team' && scope.role
-				? `${scope.role} (team)`
-				: spec.manifest.audience && spec.manifest.audience.length > 0
-					? spec.manifest.audience.join(', ')
+				? manifestAudience.length > 0 && !manifestAudience.includes(scope.role)
+					? `${scope.role} (team) and ${manifestAudience.join(', ')}`
+					: `${scope.role} (team)`
+				: manifestAudience.length > 0
+					? manifestAudience.join(', ')
 					: 'All logged-in users';
 
 	return (

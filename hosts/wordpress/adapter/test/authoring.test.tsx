@@ -405,7 +405,7 @@ describe('contextual authoring (ADR 0022)', () => {
 		}
 	});
 
-	it('hides the personal toggle and shows preserved team scope when editing an existing team customization', () => {
+	it('hides the personal toggle and shows preserved team scope (including restrictive audience) when editing an existing team customization', () => {
 		const el = render(
 			<Authoring
 				surface={minimalSurface}
@@ -419,7 +419,21 @@ describe('contextual authoring (ADR 0022)', () => {
 		);
 		expect(el.querySelector<HTMLElement>('[data-graft-personal-option]')?.hidden).toBe(true);
 		expect(el.querySelector('[data-graft-editing-scope="team"]')?.textContent).toContain('editor');
-		expect(el.querySelector('[data-graft-spec-summary]')?.textContent).toContain('editor (team)');
+		expect(el.querySelector('[data-graft-spec-summary]')?.textContent).toContain('Visible to editor (team)');
+
+		const adminOnlySpec = TEMPLATE.replace('audience: [editor, administrator]', 'audience: [administrator]');
+		const el2 = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={adminOnlySpec}
+				editingSpecId="my-customization"
+				initialScope={{ type: 'team', role: 'editor' }}
+				roles={['administrator']}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		expect(el2.querySelector('[data-graft-spec-summary]')?.textContent).toContain('Visible to editor (team) and administrator');
 	});
 
 	it('allows an administrator to edit another user personal customization without triggering notForMe', () => {
