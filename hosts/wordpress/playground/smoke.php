@@ -2516,28 +2516,46 @@ check(
 	array( $prop_pers_stale, $prop_pers_scope )
 );
 
-// Tokenized proposal submit lease: an expired holder cannot pass holds_proposal_submit_lock or delete a replacement lease.
-$lease_1 = Graft\acquire_proposal_submit_lock( $editor );
-$lease_blocked = Graft\acquire_proposal_submit_lock( $editor );
-// Simulate lease_1 expiring so a second request replaces it.
-update_option( 'graft_proposal_lock_' . $editor, sprintf( '%012d:expiredtoken', time() - 10 ), false );
-$lease_1_expired_held = Graft\holds_proposal_submit_lock( $editor, (string) $lease_1 );
-$lease_2 = Graft\acquire_proposal_submit_lock( $editor );
-// Releasing the stale lease_1 must not delete lease_2.
-Graft\release_proposal_submit_lock( $editor, (string) $lease_1 );
-$lease_2_still_held = Graft\holds_proposal_submit_lock( $editor, (string) $lease_2 );
-Graft\release_proposal_submit_lock( $editor, (string) $lease_2 );
-$lease_2_after_release = Graft\holds_proposal_submit_lock( $editor, (string) $lease_2 );
+// Atomic open_proposal_within_limit() enforces the per-author open-proposal cap in a single SQL UPDATE.
+$quota_user = user_named( 'contributor', 'prop-quota-user' );
+wp_set_current_user( $quota_user );
+$quota_ok_count = 0;
+for ( $q_i = 1; $q_i <= Graft\MAX_OPEN_PROPOSALS_PER_USER; $q_i++ ) {
+	$q_id  = 'prop-quota-' . $q_i;
+	$q_src = str_replace( 'id: prop-target', 'id: ' . $q_id, $prop_target_source );
+	$q_man = $prop_target_manifest;
+	$q_man['id'] = $q_id;
+	$q_res = rest( 'POST', '/graft/v1/proposals', array( 'source' => $q_src, 'manifest' => $q_man, 'title' => 'Quota ' . $q_i, 'note' => 'Proposal ' . $q_i ) );
+	if ( 201 === $q_res['status'] ) {
+		++$quota_ok_count;
+	}
+}
+$q_over_src = str_replace( 'id: prop-target', 'id: prop-quota-over', $prop_target_source );
+$q_over_man = $prop_target_manifest;
+$q_over_man['id'] = 'prop-quota-over';
+$q_over_res = rest( 'POST', '/graft/v1/proposals', array( 'source' => $q_over_src, 'manifest' => $q_over_man, 'title' => 'Quota over', 'note' => 'Too many.' ) );
+// Directly verify open_proposal_within_limit() refuses opening a pending proposal when already at the cap.
+$q_pending_id = wp_insert_post(
+	array(
+		'post_type'   => Graft\PROPOSAL_POST_TYPE,
+		'post_status' => 'private',
+		'post_title'  => 'Pending over cap',
+		'post_author' => $quota_user,
+	)
+);
+update_post_meta( $q_pending_id, '_graft_proposal_status', 'pending' );
+$q_atomic_refused = Graft\open_proposal_within_limit( (int) $q_pending_id, $quota_user, Graft\MAX_OPEN_PROPOSALS_PER_USER );
+$q_pending_status = get_post_meta( (int) $q_pending_id, '_graft_proposal_status', true );
+wp_delete_post( (int) $q_pending_id, true );
 check(
-	'tokenized proposal submit lock prevents expired holders from confirming or deleting a replacement lease',
-	is_string( $lease_1 )
-		&& null === $lease_blocked
-		&& false === $lease_1_expired_held
-		&& is_string( $lease_2 )
-		&& $lease_1 !== $lease_2
-		&& true === $lease_2_still_held
-		&& false === $lease_2_after_release,
-	array( $lease_1, $lease_blocked, $lease_1_expired_held, $lease_2, $lease_2_still_held, $lease_2_after_release )
+	'open_proposal_within_limit atomically enforces the per-author open-proposal quota',
+	Graft\MAX_OPEN_PROPOSALS_PER_USER === $quota_ok_count
+		&& 429 === $q_over_res['status']
+		&& 'graft_proposal_limit' === ( $q_over_res['code'] ?? '' )
+		&& false === $q_atomic_refused
+		&& 'pending' === $q_pending_status
+		&& Graft\MAX_OPEN_PROPOSALS_PER_USER === Graft\count_open_proposals( $quota_user ),
+	array( $quota_ok_count, $q_over_res, $q_atomic_refused, $q_pending_status, Graft\count_open_proposals( $quota_user ) )
 );
 
 wp_set_current_user( $admin );

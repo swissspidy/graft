@@ -25,7 +25,7 @@ const MAX_OPEN_PROPOSALS_PER_USER  = 10;
 const MAX_PROPOSAL_NOTE_LENGTH     = 2000;
 const MAX_OPEN_PROPOSALS_QUERY     = 200;
 const MAX_RESOLVED_PROPOSALS_QUERY = 50;
-const PROPOSAL_LOCK_TTL            = 15;
+const PROPOSAL_LOCK_WAIT_SECONDS   = 10;
 
 /**
  * Registers the private post type for spec proposals.
@@ -404,79 +404,98 @@ function count_open_proposals( int $owner ): int {
 }
 
 /**
- * Acquires a short-lived tokenized per-author option lease to serialize
- * open-proposal quota checks and insertions across concurrent requests.
- * Returns the opaque lease value on success, or null if another holder owns it.
+ * Returns the MySQL advisory lock name for an author's proposal quota,
+ * scoped to the current database and table prefix (<= 64 chars).
  *
  * @param int $owner Author user id.
- * @return string|null
+ * @return string
  */
-function acquire_proposal_submit_lock( int $owner ): ?string {
+function proposal_submit_lock_name( int $owner ): string {
 	global $wpdb;
-	$option = 'graft_proposal_lock_' . $owner;
-	$now    = time();
-	$cutoff = sprintf( '%012d:', $now );
-	$token  = bin2hex( random_bytes( 16 ) );
-	$lease  = sprintf( '%012d:%s', $now + PROPOSAL_LOCK_TTL, $token );
-
-	// Clear stale leases left by an aborted or paused request.
-	$wpdb->query(
-		$wpdb->prepare(
-			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %s",
-			$option,
-			$cutoff
-		)
-	);
-	$inserted = $wpdb->query(
-		$wpdb->prepare(
-			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')",
-			$option,
-			$lease
-		)
-	);
-	return 1 === (int) $inserted ? $lease : null;
+	return 'graft_prop_' . substr( hash( 'sha256', (string) $wpdb->dbname . ':' . (string) $wpdb->prefix . ':' . $owner ), 0, 48 );
 }
 
 /**
- * Checks whether the caller still holds an unexpired per-author proposal lease.
+ * Acquires a connection-scoped MySQL advisory lock for an author's proposal
+ * submission so count-and-open cannot race across concurrent requests and
+ * the lock can never expire while the request holds its DB connection.
+ * On SQLite, single-writer database locking already serializes writes.
  *
- * @param int    $owner Author user id.
- * @param string $lease Lease value returned by acquire_proposal_submit_lock().
+ * @param int $owner Author user id.
  * @return bool
  */
-function holds_proposal_submit_lock( int $owner, string $lease ): bool {
+function acquire_proposal_submit_lock( int $owner ): bool {
 	global $wpdb;
-	$option = 'graft_proposal_lock_' . $owner;
-	$cutoff = sprintf( '%012d:', time() );
-	$count  = (int) $wpdb->get_var(
+	if ( ! ( $wpdb->dbh instanceof \mysqli ) ) {
+		return true;
+	}
+	$acquired = $wpdb->get_var(
 		$wpdb->prepare(
-			"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s AND option_value >= %s",
-			$option,
-			$lease,
-			$cutoff
+			'SELECT GET_LOCK(%s, %d)',
+			proposal_submit_lock_name( $owner ),
+			PROPOSAL_LOCK_WAIT_SECONDS
 		)
 	);
-	return 1 === $count;
+	return '1' === (string) $acquired;
 }
 
 /**
- * Releases the per-author proposal submission lease only if it still belongs
- * to the caller's token, so an expired holder can never delete a replacement lease.
+ * Releases the connection-scoped MySQL advisory lock for an author.
  *
- * @param int    $owner Author user id.
- * @param string $lease Lease value returned by acquire_proposal_submit_lock().
+ * @param int $owner Author user id.
  */
-function release_proposal_submit_lock( int $owner, string $lease ): void {
+function release_proposal_submit_lock( int $owner ): void {
 	global $wpdb;
-	$option = 'graft_proposal_lock_' . $owner;
-	$wpdb->query(
+	if ( ! ( $wpdb->dbh instanceof \mysqli ) ) {
+		return;
+	}
+	$wpdb->get_var(
 		$wpdb->prepare(
-			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
-			$option,
-			$lease
+			'SELECT RELEASE_LOCK(%s)',
+			proposal_submit_lock_name( $owner )
 		)
 	);
-	wp_cache_delete( $option, 'options' );
+}
+
+/**
+ * Atomically transitions a pending proposal to 'open' in a single SQL UPDATE
+ * only if the author currently has fewer than $limit open proposals.
+ *
+ * @param int $post_id Proposal post id.
+ * @param int $owner   Author user id.
+ * @param int $limit   Maximum open proposals allowed.
+ * @return bool
+ */
+function open_proposal_within_limit( int $post_id, int $owner, int $limit ): bool {
+	global $wpdb;
+	$updated = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->postmeta}
+			SET meta_value = 'open'
+			WHERE post_id = %d
+				AND meta_key = '_graft_proposal_status'
+				AND meta_value = 'pending'
+				AND (
+					SELECT cnt FROM (
+						SELECT COUNT(*) AS cnt
+						FROM {$wpdb->posts} p
+						INNER JOIN {$wpdb->postmeta} pm
+							ON pm.post_id = p.ID AND pm.meta_key = '_graft_proposal_status'
+						WHERE p.post_type = %s
+							AND p.post_status = 'private'
+							AND p.post_author = %d
+							AND pm.meta_value = 'open'
+					) AS graft_open_count
+				) < %d",
+			$post_id,
+			PROPOSAL_POST_TYPE,
+			$owner,
+			$limit
+		)
+	);
+	wp_cache_delete( $post_id, 'post_meta' );
+	clean_post_cache( $post_id );
+	return 1 === (int) $updated;
 }
 
 /**
@@ -715,12 +734,12 @@ function create_proposal( array $args ) {
 
 	$owner    = get_current_user_id();
 	$is_admin = current_user_can( 'manage_options' );
-	$lease    = null;
+	$locked   = false;
 	if ( ! $is_admin ) {
-		$lease = acquire_proposal_submit_lock( $owner );
-		if ( null === $lease ) {
+		if ( ! acquire_proposal_submit_lock( $owner ) ) {
 			return new WP_Error( 'graft_proposal_busy', __( 'Another proposal submission is already in progress. Try again.', 'graft' ), array( 'status' => 429 ) );
 		}
+		$locked = true;
 	}
 
 	try {
@@ -757,20 +776,13 @@ function create_proposal( array $args ) {
 		set_json_meta( $post_id, '_graft_proposal_base_permissions', $base_permissions );
 		update_post_meta( $post_id, '_graft_proposal_created_at', gmdate( 'c' ) );
 
-		if ( ! $is_admin ) {
-			if ( ! holds_proposal_submit_lock( $owner, (string) $lease ) ) {
-				wp_delete_post( $post_id, true );
-				return new WP_Error( 'graft_proposal_busy', __( 'Your proposal submission timed out while waiting for the lock. Try again.', 'graft' ), array( 'status' => 429 ) );
-			}
-			update_post_meta( $post_id, '_graft_proposal_status', 'open' );
-			if ( ! holds_proposal_submit_lock( $owner, (string) $lease ) || count_open_proposals( $owner ) > MAX_OPEN_PROPOSALS_PER_USER ) {
-				wp_delete_post( $post_id, true );
-				return new WP_Error( 'graft_proposal_limit', __( 'You have too many open proposals waiting for review.', 'graft' ), array( 'status' => 429 ) );
-			}
+		if ( ! $is_admin && ! open_proposal_within_limit( $post_id, $owner, MAX_OPEN_PROPOSALS_PER_USER ) ) {
+			wp_delete_post( $post_id, true );
+			return new WP_Error( 'graft_proposal_limit', __( 'You have too many open proposals waiting for review.', 'graft' ), array( 'status' => 429 ) );
 		}
 	} finally {
-		if ( null !== $lease ) {
-			release_proposal_submit_lock( $owner, $lease );
+		if ( $locked ) {
+			release_proposal_submit_lock( $owner );
 		}
 	}
 
