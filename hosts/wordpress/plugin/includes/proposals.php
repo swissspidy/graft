@@ -20,9 +20,12 @@ use WP_REST_Server;
 
 defined( 'ABSPATH' ) || exit;
 
-const PROPOSAL_POST_TYPE         = 'graft_proposal';
-const MAX_OPEN_PROPOSALS_PER_USER = 10;
-const MAX_PROPOSAL_NOTE_LENGTH   = 2000;
+const PROPOSAL_POST_TYPE           = 'graft_proposal';
+const MAX_OPEN_PROPOSALS_PER_USER  = 10;
+const MAX_PROPOSAL_NOTE_LENGTH     = 2000;
+const MAX_OPEN_PROPOSALS_QUERY     = 200;
+const MAX_RESOLVED_PROPOSALS_QUERY = 50;
+const PROPOSAL_LOCK_TTL            = 15;
 
 /**
  * Registers the private post type for spec proposals.
@@ -49,6 +52,18 @@ function register_proposal_routes(): void {
 	$manage = static function (): bool {
 		return current_user_can( 'manage_options' );
 	};
+
+	register_rest_route(
+		REST_NAMESPACE,
+		'/specs/readable',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'callback'            => static function (): WP_REST_Response {
+				return new WP_REST_Response( list_readable_specs() );
+			},
+			'permission_callback' => __NAMESPACE__ . '\can_author_personal',
+		)
+	);
 
 	register_rest_route(
 		REST_NAMESPACE,
@@ -175,6 +190,58 @@ function register_proposal_routes(): void {
 }
 
 /**
+ * Lists active shared customizations the current user can read for forking
+ * or proposing changes. Never exposes builds, grants, or personal specs.
+ *
+ * @return array<int, array<string, mixed>>
+ */
+function list_readable_specs(): array {
+	$specs    = get_posts(
+		array(
+			'post_type'        => SPEC_POST_TYPE,
+			'post_status'      => 'private',
+			'numberposts'      => 200,
+			'orderby'          => 'title',
+			'order'            => 'ASC',
+			'suppress_filters' => true,
+		)
+	);
+	$is_admin = current_user_can( 'manage_options' );
+	$user     = wp_get_current_user();
+	$out      = array();
+
+	foreach ( $specs as $spec ) {
+		$scope = get_json_meta( $spec->ID, '_graft_scope' ) ?? array( 'type' => 'org' );
+		if ( 'user' === ( $scope['type'] ?? '' ) ) {
+			continue;
+		}
+		$active = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+		if ( ! $active ) {
+			continue;
+		}
+		$post = get_version_post( $spec->post_name, $active );
+		if ( ! $post ) {
+			continue;
+		}
+		$record = version_record( $post );
+		if ( 'active' !== $record['state'] ) {
+			continue;
+		}
+		if ( ! $is_admin && ! applies_to_user( $record, $user ) ) {
+			continue;
+		}
+		$out[] = array(
+			'spec_id'    => $spec->post_name,
+			'version'    => $record['version'],
+			'title'      => $record['title'],
+			'scope'      => $scope,
+			'managed_by' => managed_by( $spec->post_name ),
+		);
+	}
+	return $out;
+}
+
+/**
  * Returns the readable spec source for a customization the current user is
  * allowed to view (for forking or proposing changes). Never returns builds,
  * grants, or another person's personal customization.
@@ -187,10 +254,10 @@ function readable_spec_record( string $spec_id ) {
 	if ( ! $spec ) {
 		return new WP_Error( 'graft_not_found', __( 'Customization not found.', 'graft' ), array( 'status' => 404 ) );
 	}
-	$scope   = get_json_meta( $spec->ID, '_graft_scope' ) ?? array( 'type' => 'org' );
+	$scope    = get_json_meta( $spec->ID, '_graft_scope' ) ?? array( 'type' => 'org' );
 	$is_admin = current_user_can( 'manage_options' );
-	$active  = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
-	$post    = $active ? get_version_post( $spec_id, $active ) : null;
+	$active   = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+	$post     = $active ? get_version_post( $spec_id, $active ) : null;
 	if ( ! $post && ( $is_admin || owns_personal( $spec_id ) ) ) {
 		$versions = get_version_posts( $spec );
 		$post     = $versions[0] ?? null;
@@ -229,6 +296,200 @@ function readable_spec_record( string $spec_id ) {
  */
 function rest_get_readable_spec( WP_REST_Request $request ) {
 	return rest_ensure_response( readable_spec_record( (string) $request['spec_id'] ) );
+}
+
+/**
+ * Highest version number stored on a spec, or 0 if none exist.
+ *
+ * @param WP_Post $spec Spec post.
+ * @return int
+ */
+function latest_version_number( WP_Post $spec ): int {
+	$versions = get_version_posts( $spec );
+	if ( empty( $versions ) ) {
+		return 0;
+	}
+	return (int) get_post_meta( $versions[0]->ID, '_graft_version', true );
+}
+
+/**
+ * The version post that promote_spec() would select for a personal spec.
+ *
+ * @param WP_Post $spec Spec post.
+ * @return WP_Post|null
+ */
+function promotable_version_post( WP_Post $spec ): ?WP_Post {
+	$active = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+	$post   = $active ? get_version_post( $spec->post_name, $active ) : null;
+	if ( $post ) {
+		return $post;
+	}
+	foreach ( get_version_posts( $spec ) as $candidate ) {
+		$state = (string) get_post_meta( $candidate->ID, '_graft_state', true );
+		if ( ! in_array( $state, array( 'archived', 'rejected', 'superseded' ), true ) ) {
+			return $candidate;
+		}
+	}
+	return null;
+}
+
+/**
+ * Captures mutable spec and version metadata so a failed promotion-plus-draft
+ * acceptance can restore the owner's personal customization intact.
+ *
+ * @param WP_Post $spec Spec post.
+ * @return array<string, mixed>
+ */
+function snapshot_spec_state( WP_Post $spec ): array {
+	$versions = array();
+	foreach ( get_version_posts( $spec ) as $version ) {
+		$versions[ $version->ID ] = array(
+			'state' => (string) get_post_meta( $version->ID, '_graft_state', true ),
+			'grant' => get_json_meta( $version->ID, '_graft_grant' ),
+		);
+	}
+	return array(
+		'scope'          => get_json_meta( $spec->ID, '_graft_scope' ),
+		'active_version' => (int) get_post_meta( $spec->ID, '_graft_active_version', true ),
+		'versions'       => $versions,
+	);
+}
+
+/**
+ * Restores a previously captured spec state snapshot.
+ *
+ * @param WP_Post              $spec     Spec post.
+ * @param array<string, mixed> $snapshot Snapshot from snapshot_spec_state().
+ */
+function restore_spec_state( WP_Post $spec, array $snapshot ): void {
+	if ( null !== $snapshot['scope'] ) {
+		set_json_meta( $spec->ID, '_graft_scope', $snapshot['scope'] );
+	}
+	if ( ! empty( $snapshot['active_version'] ) ) {
+		update_post_meta( $spec->ID, '_graft_active_version', (int) $snapshot['active_version'] );
+	} else {
+		delete_post_meta( $spec->ID, '_graft_active_version' );
+	}
+	foreach ( (array) $snapshot['versions'] as $version_id => $meta ) {
+		update_post_meta( (int) $version_id, '_graft_state', (string) $meta['state'] );
+		if ( null !== $meta['grant'] ) {
+			set_json_meta( (int) $version_id, '_graft_grant', $meta['grant'] );
+		} else {
+			delete_post_meta( (int) $version_id, '_graft_grant' );
+		}
+	}
+	clear_servable_cache();
+}
+
+/**
+ * Counts open proposals for a user without loading proposal bodies.
+ *
+ * @param int $owner Author user id.
+ * @return int
+ */
+function count_open_proposals( int $owner ): int {
+	$ids = get_posts(
+		array(
+			'post_type'        => PROPOSAL_POST_TYPE,
+			'post_status'      => 'private',
+			'author'           => $owner,
+			'fields'           => 'ids',
+			'numberposts'      => MAX_OPEN_PROPOSALS_PER_USER,
+			'meta_key'         => '_graft_proposal_status',
+			'meta_value'       => 'open',
+			'suppress_filters' => true,
+		)
+	);
+	return count( $ids );
+}
+
+/**
+ * Acquires a short-lived per-author option lease to serialize open-proposal
+ * quota checks and insertions across concurrent requests.
+ *
+ * @param int $owner Author user id.
+ * @return bool
+ */
+function acquire_proposal_submit_lock( int $owner ): bool {
+	global $wpdb;
+	$option  = 'graft_proposal_lock_' . $owner;
+	$now     = time();
+	$expires = (string) ( $now + PROPOSAL_LOCK_TTL );
+
+	// Clear stale leases left by an aborted request.
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+			$option,
+			$now
+		)
+	);
+	$inserted = $wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')",
+			$option,
+			$expires
+		)
+	);
+	return 1 === (int) $inserted;
+}
+
+/**
+ * Releases the per-author proposal submission lease.
+ *
+ * @param int $owner Author user id.
+ */
+function release_proposal_submit_lock( int $owner ): void {
+	global $wpdb;
+	$option = 'graft_proposal_lock_' . $owner;
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name = %s",
+			$option
+		)
+	);
+	wp_cache_delete( $option, 'options' );
+}
+
+/**
+ * Atomically transitions a proposal's status from 'open' to $target_status.
+ * Returns false if another request already claimed or closed the proposal.
+ *
+ * @param int    $post_id       Proposal post id.
+ * @param string $target_status Next status (e.g. 'accepting', 'declined', 'withdrawn').
+ * @return bool
+ */
+function claim_open_proposal( int $post_id, string $target_status ): bool {
+	global $wpdb;
+	$updated = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->postmeta} SET meta_value = %s WHERE post_id = %d AND meta_key = '_graft_proposal_status' AND meta_value = 'open'",
+			$target_status,
+			$post_id
+		)
+	);
+	wp_cache_delete( $post_id, 'post_meta' );
+	clean_post_cache( $post_id );
+	return 1 === (int) $updated;
+}
+
+/**
+ * Restores a claimed proposal back to 'open' when an acceptance aborts before commit.
+ *
+ * @param int    $post_id        Proposal post id.
+ * @param string $claimed_status Claim status to release.
+ */
+function release_claimed_proposal( int $post_id, string $claimed_status ): void {
+	global $wpdb;
+	$wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$wpdb->postmeta} SET meta_value = 'open' WHERE post_id = %d AND meta_key = '_graft_proposal_status' AND meta_value = %s",
+			$post_id,
+			$claimed_status
+		)
+	);
+	wp_cache_delete( $post_id, 'post_meta' );
+	clean_post_cache( $post_id );
 }
 
 /**
@@ -278,25 +539,49 @@ function proposal_record( WP_Post $post ): array {
 }
 
 /**
- * Lists proposals, newest first.
+ * Lists proposals with bounded reads: open proposals first (never crowded out
+ * by resolved history), followed by the most recent resolved proposals.
  *
  * @param int $owner Only proposals submitted by this user (0 for all).
  * @return array<int, array<string, mixed>>
  */
 function list_proposals( int $owner = 0 ): array {
-	$args = array(
+	$base = array(
 		'post_type'        => PROPOSAL_POST_TYPE,
 		'post_status'      => 'private',
-		'numberposts'      => -1,
 		'orderby'          => 'ID',
 		'order'            => 'DESC',
 		'suppress_filters' => true,
 	);
 	if ( $owner > 0 ) {
-		$args['author'] = $owner;
+		$base['author'] = $owner;
 	}
-	$posts = get_posts( $args );
-	return array_values( array_map( __NAMESPACE__ . '\proposal_record', $posts ) );
+	$open = get_posts(
+		array_merge(
+			$base,
+			array(
+				'numberposts' => MAX_OPEN_PROPOSALS_QUERY,
+				'meta_key'    => '_graft_proposal_status',
+				'meta_value'  => 'open',
+			)
+		)
+	);
+	$resolved = get_posts(
+		array_merge(
+			$base,
+			array(
+				'numberposts' => MAX_RESOLVED_PROPOSALS_QUERY,
+				'meta_query'  => array(
+					array(
+						'key'     => '_graft_proposal_status',
+						'value'   => array( 'open', 'accepting' ),
+						'compare' => 'NOT IN',
+					),
+				),
+			)
+		)
+	);
+	return array_values( array_map( __NAMESPACE__ . '\proposal_record', array_merge( $open, $resolved ) ) );
 }
 
 /**
@@ -337,10 +622,15 @@ function create_proposal( array $args ) {
 	$spec_id   = (string) $manifest['id'];
 	$target_id = isset( $args['target_spec_id'] ) && is_string( $args['target_spec_id'] ) ? trim( $args['target_spec_id'] ) : '';
 	$from_id   = isset( $args['from_spec_id'] ) && is_string( $args['from_spec_id'] ) ? trim( $args['from_spec_id'] ) : '';
+	if ( '' !== $target_id && '' !== $from_id ) {
+		return new WP_Error( 'graft_proposal_invalid_target', __( 'Specify either target_spec_id or from_spec_id, not both.', 'graft' ), array( 'status' => 400 ) );
+	}
 
-	$base_version     = 0;
-	$base_source      = '';
-	$base_permissions = array();
+	$base_version            = 0;
+	$base_source             = '';
+	$base_permissions        = array();
+	$from_version            = 0;
+	$from_candidate_version  = 0;
 
 	if ( '' !== $target_id ) {
 		if ( $target_id !== $spec_id ) {
@@ -360,14 +650,11 @@ function create_proposal( array $args ) {
 		$base_version     = (int) $readable['version'];
 		$base_source      = (string) $readable['source'];
 		$base_permissions = array_values( array_map( 'strval', (array) ( $readable['manifest']['permissions'] ?? array() ) ) );
-	} else {
+	} elseif ( '' !== $from_id ) {
 		$changing = policy_allows_changing( $spec_id );
 		if ( is_wp_error( $changing ) ) {
 			return $changing;
 		}
-	}
-
-	if ( '' !== $from_id ) {
 		if ( ! current_user_can( 'manage_options' ) && ! owns_personal( $from_id ) ) {
 			return new WP_Error( 'graft_forbidden', __( 'You can only propose your own personal customization for the site.', 'graft' ), array( 'status' => 403 ) );
 		}
@@ -375,47 +662,77 @@ function create_proposal( array $args ) {
 		if ( ! $from_spec ) {
 			return new WP_Error( 'graft_not_found', __( 'Source customization not found.', 'graft' ), array( 'status' => 404 ) );
 		}
-	}
-
-	$owner = get_current_user_id();
-	if ( ! current_user_can( 'manage_options' ) ) {
-		$open = array_filter(
-			list_proposals( $owner ),
-			static function ( array $item ): bool {
-				return 'open' === $item['status'];
-			}
-		);
-		if ( count( $open ) >= MAX_OPEN_PROPOSALS_PER_USER ) {
-			return new WP_Error( 'graft_proposal_limit', __( 'You have too many open proposals waiting for review.', 'graft' ), array( 'status' => 429 ) );
+		$from_scope = get_json_meta( $from_spec->ID, '_graft_scope' ) ?? array( 'type' => 'org' );
+		if ( 'user' !== ( $from_scope['type'] ?? '' ) ) {
+			return new WP_Error( 'graft_not_personal', __( 'This customization is already shared.', 'graft' ), array( 'status' => 400 ) );
+		}
+		$candidate = promotable_version_post( $from_spec );
+		if ( ! $candidate ) {
+			return new WP_Error( 'graft_not_found', __( 'No active or pending version to propose.', 'graft' ), array( 'status' => 400 ) );
+		}
+		$from_version           = latest_version_number( $from_spec );
+		$from_candidate_version = (int) get_post_meta( $candidate->ID, '_graft_version', true );
+		if ( $from_id !== $spec_id && get_spec_post( $spec_id ) ) {
+			return new WP_Error( 'graft_id_in_use', __( 'A customization with this id already exists. Choose a different id or propose an edit to it.', 'graft' ), array( 'status' => 409 ) );
+		}
+	} else {
+		$changing = policy_allows_changing( $spec_id );
+		if ( is_wp_error( $changing ) ) {
+			return $changing;
+		}
+		if ( get_spec_post( $spec_id ) ) {
+			return new WP_Error( 'graft_id_in_use', __( 'A customization with this id already exists. Propose an edit to it or choose a different id.', 'graft' ), array( 'status' => 409 ) );
 		}
 	}
 
-	$title   = is_string( $args['title'] ?? null ) && '' !== trim( (string) $args['title'] ) ? trim( (string) $args['title'] ) : $spec_id;
-	$post_id = wp_insert_post(
-		array(
-			'post_type'   => PROPOSAL_POST_TYPE,
-			'post_status' => 'private',
-			'post_title'  => $title,
-			'post_author' => $owner,
-		),
-		true
-	);
-	if ( is_wp_error( $post_id ) ) {
-		return $post_id;
+	$owner    = get_current_user_id();
+	$is_admin = current_user_can( 'manage_options' );
+	$locked   = false;
+	if ( ! $is_admin ) {
+		if ( ! acquire_proposal_submit_lock( $owner ) ) {
+			return new WP_Error( 'graft_proposal_busy', __( 'Another proposal submission is already in progress. Try again.', 'graft' ), array( 'status' => 429 ) );
+		}
+		$locked = true;
 	}
 
-	$hash = hash_spec( $source );
-	update_post_meta( $post_id, '_graft_proposal_status', 'open' );
-	update_post_meta( $post_id, '_graft_proposal_source', wp_slash( $source ) );
-	set_json_meta( $post_id, '_graft_proposal_manifest', $manifest );
-	update_post_meta( $post_id, '_graft_proposal_hash', $hash );
-	update_post_meta( $post_id, '_graft_proposal_note', wp_slash( $note ) );
-	update_post_meta( $post_id, '_graft_proposal_target', $target_id );
-	update_post_meta( $post_id, '_graft_proposal_from', $from_id );
-	update_post_meta( $post_id, '_graft_proposal_base_version', $base_version );
-	update_post_meta( $post_id, '_graft_proposal_base_source', wp_slash( $base_source ) );
-	set_json_meta( $post_id, '_graft_proposal_base_permissions', $base_permissions );
-	update_post_meta( $post_id, '_graft_proposal_created_at', gmdate( 'c' ) );
+	try {
+		if ( ! $is_admin && count_open_proposals( $owner ) >= MAX_OPEN_PROPOSALS_PER_USER ) {
+			return new WP_Error( 'graft_proposal_limit', __( 'You have too many open proposals waiting for review.', 'graft' ), array( 'status' => 429 ) );
+		}
+
+		$title   = is_string( $args['title'] ?? null ) && '' !== trim( (string) $args['title'] ) ? trim( (string) $args['title'] ) : $spec_id;
+		$post_id = wp_insert_post(
+			array(
+				'post_type'   => PROPOSAL_POST_TYPE,
+				'post_status' => 'private',
+				'post_title'  => $title,
+				'post_author' => $owner,
+			),
+			true
+		);
+		if ( is_wp_error( $post_id ) ) {
+			return $post_id;
+		}
+
+		$hash = hash_spec( $source );
+		update_post_meta( $post_id, '_graft_proposal_status', 'open' );
+		update_post_meta( $post_id, '_graft_proposal_source', wp_slash( $source ) );
+		set_json_meta( $post_id, '_graft_proposal_manifest', $manifest );
+		update_post_meta( $post_id, '_graft_proposal_hash', $hash );
+		update_post_meta( $post_id, '_graft_proposal_note', wp_slash( $note ) );
+		update_post_meta( $post_id, '_graft_proposal_target', $target_id );
+		update_post_meta( $post_id, '_graft_proposal_from', $from_id );
+		update_post_meta( $post_id, '_graft_proposal_from_version', $from_version );
+		update_post_meta( $post_id, '_graft_proposal_from_candidate', $from_candidate_version );
+		update_post_meta( $post_id, '_graft_proposal_base_version', $base_version );
+		update_post_meta( $post_id, '_graft_proposal_base_source', wp_slash( $base_source ) );
+		set_json_meta( $post_id, '_graft_proposal_base_permissions', $base_permissions );
+		update_post_meta( $post_id, '_graft_proposal_created_at', gmdate( 'c' ) );
+	} finally {
+		if ( $locked ) {
+			release_proposal_submit_lock( $owner );
+		}
+	}
 
 	record_change(
 		'proposal_submitted',
@@ -451,10 +768,10 @@ function rest_create_proposal( WP_REST_Request $request ) {
 }
 
 /**
- * Accepts an open proposal as an administrator: creates a new site-wide
- * draft version (or promotes the author's personal customization if the
- * proposal targets its own id). The resulting version still goes through
- * Graft's normal compile, verify, and human approval flow.
+ * Accepts an open proposal as an administrator: creates a fresh ungranted
+ * draft version (or promotes the author's reviewed personal customization
+ * when proposing it under its own id). The resulting version always requires
+ * compile, verification, and separate human approval before going live.
  *
  * @param int    $proposal_id Proposal post id.
  * @param string $note        Optional decision note.
@@ -477,46 +794,128 @@ function accept_proposal( int $proposal_id, string $note = '' ) {
 		}
 	}
 
-	$existing = get_spec_post( $spec_id );
-	$scope    = $existing ? ( get_json_meta( $existing->ID, '_graft_scope' ) ?? array( 'type' => 'org' ) ) : array( 'type' => 'org' );
+	if ( ! claim_open_proposal( $post->ID, 'accepting' ) ) {
+		return new WP_Error( 'graft_proposal_closed', __( 'This proposal has already been decided.', 'graft' ), array( 'status' => 409 ) );
+	}
 
-	// Promoting the proposer's personal customization with the same id: promote first so grants are cleared.
-	if ( $existing && 'user' === ( $scope['type'] ?? '' ) && $record['from_spec_id'] === $spec_id ) {
-		$promoted = promote_spec( $spec_id );
-		if ( is_wp_error( $promoted ) ) {
-			return $promoted;
-		}
-		if ( $promoted['hash'] === $record['hash'] ) {
-			$version = $promoted;
-		} else {
+	$committed = false;
+	try {
+		$target_id = (string) ( $record['target_spec_id'] ?? '' );
+		$from_id   = (string) ( $record['from_spec_id'] ?? '' );
+		$existing  = get_spec_post( $spec_id );
+		$scope     = $existing ? ( get_json_meta( $existing->ID, '_graft_scope' ) ?? array( 'type' => 'org' ) ) : array( 'type' => 'org' );
+
+		if ( '' !== $target_id ) {
+			if ( ! $existing || $target_id !== $spec_id ) {
+				return new WP_Error( 'graft_not_found', __( 'Target customization no longer exists.', 'graft' ), array( 'status' => 404 ) );
+			}
+			if ( 'user' === ( $scope['type'] ?? '' ) ) {
+				return new WP_Error( 'graft_proposal_target_personal', __( 'Cannot accept a shared edit against a personal customization.', 'graft' ), array( 'status' => 409 ) );
+			}
+			$latest_version = latest_version_number( $existing );
+			if ( $latest_version !== (int) $record['base_version'] ) {
+				return new WP_Error(
+					'graft_proposal_stale',
+					__( 'The target customization has newer versions since this proposal was submitted. Review it against the latest version first.', 'graft' ),
+					array( 'status' => 409 )
+				);
+			}
 			$version = create_version(
 				array(
-					'source'   => $record['source'],
-					'manifest' => $manifest,
-					'title'    => $record['title'],
-					'scope'    => array( 'type' => 'org' ),
+					'source'        => $record['source'],
+					'manifest'      => $manifest,
+					'title'         => $record['title'],
+					'scope'         => $scope,
+					'fresh'         => true,
+					'inherit_grant' => false,
+				)
+			);
+		} elseif ( '' !== $from_id && $from_id === $spec_id ) {
+			if ( ! $existing || 'user' !== ( $scope['type'] ?? '' ) ) {
+				return new WP_Error( 'graft_proposal_stale', __( 'The source personal customization is no longer available to promote.', 'graft' ), array( 'status' => 409 ) );
+			}
+			$from_version           = (int) get_post_meta( $post->ID, '_graft_proposal_from_version', true );
+			$from_candidate_version = (int) get_post_meta( $post->ID, '_graft_proposal_from_candidate', true );
+			$candidate              = promotable_version_post( $existing );
+			if (
+				! $candidate
+				|| ( $from_version > 0 && latest_version_number( $existing ) !== $from_version )
+				|| ( $from_candidate_version > 0 && (int) get_post_meta( $candidate->ID, '_graft_version', true ) !== $from_candidate_version )
+			) {
+				return new WP_Error(
+					'graft_proposal_stale',
+					__( 'The personal customization changed since this proposal was submitted. Ask the author to resubmit.', 'graft' ),
+					array( 'status' => 409 )
+				);
+			}
+
+			$snapshot = snapshot_spec_state( $existing );
+			$promoted = promote_spec( $spec_id );
+			if ( is_wp_error( $promoted ) ) {
+				return $promoted;
+			}
+			if ( $promoted['hash'] === $record['hash'] ) {
+				$version = $promoted;
+			} else {
+				$version = create_version(
+					array(
+						'source'        => $record['source'],
+						'manifest'      => $manifest,
+						'title'         => $record['title'],
+						'scope'         => array( 'type' => 'org' ),
+						'fresh'         => true,
+						'inherit_grant' => false,
+					)
+				);
+				if ( is_wp_error( $version ) ) {
+					restore_spec_state( $existing, $snapshot );
+					return $version;
+				}
+				// Archive the unreviewed promoted version so only the proposed version enters approval.
+				$promoted_post = get_version_post( $spec_id, (int) $promoted['version'] );
+				if ( $promoted_post ) {
+					update_post_meta( $promoted_post->ID, '_graft_state', 'archived' );
+					clear_servable_cache();
+				}
+			}
+		} else {
+			if ( $existing ) {
+				return new WP_Error(
+					'graft_id_in_use',
+					__( 'A customization with this id already exists. Accept an edit proposal against it instead.', 'graft' ),
+					array( 'status' => 409 )
+				);
+			}
+			$version = create_version(
+				array(
+					'source'        => $record['source'],
+					'manifest'      => $manifest,
+					'title'         => $record['title'],
+					'scope'         => array( 'type' => 'org' ),
+					'fresh'         => true,
+					'inherit_grant' => false,
 				)
 			);
 		}
-	} else {
-		$version = create_version(
-			array(
-				'source'   => $record['source'],
-				'manifest' => $manifest,
-				'title'    => $record['title'],
-				'scope'    => array( 'type' => 'org' ),
-			)
-		);
-	}
-	if ( is_wp_error( $version ) ) {
-		return $version;
-	}
 
-	update_post_meta( $post->ID, '_graft_proposal_status', 'accepted' );
-	update_post_meta( $post->ID, '_graft_proposal_decided_by', get_current_user_id() );
-	update_post_meta( $post->ID, '_graft_proposal_decided_at', gmdate( 'c' ) );
-	update_post_meta( $post->ID, '_graft_proposal_decision_note', wp_slash( substr( $note, 0, MAX_PROPOSAL_NOTE_LENGTH ) ) );
-	update_post_meta( $post->ID, '_graft_proposal_created_version', (int) $version['version'] );
+		if ( is_wp_error( $version ) ) {
+			return $version;
+		}
+		if ( in_array( (string) ( $version['state'] ?? '' ), array( 'rejected', 'archived', 'superseded' ), true ) ) {
+			return new WP_Error( 'graft_proposal_unusable_version', __( 'Could not create an actionable draft version for this proposal.', 'graft' ), array( 'status' => 409 ) );
+		}
+
+		update_post_meta( $post->ID, '_graft_proposal_status', 'accepted' );
+		update_post_meta( $post->ID, '_graft_proposal_decided_by', get_current_user_id() );
+		update_post_meta( $post->ID, '_graft_proposal_decided_at', gmdate( 'c' ) );
+		update_post_meta( $post->ID, '_graft_proposal_decision_note', wp_slash( substr( $note, 0, MAX_PROPOSAL_NOTE_LENGTH ) ) );
+		update_post_meta( $post->ID, '_graft_proposal_created_version', (int) $version['version'] );
+		$committed = true;
+	} finally {
+		if ( ! $committed ) {
+			release_claimed_proposal( $post->ID, 'accepting' );
+		}
+	}
 
 	record_change(
 		'proposal_accepted',
@@ -544,10 +943,9 @@ function decline_proposal( int $proposal_id, string $reason = '' ) {
 		return new WP_Error( 'graft_not_found', __( 'Proposal not found.', 'graft' ), array( 'status' => 404 ) );
 	}
 	$record = proposal_record( $post );
-	if ( 'open' !== $record['status'] ) {
+	if ( ! claim_open_proposal( $post->ID, 'declined' ) ) {
 		return new WP_Error( 'graft_proposal_closed', __( 'This proposal has already been decided.', 'graft' ), array( 'status' => 409 ) );
 	}
-	update_post_meta( $post->ID, '_graft_proposal_status', 'declined' );
 	update_post_meta( $post->ID, '_graft_proposal_decided_by', get_current_user_id() );
 	update_post_meta( $post->ID, '_graft_proposal_decided_at', gmdate( 'c' ) );
 	update_post_meta( $post->ID, '_graft_proposal_decision_note', wp_slash( substr( $reason, 0, MAX_PROPOSAL_NOTE_LENGTH ) ) );
@@ -576,11 +974,9 @@ function withdraw_proposal( int $proposal_id ) {
 	if ( ! current_user_can( 'manage_options' ) && (int) $post->post_author !== get_current_user_id() ) {
 		return new WP_Error( 'graft_forbidden', __( 'You cannot withdraw this proposal.', 'graft' ), array( 'status' => 403 ) );
 	}
-	$record = proposal_record( $post );
-	if ( 'open' !== $record['status'] ) {
+	if ( ! claim_open_proposal( $post->ID, 'withdrawn' ) ) {
 		return new WP_Error( 'graft_proposal_closed', __( 'This proposal has already been decided.', 'graft' ), array( 'status' => 409 ) );
 	}
-	update_post_meta( $post->ID, '_graft_proposal_status', 'withdrawn' );
 	update_post_meta( $post->ID, '_graft_proposal_decided_by', get_current_user_id() );
 	update_post_meta( $post->ID, '_graft_proposal_decided_at', gmdate( 'c' ) );
 

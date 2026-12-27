@@ -362,6 +362,8 @@ export interface AuthoringProps {
 	initialSource?: string;
 	/** Optional starting "Only for me" selection (preserved from import handoff). */
 	initialPersonal?: boolean;
+	/** Optional stored scope (e.g. team scope preserved when compiling an accepted proposal). */
+	initialScope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
 	/** Whether this spec was imported from outside (preserves import provenance in the change log). */
 	imported?: boolean;
 }
@@ -381,6 +383,7 @@ export function Authoring({
 	roles = [],
 	initialSource,
 	initialPersonal = false,
+	initialScope = null,
 	imported = false,
 }: AuthoringProps) {
 	const [request, setRequest] = useState('');
@@ -538,6 +541,7 @@ export function Authoring({
 				reportError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
 				return;
 			}
+			const saveScope = personal ? { type: 'user' as const } : initialScope ?? undefined;
 			const version = await apiFetch<{ version: number }>({
 				path: '/graft/v1/specs',
 				method: 'POST',
@@ -545,7 +549,7 @@ export function Authoring({
 					source,
 					manifest: parsed.spec.manifest,
 					title: parsed.spec.title,
-					...(personal ? { scope: { type: 'user' } } : {}),
+					...(saveScope ? { scope: saveScope } : {}),
 					...(imported ? { imported: true } : {}),
 				},
 			});

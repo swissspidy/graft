@@ -54,19 +54,22 @@ export function diffSpecLines(before: string, after: string): DiffLine[] {
 /**
  * Produces a forked copy of a Markdown spec with a fresh frontmatter id
  * (`<id>-fork`, or `<id>-fork-2`, ...) that does not collide with `takenIds`.
+ * Returns null if the spec has no valid frontmatter id to rewrite.
  */
-export function forkSpecSource(source: string, takenIds: Iterable<string> = []): string {
+export function forkSpecSource(source: string, takenIds: Iterable<string> = []): string | null {
 	const taken = new Set(takenIds);
 	const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 	if (!match) {
-		return source;
+		return null;
 	}
 	const frontmatter = match[1]!;
-	const idMatch = frontmatter.match(/^id:\s*([a-z0-9][a-z0-9-]*)\s*$/m);
+	const idLine = /^(id:\s*)(?:(["'])([a-z0-9][a-z0-9-]*)\2|([a-z0-9][a-z0-9-]*))(\s*(?:#.*)?)$/m;
+	const idMatch = frontmatter.match(idLine);
 	if (!idMatch) {
-		return source;
+		return null;
 	}
-	const original = idMatch[1]!;
+	const original = (idMatch[3] ?? idMatch[4])!;
+	taken.add(original);
 	const base = `${original.slice(0, 54).replace(/-+$/, '')}-fork`;
 	let candidate = base;
 	let n = 2;
@@ -74,7 +77,10 @@ export function forkSpecSource(source: string, takenIds: Iterable<string> = []):
 		const suffix = `-${n++}`;
 		candidate = `${base.slice(0, 63 - suffix.length).replace(/-+$/, '')}${suffix}`;
 	}
-	const updatedFrontmatter = frontmatter.replace(/^id:\s*[a-z0-9][a-z0-9-]*\s*$/m, `id: ${candidate}`);
+	const updatedFrontmatter = frontmatter.replace(idLine, `$1${candidate}$5`);
+	if (updatedFrontmatter === frontmatter) {
+		return null;
+	}
 	return source.replace(match[0], `---\n${updatedFrontmatter}\n---`);
 }
 
@@ -223,15 +229,23 @@ export function ProposeForm({ surface, initialSource, targetSpecId, fromSpecId, 
 	);
 }
 
+export interface AcceptedProposalVersion {
+	spec_id: string;
+	version: number;
+	state: string;
+	source: string;
+	scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+}
+
 export interface ProposalsPanelProps {
 	admin: boolean;
 	scopes: Record<string, string>;
 	refreshKey?: number;
 	fetchProposals?: () => Promise<ProposalRecord[]>;
-	onAcceptProposal?: (id: number) => Promise<{ proposal: ProposalRecord; version: { spec_id: string; version: number; state: string; source: string } }>;
+	onAcceptProposal?: (id: number) => Promise<{ proposal: ProposalRecord; version: AcceptedProposalVersion }>;
 	onDeclineProposal?: (id: number, reason: string) => Promise<ProposalRecord>;
 	onWithdrawProposal?: (id: number) => Promise<ProposalRecord>;
-	onAccepted?: (result: { proposal: ProposalRecord; version: { spec_id: string; version: number; state: string; source: string } }) => void;
+	onAccepted?: (result: { proposal: ProposalRecord; version: AcceptedProposalVersion }) => void;
 	onNotify?: (message: string, status?: 'error' | 'success' | 'info') => void;
 }
 
@@ -257,6 +271,7 @@ export function ProposalsPanel({
 		try {
 			const list = fetchProposals ? await fetchProposals() : await apiFetch<ProposalRecord[]>({ path: '/graft/v1/proposals' });
 			setProposals(list);
+			setError(null);
 		} catch (e) {
 			setError((e as { message?: string }).message ?? 'Could not load proposals.');
 		}
@@ -268,7 +283,7 @@ export function ProposalsPanel({
 
 	const open = (proposals ?? []).filter((p) => p.status === 'open');
 	const resolved = (proposals ?? []).filter((p) => p.status !== 'open');
-	if (!proposals || (open.length === 0 && resolved.length === 0 && !error)) {
+	if (!error && (!proposals || (open.length === 0 && resolved.length === 0))) {
 		return null;
 	}
 
@@ -278,7 +293,7 @@ export function ProposalsPanel({
 		try {
 			const result = onAcceptProposal
 				? await onAcceptProposal(proposal.id)
-				: await apiFetch<{ proposal: ProposalRecord; version: { spec_id: string; version: number; state: string; source: string } }>({
+				: await apiFetch<{ proposal: ProposalRecord; version: AcceptedProposalVersion }>({
 						path: `/graft/v1/proposals/${proposal.id}/accept`,
 						method: 'POST',
 					});
@@ -360,7 +375,7 @@ export function ProposalsPanel({
 						{error}
 					</Notice>
 				) : null}
-				{visible.length === 0 ? <p className="description">No open proposals.</p> : null}
+				{proposals && visible.length === 0 ? <p className="description">No open proposals.</p> : null}
 				<div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
 					{visible.map((proposal) => {
 						const diff = proposal.base_source ? diffSpecLines(proposal.base_source, proposal.source) : null;
@@ -466,6 +481,140 @@ export function ProposalsPanel({
 						);
 					})}
 				</div>
+			</CardBody>
+		</Card>
+	);
+}
+
+export interface ReadableSpecSummary {
+	spec_id: string;
+	version: number;
+	title: string;
+	scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+	managed_by: string | null;
+}
+
+export interface ReadableSpecDetail extends ReadableSpecSummary {
+	source: string;
+}
+
+export interface SharedSpecsPanelProps {
+	fetchReadableSpecs?: () => Promise<ReadableSpecSummary[]>;
+	fetchSpecSource?: (specId: string) => Promise<ReadableSpecDetail>;
+	onFork(spec: ReadableSpecDetail): void;
+	onProposeEdit(spec: ReadableSpecDetail): void;
+	onNotify?: (message: string, status?: 'error' | 'success' | 'info') => void;
+}
+
+/**
+ * Lists active shared customizations visible to a non-administrator so they
+ * can fork a personal copy or propose edits via the restricted readable-spec
+ * endpoints without exposing builds, grants, or other users' personal specs.
+ */
+export function SharedSpecsPanel({ fetchReadableSpecs, fetchSpecSource, onFork, onProposeEdit, onNotify }: SharedSpecsPanelProps) {
+	const [items, setItems] = useState<ReadableSpecSummary[] | null>(null);
+	const [busyId, setBusyId] = useState<string | null>(null);
+	const [error, setError] = useState<string | null>(null);
+
+	useEffect(() => {
+		let cancelled = false;
+		const load = async () => {
+			try {
+				const list = fetchReadableSpecs ? await fetchReadableSpecs() : await apiFetch<ReadableSpecSummary[]>({ path: '/graft/v1/specs/readable' });
+				if (!cancelled) {
+					setItems(list);
+					setError(null);
+				}
+			} catch (e) {
+				if (!cancelled) {
+					setError((e as { message?: string }).message ?? 'Could not load shared customizations.');
+				}
+			}
+		};
+		void load();
+		return () => {
+			cancelled = true;
+		};
+	}, [fetchReadableSpecs]);
+
+	const openAction = async (item: ReadableSpecSummary, action: 'fork' | 'propose') => {
+		setBusyId(item.spec_id);
+		setError(null);
+		try {
+			const detail = fetchSpecSource
+				? await fetchSpecSource(item.spec_id)
+				: await apiFetch<ReadableSpecDetail>({ path: `/graft/v1/specs/${encodeURIComponent(item.spec_id)}/spec` });
+			if (action === 'fork') {
+				onFork(detail);
+			} else {
+				onProposeEdit(detail);
+			}
+		} catch (e) {
+			const msg = (e as { message?: string }).message ?? 'Could not load this customization spec.';
+			setError(msg);
+			onNotify?.(msg, 'error');
+		} finally {
+			setBusyId(null);
+		}
+	};
+
+	if (!error && (!items || items.length === 0)) {
+		return null;
+	}
+
+	return (
+		<Card data-graft-shared-specs="">
+			<CardHeader>
+				<h2 style={{ margin: 0, fontSize: 'inherit' }}>Shared customizations</h2>
+			</CardHeader>
+			<CardBody>
+				<p className="description" style={{ marginTop: 0 }}>
+					Fork a shared customization into a personal copy, or propose an edit for an administrator to review.
+				</p>
+				{error ? (
+					<Notice status="error" onRemove={() => setError(null)}>
+						{error}
+					</Notice>
+				) : null}
+				{items && items.length > 0 ? (
+					<div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+						{items.map((item) => {
+							const busy = busyId === item.spec_id;
+							return (
+								<div
+									key={item.spec_id}
+									data-graft-shared-spec={item.spec_id}
+									style={{
+										display: 'flex',
+										alignItems: 'center',
+										justifyContent: 'space-between',
+										gap: 12,
+										flexWrap: 'wrap',
+										border: '1px solid #dcdcde',
+										borderRadius: 6,
+										padding: '10px 12px',
+										background: '#fff',
+									}}
+								>
+									<div>
+										<strong>{item.title}</strong> <code>{item.spec_id}</code> · v{item.version}
+										{item.managed_by ? ` · Managed by ${item.managed_by}` : ''}
+									</div>
+									<div style={{ display: 'flex', gap: 8 }}>
+										<Button variant="secondary" size="compact" isBusy={busy} disabled={busy} onClick={() => void openAction(item, 'fork')}>
+											Fork
+										</Button>
+										{item.managed_by === null ? (
+											<Button variant="tertiary" size="compact" disabled={busy} onClick={() => void openAction(item, 'propose')}>
+												Propose edit
+											</Button>
+										) : null}
+									</div>
+								</div>
+							);
+						})}
+					</div>
+				) : null}
 			</CardBody>
 		</Card>
 	);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
@@ -16,7 +16,7 @@ import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
 import { AdvancedSettings } from './advanced-settings.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
-import { forkSpecSource, ProposalsPanel, ProposeForm } from './proposals.tsx';
+import { forkSpecSource, ProposalsPanel, ProposeForm, SharedSpecsPanel } from './proposals.tsx';
 import { registerGraftWebMcp } from './webmcp.ts';
 
 /**
@@ -318,9 +318,20 @@ function App({ config }: { config: AdminConfig }) {
 	const [specs, setSpecs] = useState<SpecRecord[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
+	const sessionRef = useRef(0);
+	const nextSession = () => ++sessionRef.current;
 	const [authoring, setAuthoring] = useState(false);
-	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
-	const [proposing, setProposing] = useState<{ source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
+	const [authoringHandoff, setAuthoringHandoff] = useState<
+		| {
+				session: number;
+				source?: string;
+				personal?: boolean;
+				scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+				imported?: boolean;
+		  }
+		| undefined
+	>(undefined);
+	const [proposing, setProposing] = useState<{ session: number; source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
 	const [proposalsRefresh, setProposalsRefresh] = useState(0);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
@@ -333,6 +344,29 @@ function App({ config }: { config: AdminConfig }) {
 	const dismissSnackbar = useCallback((id: string) => {
 		setSnackbars((prev) => prev.filter((item) => item.id !== id));
 	}, []);
+
+	const openFork = useCallback(
+		(source: string, personal: boolean, extraTaken: string[] = []) => {
+			const taken = [...(specs ?? []).map((s) => s.spec_id), ...extraTaken];
+			const forked = forkSpecSource(source, taken);
+			if (!forked) {
+				const message = 'Could not generate a fresh id for this customization. Copy the spec into a new customization instead.';
+				setError(message);
+				notify(message, 'error');
+				return;
+			}
+			setImporting(false);
+			setProposing(null);
+			setAuthoringHandoff({
+				session: nextSession(),
+				source: forked,
+				personal,
+				imported: false,
+			});
+			setAuthoring(true);
+		},
+		[notify, specs],
+	);
 
 	const load = useCallback(async () => {
 		try {
@@ -531,7 +565,8 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
-							setAuthoringHandoff(undefined);
+							setProposing(null);
+							setAuthoringHandoff({ session: nextSession() });
 							setAuthoring(true);
 						}}
 					>
@@ -559,7 +594,8 @@ function App({ config }: { config: AdminConfig }) {
 							{...(config.browserVerification ? { startVerifier } : {})}
 							onOpenInEditor={(source, personal) => {
 								setImporting(false);
-								setAuthoringHandoff({ source, personal, imported: true });
+								setProposing(null);
+								setAuthoringHandoff({ session: nextSession(), source, personal, imported: true });
 								setAuthoring(true);
 							}}
 							onCancel={() => setImporting(false)}
@@ -580,6 +616,7 @@ function App({ config }: { config: AdminConfig }) {
 					</CardHeader>
 					<CardBody>
 						<Authoring
+							key={authoringHandoff?.session ?? 0}
 							surface={config.surface}
 							scopes={config.scopes}
 							aiAvailable={aiAvailable}
@@ -589,9 +626,10 @@ function App({ config }: { config: AdminConfig }) {
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
-							{...(authoringHandoff
-								? { initialSource: authoringHandoff.source, initialPersonal: authoringHandoff.personal, imported: authoringHandoff.imported }
-								: {})}
+							{...(authoringHandoff?.source !== undefined ? { initialSource: authoringHandoff.source } : {})}
+							{...(authoringHandoff?.personal !== undefined ? { initialPersonal: authoringHandoff.personal } : {})}
+							{...(authoringHandoff?.scope !== undefined ? { initialScope: authoringHandoff.scope } : {})}
+							{...(authoringHandoff?.imported !== undefined ? { imported: authoringHandoff.imported } : {})}
 							{...(config.browserVerification
 								? {
 										startVerifier: async () => {
@@ -617,6 +655,7 @@ function App({ config }: { config: AdminConfig }) {
 			) : null}
 			{config.surface && proposing ? (
 				<ProposeForm
+					key={proposing.session}
 					surface={config.surface}
 					initialSource={proposing.source}
 					heading={proposing.heading}
@@ -641,9 +680,33 @@ function App({ config }: { config: AdminConfig }) {
 					onAccepted={({ version }) => {
 						void load();
 						if (version.state === 'draft') {
-							setAuthoringHandoff({ source: version.source, personal: false, imported: false });
+							setImporting(false);
+							setProposing(null);
+							setAuthoringHandoff({
+								session: nextSession(),
+								source: version.source,
+								personal: false,
+								scope: version.scope ?? null,
+								imported: false,
+							});
 							setAuthoring(true);
 						}
+					}}
+				/>
+			) : null}
+			{!admin && config.surface && config.policy.authoring ? (
+				<SharedSpecsPanel
+					onNotify={notify}
+					onFork={(shared) => openFork(shared.source, true, [shared.spec_id])}
+					onProposeEdit={(shared) => {
+						setImporting(false);
+						setAuthoring(false);
+						setProposing({
+							session: nextSession(),
+							source: shared.source,
+							heading: `Propose changes to "${shared.title}"`,
+							targetSpecId: shared.spec_id,
+						});
 					}}
 				/>
 			) : null}
@@ -685,18 +748,7 @@ function App({ config }: { config: AdminConfig }) {
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
 											{...(config.surface && config.policy.authoring && spec.managed_by === null
-												? {
-														onFork: () => {
-															setImporting(false);
-															setProposing(null);
-															setAuthoringHandoff({
-																source: forkSpecSource(version.source, (specs ?? []).map((s) => s.spec_id)),
-																personal: !admin || spec.scope?.type === 'user',
-																imported: false,
-															});
-															setAuthoring(true);
-														},
-													}
+												? { onFork: () => openFork(version.source, !admin || spec.scope?.type === 'user') }
 												: {})}
 											{...(!admin && config.surface && config.policy.authoring && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
 												? {
@@ -704,6 +756,7 @@ function App({ config }: { config: AdminConfig }) {
 															setImporting(false);
 															setAuthoring(false);
 															setProposing({
+																session: nextSession(),
 																source: version.source,
 																heading: `Propose "${spec.title}" for the site`,
 																fromSpecId: spec.spec_id,

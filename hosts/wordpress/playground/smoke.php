@@ -2375,6 +2375,149 @@ check(
 	$prop_declined
 );
 
+// GET /graft/v1/specs/readable exposes active shared specs to eligible non-admins without builds, grants, or personal specs.
+wp_set_current_user( $editor );
+$prop_readable_ed      = rest( 'GET', '/graft/v1/specs/readable' );
+$prop_readable_ed_ids  = array_column( is_array( $prop_readable_ed['data'] ?? null ) ? $prop_readable_ed['data'] : array(), 'spec_id' );
+wp_set_current_user( $contributor );
+$prop_readable_con     = rest( 'GET', '/graft/v1/specs/readable' );
+$prop_readable_con_ids = array_column( is_array( $prop_readable_con['data'] ?? null ) ? $prop_readable_con['data'] : array(), 'spec_id' );
+check(
+	'GET /graft/v1/specs/readable lists active shared specs for eligible roles and hides out-of-audience specs',
+	200 === $prop_readable_ed['status']
+		&& in_array( 'prop-target', $prop_readable_ed_ids, true )
+		&& 200 === $prop_readable_con['status']
+		&& ! in_array( 'prop-target', $prop_readable_con_ids, true ),
+	array( $prop_readable_ed_ids, $prop_readable_con_ids )
+);
+
+// New-spec proposal (without target_spec_id) cannot target an existing unmanaged org customization id.
+wp_set_current_user( $editor );
+$prop_collision = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'   => $prop_edited_source,
+		'manifest' => $prop_edited_manifest,
+		'title'    => 'Collision',
+		'note'     => 'Trying to overwrite existing org spec without target_spec_id.',
+	)
+);
+check(
+	'new-spec proposal without target_spec_id is rejected with 409 when spec id already exists',
+	409 === $prop_collision['status'] && 'graft_id_in_use' === ( $prop_collision['code'] ?? '' ),
+	$prop_collision
+);
+
+// Proposal-derived draft has no inherited grant, so attaching a verified build within old scopes still waits for approval;
+// and a second proposal based on the same v1 is rejected with 409 graft_proposal_stale.
+wp_set_current_user( $admin );
+$prop_same_scope_source = str_replace( 'Lists pending posts.', 'Lists pending posts cleanly.', $prop_target_source );
+$prop_fresh_src         = str_replace( 'id: prop-target', 'id: prop-fresh-check', $prop_target_source );
+$prop_fresh_man         = $prop_target_manifest;
+$prop_fresh_man['id']   = 'prop-fresh-check';
+$prop_fresh_v1          = Graft\create_version( array( 'source' => $prop_fresh_src, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check' ) );
+$prop_fresh_b1          = $prop_target_build;
+$prop_fresh_b1['spec']  = array( 'id' => 'prop-fresh-check', 'hash' => $prop_fresh_v1['hash'] );
+Graft\attach_build( 'prop-fresh-check', 1, $prop_fresh_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-fresh-check', 1 );
+
+wp_set_current_user( $editor );
+$prop_f_edit1 = str_replace( 'Lists pending posts.', 'Lists pending posts v2.', $prop_fresh_src );
+$prop_f_edit2 = str_replace( 'Lists pending posts.', 'Lists pending posts v3.', $prop_fresh_src );
+$prop_f1 = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_f_edit1, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check', 'note' => 'First edit.', 'target_spec_id' => 'prop-fresh-check' ) );
+$prop_f2 = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_f_edit2, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check', 'note' => 'Competing edit.', 'target_spec_id' => 'prop-fresh-check' ) );
+
+wp_set_current_user( $admin );
+$prop_f1_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_f1['data']['id'] . '/accept' );
+$prop_f2_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_f2['data']['id'] . '/accept' );
+$prop_f_b2   = $prop_fresh_b1;
+$prop_f_b2['spec']['hash'] = (string) ( $prop_f1_acc['data']['version']['hash'] ?? '' );
+$prop_f2_attached = Graft\attach_build( 'prop-fresh-check', 2, $prop_f_b2, array( 'passed' => true ) );
+check(
+	'accepted proposal draft does not inherit grants (requires approval) and competing stale proposals return 409',
+	200 === $prop_f1_acc['status']
+		&& array_key_exists( 'grant', (array) ( $prop_f1_acc['data']['version'] ?? array() ) )
+		&& null === $prop_f1_acc['data']['version']['grant']
+		&& 'needs_approval' === ( $prop_f2_attached['state'] ?? '' )
+		&& 409 === $prop_f2_acc['status']
+		&& 'graft_proposal_stale' === ( $prop_f2_acc['code'] ?? '' ),
+	array( $prop_f1_acc['status'], $prop_f1_acc['data']['version']['grant'] ?? null, $prop_f2_attached['state'] ?? null, $prop_f2_acc )
+);
+
+// Accepting an edit proposal against a team-scoped customization preserves its team scope.
+wp_set_current_user( $admin );
+$prop_team_src        = str_replace( 'id: prop-target', 'id: prop-team-spec', $prop_target_source );
+$prop_team_man        = $prop_target_manifest;
+$prop_team_man['id']  = 'prop-team-spec';
+$prop_team_v1         = Graft\create_version( array( 'source' => $prop_team_src, 'manifest' => $prop_team_man, 'title' => 'Team spec', 'scope' => array( 'type' => 'team', 'role' => 'editor' ) ) );
+$prop_team_b1         = $prop_target_build;
+$prop_team_b1['spec'] = array( 'id' => 'prop-team-spec', 'hash' => $prop_team_v1['hash'] );
+Graft\attach_build( 'prop-team-spec', 1, $prop_team_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-team-spec', 1 );
+
+wp_set_current_user( $editor );
+$prop_team_edit = str_replace( 'Lists pending posts.', 'Lists team pending posts.', $prop_team_src );
+$prop_team_p    = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_team_edit, 'manifest' => $prop_team_man, 'title' => 'Team spec', 'note' => 'Team update.', 'target_spec_id' => 'prop-team-spec' ) );
+wp_set_current_user( $admin );
+$prop_team_acc  = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_team_p['data']['id'] . '/accept' );
+check(
+	'accepting an edit proposal against a team-scoped customization preserves team scope',
+	200 === $prop_team_acc['status']
+		&& 'team' === ( $prop_team_acc['data']['version']['scope']['type'] ?? '' )
+		&& 'editor' === ( $prop_team_acc['data']['version']['scope']['role'] ?? '' ),
+	$prop_team_acc
+);
+
+// Accepting a proposal whose hash matches a previously rejected latest version creates a fresh draft.
+wp_set_current_user( $admin );
+$prop_rej_src        = str_replace( 'id: prop-target', 'id: prop-rej-target', $prop_target_source );
+$prop_rej_man        = $prop_target_manifest;
+$prop_rej_man['id']  = 'prop-rej-target';
+$prop_rej_v1         = Graft\create_version( array( 'source' => $prop_rej_src, 'manifest' => $prop_rej_man, 'title' => 'Rej target' ) );
+$prop_rej_b1         = $prop_target_build;
+$prop_rej_b1['spec'] = array( 'id' => 'prop-rej-target', 'hash' => $prop_rej_v1['hash'] );
+Graft\attach_build( 'prop-rej-target', 1, $prop_rej_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-rej-target', 1 );
+wp_set_current_user( $editor );
+$prop_rej_p = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_rej_src, 'manifest' => $prop_rej_man, 'title' => 'Rej target', 'note' => 'Same-hash proposal.', 'target_spec_id' => 'prop-rej-target' ) );
+wp_set_current_user( $admin );
+$prop_rej_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_rej_p['data']['id'] . '/accept' );
+check(
+	'accepting a same-hash proposal creates a fresh draft version instead of reusing an existing version',
+	200 === $prop_rej_acc['status']
+		&& 2 === (int) ( $prop_rej_acc['data']['version']['version'] ?? 0 )
+		&& 'draft' === ( $prop_rej_acc['data']['version']['state'] ?? '' ),
+	$prop_rej_acc
+);
+
+// Personal promotion proposal rejects stale changes without mutating the owner's live personal customization.
+wp_set_current_user( $editor );
+$prop_pers_src        = str_replace( 'id: prop-target', 'id: prop-personal-promo', $prop_target_source );
+$prop_pers_man        = $prop_target_manifest;
+$prop_pers_man['id']  = 'prop-personal-promo';
+$prop_pers_v1         = Graft\create_version( array( 'source' => $prop_pers_src, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'scope' => array( 'type' => 'user' ) ) );
+$prop_pers_b1         = $prop_target_build;
+$prop_pers_b1['spec'] = array( 'id' => 'prop-personal-promo', 'hash' => $prop_pers_v1['hash'] );
+Graft\attach_build( 'prop-personal-promo', 1, $prop_pers_b1, array( 'passed' => true ) );
+$prop_pers_p = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_pers_src, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'note' => 'Share my widget.', 'from_spec_id' => 'prop-personal-promo' ) );
+// Author edits their personal spec while the proposal is open.
+$prop_pers_src_v2 = str_replace( 'Lists pending posts.', 'Lists pending posts updated.', $prop_pers_src );
+Graft\create_version( array( 'source' => $prop_pers_src_v2, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$prop_pers_stale = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_pers_p['data']['id'] . '/accept' );
+$prop_pers_post  = Graft\get_spec_post( 'prop-personal-promo' );
+$prop_pers_scope = $prop_pers_post ? Graft\get_json_meta( $prop_pers_post->ID, '_graft_scope' ) : null;
+check(
+	'accepting a stale personal promotion proposal returns 409 without mutating the owner personal spec',
+	409 === $prop_pers_stale['status']
+		&& 'graft_proposal_stale' === ( $prop_pers_stale['code'] ?? '' )
+		&& 'user' === ( $prop_pers_scope['type'] ?? '' ),
+	array( $prop_pers_stale, $prop_pers_scope )
+);
+
+wp_set_current_user( $admin );
+
 global $wp_version;
 echo wp_json_encode(
 	array(

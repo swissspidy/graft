@@ -52,7 +52,8 @@ export function describeChange(change: Change, scopes: Record<string, string>): 
 	} else if (change.what === 'build_attached') {
 		detail = change.verified ? ` (verified${change.runner ? ` by ${change.runner}` : ''})` : ' (not verified)';
 	}
-	return `${who} ${verbs[change.what] ?? `${change.what}:`} ${change.spec}, version ${change.version}${detail}.`;
+	const versionPart = change.version > 0 ? `, version ${change.version}` : '';
+	return `${who} ${verbs[change.what] ?? `${change.what}:`} ${change.spec}${versionPart}${detail}.`;
 }
 
 /** Who did what to which customization, on request: the trail behind every approval. */
