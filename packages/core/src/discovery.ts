@@ -78,7 +78,10 @@ export function formatDiscoveryGuide(doc: DiscoveryDocument): string {
 	lines.push(`Policy: ${flags.join('; ')}.`);
 
 	if (doc.user) {
-		const roleText = doc.user.role === 'admin' ? 'administrator (site-wide and personal customizations)' : 'personal author (customizations visible only to you)';
+		const roleText =
+			doc.user.role === 'admin'
+				? 'administrator (site-wide and personal customizations)'
+				: 'personal author (customizations served only to you; site administrators can still inspect stored specs and builds)';
 		lines.push(`Signed in as: ${roleText}.`);
 		if (doc.user.role === 'personal') {
 			const selfService = doc.user.selfServiceScopes ?? [];
@@ -128,6 +131,9 @@ export function formatDiscoveryGuide(doc: DiscoveryDocument): string {
 		}
 	}
 
-	lines.push('', 'Permission grants and site-wide activation always require human approval in the host admin.');
+	lines.push(
+		'',
+		'Site-wide activation and non-self-service permission grants require human approval in the host admin. Eligible personal customizations using only self-service scopes with no triggers activate automatically when a verified build is attached.',
+	);
 	return lines.join('\n') + '\n';
 }

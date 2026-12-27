@@ -271,7 +271,7 @@ function format_discovery_text( array $doc ): string {
 	$user = (array) ( $doc['user'] ?? array() );
 	if ( ! empty( $user['role'] ) ) {
 		$is_admin = 'admin' === $user['role'];
-		$lines[]  = 'Signed in as: ' . ( $is_admin ? 'administrator (site-wide and personal customizations)' : 'personal author (customizations visible only to you)' ) . '.';
+		$lines[]  = 'Signed in as: ' . ( $is_admin ? 'administrator (site-wide and personal customizations)' : 'personal author (customizations served only to you; site administrators can still inspect stored specs and builds)' ) . '.';
 		if ( ! $is_admin ) {
 			$self    = (array) ( $user['selfServiceScopes'] ?? array() );
 			$lines[] = count( $self ) > 0
@@ -317,12 +317,13 @@ function format_discovery_text( array $doc ): string {
 	}
 
 	$lines[] = '';
-	$lines[] = 'Permission grants and site-wide activation always require human approval in the host admin.';
+	$lines[] = 'Site-wide activation and non-self-service permission grants require human approval in the host admin. Eligible personal customizations using only self-service scopes with no triggers activate automatically when a verified build is attached.';
 	return implode( "\n", $lines ) . "\n";
 }
 
 /**
- * Whether the caller asked for plain text instead of JSON.
+ * Whether the caller asked for plain text instead of JSON, honoring
+ * explicit ?format=text|json overrides and RFC 9110 Accept quality values.
  *
  * @param WP_REST_Request $request Request.
  * @return bool
@@ -335,20 +336,105 @@ function discovery_wants_text( WP_REST_Request $request ): bool {
 	if ( 'json' === $format ) {
 		return false;
 	}
-	$accept = strtolower( (string) $request->get_header( 'accept' ) );
+	$accept = trim( (string) $request->get_header( 'accept' ) );
 	if ( '' === $accept ) {
 		return false;
 	}
-	$pos_plain = strpos( $accept, 'text/plain' );
-	$pos_md    = strpos( $accept, 'text/markdown' );
-	$pos_json  = strpos( $accept, 'application/json' );
-	$pos_text  = false === $pos_plain
-		? $pos_md
-		: ( false === $pos_md ? $pos_plain : min( $pos_plain, $pos_md ) );
-	if ( false === $pos_text ) {
+
+	$best_text = array(
+		'q'     => -1.0,
+		'spec'  => -1,
+		'order' => PHP_INT_MAX,
+	);
+	$best_json = array(
+		'q'     => -1.0,
+		'spec'  => -1,
+		'order' => PHP_INT_MAX,
+	);
+
+	foreach ( explode( ',', $accept ) as $index => $part ) {
+		$segments = array_map( 'trim', explode( ';', $part ) );
+		$range    = strtolower( (string) ( $segments[0] ?? '' ) );
+		if ( '' === $range ) {
+			continue;
+		}
+		$q     = 1.0;
+		$valid = true;
+		$count = count( $segments );
+		for ( $i = 1; $i < $count; $i++ ) {
+			$param = $segments[ $i ];
+			if ( '' === $param ) {
+				continue;
+			}
+			$eq = strpos( $param, '=' );
+			if ( false === $eq ) {
+				continue;
+			}
+			$key = strtolower( trim( substr( $param, 0, $eq ) ) );
+			if ( 'q' !== $key ) {
+				continue;
+			}
+			$val = trim( substr( $param, $eq + 1 ) );
+			if ( 1 !== preg_match( '/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/', $val ) ) {
+				$valid = false;
+				break;
+			}
+			$q = (float) $val;
+			break;
+		}
+		if ( ! $valid ) {
+			continue;
+		}
+
+		$text_spec = -1;
+		if ( 'text/plain' === $range || 'text/markdown' === $range ) {
+			$text_spec = 2;
+		} elseif ( 'text/*' === $range ) {
+			$text_spec = 1;
+		} elseif ( '*/*' === $range ) {
+			$text_spec = 0;
+		}
+		if ( $text_spec >= 0 && ( $text_spec > $best_text['spec'] || ( $text_spec === $best_text['spec'] && $q > $best_text['q'] ) ) ) {
+			$best_text = array(
+				'q'     => $q,
+				'spec'  => $text_spec,
+				'order' => $index,
+			);
+		}
+
+		$json_spec = -1;
+		if ( 'application/json' === $range ) {
+			$json_spec = 2;
+		} elseif ( 'application/*' === $range ) {
+			$json_spec = 1;
+		} elseif ( '*/*' === $range ) {
+			$json_spec = 0;
+		}
+		if ( $json_spec >= 0 && ( $json_spec > $best_json['spec'] || ( $json_spec === $best_json['spec'] && $q > $best_json['q'] ) ) ) {
+			$best_json = array(
+				'q'     => $q,
+				'spec'  => $json_spec,
+				'order' => $index,
+			);
+		}
+	}
+
+	if ( $best_text['q'] <= 0.0 ) {
 		return false;
 	}
-	return false === $pos_json || $pos_text < $pos_json;
+	if ( 0 === $best_text['spec'] && 0 === $best_json['spec'] ) {
+		return false;
+	}
+	if ( $best_json['q'] <= 0.0 ) {
+		return true;
+	}
+	if ( $best_text['q'] !== $best_json['q'] ) {
+		return $best_text['q'] > $best_json['q'];
+	}
+	if ( $best_text['spec'] !== $best_json['spec'] ) {
+		return $best_text['spec'] > $best_json['spec'];
+	}
+	return $best_text['order'] < $best_json['order'];
 }
 
 /**

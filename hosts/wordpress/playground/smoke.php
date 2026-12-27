@@ -2241,7 +2241,8 @@ check(
 		&& $disc_current_hash === ( $disc_admin['data']['surface']['hash'] ?? '' )
 		&& 'admin' === ( $disc_admin['data']['user']['role'] ?? '' )
 		&& in_array( '/graft/v1/audit', $disc_admin_paths, true )
-		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'always require human approval' )
+		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'Site-wide activation and non-self-service permission grants require human approval' )
+		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'activate automatically when a verified build is attached' )
 		&& null !== Graft\discovery_link_url(),
 	$disc_admin
 );
@@ -2261,6 +2262,7 @@ check(
 		&& is_array( $disc_editor['data']['user']['selfServiceScopes'] ?? null )
 		&& is_int( $disc_editor['data']['user']['dailyGenerateRemaining'] ?? null )
 		&& ! in_array( '/graft/v1/audit', $disc_editor_paths, true )
+		&& false !== strpos( (string) ( $disc_editor['data']['help'] ?? '' ), 'site administrators can still inspect stored specs and builds' )
 		&& null !== Graft\discovery_link_url(),
 	$disc_editor
 );
@@ -2278,12 +2280,51 @@ check(
 );
 
 $disc_param_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_param_req->set_header( 'Accept', 'application/json' );
 $disc_param_req->set_param( 'format', 'text' );
 $disc_param_res = rest_do_request( $disc_param_req );
+$disc_json_override_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_json_override_req->set_header( 'Accept', 'text/plain' );
+$disc_json_override_req->set_param( 'format', 'json' );
+$disc_json_override_res = rest_do_request( $disc_json_override_req );
 check(
-	'?format=text returns plain-English discovery guide',
-	200 === $disc_param_res->get_status() && is_string( $disc_param_res->get_data() ) && false !== strpos( (string) $disc_param_res->get_data(), 'Signed in as: personal author' ),
-	$disc_param_res->get_status()
+	'?format=text and ?format=json override Accept headers',
+	200 === $disc_param_res->get_status()
+		&& is_string( $disc_param_res->get_data() )
+		&& false !== strpos( (string) $disc_param_res->get_data(), 'Signed in as: personal author' )
+		&& 200 === $disc_json_override_res->get_status()
+		&& is_array( $disc_json_override_res->get_data() ),
+	array( $disc_param_res->get_status(), $disc_json_override_res->get_status() )
+);
+
+$disc_q0_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_req->set_header( 'Accept', 'text/plain;q=0, application/json;q=1' );
+$disc_q0_res = rest_do_request( $disc_q0_req );
+
+$disc_q0_wild_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_wild_req->set_header( 'Accept', 'text/plain;q=0, */*;q=0.5' );
+$disc_q0_wild_res = rest_do_request( $disc_q0_wild_req );
+
+$disc_q_text_hi_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q_text_hi_req->set_header( 'Accept', 'application/json;q=0.5, text/plain;q=0.9' );
+$disc_q_text_hi_res = rest_do_request( $disc_q_text_hi_req );
+
+$disc_q_json_hi_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q_json_hi_req->set_header( 'Accept', 'text/plain;q=0.5, application/json;q=0.9' );
+$disc_q_json_hi_res = rest_do_request( $disc_q_json_hi_req );
+
+check(
+	'Accept negotiation honors RFC 9110 quality values and excludes q=0',
+	200 === $disc_q0_res->get_status() && is_array( $disc_q0_res->get_data() )
+		&& 200 === $disc_q0_wild_res->get_status() && is_array( $disc_q0_wild_res->get_data() )
+		&& 200 === $disc_q_text_hi_res->get_status() && is_string( $disc_q_text_hi_res->get_data() )
+		&& 200 === $disc_q_json_hi_res->get_status() && is_array( $disc_q_json_hi_res->get_data() ),
+	array(
+		gettype( $disc_q0_res->get_data() ),
+		gettype( $disc_q0_wild_res->get_data() ),
+		gettype( $disc_q_text_hi_res->get_data() ),
+		gettype( $disc_q_json_hi_res->get_data() ),
+	)
 );
 
 wp_set_current_user( $admin );

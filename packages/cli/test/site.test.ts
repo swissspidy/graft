@@ -87,6 +87,20 @@ describe('site commands (WordPress)', () => {
 		expect(String(fetchMock.mock.calls[0]?.[0])).toContain(encodeURIComponent('/graft/v1/discover'));
 	});
 
+	it('siteFetch and siteDiscover refuse remote http:// URLs before sending credentials while allowing loopback http://', async () => {
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse({ ok: true }));
+
+		for (const insecureUrl of ['http://example.test', 'http://localhost.evil.test', 'http://127.0.0.1.evil.test', 'ftp://example.test']) {
+			await expect(siteDiscover({ ...site, url: insecureUrl })).rejects.toThrow('insecure URL');
+		}
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		for (const localUrl of ['http://localhost:8888', 'http://127.0.0.1:9400', 'http://[::1]:9400']) {
+			await expect(siteFetch({ ...site, url: localUrl }, '/graft/v1/discover')).resolves.toEqual({ ok: true });
+		}
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
 	it('siteVerify handles missing surfacesDir (ENOENT), validates builds before sandbox boot, and encodes spec_id', async () => {
 		const missingDir = join(tmpdir(), `graft-missing-surfaces-${Date.now()}`);
 		const badBuild = { ...wpBuild, refs: { ...wpBuild.refs, capabilities: ['core/nonexistent'] } };
