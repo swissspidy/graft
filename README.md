@@ -1,6 +1,9 @@
 # Graft
 
-**Durable, verified customizations for WordPress and multi-tenant apps—without raw generated code.**
+**Malleable software you can actually trust in production.**
+
+Let people customize WordPress (and multi-tenant apps) from the inside—in plain
+English, verified before anyone sees it, and built to survive updates.
 
 [![Try in WordPress Playground](https://img.shields.io/badge/Try%20in%20WordPress%20Playground-3F57E1?style=for-the-badge&logo=WordPress&logoColor=ffffff)](https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json)
 
@@ -12,30 +15,90 @@ Nightly builds:
 
 ---
 
-AI makes generating per-site customizations cheap, but raw generated code is
-risky to trust, expensive to review, and fragile whenever the host app updates.
+Every team has small workflows their software doesn't quite fit: a newsroom
+wants a one-click review queue for pending posts, a pre-publish checklist in
+the block editor, or a morning nudge for drafts stuck in review. Until now, you
+had three bad options: live with the friction, wait months for a bespoke plugin,
+or vibe-code raw PHP and JavaScript that nobody wants to review and that breaks
+on the next update.
 
-Graft flips the model. A customization's source of truth is a short, readable
-**spec**: what it should do, how to prove it works, and what permissions it
-needs. Graft compiles that spec into a declarative [A2UI](https://a2ui.org/)
-**build** (data, not arbitrary code), **verifies** it against frozen acceptance
-criteria in a throwaway sandbox, and **upgrades** it through a structured
-ladder when the host changes underneath.
+Graft brings **malleable software** to real, multi-tenant apps. Notice a gap on
+your Dashboard, Posts list, or block editor, click **Customize** right there,
+and describe what you want in plain English.
 
-- **Declarative UI, not arbitrary code.** Builds are A2UI component graphs
-  rendered with native host UI; every read and action passes through a
-  capability gateway with explicit, human-approved scopes.
-- **Verified before anyone sees it.** Acceptance criteria become frozen checks
-  run in a throwaway sandbox against fixture data—the model never grades its
-  own homework.
-- **Built to survive upgrades.** When WordPress or another host updates,
-  pre-verified builds switch over seamlessly, and builds that need rebuilding
-  pause safely until upgraded along a structured ladder (*reverify → migrate →
-  re-anchor → regenerate*) against the same frozen checks.
-- **Designed for teams and agents.** Author in plain English right from the
-  screen you're on, build personal tools for yourself, fork shared
-  customizations, propose changes with diffs and scope highlights, or let
-  external agents orient via `/graft/v1/discover` and MCP.
+- **Start personal.** Build a small tool just for yourself. Read-only personal
+  customizations go live as soon as their automated checks pass—no waiting on a
+  developer.
+- **Fork and grow with your team.** Like a teammate's customization, or want to
+  improve a site-wide one? Fork it into a draft, tweak it, and propose it back
+  to an administrator with a line diff and highlighted permissions.
+- **Safe enough for production.** Unlike raw AI-generated code, Graft never
+  runs arbitrary scripts. Every customization compiles to declarative UI data
+  ([A2UI](https://a2ui.org/)), runs behind a capability gateway with explicit
+  human-approved permissions, proves itself against frozen checks in a
+  throwaway sandbox, and upgrades along a structured ladder when the host
+  changes.
+- **Open to agents, governed by humans.** External agents can orient themselves
+  in one request (`GET /graft/v1/discover` or `graft site discover`) and author
+  through MCP and WebMCP, while site-wide activation and elevated permissions
+  stay human-only.
+
+## From a sentence to a verified native tool
+
+Suppose an editor wants a dedicated review queue under **Posts**:
+
+1. **Ask in plain English** from the screen you're on:
+   *"Show me pending posts with title, author, and submission date, with a
+   one-click Approve button for editors only."*
+2. **Graft drafts a short, readable spec** (asking clarifying questions when
+   anything is ambiguous). You don't have to write it by hand, but keeping it
+   plain Markdown makes every customization diffable, hashable, and portable:
+
+   ```markdown
+   ---
+   graft: 1
+   id: review-queue
+   host: wordpress
+   mount:
+     slot: admin.page
+     menu: { parent: posts, title: Review queue }
+   audience: [editor, contributor]
+   permissions:
+     - posts:read
+     - posts.status:write
+   ---
+
+   # Review queue for editors
+
+   Editors see only posts that need review, with title, author and submission
+   date, and can approve with one click.
+
+   ## Acceptance criteria
+
+   - Only posts with status "pending" are listed {#pending-only}
+   - Columns: title, author, submitted date {#columns}
+   - "Approve" sets status to "publish" and removes the row {#approve}
+   - Contributors cannot see the approve button {#contributors-no-approve}
+   - When nothing is pending, the page says "Nothing to review" {#empty-state}
+   ```
+
+3. **Graft compiles and verifies it in a sandbox.** The model turns the
+   acceptance criteria into frozen executable checks first (without seeing any
+   UI implementation), compiles a declarative [A2UI](https://a2ui.org/) build,
+   and runs those checks in a throwaway [WordPress Playground](https://wordpress.org/playground/)
+   against fixture data—never touching live content.
+4. **Review in plain English, go live, and survive updates.** An administrator
+   reads the requested permissions and every check rendered as a sentence next
+   to the criterion it proves, clicks **Approve**, and the review queue mounts
+   natively under **Posts**. When WordPress updates later, pre-verified builds
+   switch over seamlessly, and builds that need changes pause safely until
+   upgraded against those same frozen checks.
+
+Explore more examples in [`examples/specs`](examples/specs) (admin pages, row
+actions, Dashboard widgets, a block editor checklist, a Kanban board, scheduled
+automation), [`examples/agency`](examples/agency) (a custom-post-type client
+site with agency policy), [`examples/emdash`](examples/emdash), and
+[`examples/chrome-extension`](examples/chrome-extension).
 
 ## Try it
 
@@ -82,75 +145,80 @@ See the [WordPress](hosts/wordpress/README.md),
 [browser extension](hosts/chrome-extension/README.md), and
 [EmDash](hosts/emdash/README.md) READMEs for host-specific details.
 
-## What a customization looks like
+## The ramp: personal, shared, and agent-assisted
 
-Every customization is backed by a short Markdown spec with YAML frontmatter and
-`{#criterion-id}` anchors—the contract the compiler, verifier, and upgrade
-ladder share. You don't have to write it by hand: Graft drafts specs from plain
-English (asking clarifying questions when needed) or forks an existing spec,
-while keeping the underlying IR diffable, hashable, and portable across tools.
+- **Author in place:** Click **Customize Dashboard**, **Customize Posts list**,
+  or **Customize Post editor** in the admin bar—or **Edit** / **Fork** on a
+  mounted customization—to open the guided **Describe → Review → Build &
+  verify** flow pre-targeted to that screen
+  ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
+  Pick a starter idea or describe what you need in plain English; drafts open
+  as a readable summary card (with the Markdown editor tucked away until
+  needed) and any clarifying questions render as interactive A2UI controls
+  ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)). Model calls
+  go through the site's WordPress AI client so keys never reach the browser,
+  and checks run in a hidden Playground iframe (or from a terminal with
+  `graft site verify` when offline).
+- **Live with it privately:** Anyone who can edit posts can author personal
+  customizations shown only to them (administrators can still inspect stored
+  specs and checks). Read-only, trigger-free personal customizations (without
+  AI calls) activate automatically once their checks pass; anything wider waits
+  for an administrator ([ADR 0014](docs/adr/0014-customizations-of-ones-own.md)).
+- **Fork, propose, and share:** Non-administrators can read the Markdown spec
+  of any active shared customization they see, fork it into a personal draft
+  (**Fork** button or `?action=fork&spec=<id>`), and submit a **spec proposal**
+  to edit a shared customization or promote a personal one site-wide.
+  Administrators see a line diff and highlighted new scopes; accepting opens a
+  draft for normal compilation, verification, and approval
+  ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
+  Verified builds can also be exported as `.graft.json` bundles and re-verified
+  in Playground on import.
+- **Bring your own agent:** Authenticated `GET /graft/v1/discover` returns a
+  plain-English guide (`Accept: text/plain` or `?format=text`) or structured
+  JSON describing the site's surface, slots, scopes, policy, REST endpoints,
+  MCP abilities, and user limits—advertised on wp-admin screens via `Link`
+  headers and `<link rel="graft-discovery">` and reachable via
+  `graft site discover`. WordPress also exposes Graft authoring operations as
+  WordPress Abilities over MCP and WebMCP
+  ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)).
 
-```markdown
----
-graft: 1
-id: review-queue
-host: wordpress
-mount:
-  slot: admin.page
-  menu: { parent: posts, title: Review queue }
-audience: [editor, contributor]
-permissions:
-  - posts:read
-  - posts.status:write
----
+## Under the hood
 
-# Review queue for editors
+- **A build is data, not code ([ADR 0009](docs/adr/0009-a2ui.md)).** No
+  generated PHP ever runs on your site. A build is an [A2UI](https://a2ui.org/)
+  v1.0 surface—components from the host's catalog, a data model, events bound
+  to host capabilities, and frozen checks. In wp-admin,
+  [`@swissspidy/a2ui-wp`](https://github.com/swissspidy/a2ui-wp) renders the
+  surface with native `@wordpress/components`. Here is the entire `"approve"`
+  event from the review queue:
 
-Editors see only posts that need review, with title, author and submission
-date, and can approve with one click.
+  ```json
+  {
+    "approve": {
+      "call": "posts.update_status",
+      "input": { "id": { "$context": "id" }, "status": "publish" },
+      "then": ["remove-row:queue"],
+      "notice": "Post approved and published."
+    }
+  }
+  ```
 
-## Acceptance criteria
-
-- Only posts with status "pending" are listed {#pending-only}
-- Columns: title, author, submitted date {#columns}
-- "Approve" sets status to "publish" and removes the row {#approve}
-- Contributors cannot see the approve button {#contributors-no-approve}
-- When nothing is pending, the page says "Nothing to review" {#empty-state}
-```
-
-Explore more examples in [`examples/specs`](examples/specs) (admin pages, row
-actions, Dashboard widgets, a block editor checklist, a Kanban board, scheduled
-automation), [`examples/agency`](examples/agency) (a custom-post-type client
-site with agency policy), [`examples/emdash`](examples/emdash), and
-[`examples/chrome-extension`](examples/chrome-extension).
-
-## How it works
-
-1. **Draft.** Describe what you want in plain English—optionally anchored to the
-   screen you're already on—answer any clarifying questions, or fork a
-   customization you already use.
-2. **Compile.** The model (Claude, Gemini, or any WordPress AI connector) writes
-   executable **checks** from the acceptance criteria first, without seeing any
-   implementation, and freezes them. It then compiles a declarative
-   [A2UI](https://a2ui.org/) surface ([ADR 0009](docs/adr/0009-a2ui.md)) against
-   those frozen checks. Subjective criteria (*"looks clean"*) are sent back to
-   the author instead of getting weak checks.
-3. **Verify.** The verifier renders each candidate headlessly for fixture users
-   inside a throwaway host sandbox, through real capability calls, and asserts
-   over a semantic snapshot (rows, columns, text, available actions, resulting
-   state). Live tenant data is never touched. Fast offline integrity checks
-   (`graft check`) catch out-of-sync specs, builds, or tampered verification
-   records in CI in seconds.
-4. **Approve & serve.** Active builds mount natively in host slots behind a
-   **capability gateway** that checks the viewer's audience, the build's
-   declared refs, the human-approved permission grant, and the host's own
-   permission checks. Bounded AI capabilities (`ai.classify`, `ai.extract`) and
-   scheduled/event **triggers** ([ADR 0010](docs/adr/0010-scheduled-actions.md))
-   run under the same explicit grants, caps, and audit logs.
-5. **Upgrade.** Each host version publishes a **surface** (slots, capabilities,
-   scopes, trigger bounds) with a content hash. When the surface or UI protocol
-   changes, builds move up the upgrade ladder until a candidate passes its
-   frozen checks:
+- **Capability gateway, AI actions, and triggers.** Every read and action goes
+  through a gateway enforcing viewer audience, build refs, human-approved
+  scopes, and host capabilities. Bounded AI capabilities (`ai.classify`,
+  `ai.extract`)—strict JSON schemas, no tool loop, daily call budget, and
+  deterministic sandbox fixtures—and scheduled/event **triggers**
+  ([ADR 0010](docs/adr/0010-scheduled-actions.md)) run under the same explicit
+  grants, caps, and audit logs.
+- **Independent verification.** The model writes checks from the criteria
+  before seeing any implementation—so it never grades its own homework.
+  Subjective criteria (*"looks clean"*) are sent back to the author. Offline
+  `graft check` verifies spec/surface hashes and verification records in CI in
+  seconds.
+- **Upgrade ladder & canary.** Every host version publishes a content-hashed
+  **surface** (slots, capabilities, scopes, trigger bounds). When the surface
+  or UI protocol changes, builds step up the ladder until a candidate passes
+  the frozen checks:
 
 | Rung | When | Outcome |
 | --- | --- | --- |
@@ -164,57 +232,6 @@ A candidate needing a permission outside its current grant pauses at
 runs this ahead of an upgrade across a multi-tenant corpus, deduplicating
 identical customizations so builds for the next WordPress are ready before it
 ships.
-
-## Authoring, collaboration, and agents
-
-### In-place authoring in wp-admin
-
-- **Start where you notice the gap:** Click **Customize Dashboard**,
-  **Customize Posts list**, or **Customize Post editor** in the admin bar, or
-  **Edit** / **Fork** on any mounted customization
-  ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)),
-  or open **Tools → Customizations → New customization**.
-- **Plain English or spec source:** Describe what you want (or pick a starter
-  idea), answer any clarifying questions rendered natively with A2UI
-  ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)), and optionally
-  inspect or edit the Markdown spec validated against the site as you type.
-- **In-browser compilation & verification:** Model calls route through the
-  site's WordPress AI client so provider keys never reach the browser. Checks
-  run in a private, throwaway [WordPress Playground](https://wordpress.org/playground/)
-  iframe with this site's plugin installed; failing candidates loop back to the
-  compiler. Where Playground can't start (offline or blocked), drafts can be
-  verified from a terminal with `graft site verify`.
-- **Human approval:** Administrators review requested scopes and every check in
-  plain language next to the criterion it proves before putting a build live.
-
-### Personal customizations, forking, and proposals
-
-- **Build for yourself:** Anyone who can edit posts can author personal
-  customizations visible only to them (administrators can still inspect stored
-  specs and checks). Read-only, trigger-free personal customizations go live as
-  soon as their checks pass; anything wider waits for an administrator
-  ([ADR 0014](docs/adr/0014-customizations-of-ones-own.md)).
-- **Fork and propose back:** Non-administrators can read the Markdown spec of
-  any active shared customization they see, fork it into a personal draft
-  (**Fork** button or `?action=fork&spec=<id>`), and submit a **spec proposal**
-  to edit a shared customization or promote a personal one site-wide.
-  Administrators review open proposals with a line diff and highlighted new
-  scopes; accepting creates a draft version for the normal compile, verify, and
-  approval flow ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
-
-### External agents (MCP, WebMCP, and Discovery)
-
-- **One-request orientation:** Authenticated `GET /graft/v1/discover` returns
-  either a concise plain-English guide (`Accept: text/plain` or `?format=text`)
-  or structured JSON containing the site's surface hash, slots, scopes, policy,
-  REST endpoints, MCP abilities, and the signed-in user's role and limits—also
-  advertised on wp-admin screens via `Link` headers and `<link rel="graft-discovery">`,
-  and accessible from the CLI via `graft site discover`.
-- **MCP & WebMCP:** WordPress registers Graft authoring operations as WordPress
-  Abilities (`graft/describe-surface`, `graft/list-customizations`,
-  `graft/save-spec`, `graft/attach-build`) for MCP Adapter and exposes browser
-  tools over WebMCP ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)).
-  Site-wide activation and non-self-service permission grants remain human-only.
 
 ## Run it locally
 
