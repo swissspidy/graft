@@ -78,6 +78,29 @@ function customize_url( array $args = array() ): string {
 }
 
 /**
+ * Whether the current user may fork a customization's spec on this site:
+ * requires authoring eligibility, a readable spec record, and a slot
+ * permitted by site policy (ADR 0022).
+ *
+ * @param string $spec_id Spec id.
+ * @return bool
+ */
+function can_fork_spec( string $spec_id ): bool {
+	if ( safe_mode() || ! can_author_personal() || true !== policy_allows_authoring() ) {
+		return false;
+	}
+	$record = readable_spec_record( $spec_id );
+	if ( is_wp_error( $record ) ) {
+		return false;
+	}
+	$slot = (string) ( $record['manifest']['mount']['slot'] ?? '' );
+	if ( '' !== $slot && ! policy_allows_slot( $slot ) ) {
+		return false;
+	}
+	return true;
+}
+
+/**
  * URL to edit a mounted customization, or null when the current user may not edit it.
  *
  * @param string $spec_id Spec id.
@@ -90,6 +113,25 @@ function edit_customization_url( string $spec_id ): ?string {
 	return customize_url(
 		array(
 			'action' => 'edit',
+			'spec'   => $spec_id,
+		)
+	);
+}
+
+/**
+ * URL to fork a mounted customization into a new draft, or null when the
+ * current user may not fork it.
+ *
+ * @param string $spec_id Spec id.
+ * @return string|null
+ */
+function fork_customization_url( string $spec_id ): ?string {
+	if ( ! can_fork_spec( $spec_id ) || ! current_surface() ) {
+		return null;
+	}
+	return customize_url(
+		array(
+			'action' => 'fork',
 			'spec'   => $spec_id,
 		)
 	);
@@ -121,18 +163,33 @@ function contextual_target( ?WP_Screen $screen = null ): ?array {
 	if ( false !== $pos ) {
 		$spec_id  = substr( (string) $screen->id, $pos + strlen( $needle ) );
 		$servable = servable_specs();
-		if ( '' !== $spec_id && isset( $servable[ $spec_id ] ) && policy_allows_slot( 'admin.page' ) && can_edit_spec( $spec_id ) ) {
-			return array(
-				'action' => 'edit',
-				'spec'   => $spec_id,
-				'label'  => __( 'Edit customization', 'graft' ),
-				'url'    => customize_url(
-					array(
-						'action' => 'edit',
-						'spec'   => $spec_id,
-					)
-				),
-			);
+		if ( '' !== $spec_id && isset( $servable[ $spec_id ] ) && policy_allows_slot( 'admin.page' ) ) {
+			if ( can_edit_spec( $spec_id ) ) {
+				return array(
+					'action' => 'edit',
+					'spec'   => $spec_id,
+					'label'  => __( 'Edit customization', 'graft' ),
+					'url'    => customize_url(
+						array(
+							'action' => 'edit',
+							'spec'   => $spec_id,
+						)
+					),
+				);
+			}
+			if ( can_fork_spec( $spec_id ) ) {
+				return array(
+					'action' => 'fork',
+					'spec'   => $spec_id,
+					'label'  => __( 'Fork customization', 'graft' ),
+					'url'    => customize_url(
+						array(
+							'action' => 'fork',
+							'spec'   => $spec_id,
+						)
+					),
+				);
+			}
 		}
 	}
 

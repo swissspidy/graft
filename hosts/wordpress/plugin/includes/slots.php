@@ -64,6 +64,16 @@ function mount_admin_pages(): void {
 					esc_attr( $spec_id ),
 					esc_html__( 'Edit customization', 'graft' )
 				);
+			} else {
+				$fork_url = fork_customization_url( $spec_id );
+				if ( null !== $fork_url ) {
+					printf(
+						'<p class="graft-context-link" style="margin-top:12px;"><a href="%1$s" data-graft-fork-spec="%2$s">%3$s</a></p>',
+						esc_url( $fork_url ),
+						esc_attr( $spec_id ),
+						esc_html__( 'Fork customization', 'graft' )
+					);
+				}
 			}
 			echo '</div>';
 		};
@@ -93,6 +103,16 @@ function mount_dashboard_widgets(): void {
 						esc_attr( $spec_id ),
 						esc_html__( 'Edit customization', 'graft' )
 					);
+				} else {
+					$fork_url = fork_customization_url( $spec_id );
+					if ( null !== $fork_url ) {
+						printf(
+							'<p class="graft-context-link" style="margin:8px 0 0;font-size:12px;"><a href="%1$s" data-graft-fork-spec="%2$s">%3$s</a></p>',
+							esc_url( $fork_url ),
+							esc_attr( $spec_id ),
+							esc_html__( 'Fork customization', 'graft' )
+						);
+					}
 				}
 			}
 		);
@@ -209,6 +229,11 @@ function mount_editor_panels(): void {
 		$edit_url = edit_customization_url( $spec_id );
 		if ( null !== $edit_url ) {
 			$panel['editUrl'] = $edit_url;
+		} else {
+			$fork_url = fork_customization_url( $spec_id );
+			if ( null !== $fork_url ) {
+				$panel['forkUrl'] = $fork_url;
+			}
 		}
 		$panels[] = $panel;
 	}

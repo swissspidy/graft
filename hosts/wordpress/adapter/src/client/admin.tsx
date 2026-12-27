@@ -370,6 +370,7 @@ function App({ config }: { config: AdminConfig }) {
 		| undefined
 	>(() => (initialIntent?.action === 'new' && initialIntent.context ? { session: 0, context: initialIntent.context } : undefined));
 	const [pendingEditSpec, setPendingEditSpec] = useState<string | null>(() => (initialIntent?.action === 'edit' ? initialIntent.specId : null));
+	const [pendingForkSpec, setPendingForkSpec] = useState<string | null>(() => (initialIntent?.action === 'fork' ? initialIntent.specId : null));
 	const [proposing, setProposing] = useState<{ session: number; source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
 	const [proposalsRefresh, setProposalsRefresh] = useState(0);
 	const [importing, setImporting] = useState(false);
@@ -472,6 +473,38 @@ function App({ config }: { config: AdminConfig }) {
 		}
 		openEdit(target, version);
 	}, [notify, openEdit, pendingEditSpec, specs]);
+
+	useEffect(() => {
+		if (!pendingForkSpec || !specs) {
+			return;
+		}
+		let cancelled = false;
+		void (async () => {
+			try {
+				const record = await apiFetch<{ spec_id: string; source: string; scope?: SpecScope }>({
+					path: `/graft/v1/specs/${encodeURIComponent(pendingForkSpec)}/spec`,
+				});
+				if (cancelled) {
+					return;
+				}
+				clearAuthoringUrlParams();
+				setPendingForkSpec(null);
+				openFork(record.source, !admin || record.scope?.type === 'user', [record.spec_id]);
+			} catch (e) {
+				if (cancelled) {
+					return;
+				}
+				clearAuthoringUrlParams();
+				setPendingForkSpec(null);
+				const message = (e as { message?: string }).message ?? `Could not open "${pendingForkSpec}" for forking.`;
+				setError(message);
+				notify(message, 'error');
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [admin, notify, openFork, pendingForkSpec, specs]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
 	const startVerifier = useCallback(async () => {

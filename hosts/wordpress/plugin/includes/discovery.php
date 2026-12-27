@@ -153,9 +153,46 @@ function discovery_document(): array {
 			'path'        => '/graft/v1/generate',
 			'description' => __( 'Run a draft, check, or UI generation step through the site AI client.', 'graft' ),
 		),
+		array(
+			'method'      => 'GET',
+			'path'        => '/graft/v1/specs/readable',
+			'description' => __( 'List active shared customizations whose spec source you can read for forking or proposing changes.', 'graft' ),
+		),
+		array(
+			'method'      => 'GET',
+			'path'        => '/graft/v1/specs/{spec_id}/spec',
+			'description' => __( 'Read the Markdown spec source of a customization you can view (no builds or grants).', 'graft' ),
+		),
+		array(
+			'method'      => 'GET',
+			'path'        => '/graft/v1/proposals',
+			'description' => $is_admin
+				? __( 'List all spec proposals.', 'graft' )
+				: __( 'List spec proposals you submitted.', 'graft' ),
+		),
+		array(
+			'method'      => 'POST',
+			'path'        => '/graft/v1/proposals',
+			'description' => __( 'Submit a spec proposal for administrator review.', 'graft' ),
+		),
+		array(
+			'method'      => 'POST',
+			'path'        => '/graft/v1/proposals/{id}/withdraw',
+			'description' => __( 'Withdraw an open spec proposal you submitted.', 'graft' ),
+		),
 	);
 
 	if ( $is_admin ) {
+		$endpoints[] = array(
+			'method'      => 'POST',
+			'path'        => '/graft/v1/proposals/{id}/accept',
+			'description' => __( 'Accept a spec proposal and create a draft version for normal compilation and approval.', 'graft' ),
+		);
+		$endpoints[] = array(
+			'method'      => 'POST',
+			'path'        => '/graft/v1/proposals/{id}/decline',
+			'description' => __( 'Decline a spec proposal with an optional reason.', 'graft' ),
+		);
 		$endpoints[] = array(
 			'method'      => 'GET',
 			'path'        => '/graft/v1/surface',

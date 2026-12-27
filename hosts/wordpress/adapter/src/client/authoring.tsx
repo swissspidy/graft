@@ -126,15 +126,16 @@ What this block editor sidebar panel checks or lets the writer do.
 
 export type AuthoringUrlIntent =
 	| { action: 'new'; context?: DraftContext }
-	| { action: 'edit'; specId: string };
+	| { action: 'edit'; specId: string }
+	| { action: 'fork'; specId: string };
 
-/** Parses contextual deep-link params (?action=new&slot=... or ?action=edit&spec=...) for Tools → Customizations. */
+/** Parses contextual deep-link params (?action=new&slot=..., ?action=edit&spec=..., or ?action=fork&spec=...) for Tools → Customizations. */
 export function parseAuthoringParams(search: string, surface: Surface | null): AuthoringUrlIntent | null {
 	const params = new URLSearchParams(search);
 	const action = params.get('action');
-	if (action === 'edit') {
+	if (action === 'edit' || action === 'fork') {
 		const spec = params.get('spec') ?? '';
-		return SAFE_SLUG.test(spec) ? { action: 'edit', specId: spec } : null;
+		return SAFE_SLUG.test(spec) ? { action, specId: spec } : null;
 	}
 	if (action === 'new') {
 		const rawSlot = params.get('slot') ?? '';

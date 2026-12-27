@@ -317,7 +317,7 @@ describe('contextual authoring (ADR 0022)', () => {
 		expect(textarea?.value).toContain('slot: post.editor.panel');
 	});
 
-	it('parses deep-link query params for new and edit intents and ignores unknown slots', () => {
+	it('parses deep-link query params for new, edit, and fork intents and ignores unknown slots', () => {
 		expect(parseAuthoringParams('?page=graft-customizations&action=new&slot=dashboard.widget', minimalSurface)).toEqual({
 			action: 'new',
 			context: { slot: 'dashboard.widget', screen: minimalSurface.slots['dashboard.widget']?.title },
@@ -338,6 +338,11 @@ describe('contextual authoring (ADR 0022)', () => {
 			specId: 'review-queue',
 		});
 		expect(parseAuthoringParams('?action=edit&spec=../bad', minimalSurface)).toBeNull();
+		expect(parseAuthoringParams('?action=fork&spec=waiting-posts', minimalSurface)).toEqual({
+			action: 'fork',
+			specId: 'waiting-posts',
+		});
+		expect(parseAuthoringParams('?action=fork&spec=../bad', minimalSurface)).toBeNull();
 	});
 
 	it('quotes YAML keyword and numeric post types and menu parents so starter templates remain valid strings', () => {

@@ -2241,6 +2241,12 @@ check(
 		&& $disc_current_hash === ( $disc_admin['data']['surface']['hash'] ?? '' )
 		&& 'admin' === ( $disc_admin['data']['user']['role'] ?? '' )
 		&& in_array( '/graft/v1/audit', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/specs/readable', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/specs/{spec_id}/spec', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/proposals', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/proposals/{id}/withdraw', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/proposals/{id}/accept', $disc_admin_paths, true )
+		&& in_array( '/graft/v1/proposals/{id}/decline', $disc_admin_paths, true )
 		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'Site-wide activation and non-self-service permission grants require human approval' )
 		&& false !== strpos( (string) ( $disc_admin['data']['help'] ?? '' ), 'activate automatically when a verified build is attached' )
 		&& null !== Graft\discovery_link_url(),
@@ -2261,6 +2267,12 @@ check(
 		&& 'personal' === ( $disc_editor['data']['user']['role'] ?? '' )
 		&& is_array( $disc_editor['data']['user']['selfServiceScopes'] ?? null )
 		&& is_int( $disc_editor['data']['user']['dailyGenerateRemaining'] ?? null )
+		&& in_array( '/graft/v1/specs/readable', $disc_editor_paths, true )
+		&& in_array( '/graft/v1/specs/{spec_id}/spec', $disc_editor_paths, true )
+		&& in_array( '/graft/v1/proposals', $disc_editor_paths, true )
+		&& in_array( '/graft/v1/proposals/{id}/withdraw', $disc_editor_paths, true )
+		&& ! in_array( '/graft/v1/proposals/{id}/accept', $disc_editor_paths, true )
+		&& ! in_array( '/graft/v1/proposals/{id}/decline', $disc_editor_paths, true )
 		&& ! in_array( '/graft/v1/audit', $disc_editor_paths, true )
 		&& false !== strpos( (string) ( $disc_editor['data']['help'] ?? '' ), 'site administrators can still inspect stored specs and builds' )
 		&& null !== Graft\discovery_link_url(),
@@ -2482,6 +2494,31 @@ check(
 	'editor in audience can read active site-wide spec source without builds or grants',
 	200 === $prop_read_ed['status'] && $prop_target_source === ( $prop_read_ed['data']['source'] ?? '' ) && ! isset( $prop_read_ed['data']['builds'] ) && ! isset( $prop_read_ed['data']['grant'] ),
 	$prop_read_ed
+);
+
+$ctx_ed_edit_shared = Graft\edit_customization_url( 'prop-target' );
+$ctx_ed_fork_shared = Graft\fork_customization_url( 'prop-target' );
+$ctx_ed_fork_other  = Graft\fork_customization_url( 'ctx-own-widget' );
+add_filter( 'graft_personal_authoring', '__return_false', 99 );
+$ctx_ed_fork_disabled = Graft\fork_customization_url( 'prop-target' );
+remove_filter( 'graft_personal_authoring', '__return_false', 99 );
+add_filter( 'graft_policy', $ctx_policy_block, 99 );
+$ctx_ed_fork_slot_blocked = Graft\fork_customization_url( 'prop-target' );
+remove_filter( 'graft_policy', $ctx_policy_block, 99 );
+wp_set_current_user( $subscriber );
+$ctx_sub_fork_shared = Graft\fork_customization_url( 'prop-target' );
+wp_set_current_user( $editor );
+check(
+	'fork_customization_url links editors to fork readable shared specs while respecting privacy, filter, and policy',
+	null === $ctx_ed_edit_shared
+		&& is_string( $ctx_ed_fork_shared )
+		&& false !== strpos( $ctx_ed_fork_shared, 'action=fork' )
+		&& false !== strpos( $ctx_ed_fork_shared, 'spec=prop-target' )
+		&& null === $ctx_ed_fork_other
+		&& null === $ctx_ed_fork_disabled
+		&& null === $ctx_ed_fork_slot_blocked
+		&& null === $ctx_sub_fork_shared,
+	array( $ctx_ed_edit_shared, $ctx_ed_fork_shared, $ctx_ed_fork_other, $ctx_ed_fork_disabled, $ctx_ed_fork_slot_blocked, $ctx_sub_fork_shared )
 );
 
 wp_set_current_user( $contributor );
