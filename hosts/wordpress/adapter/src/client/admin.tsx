@@ -16,6 +16,7 @@ import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
 import { AdvancedSettings } from './advanced-settings.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
+import { forkSpecSource, ProposalsPanel, ProposeForm, SharedSpecsPanel } from './proposals.tsx';
 import { registerGraftWebMcp } from './webmcp.ts';
 
 /**
@@ -123,6 +124,8 @@ function Version({
 	onEvent,
 	onEdit,
 	editDisabled = false,
+	onFork,
+	onPropose,
 	onExport,
 	onPromote,
 	promoteDisabled = false,
@@ -137,6 +140,8 @@ function Version({
 	onEvent(event: string): void;
 	onEdit?: () => void;
 	editDisabled?: boolean;
+	onFork?: () => void;
+	onPropose?: () => void;
 	onExport(): void;
 	onPromote?: () => void;
 	promoteDisabled?: boolean;
@@ -274,6 +279,16 @@ function Version({
 						Edit
 					</Button>
 				) : null}
+				{onFork ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onFork}>
+						Fork
+					</Button>
+				) : null}
+				{onPropose ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onPropose}>
+						Propose for site
+					</Button>
+				) : null}
 				{onPromote ? (
 					<Button variant="secondary" isBusy={busy} disabled={busy || promoteDisabled} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
 						Promote to site-wide
@@ -355,6 +370,8 @@ function App({ config }: { config: AdminConfig }) {
 		| undefined
 	>(() => (initialIntent?.action === 'new' && initialIntent.context ? { session: 0, context: initialIntent.context } : undefined));
 	const [pendingEditSpec, setPendingEditSpec] = useState<string | null>(() => (initialIntent?.action === 'edit' ? initialIntent.specId : null));
+	const [proposing, setProposing] = useState<{ session: number; source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
+	const [proposalsRefresh, setProposalsRefresh] = useState(0);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
@@ -366,6 +383,7 @@ function App({ config }: { config: AdminConfig }) {
 					? target.owner_name || 'its owner'
 					: undefined;
 			setImporting(false);
+			setProposing(null);
 			setAuthoringHandoff({
 				session: nextSession(),
 				source: version.source,
@@ -394,6 +412,29 @@ function App({ config }: { config: AdminConfig }) {
 	const dismissSnackbar = useCallback((id: string) => {
 		setSnackbars((prev) => prev.filter((item) => item.id !== id));
 	}, []);
+
+	const openFork = useCallback(
+		(source: string, personal: boolean, extraTaken: string[] = []) => {
+			const taken = [...(specs ?? []).map((s) => s.spec_id), ...extraTaken];
+			const forked = forkSpecSource(source, taken);
+			if (!forked) {
+				const message = 'Could not generate a fresh id for this customization. Copy the spec into a new customization instead.';
+				setError(message);
+				notify(message, 'error');
+				return;
+			}
+			setImporting(false);
+			setProposing(null);
+			setAuthoringHandoff({
+				session: nextSession(),
+				source: forked,
+				personal,
+				imported: false,
+			});
+			setAuthoring(true);
+		},
+		[notify, specs],
+	);
 
 	const load = useCallback(async () => {
 		try {
@@ -618,6 +659,7 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
+							setProposing(null);
 							setAuthoringHandoff({ session: nextSession() });
 							setAuthoring(true);
 						}}
@@ -646,6 +688,7 @@ function App({ config }: { config: AdminConfig }) {
 							{...(config.browserVerification ? { startVerifier } : {})}
 							onOpenInEditor={(source, personal) => {
 								setImporting(false);
+								setProposing(null);
 								setAuthoringHandoff({ session: nextSession(), source, personal, imported: true });
 								setAuthoring(true);
 							}}
@@ -707,6 +750,63 @@ function App({ config }: { config: AdminConfig }) {
 					</CardBody>
 				</Card>
 			) : null}
+			{config.surface && proposing ? (
+				<ProposeForm
+					key={proposing.session}
+					surface={config.surface}
+					initialSource={proposing.source}
+					heading={proposing.heading}
+					{...(proposing.targetSpecId ? { targetSpecId: proposing.targetSpecId } : {})}
+					{...(proposing.fromSpecId ? { fromSpecId: proposing.fromSpecId } : {})}
+					onCancel={() => setProposing(null)}
+					onSubmitted={(proposal) => {
+						setProposing(null);
+						setProposalsRefresh((n) => n + 1);
+						const message = `Submitted proposal for "${proposal.title}". An administrator will review it.`;
+						setSaved({ message, status: 'success' });
+						notify(message, 'success');
+					}}
+				/>
+			) : null}
+			{config.surface && config.policy.authoring ? (
+				<ProposalsPanel
+					admin={admin}
+					scopes={config.scopes}
+					refreshKey={proposalsRefresh}
+					onNotify={notify}
+					onAccepted={({ version }) => {
+						void load();
+						if (version.state === 'draft') {
+							setImporting(false);
+							setProposing(null);
+							setAuthoringHandoff({
+								session: nextSession(),
+								source: version.source,
+								personal: false,
+								scope: version.scope ?? null,
+								imported: false,
+							});
+							setAuthoring(true);
+						}
+					}}
+				/>
+			) : null}
+			{!admin && config.surface && config.policy.authoring ? (
+				<SharedSpecsPanel
+					onNotify={notify}
+					onFork={(shared) => openFork(shared.source, true, [shared.spec_id])}
+					onProposeEdit={(shared) => {
+						setImporting(false);
+						setAuthoring(false);
+						setProposing({
+							session: nextSession(),
+							source: shared.source,
+							heading: `Propose changes to "${shared.title}"`,
+							targetSpecId: shared.spec_id,
+						});
+					}}
+				/>
+			) : null}
 			{specs === null ? <Spinner /> : null}
 			{specs?.length === 0 ? <p>{admin ? 'No customizations yet.' : 'You have not written any yet.'}</p> : null}
 			{specs?.map((spec) => {
@@ -745,7 +845,25 @@ function App({ config }: { config: AdminConfig }) {
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
 											{...(config.surface && config.policy.authoring && spec.managed_by === null
-												? { onEdit: () => openEdit(spec, version), editDisabled: authoring }
+												? {
+														onEdit: () => openEdit(spec, version),
+														editDisabled: authoring,
+														onFork: () => openFork(version.source, !admin || spec.scope?.type === 'user'),
+													}
+												: {})}
+											{...(!admin && config.surface && config.policy.authoring && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
+												? {
+														onPropose: () => {
+															setImporting(false);
+															setAuthoring(false);
+															setProposing({
+																session: nextSession(),
+																source: version.source,
+																heading: `Propose "${spec.title}" for the site`,
+																fromSpecId: spec.spec_id,
+															});
+														},
+													}
 												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)

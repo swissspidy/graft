@@ -1,6 +1,6 @@
 # ADR 0022: Contextual authoring, spec proposals, and agent discovery
 
-- Status: Accepted (section 1 implemented; sections 2 and 3 planned in follow-up PRs #120 and #121)
+- Status: Accepted (sections 1 and 2 implemented; section 3 planned in follow-up PR #121)
 - Date: 2026-12-26
 - Builds on: [ADR 0002](0002-authoring-and-operations.md), [ADR 0014](0014-customizations-of-ones-own.md), [ADR 0020](0020-mcp-ai-capabilities-and-nightly.md), [ADR 0021](0021-site-offered-customizations.md)
 
@@ -25,7 +25,7 @@ None of these require giving up Graft's invariants: builds stay declarative A2UI
   - **Tools → Customizations** reads `?action=new&slot=...&post_type=...&parent=...` and `?action=edit&spec=...` to open the authoring screen directly with a matching context banner, tailored starter template, prioritized starter ideas, and `DraftContext` passed to `draftSpec()`, and offers an **Edit** button on non-managed customization cards.
 - **Browser extension side panel.** The side panel includes a **New customization** button that opens `options.html#author` and focuses the authoring prompt.
 
-### 2. Forking and proposing changes to specs (planned follow-up)
+### 2. Forking and proposing changes to specs
 
 - **Reading and forking visible specs.** Any user who passes `can_author_personal()` and can see an active customization (`applies_to_user()` or administrator) may read its Markdown spec source via `GET /graft/v1/specs/:id/spec` (read-only spec text only—no builds, grants, or other users' personal specs) and fork it into a new draft (`?action=fork&spec=...` or the **Fork** button). Non-administrators fork into personal customizations (`scope: user`).
 - **Spec proposals (`graft_proposal` post type).**

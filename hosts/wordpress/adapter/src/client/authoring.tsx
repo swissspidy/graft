@@ -502,7 +502,7 @@ export interface AuthoringProps {
 	initialSource?: string;
 	/** Optional starting "Only for me" selection (preserved from import/edit handoff). */
 	initialPersonal?: boolean;
-	/** Optional full stored scope when editing an existing customization (preserves org/team/user scope on save). */
+	/** Optional full stored scope (preserves org/team/user scope on edits and accepted proposals). */
 	initialScope?: SpecScope | null;
 	/** Existing customization id being edited, so re-drafting keeps the same id and scope cannot be changed. */
 	editingSpecId?: string;
@@ -710,7 +710,7 @@ export function Authoring({
 				reportError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
 				return;
 			}
-			const saveScope = editingSpecId && initialScope ? initialScope : personal ? { type: 'user' as const } : undefined;
+			const saveScope = editingSpecId && initialScope ? initialScope : personal ? { type: 'user' as const } : initialScope ?? undefined;
 			const version = await apiFetch<{ version: number }>({
 				path: '/graft/v1/specs',
 				method: 'POST',
