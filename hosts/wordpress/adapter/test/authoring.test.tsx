@@ -444,6 +444,47 @@ describe('contextual authoring (ADR 0022)', () => {
 		expect(buildBtn).toBeDefined();
 		expect(buildBtn?.disabled).toBe(false);
 	});
+
+	it('disables Build it and warns when re-drafting an edited spec exhausts retries with a different id', async () => {
+		const renamedSpec = TEMPLATE.replace('id: my-customization', 'id: accidental-duplicate');
+		const model = {
+			generate: vi.fn().mockResolvedValue({
+				output: { spec: renamedSpec, questions: [] },
+				model: 'stub-model',
+			}),
+		};
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={TEMPLATE}
+				editingSpecId="my-customization"
+				initialScope={{ type: 'org' }}
+				model={model}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		const requestInput = el.querySelector<HTMLTextAreaElement>('#graft-spec-request')!;
+		act(() => {
+			const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+			setter.call(requestInput, 'Add a filter by author.');
+			requestInput.dispatchEvent(new Event('input', { bubbles: true }));
+		});
+		const redraftBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent?.trim() === 'Re-draft spec');
+		expect(redraftBtn).toBeDefined();
+		await act(async () => {
+			redraftBtn!.click();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(model.generate).toHaveBeenCalledTimes(2);
+		expect(el.querySelector('[data-graft-id-mismatch]')?.textContent).toContain('my-customization');
+		expect(el.querySelector('[data-graft-id-mismatch]')?.textContent).toContain('accidental-duplicate');
+		const buildBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent?.trim() === 'Build it');
+		expect(buildBtn).toBeDefined();
+		expect(buildBtn?.disabled).toBe(true);
+	});
 });
 
 

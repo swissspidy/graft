@@ -122,6 +122,7 @@ function Version({
 	config,
 	onEvent,
 	onEdit,
+	editDisabled = false,
 	onExport,
 	onPromote,
 	busy,
@@ -134,6 +135,7 @@ function Version({
 	config: AdminConfig;
 	onEvent(event: string): void;
 	onEdit?: () => void;
+	editDisabled?: boolean;
 	onExport(): void;
 	onPromote?: () => void;
 	busy: boolean;
@@ -266,7 +268,7 @@ function Version({
 					</Button>
 				))}
 				{onEdit ? (
-					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onEdit}>
+					<Button variant="secondary" disabled={busy || editDisabled} accessibleWhenDisabled aria-describedby={describedBy} onClick={onEdit}>
 						Edit
 					</Button>
 				) : null}
@@ -735,7 +737,7 @@ function App({ config }: { config: AdminConfig }) {
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
 											{...(config.surface && config.policy.authoring && spec.managed_by === null
-												? { onEdit: () => openEdit(spec, version) }
+												? { onEdit: () => openEdit(spec, version), editDisabled: authoring }
 												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)

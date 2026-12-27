@@ -509,6 +509,8 @@ export interface AuthoringProps {
 	imported?: boolean;
 	/** Optional screen/slot context where the author clicked "Customize" (ADR 0022). */
 	initialContext?: DraftContext;
+	/** Optional model client override (defaults to restModel). */
+	model?: ModelClient;
 }
 
 export function Authoring({
@@ -531,6 +533,7 @@ export function Authoring({
 	editingOtherOwner,
 	imported = false,
 	initialContext,
+	model = restModel,
 }: AuthoringProps) {
 	const [activeContext, setActiveContext] = useState<DraftContext | undefined>(initialContext);
 	const [request, setRequest] = useState('');
@@ -575,6 +578,7 @@ export function Authoring({
 	// Skip this check when an administrator edits another user's personal customization (their own roles do not apply).
 	const audience = validation.spec?.manifest.audience ?? [];
 	const notForMe = personal && !editingOtherOwner && audience.length > 0 && !audience.some((role) => roles.includes(role));
+	const idMismatch = Boolean(editingSpecId && validation.spec && validation.spec.manifest.id !== editingSpecId);
 	const ideas = useMemo(() => {
 		const available = WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots);
 		const targetSlot = activeContext?.slot;
@@ -601,7 +605,7 @@ export function Authoring({
 			const drafted = await draftSpec({
 				request: trimmed || 'Refine the customization spec based on the clarifying answers.',
 				surface,
-				model: restModel,
+				model,
 				...(personal ? (editingOtherOwner ? { scope: 'user' as const } : { scope: 'user' as const, roles }) : {}),
 				...(activeContext ? { context: activeContext } : {}),
 				...(keepPrevious ? { previousSpec: previousSource } : {}),
@@ -647,6 +651,10 @@ export function Authoring({
 		}
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
+			return;
+		}
+		if (editingSpecId && parsed.spec.manifest.id !== editingSpecId) {
+			reportError(`This edit must keep customization id "${editingSpecId}" (got "${parsed.spec.manifest.id}"). Restore the original id before building.`);
 			return;
 		}
 		setBusy(true);
@@ -1050,6 +1058,13 @@ export function Authoring({
 							))}
 						</ol>
 					) : null}
+					{idMismatch && validation.spec ? (
+						<Notice status="warning" isDismissible={false}>
+							<span data-graft-id-mismatch="">
+								This edit must keep customization id <code>{editingSpecId}</code> (currently <code>{validation.spec.manifest.id}</code>). Restore the original id before building.
+							</span>
+						</Notice>
+					) : null}
 					{notForMe ? (
 						<Notice status="warning" isDismissible={false}>
 							<span data-graft-not-for-me="">
@@ -1060,7 +1075,7 @@ export function Authoring({
 					) : null}
 					{personalSection}
 					<div style={{ display: 'flex', gap: 8 }}>
-						<Button variant="primary" isBusy={busy} disabled={working || !validation.ok || !current || notForMe} onClick={() => void build()}>
+						<Button variant="primary" isBusy={busy} disabled={working || !validation.ok || !current || notForMe || idMismatch} onClick={() => void build()}>
 							Build it
 						</Button>
 						<Button variant="tertiary" disabled={working} onClick={onCancel}>
