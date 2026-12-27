@@ -15,7 +15,7 @@ Change only sources and regenerate everything derived from them:
 | Agency example site | `hosts/wordpress/playground/sites/riverside.php` | `pnpm surface:agency`, then `pnpm bundle:agency` | `pnpm surface:agency --check`, `pnpm verify:agency` |
 | What EmDash offers builds | `hosts/emdash/adapter/src` | `pnpm surface:emdash`, `pnpm manifest:emdash` | the same with `--check` |
 | What the browser extension offers builds | `hosts/chrome-extension` | `pnpm surface:extension`, `pnpm bundle:extension` | `pnpm surface:extension --check`, `pnpm verify:extension` |
-| An example customization | `examples/**/specs/*.md` | `pnpm graft compile` (`ANTHROPIC_API_KEY` or `GEMINI_API_KEY`) | `pnpm validate:examples`, `pnpm check:builds`, `pnpm verify:*` |
+| An example customization | `examples/**/specs/*.md` | `pnpm graft compile` (`ANTHROPIC_API_KEY`, or `GEMINI_API_KEY` with `--model gemini-*`) | `pnpm validate:examples`, `pnpm check:builds`, `pnpm verify:*` |
 | A build's `refs`, spec hash, or surface hash | nothing (computed) | `pnpm graft build <build> --surface <surface> --spec <spec> --fix-refs` | `pnpm check:builds` |
 | A canary tenant | `fixtures/canary/**` | as for an example | `pnpm test:canary`, `pnpm test:canary:emdash` |
 

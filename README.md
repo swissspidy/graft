@@ -19,8 +19,8 @@ Graft flips the model. A customization's source of truth is a short, readable
 **spec**: what it should do, how to prove it works, and what permissions it
 needs. Graft compiles that spec into a declarative [A2UI](https://a2ui.org/)
 **build** (data, not arbitrary code), **verifies** it against frozen acceptance
-criteria in a throwaway sandbox, and **upgrades** it automatically when the
-host changes underneath.
+criteria in a throwaway sandbox, and **upgrades** it through a structured
+ladder when the host changes underneath.
 
 - **Declarative UI, not arbitrary code.** Builds are A2UI component graphs
   rendered with native host UI; every read and action passes through a
@@ -28,9 +28,10 @@ host changes underneath.
 - **Verified before anyone sees it.** Acceptance criteria become frozen checks
   run in a throwaway sandbox against fixture data—the model never grades its
   own homework.
-- **Built to survive upgrades.** When WordPress or another host updates, builds
-  step up an automated ladder (*reverify → migrate → re-anchor → regenerate*)
-  against the same frozen checks.
+- **Built to survive upgrades.** When WordPress or another host updates,
+  pre-verified builds switch over seamlessly, and builds that need rebuilding
+  pause safely until upgraded along a structured ladder (*reverify → migrate →
+  re-anchor → regenerate*) against the same frozen checks.
 - **Designed for teams and agents.** Author in plain English right from the
   screen you're on, build personal tools for yourself, fork shared
   customizations, propose changes with diffs and scope highlights, or let
