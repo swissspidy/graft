@@ -32,14 +32,16 @@ so installed sites can update from the Plugins screen.
 - **Capabilities:** `posts.list`, `terms.list`, `posts.update_status`,
   `posts.update_review_status` (draft ↔ pending only),
   `posts.update_fields` (title and excerpt), `posts.update_meta` (custom
-  fields, on sites that expose some) and `posts.set_terms` (Graft
-  abilities), `site.info` and `users.current` (core abilities). Builds only
-  ever reference these names; the ability behind a name can change, and
-  that change is a surface migration.
+  fields, on sites that expose some), `posts.set_terms`, and bounded AI
+  capabilities `ai.classify` and `ai.extract` (Graft abilities;
+  [ADR 0020](../../docs/adr/0020-mcp-ai-capabilities-and-nightly.md)), plus
+  `site.info` and `users.current` (core abilities). Builds only ever
+  reference these names; the ability behind a name can change, and that
+  change is a surface migration.
 - **Scopes:** `posts:read`, `posts:write`, `posts.meta:write`,
   `posts.terms:write`, `posts.review:write`, `posts.status:write`,
-  `site:read`, `users.current:read`, each with the WordPress capabilities
-  it maps to.
+  `ai:read`, `site:read`, `users.current:read`, each with the WordPress
+  capabilities it maps to.
 - **Triggers:** the events, capabilities and limits a customization may
   use when it acts on its own ([ADR 0010](../../docs/adr/0010-scheduled-actions.md)).
 
@@ -118,16 +120,19 @@ a hash and need no rebuild.
   (granted or not), and each check rendered as a sentence next to the
   criterion it proves, with Approve, Decline, Archive and upgrade actions.
   Built from `adapter/src/client/admin.tsx` into `plugin/build/admin.js`.
-- **Authoring.** "New customization" on the same screen opens a spec
-  editor that validates against the site's surface as you type and
-  compiles in the browser. Model requests go to `POST /graft/v1/generate`
+- **Authoring.** "New customization" (or contextual admin-bar **Customize**
+  links on the Dashboard, Posts list, and block editor, plus **Edit** / **Fork**
+  links on mounted customizations; `includes/context.php`,
+  [ADR 0022](../../docs/adr/0022-contextual-authoring-proposals-and-discovery.md))
+  opens the authoring panel with plain-English spec drafting, starter ideas,
+  A2UI clarifying questions ([ADR 0020](../../docs/adr/0020-mcp-ai-capabilities-and-nightly.md)),
+  and a live-validated spec editor. Model requests go to `POST /graft/v1/generate`
   (administrators, and people writing for themselves within their daily
-  limit), which answers through `wp_ai_client_prompt()`, so
-  provider keys stay in the site's AI settings; the `graft_pre_generate`
-  filter can answer instead (the e2e tests script it). Compiled builds are
-  saved as drafts until they are verified, e.g. with `graft site verify`,
-  which verifies them in a local sandbox and posts the result back. Needs a
-  secure context (HTTPS or localhost) for hashing.
+  limit), which answers through `wp_ai_client_prompt()`, so provider keys
+  stay in the site's AI settings; the `graft_pre_generate` filter can answer
+  instead (the e2e tests script it). Builds verify in-browser inside a
+  throwaway Playground iframe, or from a terminal via `graft site verify`.
+  Needs a secure context (HTTPS or localhost) for hashing.
 - **Triggers** ([ADR 0010](../../docs/adr/0010-scheduled-actions.md)).
   A build's triggers run on a schedule (an hourly WP-Cron tick,
   `graft_triggers_tick`, starts those that are due) or on an event (a
@@ -162,19 +167,29 @@ a hash and need no rebuild.
   ([ADR 0014](../../docs/adr/0014-customizations-of-ones-own.md);
   `graft_personal_authoring`, `graft_self_service_scopes`,
   `graft_personal_generate_limit`).
-- **Experiments.** An administrator can show a live customization for
-  the whole site to a share of its audience (at most half), bucketed by
-  user id, and count a host event per bucket (`post.published` or
-  `post.submitted`, once per person per day). A daily job keeps it for
-  everyone when the variant clearly wins at the planned sample, and
-  archives it when it clearly loses or runs out of days. Customizations
-  with triggers cannot be tested. Tools → Customizations starts, shows
-  and ends experiments, and tells an administrator in the baseline that
-  the customization is not showing to them
-  ([ADR 0016](../../docs/adr/0016-experiments.md);
-  `GET /graft/v1/experiments`, `POST|DELETE /graft/v1/specs/<id>/experiment`,
-  `POST /graft/v1/experiments/decide`).
-- **REST.** `GET /graft/v1/surface` (the site's current surface),
+- **Forking and spec proposals** (`includes/proposals.php`,
+  [ADR 0022](../../docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
+  Authors who pass `can_author_personal()` can list active shared
+  customizations they can see (`GET /graft/v1/specs/readable`), read their
+  Markdown spec source without builds or grants
+  (`GET /graft/v1/specs/<id>/spec`), fork them into a personal draft
+  (`?action=fork&spec=<id>` or **Fork**), and submit a `graft_proposal` to
+  edit a shared customization or promote a personal one site-wide.
+  Administrators review proposals with a line diff and highlighted new
+  scopes; accepting creates a draft version for the normal compile, verify,
+  and approval flow.
+- **MCP, WebMCP, and agent discovery** (`includes/mcp-abilities.php`,
+  `includes/discovery.php`, [ADR 0020](../../docs/adr/0020-mcp-ai-capabilities-and-nightly.md),
+  [ADR 0022](../../docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
+  Graft registers `graft/describe-surface`, `graft/list-customizations`,
+  `graft/save-spec`, and `graft/attach-build` with the WordPress Abilities
+  API (for MCP Adapter) and exposes browser tools via WebMCP. Authenticated
+  `GET /graft/v1/discover` returns a plain-English guide (`Accept: text/plain`
+  or `?format=text`) or structured JSON of the site's surface, policy,
+  endpoints, MCP abilities, and current user limits, advertised on wp-admin
+  screens via `Link` headers and `<link rel="graft-discovery">`.
+- **REST.** `GET /graft/v1/discover` (authenticated agent discovery),
+  `GET /graft/v1/surface` (the site's current surface),
   `GET /graft/v1/host-surface`, `GET /graft/v1/surfaces` and
   `/surfaces/<hash>` (what the host offers now, and the snapshots the
   plugin knows), `GET /graft/v1/audit` (the gateway's latest refusals),
@@ -183,8 +198,12 @@ a hash and need no rebuild.
   client), `GET /graft/v1/sandbox-package` (what in-browser verification
   installs), `POST /graft/v1/call` (the capability gateway; any signed-in
   user), `GET/POST /graft/v1/specs`,
+  `GET /graft/v1/specs/readable`, `GET /graft/v1/specs/<id>/spec`,
+  `POST /graft/v1/specs/<id>/promote`,
   `POST /graft/v1/specs/<id>/versions/<n>/builds|approve|decline|archive`
   (administrators; users may create `user`-scoped specs),
+  `GET/POST /graft/v1/proposals`,
+  `POST /graft/v1/proposals/<id>/withdraw|accept|decline`,
   `GET /graft/v1/triggers` and
   `POST /graft/v1/triggers/pause-all|resume-all`,
   `POST /graft/v1/triggers/<spec>/<trigger>/pause|resume|run`
