@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
@@ -10,7 +10,7 @@ import { wordpressA2UIFormat } from '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
 import { parseSpec } from '@swissspidy/graft-core/parse';
 import { describers } from '../describe.ts';
-import { Authoring, parseAuthoringParams, restModel, type AuthoringUrlIntent } from './authoring.tsx';
+import { Authoring, parseAuthoringParams, restModel, type AuthoringUrlIntent, type SpecScope } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
@@ -50,6 +50,8 @@ interface AdminConfig {
 	safeMode?: boolean;
 	/** Whether the viewer manages every customization; otherwise they see and write their own (ADR 0014). */
 	admin?: boolean;
+	/** Current WordPress user ID, so admins editing another user's personal spec can be distinguished from self-edits. */
+	userId?: number;
 	/** Scopes a customization of one's own may have without an administrator. */
 	selfService?: string[];
 	/** The viewer's roles. */
@@ -78,7 +80,8 @@ interface SpecRecord {
 	/** Who ships and manages it, for customizations that come with the site's code. */
 	managed_by: string | null;
 	/** Who sees it: everyone in its audience (org), one role (team), or only its owner (user). */
-	scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+	scope?: SpecScope | null;
+	owner?: number;
 	owner_name?: string;
 	versions: VersionRecord[];
 }
@@ -330,14 +333,49 @@ function App({ config }: { config: AdminConfig }) {
 	const [specs, setSpecs] = useState<SpecRecord[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
+	const sessionRef = useRef(0);
+	const nextSession = () => ++sessionRef.current;
 	const [authoring, setAuthoring] = useState(() => initialIntent?.action === 'new');
-	const [authoringHandoff, setAuthoringHandoff] = useState<{ source?: string; personal?: boolean; imported?: boolean; context?: DraftContext; editing?: string } | undefined>(() =>
-		initialIntent?.action === 'new' && initialIntent.context ? { context: initialIntent.context } : undefined,
-	);
+	const [authoringHandoff, setAuthoringHandoff] = useState<
+		| {
+				session: number;
+				source?: string;
+				personal?: boolean;
+				scope?: SpecScope | null;
+				editingSpecId?: string;
+				editingOtherOwner?: string;
+				imported?: boolean;
+				context?: DraftContext;
+				editing?: string;
+		  }
+		| undefined
+	>(() => (initialIntent?.action === 'new' && initialIntent.context ? { session: 0, context: initialIntent.context } : undefined));
 	const [pendingEditSpec, setPendingEditSpec] = useState<string | null>(() => (initialIntent?.action === 'edit' ? initialIntent.specId : null));
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
+
+	const openEdit = useCallback(
+		(target: SpecRecord, version: VersionRecord) => {
+			const otherOwner =
+				target.scope?.type === 'user' && target.owner !== undefined && config.userId !== undefined && target.owner !== config.userId
+					? target.owner_name || 'its owner'
+					: undefined;
+			setImporting(false);
+			setAuthoringHandoff({
+				session: nextSession(),
+				source: version.source,
+				personal: target.scope?.type === 'user',
+				scope: target.scope ?? null,
+				editingSpecId: target.spec_id,
+				...(otherOwner ? { editingOtherOwner: otherOwner } : {}),
+				imported: false,
+				editing: target.title,
+			});
+			setAuthoring(true);
+		},
+		[config.userId],
+	);
 
 	useEffect(() => {
 		if (initialIntent?.action === 'new') {
@@ -381,15 +419,8 @@ function App({ config }: { config: AdminConfig }) {
 		if (!version) {
 			return;
 		}
-		setImporting(false);
-		setAuthoringHandoff({
-			source: version.source,
-			personal: target.scope?.type === 'user',
-			imported: false,
-			editing: target.title,
-		});
-		setAuthoring(true);
-	}, [pendingEditSpec, specs]);
+		openEdit(target, version);
+	}, [openEdit, pendingEditSpec, specs]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
 	const startVerifier = useCallback(async () => {
@@ -577,7 +608,7 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
-							setAuthoringHandoff(undefined);
+							setAuthoringHandoff({ session: nextSession() });
 							setAuthoring(true);
 						}}
 					>
@@ -605,7 +636,7 @@ function App({ config }: { config: AdminConfig }) {
 							{...(config.browserVerification ? { startVerifier } : {})}
 							onOpenInEditor={(source, personal) => {
 								setImporting(false);
-								setAuthoringHandoff({ source, personal, imported: true });
+								setAuthoringHandoff({ session: nextSession(), source, personal, imported: true });
 								setAuthoring(true);
 							}}
 							onCancel={() => setImporting(false)}
@@ -626,6 +657,7 @@ function App({ config }: { config: AdminConfig }) {
 					</CardHeader>
 					<CardBody>
 						<Authoring
+							key={authoringHandoff?.session ?? 0}
 							surface={config.surface}
 							scopes={config.scopes}
 							aiAvailable={aiAvailable}
@@ -637,6 +669,9 @@ function App({ config }: { config: AdminConfig }) {
 							roles={config.roles ?? []}
 							{...(authoringHandoff?.source !== undefined ? { initialSource: authoringHandoff.source } : {})}
 							{...(authoringHandoff?.personal !== undefined ? { initialPersonal: authoringHandoff.personal } : {})}
+							{...(authoringHandoff?.scope !== undefined ? { initialScope: authoringHandoff.scope } : {})}
+							{...(authoringHandoff?.editingSpecId ? { editingSpecId: authoringHandoff.editingSpecId } : {})}
+							{...(authoringHandoff?.editingOtherOwner ? { editingOtherOwner: authoringHandoff.editingOtherOwner } : {})}
 							{...(authoringHandoff?.imported !== undefined ? { imported: authoringHandoff.imported } : {})}
 							{...(authoringHandoff?.context ? { initialContext: authoringHandoff.context } : {})}
 							{...(config.browserVerification
@@ -700,18 +735,7 @@ function App({ config }: { config: AdminConfig }) {
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
 											{...(config.surface && config.policy.authoring && spec.managed_by === null
-												? {
-														onEdit: () => {
-															setImporting(false);
-															setAuthoringHandoff({
-																source: version.source,
-																personal: spec.scope?.type === 'user',
-																imported: false,
-																editing: spec.title,
-															});
-															setAuthoring(true);
-														},
-													}
+												? { onEdit: () => openEdit(spec, version) }
 												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)

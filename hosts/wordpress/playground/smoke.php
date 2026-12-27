@@ -2261,6 +2261,37 @@ wp_set_current_user( $editor );
 $ctx_ed_dash = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
 check( 'contextual_target allows personal authoring for editor on Dashboard', is_array( $ctx_ed_dash ) && 'dashboard.widget' === ( $ctx_ed_dash['slot'] ?? '' ), $ctx_ed_dash );
 
+// edit_customization_url() must respect personal authoring capability and policy slot restrictions.
+wp_set_current_user( $self );
+$ctx_own_src                  = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: ctx-own-widget', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$ctx_own_man                  = $waiting['manifest'];
+$ctx_own_man['id']            = 'ctx-own-widget';
+$ctx_own_man['audience']      = array( 'editor', 'administrator', 'contributor' );
+$ctx_own_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Own Widget' );
+$ctx_own_bld                  = $waiting['build'];
+$ctx_own_bld['spec']          = array( 'id' => 'ctx-own-widget', 'hash' => Graft\hash_spec( $ctx_own_src ) );
+$ctx_own_bld['surface']['hash'] = Graft\current_surface()['hash'];
+$ctx_own_bld['mount']         = $ctx_own_man['mount'];
+Graft\create_version( array( 'source' => $ctx_own_src, 'title' => 'Own Widget', 'manifest' => $ctx_own_man, 'scope' => array( 'type' => 'user' ) ) );
+Graft\attach_build( 'ctx-own-widget', 1, $ctx_own_bld, array( 'passed' => true ) );
+$ctx_own_edit_allowed = Graft\edit_customization_url( 'ctx-own-widget' );
+add_filter( 'graft_personal_authoring', '__return_false', 99 );
+$ctx_own_edit_disabled = Graft\edit_customization_url( 'ctx-own-widget' );
+remove_filter( 'graft_personal_authoring', '__return_false', 99 );
+add_filter( 'graft_policy', $ctx_policy_block, 99 );
+$ctx_own_edit_slot_blocked = Graft\edit_customization_url( 'ctx-own-widget' );
+wp_set_current_user( $admin );
+$ctx_admin_edit_slot_blocked = Graft\edit_customization_url( 'ctx-own-widget' );
+remove_filter( 'graft_policy', $ctx_policy_block, 99 );
+check(
+	'edit_customization_url respects personal authoring filter and policy slot restrictions',
+	is_string( $ctx_own_edit_allowed ) && false !== strpos( $ctx_own_edit_allowed, 'spec=ctx-own-widget' )
+		&& null === $ctx_own_edit_disabled
+		&& null === $ctx_own_edit_slot_blocked
+		&& null === $ctx_admin_edit_slot_blocked,
+	array( $ctx_own_edit_allowed, $ctx_own_edit_disabled, $ctx_own_edit_slot_blocked, $ctx_admin_edit_slot_blocked )
+);
+
 wp_set_current_user( $admin );
 
 global $wp_version;

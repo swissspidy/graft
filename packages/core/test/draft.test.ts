@@ -270,6 +270,25 @@ describe('draftSpec', () => {
 		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
 	});
 
+	it('instructs the model to keep the existing frontmatter id when re-drafting an edited spec without answers', async () => {
+		const renamedSpec = validSpec.replace('id: open-items', 'id: brand-new-id');
+		const model = scripted([
+			{ spec: renamedSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const result = await draftSpec({
+			request: 'Also show the item owner column.',
+			surface,
+			model,
+			previousSpec: validSpec,
+		});
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[0]!.prompt).toContain('Previous draft spec to refine:');
+		expect(model.requests[0]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
+		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "brand-new-id")');
+	});
+
 	it('includes authoring screen, slot, and mountOptions context in the prompt and ignores unknown slots', async () => {
 		const model = scripted([
 			{ spec: validSpec, questions: [] },

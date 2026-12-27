@@ -37,7 +37,27 @@ function can_edit_spec( string $spec_id ): bool {
 	if ( safe_mode() || true !== policy_allows_authoring() || null !== managed_by( $spec_id ) ) {
 		return false;
 	}
-	return current_user_can( 'manage_options' ) || owns_personal( $spec_id );
+	if ( ! current_user_can( 'manage_options' ) && ! ( can_author_personal() && owns_personal( $spec_id ) ) ) {
+		return false;
+	}
+	$spec = get_spec_post( $spec_id );
+	if ( ! $spec ) {
+		return false;
+	}
+	$active  = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
+	$version = $active ? get_version_post( $spec_id, $active ) : null;
+	if ( ! $version ) {
+		$versions = get_version_posts( $spec );
+		$version  = $versions[0] ?? null;
+	}
+	if ( $version ) {
+		$manifest = get_json_meta( $version->ID, '_graft_manifest' );
+		$slot     = (string) ( $manifest['mount']['slot'] ?? '' );
+		if ( '' !== $slot && ! policy_allows_slot( $slot ) ) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /**
@@ -100,7 +120,7 @@ function contextual_target( ?WP_Screen $screen = null ): ?array {
 	if ( false !== $pos ) {
 		$spec_id  = substr( (string) $screen->id, $pos + strlen( $needle ) );
 		$servable = servable_specs();
-		if ( '' !== $spec_id && isset( $servable[ $spec_id ] ) && can_edit_spec( $spec_id ) ) {
+		if ( '' !== $spec_id && isset( $servable[ $spec_id ] ) && policy_allows_slot( 'admin.page' ) && can_edit_spec( $spec_id ) ) {
 			return array(
 				'action' => 'edit',
 				'spec'   => $spec_id,

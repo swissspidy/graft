@@ -37,19 +37,21 @@ Who sees it, what they see, and what they can do.
 - One observable behavior per line {#first-behavior}
 `;
 
+const SAFE_SLUG = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const SAFE_OPT = /^[a-z0-9_-]{1,64}$/;
+
 /** Builds a valid starter spec template tailored to a contextual screen/slot. */
 export function templateForContext(context?: DraftContext): string {
 	const slot = context?.slot;
 	if (!slot || slot === 'admin.page') {
-		const parent = typeof (context?.mountOptions?.menu as { parent?: unknown } | undefined)?.parent === 'string'
-			? (context!.mountOptions!.menu as { parent: string }).parent
-			: 'posts';
+		const rawParent = (context?.mountOptions?.menu as { parent?: unknown } | undefined)?.parent;
+		const parent = typeof rawParent === 'string' && SAFE_OPT.test(rawParent) ? rawParent : 'posts';
 		if (parent === 'posts') {
 			return TEMPLATE;
 		}
-		return TEMPLATE.replace('menu: { parent: posts, title: My page }', `menu: { parent: ${parent}, title: My page }`);
+		return TEMPLATE.replace('menu: { parent: posts, title: My page }', `menu: { parent: "${parent}", title: My page }`);
 	}
-	const postType = typeof context?.mountOptions?.post_type === 'string' && /^[a-z0-9_-]{1,64}$/.test(context.mountOptions.post_type)
+	const postType = typeof context?.mountOptions?.post_type === 'string' && SAFE_OPT.test(context.mountOptions.post_type)
 		? context.mountOptions.post_type
 		: undefined;
 	if (slot === 'dashboard.widget') {
@@ -75,7 +77,7 @@ What this Dashboard widget shows and what people can do from it.
 `;
 	}
 	if (slot === 'posts.list.row-actions') {
-		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: ${postType}` : '';
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: "${postType}"` : '';
 		return `---
 graft: 1
 id: my-row-action
@@ -97,7 +99,7 @@ When this row action appears on a row and what clicking it does.
 `;
 	}
 	if (slot === 'post.editor.panel') {
-		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: ${postType}` : '';
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: "${postType}"` : '';
 		return `---
 graft: 1
 id: my-editor-panel
@@ -125,9 +127,6 @@ What this block editor sidebar panel checks or lets the writer do.
 export type AuthoringUrlIntent =
 	| { action: 'new'; context?: DraftContext }
 	| { action: 'edit'; specId: string };
-
-const SAFE_SLUG = /^[a-z0-9][a-z0-9-]{1,62}$/;
-const SAFE_OPT = /^[a-z0-9_-]{1,64}$/;
 
 /** Parses contextual deep-link params (?action=new&slot=... or ?action=edit&spec=...) for Tools → Customizations. */
 export function parseAuthoringParams(search: string, surface: Surface | null): AuthoringUrlIntent | null {
@@ -375,11 +374,18 @@ function Stepper({ step }: { step: 1 | 2 | 3 }) {
 	);
 }
 
+export interface SpecScope {
+	type: 'org' | 'team' | 'user';
+	role?: string;
+}
+
 function SpecSummaryCard({
 	spec,
 	surface,
 	scopes,
 	personal,
+	scope,
+	editingOtherOwner,
 	sourceVisible,
 	onToggleSource,
 }: {
@@ -387,15 +393,21 @@ function SpecSummaryCard({
 	surface: Surface;
 	scopes: Record<string, string>;
 	personal: boolean;
+	scope?: SpecScope | null;
+	editingOtherOwner?: string;
 	sourceVisible: boolean;
 	onToggleSource(): void;
 }) {
 	const slotTitle = surface.slots[spec.manifest.mount.slot]?.title ?? spec.manifest.mount.slot;
-	const audienceLabel = personal
-		? 'Only you'
-		: spec.manifest.audience && spec.manifest.audience.length > 0
-			? spec.manifest.audience.join(', ')
-			: 'All logged-in users';
+	const audienceLabel = editingOtherOwner
+		? `Only ${editingOtherOwner}`
+		: personal
+			? 'Only you'
+			: scope?.type === 'team' && scope.role
+				? `${scope.role} (team)`
+				: spec.manifest.audience && spec.manifest.audience.length > 0
+					? spec.manifest.audience.join(', ')
+					: 'All logged-in users';
 
 	return (
 		<div
@@ -487,6 +499,12 @@ export interface AuthoringProps {
 	initialSource?: string;
 	/** Optional starting "Only for me" selection (preserved from import/edit handoff). */
 	initialPersonal?: boolean;
+	/** Optional full stored scope when editing an existing customization (preserves org/team/user scope on save). */
+	initialScope?: SpecScope | null;
+	/** Existing customization id being edited, so re-drafting keeps the same id and scope cannot be changed. */
+	editingSpecId?: string;
+	/** Owner display name when an administrator is editing another user's personal customization. */
+	editingOtherOwner?: string;
 	/** Whether this spec was imported from outside (preserves import provenance in the change log). */
 	imported?: boolean;
 	/** Optional screen/slot context where the author clicked "Customize" (ADR 0022). */
@@ -508,6 +526,9 @@ export function Authoring({
 	roles = [],
 	initialSource,
 	initialPersonal = false,
+	initialScope = null,
+	editingSpecId,
+	editingOtherOwner,
 	imported = false,
 	initialContext,
 }: AuthoringProps) {
@@ -525,8 +546,8 @@ export function Authoring({
 	const [aiReady, setAiReady] = useState(aiAvailable);
 	const requestRef = useRef<HTMLTextAreaElement>(null);
 	// For the person writing it only: a way to live with a customization before the whole audience gets it.
-	const [chosePersonal, setPersonal] = useState(initialPersonal);
-	const personal = personalOnly || chosePersonal;
+	const [chosePersonal, setPersonal] = useState(initialPersonal || initialScope?.type === 'user');
+	const personal = personalOnly || (editingSpecId && initialScope ? initialScope.type === 'user' : chosePersonal);
 
 	useEffect(() => {
 		setAiReady(aiAvailable);
@@ -551,8 +572,9 @@ export function Authoring({
 	const validation = useMemo(() => validateSpec(debounced, { surface }), [debounced, surface]);
 	const current = debounced === source;
 	// A customization for oneself is shown to its author as one of the roles its spec names: its checks ran as those.
+	// Skip this check when an administrator edits another user's personal customization (their own roles do not apply).
 	const audience = validation.spec?.manifest.audience ?? [];
-	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
+	const notForMe = personal && !editingOtherOwner && audience.length > 0 && !audience.some((role) => roles.includes(role));
 	const ideas = useMemo(() => {
 		const available = WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots);
 		const targetSlot = activeContext?.slot;
@@ -575,13 +597,15 @@ export function Authoring({
 			setQuestions([]);
 		}
 		try {
+			const keepPrevious = Boolean(editingSpecId) || (isRefinement && hasSpec);
 			const drafted = await draftSpec({
 				request: trimmed || 'Refine the customization spec based on the clarifying answers.',
 				surface,
 				model: restModel,
-				...(personal ? { scope: 'user' as const, roles } : {}),
+				...(personal ? (editingOtherOwner ? { scope: 'user' as const } : { scope: 'user' as const, roles }) : {}),
 				...(activeContext ? { context: activeContext } : {}),
-				...(isRefinement ? { answers, ...(hasSpec ? { previousSpec: previousSource } : {}) } : {}),
+				...(keepPrevious ? { previousSpec: previousSource } : {}),
+				...(isRefinement ? { answers } : {}),
 			});
 			markAiReady();
 			if (!drafted.ok) {
@@ -675,6 +699,7 @@ export function Authoring({
 				reportError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
 				return;
 			}
+			const saveScope = editingSpecId && initialScope ? initialScope : personal ? { type: 'user' as const } : undefined;
 			const version = await apiFetch<{ version: number }>({
 				path: '/graft/v1/specs',
 				method: 'POST',
@@ -682,7 +707,7 @@ export function Authoring({
 					source,
 					manifest: parsed.spec.manifest,
 					title: parsed.spec.title,
-					...(personal ? { scope: { type: 'user' } } : {}),
+					...(saveScope ? { scope: saveScope } : {}),
 					...(imported ? { imported: true } : {}),
 				},
 			});
@@ -729,8 +754,22 @@ export function Authoring({
 						: 'nothing'}
 					, it goes live as soon as its checks pass. Anything more waits for an administrator.
 				</p>
+			) : editingSpecId ? (
+				editingOtherOwner ? (
+					<p data-graft-editing-scope="user" className="description" style={{ margin: 0 }}>
+						Editing a personal customization for <strong>{editingOtherOwner}</strong>. Its scope stays personal.
+					</p>
+				) : initialScope?.type === 'team' ? (
+					<p data-graft-editing-scope="team" className="description" style={{ margin: 0 }}>
+						Team customization{initialScope.role ? ` (${initialScope.role})` : ''}. Its scope cannot be changed on an existing id.
+					</p>
+				) : personal ? (
+					<p data-graft-editing-scope="user" className="description" style={{ margin: 0 }}>
+						Personal customization (only for you). To share it with everyone, promote it after saving.
+					</p>
+				) : null
 			) : null}
-			<div data-graft-personal-option="" hidden={personalOnly}>
+			<div data-graft-personal-option="" hidden={personalOnly || Boolean(editingSpecId)}>
 				<CheckboxControl
 					__nextHasNoMarginBottom
 					label="Only for me"
@@ -934,6 +973,8 @@ export function Authoring({
 							surface={surface}
 							scopes={scopes}
 							personal={personal}
+							scope={editingSpecId ? initialScope : null}
+							{...(editingOtherOwner ? { editingOtherOwner } : {})}
 							sourceVisible={sourceVisible}
 							onToggleSource={() => setSourceVisible((v) => !v)}
 						/>

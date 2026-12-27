@@ -244,6 +244,9 @@ function draftPrompt(
 	}
 	if (previousSpec && previousSpec.trim()) {
 		lines.push('', 'Previous draft spec to refine:', '', previousSpec.trim());
+		if (previousId && (!answers || answers.length === 0)) {
+			lines.push('', `Update this spec for the request above. Keep the same frontmatter id ("${previousId}").`);
+		}
 	}
 	if (answers && answers.length > 0) {
 		lines.push(
