@@ -149,26 +149,30 @@ See the [WordPress](hosts/wordpress/README.md),
 
 - **Author in place:** Click **Customize Dashboard**, **Customize Posts list**,
   or **Customize Post editor** in the admin bar—or **Edit** / **Fork** on a
-  mounted customization—to open the authoring flow pre-targeted to that screen
+  mounted customization—to open the guided **Describe → Review → Build &
+  verify** flow pre-targeted to that screen
   ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
-  Pick a starter idea, describe what you need in plain English (with A2UI
-  clarifying questions when needed;
-  [ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)), or edit the
-  spec directly. Model calls go through the site's WordPress AI client so keys
-  never reach the browser; checks run in a hidden Playground iframe (or from a
-  terminal with `graft site verify` when offline).
+  Pick a starter idea or describe what you need in plain English; drafts open
+  as a readable summary card (with the Markdown editor tucked away until
+  needed) and any clarifying questions render as interactive A2UI controls
+  ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)). Model calls
+  go through the site's WordPress AI client so keys never reach the browser,
+  and checks run in a hidden Playground iframe (or from a terminal with
+  `graft site verify` when offline).
 - **Live with it privately:** Anyone who can edit posts can author personal
   customizations shown only to them (administrators can still inspect stored
-  specs and checks). Read-only, trigger-free personal customizations activate
-  automatically once their checks pass; anything wider waits for an
-  administrator ([ADR 0014](docs/adr/0014-customizations-of-ones-own.md)).
-- **Fork and propose to the site:** Non-administrators can read the Markdown
-  spec of any active shared customization they see, fork it into a personal
-  draft (**Fork** button or `?action=fork&spec=<id>`), and submit a **spec
-  proposal** to edit a shared customization or promote a personal one
-  site-wide. Administrators see a line diff and highlighted new scopes;
-  accepting opens a draft for normal compilation, verification, and approval
+  specs and checks). Read-only, trigger-free personal customizations (without
+  AI calls) activate automatically once their checks pass; anything wider waits
+  for an administrator ([ADR 0014](docs/adr/0014-customizations-of-ones-own.md)).
+- **Fork, propose, and share:** Non-administrators can read the Markdown spec
+  of any active shared customization they see, fork it into a personal draft
+  (**Fork** button or `?action=fork&spec=<id>`), and submit a **spec proposal**
+  to edit a shared customization or promote a personal one site-wide.
+  Administrators see a line diff and highlighted new scopes; accepting opens a
+  draft for normal compilation, verification, and approval
   ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
+  Verified builds can also be exported as `.graft.json` bundles and re-verified
+  in Playground on import.
 - **Bring your own agent:** Authenticated `GET /graft/v1/discover` returns a
   plain-English guide (`Accept: text/plain` or `?format=text`) or structured
   JSON describing the site's surface, slots, scopes, policy, REST endpoints,
@@ -180,14 +184,30 @@ See the [WordPress](hosts/wordpress/README.md),
 
 ## Under the hood
 
-- **Declarative A2UI builds ([ADR 0009](docs/adr/0009-a2ui.md)).** A build is
-  data, not executable code: a surface of components from Graft's catalog for
-  the host, data bindings, events bound to host capabilities, and frozen
-  checks. A trusted renderer draws it with native host UI.
+- **A build is data, not code ([ADR 0009](docs/adr/0009-a2ui.md)).** No
+  generated PHP ever runs on your site. A build is an [A2UI](https://a2ui.org/)
+  v1.0 surface—components from the host's catalog, a data model, events bound
+  to host capabilities, and frozen checks. In wp-admin,
+  [`@swissspidy/a2ui-wp`](https://github.com/swissspidy/a2ui-wp) renders the
+  surface with native `@wordpress/components`. Here is the entire `"approve"`
+  event from the review queue:
+
+  ```json
+  {
+    "approve": {
+      "call": "posts.update_status",
+      "input": { "id": { "$context": "id" }, "status": "publish" },
+      "then": ["remove-row:queue"],
+      "notice": "Post approved and published."
+    }
+  }
+  ```
+
 - **Capability gateway, AI actions, and triggers.** Every read and action goes
   through a gateway enforcing viewer audience, build refs, human-approved
   scopes, and host capabilities. Bounded AI capabilities (`ai.classify`,
-  `ai.extract`) and scheduled/event **triggers**
+  `ai.extract`)—strict JSON schemas, no tool loop, daily call budget, and
+  deterministic sandbox fixtures—and scheduled/event **triggers**
   ([ADR 0010](docs/adr/0010-scheduled-actions.md)) run under the same explicit
   grants, caps, and audit logs.
 - **Independent verification.** The model writes checks from the criteria
