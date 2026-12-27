@@ -67,6 +67,11 @@ async function loadBackground(options: HarnessOptions = {}) {
 				}),
 				...(options.target === 'firefox' ? {} : { setAccessLevel }),
 			},
+			session: {
+				get: vi.fn(async () => ({})),
+				set: vi.fn(async () => {}),
+				...(options.target === 'firefox' ? {} : { setAccessLevel }),
+			},
 		},
 		alarms: {
 			get: vi.fn(async () => undefined),
@@ -193,8 +198,8 @@ describe('background script hardening', () => {
 		const { graft, optionsSender, panelSender } = await loadBackground();
 
 		// sidepanel.html can invoke panel-* messages.
-		expect(await graft.handle({ type: 'panel-mounts' }, panelSender())).toEqual({ ok: true, value: [] });
-		expect(await graft.handle({ type: 'panel-mounts' }, panelSender('?view=compact'))).toEqual({ ok: true, value: [] });
+		expect(await graft.handle({ type: 'panel-mounts' }, panelSender())).toEqual({ ok: true, value: { mounts: [] } });
+		expect(await graft.handle({ type: 'panel-mounts' }, panelSender('?view=compact'))).toEqual({ ok: true, value: { mounts: [] } });
 
 		// sidepanel.html MUST NOT invoke options-only privileged operations.
 		for (const privileged of [
@@ -205,6 +210,18 @@ describe('background script hardening', () => {
 			{ type: 'safe-mode', on: true },
 			{ type: 'install-bundle', bundle: myTasksBundle },
 			{ type: 'list' },
+			{ type: 'get-compile-intent', token: 'tok' },
+			{ type: 'discard-compile-intent', token: 'tok' },
+			{ type: 'commit-site-compile', token: 'tok', bundle: {} },
+			{ type: 'get-customization-source', id: 'stale-tabs' },
+			{ type: 'rebuild-site-customization', id: 'stale-tabs', useCache: true },
+			{ type: 'approve-staged', id: 'stale-tabs', specHash: 'x', buildHash: 'y' },
+			{ type: 'discard-staged', id: 'stale-tabs' },
+			{ type: 'rollback', id: 'stale-tabs' },
+			{ type: 'check-site-update', id: 'stale-tabs' },
+			{ type: 'upgrade-customization', id: 'stale-tabs' },
+			{ type: 'build-cache-stats' },
+			{ type: 'clear-build-cache' },
 		]) {
 			const res = await graft.handle(privileged, panelSender());
 			expect(res).toEqual({ ok: false, error: 'Refused.' });
@@ -279,6 +296,13 @@ describe('background script hardening', () => {
 			{ type: 'approve', id: 'toString', specHash: 'ignored' },
 			{ type: 'remove', id: 'constructor' },
 			{ type: 'preview', id: '__proto__', on: true },
+			{ type: 'approve-staged', id: '__proto__', specHash: 'x', buildHash: 'y' },
+			{ type: 'discard-staged', id: 'constructor' },
+			{ type: 'rollback', id: 'toString' },
+			{ type: 'check-site-update', id: '__proto__' },
+			{ type: 'get-customization-source', id: 'constructor' },
+			{ type: 'rebuild-site-customization', id: 'toString', useCache: true },
+			{ type: 'upgrade-customization', id: '__proto__' },
 		]) {
 			const reply = await graft.handle(message, optionsSender());
 			expect(reply).toEqual({ ok: false, error: 'No such customization.' });
@@ -290,7 +314,7 @@ describe('background script hardening', () => {
 		expect(listReply.ok).toBe(true);
 
 		const panelReply = await graft.handle({ type: 'panel-mounts' }, panelSender());
-		expect(panelReply).toEqual({ ok: true, value: [] });
+		expect(panelReply).toEqual({ ok: true, value: { mounts: [] } });
 	});
 });
 

@@ -92,12 +92,19 @@ persistent host permission; http://127.0.0.1:4491 also works via the
 fixture Tasklet host permission) and click the Graft toolbar button to
 open the side panel. Nothing is fetched or compiled until you click
 **Verify & add** (re-verifies the pre-built bundle in the local sandbox)
-or **Build & verify** (reuses a cached locally compiled build or compiles
-the spec with your configured AI provider). Review, preview, and approve
-it on the options page; it is limited to tabs, tab groups, and bookmarks
-on that origin. Visit http://localhost:4491/bad-offers to see missing
-integrity, cross-origin links, SRI mismatches, unsupported scopes, forged
-bundles, and redirects refused. (Note: Firefox enforces page
+or **Build & verify** (reuses a cached locally compiled build or opens
+the options page to review the spec and confirm AI compilation cost
+before compiling). Review, preview, and approve it on the options page:
+approvals for localhost / loopback origins default to session-only
+(cleared on browser restart unless you opt in), and approved site offers
+show in the side panel for their matching origin (with other origins
+kept inside a collapsed, lazy **Other sites** section). On the options
+page you can also rebuild a site bundle's checks and UI locally, copy a
+site spec to user customizations, check for and stage updates without
+disrupting the active version, roll back one step, or clear the build
+cache. Visit http://localhost:4491/bad-offers to see missing integrity,
+cross-origin links, SRI mismatches, unsupported scopes, forged bundles,
+and redirects refused. (Note: Firefox enforces page
 `CSP: connect-src 'none'` inside isolated worlds, so strict-CSP sites
 that want Firefox `activeTab` support without host permissions can serve
 CORS headers on `/graft/*`.)
@@ -145,12 +152,14 @@ slots and capabilities drifted, writes the observed surface, and with
 the changed app. It exits 1 when the app drifted.
 
 A build made for an earlier version of Graft, which drew customizations
-in another A2UI version, is not served, previewed or triggered. The
-options page says so. Every update of the extension reinstalls its
-packaged bundles (leaving user-installed and site-offered customizations
-in place), so compile packaged specs again and ship the new bundles, and
-re-add or recompile user/site installs when formats change
-([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)).
+in another A2UI version, or for an older `chrome.json` surface hash, is
+not served, previewed or triggered. The options page says so and runs
+the upgrade ladder ([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)):
+compatible surface bumps re-verify locally with zero model calls while
+keeping your grant, and A2UI format bumps offer cost-confirmed local
+recompilation reusing the frozen checks. Every update of the extension
+reinstalls its packaged bundles while leaving user-installed and
+site-offered customizations in place.
 
 The drift probe, the surface command and the end-to-end tests need
 Chromium: Playwright's own (`pnpm exec playwright install chromium`), or

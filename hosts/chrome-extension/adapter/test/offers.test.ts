@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
-import { buildHash, type Build, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
+import { PROTOCOL } from '@swissspidy/graft-a2ui';
+import { buildHash, COMPILER_VERSION, type Build, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
 import { originScopedTabs, tabsPerform } from '../src/browser/tabs.ts';
 import { fromBundle, gatewayCall, unverified, type CallRecord, type Installed } from '../src/host/gateway.ts';
 import {
@@ -12,8 +13,12 @@ import {
 	decodeOfferText,
 	fetchOfferBytes,
 	hasUrlCredentials,
+	isLoopbackOrigin,
+	isSafeRecordKey,
+	isSafeTriggerId,
 	isSiteFrom,
 	isTrustworthyOrigin,
+	MAX_COMPILE_INTENTS,
 	MAX_JSON_DEPTH,
 	MAX_LITERAL_URLS,
 	MAX_OFFER_HREF,
@@ -28,9 +33,13 @@ import {
 	normalizeOfferLinks,
 	OfferError,
 	parseIntegrity,
+	pruneCompileIntents,
 	putBuildCache,
+	putCompileIntent,
 	readBoundedBytes,
+	resolveOfferUrl,
 	sameOrigin,
+	SITE_CACHE_PROMPT_HASH,
 	SITE_CACHE_VERSION,
 	siteCompilerNotes,
 	siteCustomizationId,
@@ -40,6 +49,7 @@ import {
 	verifyIntegrity,
 	verifySiteBundle,
 	type CachedBuild,
+	type StagedCompileIntent,
 } from '../src/host/offers.ts';
 import { FakeTabs, verifyInChrome } from '../src/node/chrome-sandbox.ts';
 
@@ -60,7 +70,9 @@ describe('site-offer origins and identifiers', () => {
 		expect(isTrustworthyOrigin('https://docs.example')).toBe(true);
 		expect(isTrustworthyOrigin('https://docs.example:8443')).toBe(true);
 		expect(isTrustworthyOrigin('http://127.0.0.1:4491')).toBe(true);
+		expect(isTrustworthyOrigin('http://127.0.0.2:8080')).toBe(true);
 		expect(isTrustworthyOrigin('http://localhost:3000')).toBe(true);
+		expect(isTrustworthyOrigin('http://app.localhost:3000')).toBe(true);
 		expect(isTrustworthyOrigin('http://[::1]:4491')).toBe(true);
 
 		expect(isTrustworthyOrigin('http://docs.example')).toBe(false);
@@ -73,12 +85,157 @@ describe('site-offer origins and identifiers', () => {
 		expect(isTrustworthyOrigin('')).toBe(false);
 	});
 
-	it('detects empty-credential and standard credentialed URL authorities', () => {
+	it('detects loopback origins across localhost, *.localhost, 127.0.0.0/8, and [::1] while rejecting non-origins, dot-segments, backslashes, controls, and obfuscated IPv4', () => {
+		for (const valid of [
+			'http://localhost',
+			'http://localhost:3000',
+			'https://localhost:8443',
+			'http://LOCALHOST:3000',
+			'http://app.localhost:3000',
+			'https://sub.app.localhost',
+			'http://127.0.0.1:4491',
+			'https://127.0.0.1:8443',
+			'http://127.0.1.1:3000',
+			'http://127.0.0.2:8080',
+			'http://127.255.255.254',
+			'http://127.255.255.254:80',
+			'http://[::1]:4491',
+			'https://[::1]',
+			'http://[0:0:0:0:0:0:0:1]:4491',
+		]) {
+			expect(isLoopbackOrigin(valid), valid).toBe(true);
+		}
+		for (const invalid of [
+			'https://example.com',
+			'http://192.168.1.1',
+			'http://0.0.0.0:3000',
+			'http://[::]:3000',
+			'http://localhost.evil.com',
+			'http://127.0.0.1:4491/',
+			'http://127.0.0.1:4491/path',
+			'http://127.0.0.1:4491?x=1',
+			'http://127.0.0.1:4491#frag',
+			'http://localhost:3000/.',
+			'http://localhost:3000/..',
+			'http://localhost:3000/foo/..',
+			'http://127.0.0.1:4491/a/b/../..',
+			'http://127.0.0.1:4491/.',
+			'http://[::1]:4491/x/..',
+			'http://localhost:80/..',
+			'http://localhost:3000\\',
+			'http:\\\\localhost:3000',
+			'http:\\\\:@localhost:3000',
+			'http://local\nhost:3000',
+			'http://local\thost:3000',
+			'http://local\rhost:3000',
+			'http://localhost:',
+			'http://[::1]:',
+			'http://127.1:3000',
+			'http://2130706433:3000',
+			'http://0x7f000001:3000',
+			'http://0177.0.0.1:3000',
+			'http://user:pw@localhost:3000',
+			'http://:@localhost:3000',
+			'file://localhost',
+			'chrome-extension://localhost',
+			'null',
+			'',
+			' http://localhost:3000 ',
+		]) {
+			expect(isLoopbackOrigin(invalid), invalid).toBe(false);
+		}
+	});
+
+	it('detects empty-credential, backslash-authority, and standard credentialed URL authorities', () => {
 		expect(hasUrlCredentials('https://user:pw@docs.example/a')).toBe(true);
 		expect(hasUrlCredentials('https://user@docs.example/a')).toBe(true);
 		expect(hasUrlCredentials('https://:@docs.example/a')).toBe(true);
 		expect(hasUrlCredentials('https://@docs.example/a')).toBe(true);
+		expect(hasUrlCredentials('http:\\\\:@127.0.0.1:4491/spec.md')).toBe(true);
+		expect(hasUrlCredentials('http:\\\\:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toBe(true);
+		expect(hasUrlCredentials('http:///:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toBe(true);
+		expect(hasUrlCredentials('http://\\:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toBe(true);
+		expect(hasUrlCredentials('http:\n//:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toBe(true);
+		expect(hasUrlCredentials('\\\\:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toBe(true);
 		expect(hasUrlCredentials('https://docs.example/a@b?x=1@2')).toBe(false);
+		expect(hasUrlCredentials('/relative/a@b', 'https://docs.example/')).toBe(false);
+
+		expect(() => resolveOfferUrl('http:\\\\:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/')).toThrow(OfferError);
+		try {
+			resolveOfferUrl('http:\\\\:@127.0.0.1:4491/spec.md', 'http://127.0.0.1:4491/');
+		} catch (error) {
+			expect(error).toBeInstanceOf(OfferError);
+			expect((error as OfferError).code).toBe('offer-invalid-url');
+		}
+	});
+
+	it('rejects all WHATWG C0 control and space prefixes, C0-only hrefs, DEL, and control-char pageUrls while preserving HTML edge whitespace', () => {
+		const templates: Array<{ suffix: string; base: string }> = [
+			{ suffix: 'http://:@127.0.0.1:4491/spec.md', base: 'http://127.0.0.1:4491/' },
+			{ suffix: 'https://:@a.example/bundle.json', base: 'https://a.example/' },
+			{ suffix: '//:@a.example/bundle.json', base: 'https://a.example/' },
+			{ suffix: '\\\\:@a.example/bundle.json', base: 'https://a.example/' },
+		];
+		for (let code = 0x00; code <= 0x20; code++) {
+			const prefix = String.fromCharCode(code);
+			for (const { suffix, base } of templates) {
+				const candidate = `${prefix}${suffix}`;
+				expect(hasUrlCredentials(candidate, base), `code=0x${code.toString(16)} ${suffix}`).toBe(true);
+				let thrown: unknown;
+				try {
+					resolveOfferUrl(candidate, base);
+				} catch (error) {
+					thrown = error;
+				}
+				expect(thrown, `code=0x${code.toString(16)} ${suffix}`).toBeInstanceOf(OfferError);
+				expect((thrown as OfferError).code).toBe('offer-invalid-url');
+			}
+		}
+
+		// Mixed HTML whitespace + C0 control prefix.
+		const mixed = ' \t\u0000\nhttp://:@127.0.0.1:4491/spec.md';
+		expect(hasUrlCredentials(mixed, 'http://127.0.0.1:4491/')).toBe(true);
+		expect(() => resolveOfferUrl(mixed, 'http://127.0.0.1:4491/')).toThrow(OfferError);
+
+		// C0-only, trailing C0, internal tab, and DEL hrefs all throw offer-invalid-url.
+		for (const badHref of ['\u0000', '\u0001', '\u000b', ' \u0000 ', 'https://a.example/spec.md\u0000', '/graft/\u007fspec.md', '/graft/\tspec.md']) {
+			let thrown: unknown;
+			try {
+				resolveOfferUrl(badHref, 'https://a.example/page');
+			} catch (error) {
+				thrown = error;
+			}
+			expect(thrown, JSON.stringify(badHref)).toBeInstanceOf(OfferError);
+			expect((thrown as OfferError).code).toBe('offer-invalid-url');
+		}
+
+		// C0-prefixed pageUrl throws offer-insecure-origin.
+		let pageErr: unknown;
+		try {
+			resolveOfferUrl('/spec.md', '\u0000https://a.example/page');
+		} catch (error) {
+			pageErr = error;
+		}
+		expect(pageErr).toBeInstanceOf(OfferError);
+		expect((pageErr as OfferError).code).toBe('offer-insecure-origin');
+
+		// Legitimate HTML edge ASCII whitespace continues to resolve cleanly.
+		expect(resolveOfferUrl(' \n\t/graft/a.md\r\n ', 'https://a.example/page')).toBe('https://a.example/graft/a.md');
+
+		// Nested-origin schemes such as blob: must be rejected as insecure pageUrls even when their parsed origin is trustworthy.
+		for (const [href, blobPage] of [
+			['https://example.com/graft/spec.md', 'blob:https://example.com/550e8400-e29b-41d4-a716-446655440000'],
+			['http://127.0.0.1:4491/graft/spec.md', 'blob:http://127.0.0.1:4491/550e8400-e29b-41d4-a716-446655440000'],
+		] as const) {
+			let blobErr: unknown;
+			try {
+				resolveOfferUrl(href, blobPage);
+			} catch (error) {
+				blobErr = error;
+			}
+			expect(blobErr, blobPage).toBeInstanceOf(OfferError);
+			expect((blobErr as OfferError).code).toBe('offer-insecure-origin');
+		}
 	});
 
 	it('compares exact origins including scheme and port', () => {
@@ -87,6 +244,17 @@ describe('site-offer origins and identifiers', () => {
 		expect(sameOrigin('https://docs.example/a', 'http://docs.example')).toBe(false);
 		expect(sameOrigin('chrome://extensions', 'https://docs.example')).toBe(false);
 		expect(sameOrigin('not a url', 'https://docs.example')).toBe(false);
+		for (const bad of [
+			'\u0000https://:@a.example/help',
+			'\u0000https://a.example/help',
+			'\u000bhttps://a.example/help',
+			'https://a.example/help\u0000',
+			'http:\n//a.example/help',
+			' https://a.example/help',
+			'https://a.example/help ',
+		]) {
+			expect(sameOrigin(bad, 'https://a.example'), JSON.stringify(bad)).toBe(false);
+		}
 	});
 
 	it('namespaces site-offered IDs, falls back to `from`, and fails closed when `origin` and `from` disagree', () => {
@@ -187,10 +355,12 @@ describe('normalizeOfferLinks', () => {
 				{ kind: 'spec', href: 'javascript:alert(1)', integrity, title: 'JS' },
 				{ kind: 'bundle', href: '', integrity, title: 'Empty' },
 				{ kind: 'spec', href: `/${'a'.repeat(MAX_OFFER_HREF + 1)}`, integrity, title: 'TooLong' },
+				{ kind: 'bundle', href: '\u000bhttps://:@docs.example/a.json', integrity, title: 'C0Creds' },
+				{ kind: 'spec', href: '\u0000', integrity, title: 'NulHref' },
 			],
 			pageUrl,
 		);
-		expect(links).toHaveLength(8);
+		expect(links).toHaveLength(10);
 		expect(links[0]).toEqual({ kind: 'spec', url: 'https://docs.example/graft/a.md', integrity, title: 'My tool' });
 		expect(links[1]!.error?.code).toBe('offer-missing-integrity');
 		expect(links[2]!.error?.code).toBe('offer-cross-origin');
@@ -199,6 +369,8 @@ describe('normalizeOfferLinks', () => {
 		expect(links[5]!.error?.code).toBe('offer-invalid-url');
 		expect(links[6]!.error?.code).toBe('offer-invalid-url');
 		expect(links[7]!.error?.code).toBe('offer-invalid-url');
+		expect(links[8]!.error?.code).toBe('offer-invalid-url');
+		expect(links[9]!.error?.code).toBe('offer-invalid-url');
 
 		const many = Array.from({ length: MAX_OFFERS_PER_PAGE + 5 }, (_, i) => ({
 			kind: 'spec' as const,
@@ -210,6 +382,33 @@ describe('normalizeOfferLinks', () => {
 
 		const insecure = normalizeOfferLinks([{ kind: 'spec', href: '/a.md', integrity, title: null }], 'http://docs.example/');
 		expect(insecure[0]!.error?.code).toBe('offer-insecure-origin');
+
+		// blob: pageUrls are rejected with offer-insecure-origin for both https and loopback origins.
+		const blobHttps = normalizeOfferLinks(
+			[{ kind: 'spec', href: 'https://docs.example/graft/a.md', integrity, title: 'Blob HTTPS' }],
+			'blob:https://docs.example/550e8400-e29b-41d4-a716-446655440000',
+		);
+		expect(blobHttps).toHaveLength(1);
+		expect(blobHttps[0]!.error?.code).toBe('offer-insecure-origin');
+		const blobLoopback = normalizeOfferLinks(
+			[{ kind: 'spec', href: 'http://127.0.0.1:4491/graft/a.md', integrity, title: 'Blob Loopback' }],
+			'blob:http://127.0.0.1:4491/550e8400-e29b-41d4-a716-446655440000',
+		);
+		expect(blobLoopback).toHaveLength(1);
+		expect(blobLoopback[0]!.error?.code).toBe('offer-insecure-origin');
+
+		// An invalid link whose fallback href contains NUL cannot collide with and suppress a valid link.
+		const nulCollision = normalizeOfferLinks(
+			[
+				{ kind: 'spec', href: `https://docs.example/spec.md\0${integrity}?x`, integrity: '', title: 'Invalid NUL' },
+				{ kind: 'spec', href: 'https://docs.example/spec.md', integrity: `${integrity}?x`, title: 'Valid Spec' },
+			],
+			pageUrl,
+		);
+		expect(nulCollision).toHaveLength(2);
+		expect(nulCollision[0]!.error?.code).toBe('offer-invalid-url');
+		expect(nulCollision[1]!.error).toBeUndefined();
+		expect(nulCollision[1]!.url).toBe('https://docs.example/spec.md');
 	});
 });
 
@@ -415,6 +614,9 @@ describe('validateSiteSpec and verifySiteBundle', () => {
 		const k1 = buildCacheKey('s1', 'h');
 		const k2 = buildCacheKey('s2', 'h');
 		const k3 = buildCacheKey('s3', 'h');
+		expect(SITE_CACHE_VERSION).toContain(COMPILER_VERSION);
+		expect(SITE_CACHE_VERSION).toContain(PROTOCOL);
+		expect(SITE_CACHE_VERSION).toContain(SITE_CACHE_PROMPT_HASH);
 		expect(k1).toBe(`s1|h|${SITE_CACHE_VERSION}`);
 
 		let cache: Record<string, CachedBuild> = {};
@@ -429,6 +631,100 @@ describe('validateSiteSpec and verifySiteBundle', () => {
 		const singleSize = JSON.stringify(entry('1')).length;
 		const byteCapped = putBuildCache(cache, k2, entry('5'), 10, singleSize + 200);
 		expect(Object.keys(byteCapped)).toEqual([k2]);
+	});
+
+	it('prunes, deduplicates, and bounds staged compile intents', () => {
+		const makeIntent = (token: string, n: number, createdAt: number, expiresAt: number, incognito = false): StagedCompileIntent => ({
+			token,
+			origin: `https://s${n}.example`,
+			specId: 'open-pages',
+			title: `Tool ${n}`,
+			source: 'spec',
+			specHash: `sha256:spec-${n}`,
+			permissions: [],
+			criteria: [],
+			offer: { kind: 'spec', url: `https://s${n}.example/open.md`, integrity: 'sha384-abc' },
+			incognito,
+			createdAt,
+			expiresAt,
+		});
+		let intents: Record<string, StagedCompileIntent> = {};
+		intents = putCompileIntent(intents, makeIntent('t-exp', 0, 100, 500), 100);
+		intents = putCompileIntent(intents, makeIntent('t1', 1, 1000, 5000), 1000);
+		// Expired t-exp is dropped.
+		expect(Object.keys(intents)).toEqual(['t1']);
+
+		// Duplicate (origin, specHash, offer, incognito) replaces t1 instead of creating duplicates.
+		intents = putCompileIntent(intents, makeIntent('t1-dup', 1, 1100, 6000), 1100);
+		expect(Object.keys(intents)).toEqual(['t1-dup']);
+
+		// Distinct incognito flag is NOT deduplicated against normal.
+		intents = putCompileIntent(intents, makeIntent('t1-inc', 1, 1200, 6000, true), 1200);
+		expect(Object.keys(intents).sort()).toEqual(['t1-dup', 't1-inc']);
+
+		// Cap at MAX_COMPILE_INTENTS keeps the newest entries.
+		for (let i = 2; i <= MAX_COMPILE_INTENTS + 3; i++) {
+			intents = putCompileIntent(intents, makeIntent(`t${i}`, i, 1200 + i * 10, 9000), 1200 + i * 10);
+		}
+		expect(Object.keys(intents)).toHaveLength(MAX_COMPILE_INTENTS);
+		expect(pruneCompileIntents(intents, 9500)).toEqual({});
+	});
+
+	it('rejects prototype-chain and Object.prototype keys in isSafeRecordKey, putCompileIntent, pruneCompileIntents, and putBuildCache', () => {
+		const protoKeys = [...new Set([...Object.getOwnPropertyNames(Object.prototype), 'prototype'])];
+		expect(protoKeys.length).toBeGreaterThanOrEqual(13);
+		for (const badKey of ['', ...protoKeys]) {
+			expect(isSafeRecordKey(badKey), badKey).toBe(false);
+		}
+		for (const nonString of [undefined, null, 0, 123, {}, [], Symbol('x'), true]) {
+			expect(isSafeRecordKey(nonString as unknown as string), String(nonString)).toBe(false);
+		}
+		expect(isSafeRecordKey('valid-token')).toBe(true);
+		expect(isSafeRecordKey('site:https://a.example#open-pages')).toBe(true);
+
+		const makeIntent = (token: string): StagedCompileIntent => ({
+			token,
+			origin: 'https://s1.example',
+			specId: 'open-pages',
+			title: 'Tool',
+			source: 'spec',
+			specHash: 'sha256:spec-1',
+			permissions: [],
+			criteria: [],
+			offer: { kind: 'spec', url: 'https://s1.example/open.md', integrity: 'sha384-abc' },
+			incognito: false,
+			createdAt: 1000,
+			expiresAt: 9000,
+		});
+
+		for (const badKey of protoKeys) {
+			expect(() => putCompileIntent({}, makeIntent(badKey), 1000), badKey).toThrow(OfferError);
+			expect(() =>
+				putBuildCache(
+					{},
+					badKey,
+					{
+						build: openPagesBundle.builds[0]!.build,
+						verification: openPagesBundle.builds[0]!.verification,
+						cachedAt: new Date(1000).toISOString(),
+					},
+				),
+				badKey,
+			).toThrow(OfferError);
+		}
+
+		// Even a corrupted map with own "__proto__", "toString", "valueOf", or "hasOwnProperty" keys is stripped without mutating prototype.
+		const poisoned = JSON.parse(
+			`{"__proto__":${JSON.stringify(makeIntent('__proto__'))},"toString":${JSON.stringify(makeIntent('toString'))},"valueOf":${JSON.stringify(makeIntent('valueOf'))},"hasOwnProperty":${JSON.stringify(makeIntent('hasOwnProperty'))},"good":${JSON.stringify(makeIntent('good'))}}`,
+		) as Record<string, StagedCompileIntent>;
+		const pruned = pruneCompileIntents(poisoned, 1000);
+		expect(Object.getPrototypeOf(pruned)).toBe(Object.prototype);
+		expect(Object.hasOwn(pruned, '__proto__')).toBe(false);
+		expect(Object.hasOwn(pruned, 'toString')).toBe(false);
+		expect(Object.hasOwn(pruned, 'valueOf')).toBe(false);
+		expect(Object.hasOwn(pruned, 'hasOwnProperty')).toBe(false);
+		expect(Object.keys(pruned)).toEqual(['good']);
+		expect(String(pruned)).toBe('[object Object]');
 	});
 });
 
@@ -512,10 +808,27 @@ describe('originScopedTabs and gateway integration', () => {
 		await expect(writeOnly('tabs.open', open, { url: `${ORIGIN_A}/one` })).rejects.toMatchObject({ code: 'graft_url_not_allowed' });
 		await expect(writeOnly('tabs.open', open, { url: `${ORIGIN_A}/saved` })).rejects.toMatchObject({ code: 'graft_url_not_allowed' });
 
-		// Undo (`restrictUrls: false`) can reopen a closed same-origin URL, still never cross-origin.
-		const undoPerform = tabsPerform(originScopedTabs(inner, ORIGIN_A, { restrictUrls: false }));
+		// Undo (`restrictUrls: false`) can reopen a closed same-origin URL, still never cross-origin or control-char URLs.
+		const scopedUndo = originScopedTabs(inner, ORIGIN_A, { restrictUrls: false });
+		const undoPerform = tabsPerform(scopedUndo);
 		await expect(undoPerform('tabs.open', open, { url: `${ORIGIN_A}/was-closed?page=2` })).resolves.toMatchObject({ url: `${ORIGIN_A}/was-closed?page=2` });
 		await expect(undoPerform('tabs.open', open, { url: `${ORIGIN_B}/was-closed` })).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+
+		// Direct originScopedTabs rejects C0-prefixed/suffixed URLs with graft_origin_mismatch.
+		await expect(scopedUndo.create('\u0000https://:@a.example/help')).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(scopedUndo.create('\u0000https://a.example/help')).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(scopedUndo.create('https://a.example/help\u0000')).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(scopedUndo.createBookmark('X', '\u0000https://a.example/help')).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+
+		// tabsPerform rejects C0 controls in tabs.open and bookmarks.create with graft_invalid_input.
+		await expect(undoPerform('tabs.open', open, { url: '\u0000https://:@a.example/help' })).rejects.toMatchObject({ code: 'graft_invalid_input' });
+		await expect(undoPerform('tabs.open', open, { url: 'https://a.example/help\u0000' })).rejects.toMatchObject({ code: 'graft_invalid_input' });
+		await expect(undoPerform('bookmarks.create', createBm, { title: 'X', url: '\u0000https://:@a.example/help' })).rejects.toMatchObject({
+			code: 'graft_invalid_input',
+		});
+		await expect(undoPerform('bookmarks.create', createBm, { title: 'X', url: 'https://a.example/help\u0000' })).rejects.toMatchObject({
+			code: 'graft_invalid_input',
+		});
 	});
 
 	it('shows only tab groups exclusively on the offering origin and refuses grouping/ungrouping foreign tabs', async () => {
@@ -571,5 +884,88 @@ describe('originScopedTabs and gateway integration', () => {
 		expect(await unverified({ ...triggered!, origin: ORIGIN_A }, chromeSurface)).toMatch(/triggers/i);
 		const { installed: appItem } = await fromBundle(myTasksBundle, taskletSurface, siteFrom(ORIGIN_A));
 		expect(await unverified({ ...appItem!, origin: ORIGIN_A }, taskletSurface)).toMatch(/side panel/i);
+	});
+
+	it('isolates normal vs incognito tabs and Firefox Multi-Account Containers (cookieStoreId) on the same origin', async () => {
+		const inner = new FakeTabs();
+		inner.seed(
+			[
+				{ title: 'Normal A', url: `${ORIGIN_A}/normal` },
+				{ title: 'Incognito A', url: `${ORIGIN_A}/private` },
+				{ title: 'Container 1 A', url: `${ORIGIN_A}/c1` },
+				{ title: 'Container 2 A', url: `${ORIGIN_A}/c2` },
+			],
+			Date.now(),
+		);
+		inner.setContext(1, { incognito: false, cookieStoreId: 'firefox-default' });
+		inner.setContext(2, { incognito: true, cookieStoreId: 'firefox-private' });
+		inner.setContext(3, { incognito: false, cookieStoreId: 'firefox-container-1' });
+		inner.setContext(4, { incognito: false, cookieStoreId: 'firefox-container-2' });
+		inner.seedGroups([
+			{ title: 'Normal group', tabs: ['Normal A'] },
+			{ title: 'Mixed private group', tabs: ['Normal A', 'Incognito A'] },
+			{ title: 'C1 group', tabs: ['Container 1 A'] },
+			{ title: 'Mixed container group', tabs: ['Container 1 A', 'Container 2 A'] },
+		]);
+
+		// Incognito=false hides private tab and mixed private group, refuses actions on private tab, and blocks probing private URL via tabs.open.
+		const normalPerform = tabsPerform(originScopedTabs(inner, ORIGIN_A, { incognito: false }));
+		const normalTabs = (await normalPerform('tabs.list', chromeSurface.capabilities['tabs.list']!, {})) as { tabs: Array<{ title: string }> };
+		expect(normalTabs.tabs.map((t) => t.title)).toEqual(['Normal A', 'Container 1 A', 'Container 2 A']);
+		const normalGroups = (await normalPerform('tab-groups.list', chromeSurface.capabilities['tab-groups.list']!, {})) as { groups: Array<{ title: string }> };
+		expect(normalGroups.groups.map((g) => g.title)).toEqual(['Normal group', 'C1 group', 'Mixed container group']);
+		await expect(normalPerform('tabs.close', chromeSurface.capabilities['tabs.close']!, { id: 2 })).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(normalPerform('tabs.focus', chromeSurface.capabilities['tabs.focus']!, { id: 2 })).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(normalPerform('tabs.open', chromeSurface.capabilities['tabs.open']!, { url: `${ORIGIN_A}/private` })).rejects.toMatchObject({
+			code: 'graft_url_not_allowed',
+		});
+
+		// Incognito=true sees ONLY the private tab on ORIGIN_A.
+		const privatePerform = tabsPerform(originScopedTabs(inner, ORIGIN_A, { incognito: true }));
+		const privateTabs = (await privatePerform('tabs.list', chromeSurface.capabilities['tabs.list']!, {})) as { tabs: Array<{ title: string }> };
+		expect(privateTabs.tabs.map((t) => t.title)).toEqual(['Incognito A']);
+		await expect(privatePerform('tabs.close', chromeSurface.capabilities['tabs.close']!, { id: 1 })).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+
+		// Firefox container isolation: container 1 sees ONLY container 1 tabs and groups.
+		const c1Perform = tabsPerform(originScopedTabs(inner, ORIGIN_A, { incognito: false, cookieStoreId: 'firefox-container-1' }));
+		const c1Tabs = (await c1Perform('tabs.list', chromeSurface.capabilities['tabs.list']!, {})) as { tabs: Array<{ title: string }> };
+		expect(c1Tabs.tabs.map((t) => t.title)).toEqual(['Container 1 A']);
+		const c1Groups = (await c1Perform('tab-groups.list', chromeSurface.capabilities['tab-groups.list']!, {})) as { groups: Array<{ title: string }> };
+		expect(c1Groups.groups.map((g) => g.title)).toEqual(['C1 group']);
+		await expect(c1Perform('tabs.close', chromeSurface.capabilities['tabs.close']!, { id: 4 })).rejects.toMatchObject({ code: 'graft_origin_mismatch' });
+		await expect(c1Perform('tab-groups.group', chromeSurface.capabilities['tab-groups.group']!, { tabIds: [3, 4], title: 'Cross' })).rejects.toMatchObject({
+			code: 'graft_origin_mismatch',
+		});
+		await expect(c1Perform('tabs.open', chromeSurface.capabilities['tabs.open']!, { url: `${ORIGIN_A}/c2` })).rejects.toMatchObject({
+			code: 'graft_url_not_allowed',
+		});
+	});
+});
+
+describe('isSafeTriggerId', () => {
+	it('accepts valid schema trigger IDs and rejects prototype keys, Object.prototype properties, and non-matching patterns', () => {
+		for (const valid of ['a', 't1', 'sweep-old', 'close-stale', 'auto-close', 'a'.repeat(41)]) {
+			expect(isSafeTriggerId(valid), valid).toBe(true);
+		}
+		for (const invalid of [
+			'',
+			'__proto__',
+			'constructor',
+			'prototype',
+			'toString',
+			'valueOf',
+			'hasOwnProperty',
+			'toLocaleString',
+			'isPrototypeOf',
+			'propertyIsEnumerable',
+			'__defineGetter__',
+			'1bad',
+			'Upper',
+			'bad_id',
+			'bad.id',
+			'a'.repeat(42),
+		]) {
+			expect(isSafeTriggerId(invalid), invalid).toBe(false);
+		}
 	});
 });

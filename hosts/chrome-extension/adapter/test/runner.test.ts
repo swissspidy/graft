@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { CustomizationBundle, Surface } from '@swissspidy/graft-core';
 import { tabsPerform } from '../src/browser/tabs.ts';
 import { fromBundle, type CallRecord, type Installed } from '../src/host/gateway.ts';
-import { afterRun, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, pauseOrResume, runInstalledTrigger, stateFor, stopReason, stoppable, unrunnable, type TriggerState } from '../src/host/runner.ts';
+import { afterRun, dueTriggers, eventTriggers, nextRun, PAUSE_AFTER_FAILURES, pauseOrResume, runInstalledTrigger, stateFor, stopReason, stoppable, unrunnable, type TriggerState } from '../src/host/runner.ts';
 import { createQueue, type Storage } from '../src/extension/queue.ts';
 import type { Tabs } from '../src/browser/tabs.ts';
 import { FakeTabs } from '../src/node/chrome-sandbox.ts';
@@ -227,5 +227,121 @@ describe('pausing and resuming', () => {
 			expect(state).toMatchObject({ lastRun: 1_000, nextRun: 2_000, handled: ['7', '8'] });
 			expect(Boolean(state.paused)).toBe(op === 'pause');
 		}
+	});
+});
+
+describe('prototype-chain and unsafe trigger IDs', () => {
+	it('refuses __proto__, constructor, prototype, toString, valueOf, and non-schema IDs across unrunnable, dueTriggers, eventTriggers, and stopReason', async () => {
+		const base = await approved();
+		const origTrigger = base.build.triggers!['close-stale']!;
+		const origManifest = base.manifest.triggers!['close-stale']!;
+		const now = Date.parse(approvedAt) + DAY;
+
+		for (const badId of ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'toLocaleString', 'BadUpper', 'a'.repeat(42)]) {
+			const triggers: Record<string, typeof origTrigger> = {};
+			Object.defineProperty(triggers, badId, { value: structuredClone(origTrigger), enumerable: true, configurable: true, writable: true });
+			const eventTriggerMap: Record<string, typeof origTrigger> = {};
+			Object.defineProperty(eventTriggerMap, badId, {
+				value: { ...structuredClone(origTrigger), schedule: undefined, event: 'tabs.on_created' },
+				enumerable: true,
+				configurable: true,
+				writable: true,
+			});
+			const manifestTriggers: Record<string, typeof origManifest> = {};
+			Object.defineProperty(manifestTriggers, badId, { value: structuredClone(origManifest), enumerable: true, configurable: true, writable: true });
+			const triggerGrants: Record<string, string[]> = {};
+			Object.defineProperty(triggerGrants, badId, { value: ['tabs:read', 'tabs:write'], enumerable: true, configurable: true, writable: true });
+
+			const tampered: Installed = {
+				...base,
+				manifest: { ...base.manifest, triggers: manifestTriggers },
+				build: { ...base.build, triggers },
+				triggerGrants,
+			};
+			const tamperedEvent: Installed = {
+				...tampered,
+				build: { ...base.build, triggers: eventTriggerMap },
+			};
+
+			expect(await unrunnable(tampered, surface, badId)).toBe(`Invalid trigger id "${badId}".`);
+			expect(await dueTriggers([tampered], () => surface, {}, now)).toEqual([]);
+			expect(await eventTriggers([tamperedEvent], () => surface, {}, 'tabs.on_created', now)).toEqual([]);
+			const peek = async <V>(_key: string, fallback: V): Promise<V> => fallback;
+			expect(await stopReason(peek, tampered, badId, 'schedule')).toBe(`Invalid trigger id "${badId}".`);
+		}
+	});
+
+	it('refuses non-string trigger IDs in unrunnable, stopReason, and runInstalledTrigger without TypeError or coercion hooks', async () => {
+		const installed = await approved();
+		const now = Date.now();
+		const peek = async <V>(_key: string, fallback: V): Promise<V> => fallback;
+		let coercions = 0;
+		const badIds: unknown[] = [
+			Symbol('x'),
+			Object.create(null),
+			['close-stale'],
+			undefined,
+			null,
+			123,
+			{
+				toString() {
+					coercions += 1;
+					throw new Error('coerced');
+				},
+			},
+			{
+				[Symbol.toPrimitive]() {
+					coercions += 1;
+					return 'close-stale';
+				},
+			},
+		];
+
+		for (const badId of badIds) {
+			const asTrigger = badId as unknown as string;
+			expect(await unrunnable(installed, surface, asTrigger)).toBe('Invalid trigger id "".');
+			expect(await stopReason(peek, installed, asTrigger, 'schedule')).toBe('Invalid trigger id "".');
+			await expect(
+				runInstalledTrigger({
+					installed,
+					surface,
+					trigger: asTrigger,
+					perform: tabsPerform(browser(now), () => now),
+					state: stateFor(installed, 'close-stale', {}),
+					now,
+					dryRun: true,
+				}),
+			).rejects.toThrow('Invalid trigger id "".');
+		}
+		expect(coercions).toBe(0);
+	});
+
+	it('reads RunOptions fields strictly once in runInstalledTrigger so mutating getters/Proxies cannot cause TypeError or bypass dryRun', async () => {
+		const installed = await approved();
+		const now = Date.now();
+		const fakeBrowser = browser(now);
+		const initialState = stateFor(installed, 'close-stale', {});
+		let triggerReads = 0;
+		let dryRunReads = 0;
+		const optionsWithGetters = {
+			installed,
+			surface,
+			perform: tabsPerform(fakeBrowser, () => now),
+			state: initialState,
+			now,
+			get trigger(): string {
+				triggerReads += 1;
+				return triggerReads === 1 ? 'close-stale' : (Object.create(null) as unknown as string);
+			},
+			get dryRun(): boolean {
+				dryRunReads += 1;
+				return dryRunReads === 1 ? true : false;
+			},
+		};
+		const { run, state } = await runInstalledTrigger(optionsWithGetters);
+		expect(triggerReads).toBe(1);
+		expect(dryRunReads).toBe(1);
+		expect(run.status).toBe('dry-run');
+		expect(state).toBe(initialState);
 	});
 });

@@ -26,6 +26,12 @@ export interface Tab {
 	lastAccessed?: number;
 	/** The tab group this tab belongs to, when grouped (internal; not exposed in `tabJson`). */
 	groupId?: number;
+	/** Whether the tab is in a private/incognito window (internal; not exposed in `tabJson`). */
+	incognito?: boolean;
+	/** Firefox Multi-Account Container cookie store ID, when present (internal; not exposed in `tabJson`). */
+	cookieStoreId?: string;
+	/** Browser window ID containing this tab (internal; not exposed in `tabJson`). */
+	windowId?: number;
 }
 
 /** A Chrome tab group color. */
@@ -130,7 +136,7 @@ async function run(tabs: Tabs, capability: Capability, input: Record<string, unk
 		case 'tabs.open': {
 			const url = typeof input.url === 'string' ? input.url : '';
 			// The schema says so too; this is the one place a page address leaves the extension, so it is checked twice.
-			if (!/^https?:\/\//.test(url)) {
+			if (!/^https?:\/\//.test(url) || /[\u0000-\u001f\u007f]/.test(url)) {
 				throw new CallError('graft_invalid_input', 'Only web pages (http or https) can be opened.');
 			}
 			return tabJson(await tabs.create(url));
@@ -164,7 +170,7 @@ async function run(tabs: Tabs, capability: Capability, input: Record<string, unk
 			if (!title) {
 				throw new CallError('graft_invalid_input', 'A bookmark needs a title.');
 			}
-			if (!/^https?:\/\//.test(url)) {
+			if (!/^https?:\/\//.test(url) || /[\u0000-\u001f\u007f]/.test(url)) {
 				throw new CallError('graft_invalid_input', 'Only web pages (http or https) can be bookmarked.');
 			}
 			return tabs.createBookmark(title, url);
@@ -219,6 +225,16 @@ export interface OriginScopeOptions {
 	 * build from probing tab or bookmark existence.
 	 */
 	grantedScopes?: ReadonlySet<string>;
+	/**
+	 * When set, confines tabs and tab groups to matching private (`true`) or
+	 * non-private (`false`) browsing windows (ADR 0021 Q12).
+	 */
+	incognito?: boolean;
+	/**
+	 * When set (Firefox Containers), confines tabs and tab groups to the exact
+	 * `cookieStoreId` container (ADR 0021 Q12).
+	 */
+	cookieStoreId?: string;
 }
 
 /**
@@ -253,8 +269,18 @@ export function originScopedTabs(inner: Tabs, origin: string, options: OriginSco
 		throw new CallError('graft_origin_mismatch', `A customization offered by ${origin} may only access ${what} on that site.`);
 	};
 
-	const tabInOrigin = (tab: Tab): boolean =>
-		sameOrigin(tab.url, origin) && (tab.pendingUrl === undefined || sameOrigin(tab.pendingUrl, origin));
+	const tabInOrigin = (tab: Tab): boolean => {
+		if (!sameOrigin(tab.url, origin) || (tab.pendingUrl !== undefined && !sameOrigin(tab.pendingUrl, origin))) {
+			return false;
+		}
+		if (options.incognito !== undefined && Boolean(tab.incognito) !== options.incognito) {
+			return false;
+		}
+		if (options.cookieStoreId !== undefined && tab.cookieStoreId !== options.cookieStoreId) {
+			return false;
+		}
+		return true;
+	};
 
 	const getScopedTab = async (id: number): Promise<Tab | undefined> => {
 		requireOrigin('tabs');

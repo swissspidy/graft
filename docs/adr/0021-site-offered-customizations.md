@@ -1,7 +1,7 @@
 # ADR 0021: Site-offered customizations in the browser extension
 
-- Status: Proposed (prototype in `hosts/chrome-extension`)
-- Date: 2026-12-23
+- Status: Proposed (in `hosts/chrome-extension`)
+- Date: 2026-12-23 (revised 2026-12-24)
 - Builds on: [ADR 0001](0001-architecture.md), [ADR 0002](0002-authoring-and-operations.md), [ADR 0008](0008-agency-sites.md), [ADR 0009](0009-a2ui.md), [ADR 0010](0010-scheduled-actions.md), [ADR 0011](0011-browser-extension-host.md), [ADR 0013](0013-operating-and-recovering.md), [ADR 0014](0014-customizations-of-ones-own.md), [ADR 0017](0017-browser-activity-undo-and-triggers.md), [ADR 0018](0018-preview-and-safe-mode-in-the-extension.md), [ADR 0019](0019-ui-format-upgrades.md), [ADR 0020](0020-mcp-ai-capabilities-and-nightly.md)
 
 ## Context
@@ -135,19 +135,21 @@ short note asking the user to click the Graft toolbar button on that tab.
 While safe mode is on (ADR 0018), discovery is hidden and adding offers
 is refused (`offer-safe-mode`).
 
-### 3. Fetching and adding, only when the user clicks
+### 3. Fetching, cost confirmation, and adding, only when the user clicks
 
 When the user clicks **Verify & add** (bundle) or **Build & verify**
 (spec), the side panel sends `panel-offer-add`. The background script:
 
-1. Re-reads the tab's `<head>` `<link>` elements and confirms the exact
+1. Refuses immediately if safe mode is on (`offer-safe-mode`) or
+   organization policy disables site offers (`offer-policy-disabled`).
+2. Re-reads the tab's `<head>` `<link>` elements and confirms the exact
    `(kind, url, integrity)` is still declared on that exact document
    (`offer-not-found`). A stale click after navigation cannot fetch an
    arbitrary URL.
-2. Locks on canonical `(origin, kind, url)` (plus a single global
-   in-flight compile lock) so concurrent clicks or non-canonical SRI
-   variants cannot launch parallel work (`offer-in-progress`).
-3. Fetches the file with `GET`, `credentials: 'omit'`,
+3. Locks on canonical `(origin, kind, url, incognito)` so concurrent
+   clicks or non-canonical SRI variants cannot launch parallel work
+   (`offer-in-progress`).
+4. Fetches the file with `GET`, `credentials: 'omit'`,
    `redirect: 'error'`, `cache: 'no-store'`, `referrerPolicy: 'no-referrer'`,
    and a 15-second timeout (`AbortSignal.timeout`). Redirects, `response.url`
    mismatches, timeouts, and non-2xx responses are refused and their
@@ -165,16 +167,45 @@ When the user clicks **Verify & add** (bundle) or **Build & verify**
      fails with no HTTP status and no timeout, the background script falls
      back to a credential-less, no-redirect CORS `fetch`, allowing strict
      CSP sites that add CORS headers on `/graft/*` to work in Firefox too.
-4. Enforces strict byte caps on both `content-length` and the streamed
+5. Enforces strict byte caps on both `content-length` and the streamed
    body: 64 KiB for a spec, 512 KiB for a bundle (`offer-too-large`).
-5. Verifies SRI over the raw bytes, then decodes strict UTF-8
+6. Verifies SRI over the raw bytes, then decodes strict UTF-8
    (`offer-invalid-encoding`).
-6. Validates the spec against `chromeSurface`: it must be `host: chrome`,
+7. Validates the spec against `chromeSurface`: it must be `host: chrome`,
    mount in `side-panel`, have a title within 100 code points, declare no
    `audience`, and declare **no background triggers** in step 1
    (`offer-invalid-spec`).
-7. Re-checks safe mode before writing `buildCache` or storing the
-   customization (`offer-safe-mode`).
+8. Branches by path:
+   - **`graft-bundle` or non-private `graft-spec` cache hit.** The
+     background script re-verifies the build locally in `verifyInChrome`,
+     re-checks safe mode and policy, and installs (or stages if an
+     approved version already exists).
+   - **`graft-spec` cache miss (or private window).** Compilation does
+     not run inside the MV3 service worker, which avoids Chrome's
+     5-minute event limit and keeps the user in control of API spend. If
+     no AI provider API key is configured, the background script refuses
+     with `offer-no-model` without staging an intent or opening a tab.
+     Otherwise it stores a short-lived, single-use `StagedCompileIntent`
+     in `browser.storage.session` (15-minute TTL, at most 5 active
+     entries, `crypto.randomUUID()` token) and returns
+     `status: 'needs-compile'` with `compileToken`. The side panel opens
+     `options.html?compileOffer=<token>` in a tab.
+9. **Review, cost confirmation, and non-trusting commit.** On
+   `options.html?compileOffer=<token>`, the user inspects the origin
+   badge, any loopback or private-browsing warning, the sanitized title,
+   requested permissions, acceptance criteria, collapsible spec source,
+   and an explicit AI cost disclosure naming the configured provider,
+   model, spec size (KiB), and typical 2–6 model requests billed to
+   their key. Nothing is sent to the model until the user clicks
+   **Build & verify** (**Cancel** discards the token and clears the
+   query string). Compilation runs in `options.html` with live attempt
+   progress and sends `commit-site-compile` to the background script.
+   The background script never trusts the IPC payload: it re-checks
+   policy, safe mode, token validity, `specHash`, `checkSiteBuildBounds`,
+   and `validateBuild`, discards the supplied verification record,
+   re-runs `verifyInChrome` locally, consumes the token, writes
+   `buildCache` only when `!intent.incognito`, and installs or stages
+   the build.
 
 ### 4. Local verification, bundle trust, and the shared build cache
 
@@ -182,10 +213,10 @@ Bundles and specs take different trust paths:
 
 | | `<link rel="graft-bundle">` | `<link rel="graft-spec">` |
 | --- | --- | --- |
-| Needs an API key | No (no model call) | Only on a cache miss |
+| Needs an API key | No (no model call) | Only on a cache miss (confirmed on `options.html`) |
 | Who wrote the checks | The site (or its compiler) | This extension, from the spec, frozen before the UI |
-| Verification | Bundle's `verification` is **discarded**; `verifyInChrome` re-runs locally | `verifyInChrome` runs locally (also on cache hits) |
-| Writes to shared build cache | **No** | **Yes**, keyed by `(specHash, surface.hash, cacheVersion)` |
+| Verification | Bundle's `verification` is **discarded**; `verifyInChrome` re-runs locally | `verifyInChrome` runs locally (also on cache hits and commits) |
+| Writes to shared build cache | **No** | **Yes** (non-private windows only), keyed by `(specHash, surface.hash, cacheVersion)` |
 | Stored `buildSource` | `'bundle'` | `'compiled'` |
 
 - **Never trust a site's verification record.** Graft does not have
@@ -199,38 +230,53 @@ Bundles and specs take different trust paths:
   local in-memory sandbox (`offer-verification-failed`). `chrome-sandbox`
   rejects `fixtures.users`, and `listed()` wraps each check description
   in `try/catch` so a malformed check can never break `options.html`.
-- **Be honest about site-supplied checks.** Re-running a bundle's checks
-  proves the build satisfies *those* checks, not that the checks
-  faithfully capture the criteria. This departs intentionally from
-  ADR 0001's principle that users should not have to judge checks, in
-  order to let users try site offers without configuring an API key
-  (see Alternatives considered). The options page states plainly when the
-  site supplied the build and its checks, versus when this extension
-  compiled them from the spec.
-- **No cross-origin cache poisoning.** Only builds compiled locally by
-  this extension enter `buildCache`, keyed by
-  `${specHash}|${surface.hash}|${SITE_CACHE_VERSION}` (`v1`) and bounded
-  both by count (20 entries, LRU) and serialized size (2 MiB). A bundle
-  from `a.example` cannot seed weak checks or a deceptive build for
-  `b.example` linking the same spec. Two sites linking the same
-  `graft-spec` share one locally compiled build (even if the API key is
-  later removed). Each cache hit is re-validated and re-verified before
+- **Be honest about site-supplied checks, and let users rebuild locally.**
+  Re-running a bundle's checks proves the build satisfies *those* checks,
+  not that the checks faithfully capture the criteria. This departs
+  intentionally from ADR 0001's principle that users should not have to
+  judge checks, in order to let users try site offers without
+  configuring an API key (see Alternatives considered). The options page
+  states plainly when the site supplied the build and its checks, and
+  offers **Rebuild checks and UI locally** on every `buildSource: 'bundle'`
+  install. Rebuilding replaces **both** checks and UI from the stored
+  spec (`buildSource: 'compiled'`). If a matching locally compiled build
+  already exists in `buildCache`, the options page prompts the user to
+  choose **Use cached local build** (zero model calls) or **Compile
+  fresh** — it never swaps silently. Rebuilding an unapproved bundle
+  replaces it in place; rebuilding an approved bundle stages the new
+  checks and UI for review.
+- **Safe path to wider scope.** Site-offered installs can never widen to
+  all tabs. Every site-offered card on `options.html` instead provides
+  **Copy spec to user customizations**, which loads the spec into the
+  authoring editor with a clear warning that user customizations apply
+  across all tabs and must be compiled and approved locally.
+- **No cross-origin cache poisoning, versioned cache keys, and cache
+  hygiene.** Only builds compiled locally by this extension in
+  non-private windows enter `buildCache`, keyed by
+  `${specHash}|${surface.hash}|${SITE_CACHE_VERSION}` where
+  `SITE_CACHE_VERSION` embeds `COMPILER_VERSION`, the A2UI `PROTOCOL`,
+  and a synchronous fingerprint of `siteCompilerNotes()` and
+  `chromeA2UINotes`. Any compiler, protocol, or prompt change
+  invalidates older entries automatically. The cache is bounded by count
+  (20 entries, LRU) and serialized size (2 MiB), and `options.html`
+  shows its entry count and size alongside a **Clear build cache**
+  button. Private/incognito windows neither read nor write persistent
+  `buildCache`, preventing both disk history leaks and cross-mode cache
+  timing signals. Each cache hit is re-validated and re-verified before
   install, and corrupt cache entries are evicted cleanly.
 - **Origin-independent compilation and untrusted-spec notes.** When
-  compiling a site-offered spec, the background script passes
-  `untrusted: true` to `compileAndVerifyChromeSpec`, wrapping untrusted
-  instructions in `<untrusted_spec_rules>` delimiters on both the checks
-  and UI phases without naming the offering origin. Prompt notes are a
-  mitigation, not the boundary; the boundary is the declarative format,
-  the gateway, origin scoping, and human approval. (Note: `sidepanel.html`
-  shares the extension origin and `storage.local`; message gating in
-  `handle()` is message hygiene, while
-  `browser.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })`
-  on startup blocks content scripts from reading `storage.local` where
-  supported.)
-- **Single-person host viewers.** `HostGuide.implicitUsers` (added to
-  `@swissspidy/graft-core` and set to `['you']` on `chromeHostGuide`)
-  lets `compileSpec` accept `view_as: "you"` on single-person browser
+  compiling a site-offered spec, `options.html` passes `untrusted: true`
+  to `compileAndVerifyChromeSpec`, wrapping untrusted instructions in
+  `<untrusted_spec_rules>` delimiters on both the checks and UI phases
+  without naming the offering origin. Prompt notes are a mitigation, not
+  the boundary; the boundary is the declarative format, the gateway,
+  origin scoping, and human approval. Both `storage.local` and
+  `storage.session` call `setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })`
+  on startup where supported so content scripts cannot read extension
+  storage.
+- **Single-person host viewers.** `HostGuide.implicitUsers` (in
+  `@swissspidy/graft-core`, set to `['you']` on `chromeHostGuide`) lets
+  `compileSpec` accept `view_as: "you"` on single-person browser
   surfaces without requiring `fixtures.users`.
 
 ### 5. Origin scoping, URL-exfiltration guard, and catalog invariant
@@ -288,12 +334,21 @@ in `originScopedTabs(inner, origin, { allowedUrls, grantedScopes })`:
   Undo of a site-offered write fails closed if `entry.origin` is missing
   and stays scoped to `entry.origin` with `restrictUrls: false` so a
   closed same-origin tab or removed bookmark can be restored.
+- **Private browsing and Firefox Containers (`incognito`,
+  `cookieStoreId`).** `Tab` carries internal optional `incognito`,
+  `cookieStoreId`, and `windowId` fields (excluded from `tabJson` and
+  `chrome.json`, like `pendingUrl` and `groupId`). `originScopedTabs`
+  confines tab lists, groups, focus, close, and URL allowlist checks to
+  the active tab's incognito mode and Firefox `cookieStoreId`. Opening a
+  tab (`tabs.open`) and undoing a closed tab forward `windowId` and
+  `cookieStoreId` so tabs never cross between normal, private, or
+  container contexts.
 - **Fail closed.** `siteOriginOf` requires `from` and `origin` to agree
   when both are set, and `unverified()` refuses any site-offered record
   whose origin is not trustworthy, whose target is not `host: chrome` /
   `side-panel`, or that declares triggers.
 
-### 6. Side panel only, never the page DOM
+### 6. Contextual side panel only, never the page DOM
 
 `CustomizationView` uses `attachShadow({ mode: 'open' })` because
 `host: browser` data already comes from the app's own API (ADR 0011).
@@ -308,36 +363,104 @@ origins from `new URL().origin` use punycode (`xn--`) for IDNs, and
 wrapping ensures long subdomains cannot push the registrable domain off
 screen.
 
-### 7. Namespacing, approval, and sender isolation
+To prevent clutter, shoulder-surfing, and unnecessary re-renders across
+unrelated tabs, the side panel partitions mounts by the active tab's
+`origin`:
 
-- **Storage IDs and install cap.** Site-offered customizations are stored
-  under `site:<origin>#<specId>` with `from: 'site:<origin>'`, capped at
-  50 installed site offers globally to protect `storage.local`'s 10 MiB
-  quota. Spec IDs cannot contain `:` or `#`, and serialized origins
-  cannot contain `#`, so sites cannot overwrite each other, packaged
-  customizations, or user-installed ones (`installUserBundle` also
-  refuses overwriting `site:` entries). Extension updates leave them
-  intact; users can remove them on the options page.
+- The primary section renders global browser mounts (such as packaged or
+  user customizations), approved site offers matching the active tab's
+  exact `origin`, and any active read-only Previews.
+- Approved site offers for other origins stay inside a persistent,
+  collapsed `<details id="other-sites">` (**"Other sites (N)"**)
+  disclosure. While closed, the side panel creates no `CustomizationView`
+  and sends zero `panel-render` messages for those origins; opening the
+  disclosure lazily creates and renders them.
+- Private-window site installs only appear in private windows, and
+  normal-window site offers never appear in private windows.
+
+### 7. Namespacing, lifecycle, isolation hygiene, and policy
+
+- **Storage IDs and install caps.** Site-offered customizations are
+  stored under `site:<origin>#<specId>` with `from: 'site:<origin>'`,
+  capped at 50 persistent installs in `storage.local` (and 20 ephemeral
+  installs in `storage.session` for private browsing). Spec IDs cannot
+  contain `:` or `#`, and serialized origins cannot contain `#`, so
+  sites cannot overwrite each other, packaged customizations, or
+  user-installed ones (`installUserBundle` also refuses overwriting
+  `site:` entries). Extension updates leave them intact; users can
+  remove them on the options page.
 - **Grants are never shared across origins.** Even on a shared cache hit,
   every origin's install starts with `grant: null`.
 - **Approval stays on `options.html`.** The side panel can scan and add
   unapproved offers (`panel-offers`, `panel-offer-add`), never approve,
-  revoke, or read `authoring-config`. On `options.html` (which updates
-  live via `storage.onChanged`), the user sees the offering origin, the
-  origin-scoping notice, the `buildSource` notice, **Verification checks**,
-  the 10-minute read-only **Preview** (ADR 0018, origin-scoped and bound
-  to `buildHash`), **Approve**, **Revoke**, and **Remove**. WebMCP
+  revoke, rebuild, stage commits, roll back, upgrade, clear the cache,
+  or read `authoring-config`. On `options.html` (which updates live via
+  `storage.onChanged` across `local`, `session`, and `managed`), the
+  user sees provenance, origin-scoping and `buildSource` notices,
+  **Verification checks**, 10-minute read-only **Preview** (ADR 0018),
+  **Approve**, **Revoke**, and **Remove**. WebMCP
   (`graft_chrome_list_customizations`, ADR 0020) marks site-offered
   entries with `untrusted: true` and a provenance warning.
-- **Approval binds to both `specHash` and `buildHash`.** Extending
-  ADR 0011's `specHash` binding, `approve` requires **both** `specHash`
-  and `buildHash` for site-offered entries and rejects if either changed
-  while `options.html` was open. Re-adding the exact same
-  `(specHash, buildHash)` keeps an existing grant. Adding a different
-  `(specHash, buildHash)` for the same `(origin, specId)` — including
-  clicking a sibling `graft-bundle` link on a page that offers both a
-  spec and a bundle — currently replaces the stored entry, resets `grant`
-  to `null`, and clears any active preview.
+- **Staged updates, rollback, and on-demand update checks.** Approval
+  binds to both `specHash` and `buildHash`. Re-adding an identical
+  `(specHash, buildHash)` preserves an existing grant. Adding a changed
+  or sibling offer for an already-approved `(origin, specId)` no longer
+  clobbers its running build or grant: it stages the replacement in
+  `Installed.staged` while the active version keeps running.
+  - **Approve update** checks `staged.specHash` and `staged.buildHash`
+    and verifies the staged build against the current surface, archives
+    the previously active approved build in `Installed.previous`, and
+    promotes the staged build.
+  - **Discard update** drops `Installed.staged` without touching the
+    running build.
+  - **Rollback to previous version** validates `Installed.previous`
+    against the current surface (`unverified` and `unservable`, plus an
+    active session grant if `previous.grantScope === 'session'`) before
+    restoring it, refusing incompatible or expired targets cleanly.
+  - The side panel marks offers whose page SRI digest changed as
+    **Update available** (or **Update staged**). On `options.html`,
+    **Check for update** checks on demand without `<all_urls>`: first
+    inspecting any accessible open tab on that origin (auto-staging
+    verified zero-cost pre-built bundle updates while keeping spec
+    updates explicit until confirmed), then falling back to an SRI check
+    if the extension already has host permission, and otherwise
+    instructing the user to visit the site and click the Graft toolbar
+    button.
+- **ADR 0019 and surface upgrades.** Every stored customization records
+  `surfaceSnapshot` (and `installPackaged()` maintains a bounded
+  `surfaceHistory`). When `chrome.json` or the A2UI protocol moves on,
+  `listed()` compares the build against the current host surface via
+  `staticCheck` and `format.outdated`:
+  - Compatible additive surface changes run `upgradeBuild()` locally
+    with zero AI calls (**Upgrade & re-verify**), preserving
+    existing grants (including updating the session-grant `buildHash`
+    for loopback origins).
+  - Scope-widening upgrades (`needs_approval`) stage for human approval
+    rather than auto-widening grants.
+  - Outdated A2UI formats or breaking surface changes prompt with an
+    explicit AI cost confirmation on `options.html` before regenerating
+    with frozen checks (`compileAndVerifyChromeSpec(..., { checks, previous })`),
+    enforcing frozen-check equality and race/ownership checks on commit.
+- **Loopback origin hygiene.** `isLoopbackOrigin()` detects `http:` and
+  `https:` origins on `127.0.0.0/8`, `localhost`, `*.localhost`, and
+  `[::1]`. Both the side panel and options page warn that another local
+  server started later on the same port shares the origin. Loopback
+  grants (both active and archived rollback targets) default to
+  `browser.storage.session` (`grantScope: 'session'`, with `grant: null`
+  on disk), clearing automatically when the browser restarts unless the
+  user explicitly checks **Keep approval after browser restarts**.
+- **Private browsing isolation.** Offers added from an incognito/private
+  tab never read or write persistent `buildCache`, `customizations`,
+  `previews`, or `activity` in `storage.local`: installs, previews, and
+  private activity stay in `browser.storage.session` and vanish when the
+  browser session ends.
+- **Enterprise policy via `browser.storage.managed`.** The extension
+  reads optional `disableSiteOffers` and `safeMode` booleans from
+  `browser.storage.managed` (wrapped in `try/catch` for unmanaged
+  Firefox profiles, with a Chrome-only `managed_schema.json`). Policy
+  `safeMode: true` overrides local toggles and stops running triggers;
+  `disableSiteOffers: true` disables site-offer discovery, installation,
+  approval, previewing, and mounting.
 
 ### 8. Example and demo fixture
 
@@ -410,17 +533,12 @@ screen.
    writes or page-driven `tabs.on_updated` triggers for an untrusted
    origin. Revisit only if triggers gain separate per-trigger consent,
    pre-approval dry runs, and bounded per-origin rates.
-2. **Contextual side-panel visibility.** Approved site-offered
-   customizations currently appear in the side panel on every tab,
-   labeled `From <origin>`. Beyond clutter, keeping them mounted
-   everywhere creates shoulder-surfing risk (showing a sensitive origin
-   beside unrelated tabs), cross-site spoofing proximity, and unnecessary
-   re-rendering on tab switches. Two designs are worth choosing between:
-   - *Contextual by exact active-tab `origin`* (always showing active
-     Previews, with an opt-in Pin toggle later).
-   - *"This site" plus a collapsed, lazy "Other sites (N)" section*
-     (renders nothing for other origins until expanded, keeping
-     cross-tab tools one click away without adding Pin state).
+2. **Contextual side-panel visibility (resolved).** The side panel shows
+   global browser mounts, approved site offers matching the active tab's
+   `origin`, and active Previews in the primary list, while placing
+   other-origin approved site offers inside a collapsed, lazy
+   **"Other sites (N)"** `<details>` disclosure that renders nothing
+   until expanded (section 6).
 3. **`activeTab` UX when switching tabs (resolved for step 1).**
    Synchronous `action.onClicked` opening the panel/sidebar without
    closing it fixes `activeTab` in both Chrome and Firefox. Future
@@ -432,70 +550,75 @@ screen.
    future cross-origin links, though an inline data block would avoid
    extra fetches (and Firefox's `connect-src 'none'` restriction) at the
    cost of HTML escaping pitfalls and larger pages.
-5. **Rebuilding a bundle from its spec.** When a site offers a
-   `graft-bundle`, a deferred **"Rebuild checks and UI locally"** action
-   on `options.html` would let users replace site-supplied checks with
-   locally compiled ones (avoiding "checks-only" regeneration, which
-   cannot match UI action IDs written separately). If reusing an existing
-   `buildCache` entry on a bundle click, prompt the user rather than
-   swapping builds silently.
-6. **Cross-origin cache and shared spec URLs.** Keep `href` same-origin
-   for now (third-party spec URLs leak IP and timing on click). Revisit
-   whether `buildCacheKey` should also incorporate compiler/prompt hash
-   changes beyond `SITE_CACHE_VERSION`, and how private browsing should
-   avoid cross-mode cache timing signals.
-7. **Unifying compilation onto `options.html`.** Chrome 159 keeps a
-   service worker alive past 40 seconds during an active `onMessage`
-   fetch, but Chrome's 5-minute single-event limit still conflicts with
-   multi-attempt compiles, and `browser.offscreen` is Chrome-only with no
-   valid network reason. `options.html` already runs
-   `compileAndVerifyChromeSpec` with live progress, and `openUrl` has now
-   been removed from `packages/a2ui`. Moving cache-miss compilation to
-   `options.html` would unify both compile paths, avoid service-worker
-   timeouts, and place AI-cost confirmation and approval in one tab.
+5. **Rebuilding a bundle from its spec (resolved).** Every
+   `buildSource: 'bundle'` card on `options.html` offers **Rebuild
+   checks and UI locally**, replacing both checks and UI together from
+   the stored spec. When a matching locally compiled entry exists in
+   `buildCache`, the options page prompts explicitly to reuse the cached
+   local build or compile fresh rather than swapping silently (section 4).
+6. **Cross-origin cache and shared spec URLs (resolved).** `href` stays
+   same-origin. `SITE_CACHE_VERSION` incorporates `COMPILER_VERSION`,
+   A2UI `PROTOCOL`, and a deterministic hash of the untrusted-spec and
+   Chrome A2UI compiler notes. Private browsing bypasses reading and
+   writing persistent `buildCache` (section 4).
+7. **Unifying compilation onto `options.html` (resolved).** Cache-miss
+   `graft-spec` compilation stages a short-lived `StagedCompileIntent`
+   in `browser.storage.session` and opens
+   `options.html?compileOffer=<token>`, giving live progress, avoiding
+   MV3 service-worker timeouts, and keeping cost confirmation and
+   approval in one tab, with full background re-verification on commit
+   (section 3).
 8. **Richer, privacy-quantized `host: chrome` capabilities.** Adding
-   coarse capabilities (idle/presence buckets, display tiers,
-   notifications, reading list, bounded `ai.classify`/`ai.extract` from
-   ADR 0020) belongs in a dedicated ADR after upgrade handling exists,
-   since new capabilities change `chrome.json`'s hash and non-tab
-   capabilities need per-capability policy beyond `originScopedTabs`.
-9. **Opt-in wider scope.** Keep all-tabs scope impossible for
-   site-offered installs. If a user ever wants a site's spec across all
-   tabs, offer "Copy spec to user customizations (compile locally)"
-   rather than promoting a site-supplied bundle, and guard any future
-   subdomain scope against shared Public Suffix List hosts
-   (`*.github.io`, `*.pages.dev`).
-10. **Updates, staging, rollback, and ADR 0019 upgrades.** Today,
-    re-adding a changed offer (or clicking a sibling link) overwrites an
-    approved install with `grant: null`, and site-offered installs have
-    no update check, rollback, or A2UI format upgrade path (ADR 0019).
-    Staging updates alongside the running approved version (matching
-    ADR 0001) and offering local recompilation on format bumps would
-    close this gap.
-11. **Loopback port reuse.** Because grants key on exact origin
-    (`http://127.0.0.1:4491`), a different local server later started on
-    the same port inherits previously approved site offers — a pitfall
-    Kinlan also notes. Consider session-scoped grants or a clear warning
-    for loopback origins.
-12. **Incognito / Private browsing and Firefox Containers.**
-    `storage.local` persists across incognito sessions, and `tabs.query`
-    in spanning mode or with Firefox Multi-Account Containers can mix
-    normal, private, and container tabs sharing one origin. Future work
-    should isolate `cookieStoreId` / `incognito` context and skip writing
-    `buildCache` from private windows.
-13. **Storage quota (10 MiB) and enterprise policy.** Although step 1
-    caps `href`, `integrity`, `buildCache` bytes (2 MiB), and installed
-    site offers (50), `storage.local` still shares a 10 MiB budget with
-    `activity`, `runs`, and `safeMode`. A cache-clear control, per-origin
-    cleanup, and `chrome.storage.managed` policy controls (ADR 0008,
-    ADR 0011) belong in follow-up work.
-14. **AI cost disclosure and the unequal web.** Clicking **Build & verify**
-    on a cache miss immediately calls the user's configured AI provider
-    without showing the spec or confirming cost (ADR 0014, ADR 0019),
-    while keyless users are nudged toward weaker-trust `graft-bundle`s.
-    Confirming before spending tokens (and checking Firefox
-    `data_collection_permissions` disclosure) should accompany moving
-    compilation to `options.html`.
+   coarse capabilities (idle/presence buckets, notifications, reading
+   list, origin-scoped history, isolated storage, active-page metadata,
+   and bounded `ai.classify`/`ai.extract`/`ai.summarize` from ADR 0020)
+   belongs in a dedicated follow-up ADR now that ADR 0019 upgrade
+   handling is in place (question 10).
+9. **Opt-in wider scope (resolved for step 1).** All-tabs scope remains
+   impossible for `site:` installs. Every site-offered card offers
+   **Copy spec to user customizations** to copy the spec into the local
+   authoring editor under `from: 'user'` with an explicit all-tabs
+   warning (section 4). Guard any future subdomain scope against shared
+   Public Suffix List hosts (`*.github.io`, `*.pages.dev`).
+10. **Updates, staging, rollback, and ADR 0019 upgrades (resolved).**
+    Changed or sibling offers stage in `Installed.staged` without
+    clobbering the active approved build or grant; `options.html` adds
+    **Approve update**, **Discard update**, **Rollback to previous
+    version** (re-validated against the current surface and format),
+    on-demand **Check for update** (zero `<all_urls>`), side-panel
+    update badges, and `upgradeBuild()` for surface-hash and ADR 0019
+    format upgrades (section 7).
+11. **Loopback port reuse (resolved for step 1).** `isLoopbackOrigin()`
+    triggers explicit port-reuse warnings on the side panel and options
+    page and defaults loopback active and rollback grants to
+    `browser.storage.session` (cleared on restart) unless the user opts
+    into persistence (section 7). Key-pinned host identity in step 3
+    addresses loopback reuse permanently.
+12. **Incognito / Private browsing and Firefox Containers (resolved).**
+    Internal `incognito`, `cookieStoreId`, and `windowId` fields on `Tab`
+    and `originScopedTabs` isolate normal, private, and container tabs
+    and tab groups without changing `chrome.json`; private installs,
+    previews, and activity live strictly in `browser.storage.session`
+    and bypass persistent `buildCache` (sections 4, 5, 7).
+13. **Storage quota (10 MiB) and enterprise policy (resolved).**
+    `options.html` displays build-cache usage with a **Clear build
+    cache** button alongside per-customization removal, and
+    `browser.storage.managed` enforces enterprise `disableSiteOffers`
+    and `safeMode` policies (sections 4, 7).
+14. **AI cost disclosure and the unequal web (resolved for cost
+    disclosure and Firefox metadata).** Every cache-miss compile, fresh
+    local rebuild, and format-upgrade regeneration requires explicit
+    confirmation on `options.html` showing the provider, model, payload
+    size, and expected request count before calling the model.
+    *Firefox `data_collection_permissions` audit:* Graft sends no
+    telemetry and runs no extension backend, so `manifest.ts` keeps
+    `data_collection_permissions: { required: ['none'] }`; any spec text
+    sent to a user's own BYOK AI provider is user-configured,
+    user-initiated, and explicitly confirmed per build (if AMO review
+    later classifies BYOK spec compilation as optional data transfer,
+    `optional: ['websiteContent']` is the matching Firefox schema key).
+    The broader keyless / unequal-web trade-off stays open until
+    on-device or zero-config compilation is practical.
 
 ## Next step: step 2 (site-declared surfaces) and step 3
 
