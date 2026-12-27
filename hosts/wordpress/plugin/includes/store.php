@@ -322,8 +322,12 @@ function validate_manifest_triggers( $triggers, callable $error ) {
  *     @type string               $title    Spec title.
  *     @type array<string, mixed> $scope    { type: org|team|user, role?: string }. Default org.
  *     @type int                  $owner    Owner user id. Default current user.
- *     @type bool                 $system   Created by the plugin itself (managed customizations):
- *                                          no user limits apply. Never set from a request.
+ *     @type bool                 $system        Created by the plugin itself (managed customizations):
+ *                                               no user limits apply. Never set from a request.
+ *     @type bool                 $fresh         Always create a new draft version even if the latest
+ *                                               version has the same hash. Never set from a request.
+ *     @type bool                 $inherit_grant Whether the new version inherits the active version's
+ *                                               grant. Default true. Never set from a request.
  * }
  * @return array<string, mixed>|WP_Error Version record.
  */
@@ -397,15 +401,17 @@ function create_version( array $args ) {
 
 	$versions = get_version_posts( $spec );
 	$latest   = $versions[0] ?? null;
-	if ( $latest && get_post_meta( $latest->ID, '_graft_hash', true ) === $hash ) {
+	if ( empty( $args['fresh'] ) && $latest && get_post_meta( $latest->ID, '_graft_hash', true ) === $hash ) {
 		return version_record( $latest );
 	}
 
 	// A new version inherits the grant of the active one: grants never widen
-	// silently, and unchanged permissions need no new approval.
+	// silently, and unchanged permissions need no new approval. Proposal-derived
+	// drafts opt out so explicit human approval is always required.
+	$inherit_grant  = ! array_key_exists( 'inherit_grant', $args ) || (bool) $args['inherit_grant'];
 	$active_version = (int) get_post_meta( $spec->ID, '_graft_active_version', true );
 	$active         = $active_version ? get_version_post( $spec_id, $active_version ) : null;
-	$grant          = $active ? get_json_meta( $active->ID, '_graft_grant' ) : null;
+	$grant          = $inherit_grant && $active ? get_json_meta( $active->ID, '_graft_grant' ) : null;
 
 	$number     = $latest ? (int) get_post_meta( $latest->ID, '_graft_version', true ) + 1 : 1;
 	$version_id = wp_insert_post(
