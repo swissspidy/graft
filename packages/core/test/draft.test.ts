@@ -269,4 +269,58 @@ describe('draftSpec', () => {
 		expect(model.requests[0]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
 		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "other-items")');
 	});
+
+	it('instructs the model to keep the existing frontmatter id when re-drafting an edited spec without answers', async () => {
+		const renamedSpec = validSpec.replace('id: open-items', 'id: brand-new-id');
+		const model = scripted([
+			{ spec: renamedSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const result = await draftSpec({
+			request: 'Also show the item owner column.',
+			surface,
+			model,
+			previousSpec: validSpec,
+		});
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[0]!.prompt).toContain('Previous draft spec to refine:');
+		expect(model.requests[0]!.prompt).toContain('Keep the same frontmatter id ("open-items")');
+		expect(model.requests[1]!.prompt).toContain('Refinement must keep the existing customization id "open-items" (got "brand-new-id")');
+	});
+
+	it('includes authoring screen, slot, and mountOptions context in the prompt and ignores unknown slots', async () => {
+		const model = scripted([
+			{ spec: validSpec, questions: [] },
+			{ spec: validSpec, questions: [] },
+		]);
+		const withContext = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			context: {
+				screen: 'Items screen',
+				slot: 'page',
+				mountOptions: { tab: 'open' },
+			},
+		});
+		expect(withContext.ok).toBe(true);
+		expect(model.requests[0]!.prompt).toContain('Authoring context:');
+		expect(model.requests[0]!.prompt).toContain('Items screen');
+		expect(model.requests[0]!.prompt).toContain('Target mount.slot "page"');
+		expect(model.requests[0]!.prompt).toContain('{"tab":"open"}');
+
+		const unknownSlot = await draftSpec({
+			request: 'Show open items.',
+			surface,
+			model,
+			context: {
+				slot: 'nonexistent.slot',
+				mountOptions: { post_type: 'post' },
+			},
+		});
+		expect(unknownSlot.ok).toBe(true);
+		expect(model.requests[1]!.prompt).not.toContain('nonexistent.slot');
+		expect(model.requests[1]!.prompt).not.toContain('Authoring context:');
+	});
 });

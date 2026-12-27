@@ -87,6 +87,29 @@ function optionsButton(label: string, secondary = true): HTMLButtonElement {
 	return btn;
 }
 
+function openAuthoring(): void {
+	const url = browser.runtime.getURL?.('options.html#author');
+	if (url && browser.tabs?.create) {
+		void browser.tabs.create({ url });
+	} else {
+		void browser.runtime.openOptionsPage();
+	}
+}
+
+function drawPanelActions(): void {
+	const root = document.getElementById('panel-actions');
+	if (!root) {
+		return;
+	}
+	const newBtn = el('button', 'secondary', 'New customization');
+	newBtn.type = 'button';
+	newBtn.dataset.graftNewCustomization = '';
+	newBtn.addEventListener('click', () => openAuthoring());
+	const manageBtn = optionsButton('Manage all', true);
+	manageBtn.className = 'tertiary';
+	root.replaceChildren(newBtn, manageBtn);
+}
+
 function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTMLLIElement {
 	const card = el('li', 'offer-card');
 	card.dataset.kind = offer.kind;
@@ -337,5 +360,6 @@ browser.tabGroups?.onCreated?.addListener(refresh);
 browser.tabGroups?.onRemoved?.addListener(refresh);
 browser.tabGroups?.onUpdated?.addListener(refresh);
 
+drawPanelActions();
 void draw();
 void drawOffers();

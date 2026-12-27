@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
-import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type DraftContext, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { hostGuide } from '../guide.ts';
 import { playgroundVersion } from '../playground-version.ts';
@@ -10,12 +10,13 @@ import { wordpressA2UIFormat } from '../a2ui.ts';
 import { browserSandbox, type PlaygroundOptions } from './browser-sandbox.ts';
 import { parseSpec } from '@swissspidy/graft-core/parse';
 import { describers } from '../describe.ts';
-import { Authoring, restModel } from './authoring.tsx';
+import { Authoring, parseAuthoringParams, restModel, type AuthoringUrlIntent, type SpecScope } from './authoring.tsx';
 import { RecordSurface, Upgrades, type UpgradeCandidate } from './site-surface.tsx';
 import { Automation } from './automation.tsx';
 import { History } from './history.tsx';
 import { AdvancedSettings } from './advanced-settings.tsx';
 import { downloadBundle, ImportPanel } from './sharing.tsx';
+import { forkSpecSource, ProposalsPanel, ProposeForm, SharedSpecsPanel } from './proposals.tsx';
 import { registerGraftWebMcp } from './webmcp.ts';
 
 /**
@@ -50,6 +51,8 @@ interface AdminConfig {
 	safeMode?: boolean;
 	/** Whether the viewer manages every customization; otherwise they see and write their own (ADR 0014). */
 	admin?: boolean;
+	/** Current WordPress user ID, so admins editing another user's personal spec can be distinguished from self-edits. */
+	userId?: number;
 	/** Scopes a customization of one's own may have without an administrator. */
 	selfService?: string[];
 	/** The viewer's roles. */
@@ -78,7 +81,8 @@ interface SpecRecord {
 	/** Who ships and manages it, for customizations that come with the site's code. */
 	managed_by: string | null;
 	/** Who sees it: everyone in its audience (org), one role (team), or only its owner (user). */
-	scope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+	scope?: SpecScope | null;
+	owner?: number;
 	owner_name?: string;
 	versions: VersionRecord[];
 }
@@ -118,8 +122,13 @@ function Version({
 	version,
 	config,
 	onEvent,
+	onEdit,
+	editDisabled = false,
+	onFork,
+	onPropose,
 	onExport,
 	onPromote,
+	promoteDisabled = false,
 	busy,
 	managed,
 	own = false,
@@ -129,8 +138,13 @@ function Version({
 	version: VersionRecord;
 	config: AdminConfig;
 	onEvent(event: string): void;
+	onEdit?: () => void;
+	editDisabled?: boolean;
+	onFork?: () => void;
+	onPropose?: () => void;
 	onExport(): void;
 	onPromote?: () => void;
+	promoteDisabled?: boolean;
 	busy: boolean;
 	managed: boolean;
 	own?: boolean;
@@ -260,8 +274,23 @@ function Version({
 						{action.label}
 					</Button>
 				))}
+				{onEdit ? (
+					<Button variant="secondary" disabled={busy || editDisabled} accessibleWhenDisabled aria-describedby={describedBy} onClick={onEdit}>
+						Edit
+					</Button>
+				) : null}
+				{onFork ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onFork}>
+						Fork
+					</Button>
+				) : null}
+				{onPropose ? (
+					<Button variant="secondary" disabled={busy} aria-describedby={describedBy} onClick={onPropose}>
+						Propose for site
+					</Button>
+				) : null}
 				{onPromote ? (
-					<Button variant="secondary" isBusy={busy} disabled={busy} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
+					<Button variant="secondary" isBusy={busy} disabled={busy || promoteDisabled} accessibleWhenDisabled aria-describedby={describedBy} onClick={onPromote}>
 						Promote to site-wide
 					</Button>
 				) : null}
@@ -297,17 +326,84 @@ export function promoteMessage(
 	};
 }
 
+function clearAuthoringUrlParams(): void {
+	if (typeof window === 'undefined' || !window.history?.replaceState) {
+		return;
+	}
+	const url = new URL(window.location.href);
+	let changed = false;
+	for (const key of ['action', 'slot', 'post_type', 'parent', 'spec']) {
+		if (url.searchParams.has(key)) {
+			url.searchParams.delete(key);
+			changed = true;
+		}
+	}
+	if (changed) {
+		window.history.replaceState(null, '', url.toString());
+	}
+}
+
 function App({ config }: { config: AdminConfig }) {
 	// Older plugin code sent no flag: this screen was the administrator's alone.
 	const admin = config.admin !== false;
+	const [initialIntent] = useState<AuthoringUrlIntent | null>(() =>
+		config.policy.authoring && config.surface && typeof window !== 'undefined' ? parseAuthoringParams(window.location.search, config.surface) : null,
+	);
 	const [specs, setSpecs] = useState<SpecRecord[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
-	const [authoring, setAuthoring] = useState(false);
-	const [authoringHandoff, setAuthoringHandoff] = useState<{ source: string; personal: boolean; imported: boolean } | undefined>(undefined);
+	const sessionRef = useRef(0);
+	const nextSession = () => ++sessionRef.current;
+	const [authoring, setAuthoring] = useState(() => initialIntent?.action === 'new');
+	const [authoringHandoff, setAuthoringHandoff] = useState<
+		| {
+				session: number;
+				source?: string;
+				personal?: boolean;
+				scope?: SpecScope | null;
+				editingSpecId?: string;
+				editingOtherOwner?: string;
+				imported?: boolean;
+				context?: DraftContext;
+				editing?: string;
+		  }
+		| undefined
+	>(() => (initialIntent?.action === 'new' && initialIntent.context ? { session: 0, context: initialIntent.context } : undefined));
+	const [pendingEditSpec, setPendingEditSpec] = useState<string | null>(() => (initialIntent?.action === 'edit' ? initialIntent.specId : null));
+	const [proposing, setProposing] = useState<{ session: number; source: string; heading: string; targetSpecId?: string; fromSpecId?: string } | null>(null);
+	const [proposalsRefresh, setProposalsRefresh] = useState(0);
 	const [importing, setImporting] = useState(false);
 	const [saved, setSaved] = useState<{ message: string; status: 'success' | 'warning' } | null>(null);
 	const [snackbars, setSnackbars] = useState<Array<{ id: string; content: string; status?: 'error' | 'success' | 'info' }>>([]);
+
+	const openEdit = useCallback(
+		(target: SpecRecord, version: VersionRecord) => {
+			const otherOwner =
+				target.scope?.type === 'user' && target.owner !== undefined && config.userId !== undefined && target.owner !== config.userId
+					? target.owner_name || 'its owner'
+					: undefined;
+			setImporting(false);
+			setProposing(null);
+			setAuthoringHandoff({
+				session: nextSession(),
+				source: version.source,
+				personal: target.scope?.type === 'user',
+				scope: target.scope ?? null,
+				editingSpecId: target.spec_id,
+				...(otherOwner ? { editingOtherOwner: otherOwner } : {}),
+				imported: false,
+				editing: target.title,
+			});
+			setAuthoring(true);
+		},
+		[config.userId],
+	);
+
+	useEffect(() => {
+		if (initialIntent?.action === 'new') {
+			clearAuthoringUrlParams();
+		}
+	}, [initialIntent]);
 
 	const notify = useCallback((content: string, status: 'error' | 'success' | 'info' = 'info') => {
 		const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -316,6 +412,29 @@ function App({ config }: { config: AdminConfig }) {
 	const dismissSnackbar = useCallback((id: string) => {
 		setSnackbars((prev) => prev.filter((item) => item.id !== id));
 	}, []);
+
+	const openFork = useCallback(
+		(source: string, personal: boolean, extraTaken: string[] = []) => {
+			const taken = [...(specs ?? []).map((s) => s.spec_id), ...extraTaken];
+			const forked = forkSpecSource(source, taken);
+			if (!forked) {
+				const message = 'Could not generate a fresh id for this customization. Copy the spec into a new customization instead.';
+				setError(message);
+				notify(message, 'error');
+				return;
+			}
+			setImporting(false);
+			setProposing(null);
+			setAuthoringHandoff({
+				session: nextSession(),
+				source: forked,
+				personal,
+				imported: false,
+			});
+			setAuthoring(true);
+		},
+		[notify, specs],
+	);
 
 	const load = useCallback(async () => {
 		try {
@@ -327,6 +446,32 @@ function App({ config }: { config: AdminConfig }) {
 		}
 	}, [notify]);
 	useEffect(() => void load(), [load]);
+
+	useEffect(() => {
+		if (!pendingEditSpec || !specs) {
+			return;
+		}
+		clearAuthoringUrlParams();
+		const target = specs.find((item) => item.spec_id === pendingEditSpec);
+		setPendingEditSpec(null);
+		if (!target) {
+			notify(`Could not open "${pendingEditSpec}" for editing: customization not found.`, 'info');
+			return;
+		}
+		if (target.managed_by !== null) {
+			notify(`Cannot edit "${target.title}": it is managed by ${target.managed_by}.`, 'info');
+			return;
+		}
+		const version =
+			target.versions.find((v) => v.version === target.active_version) ??
+			target.versions.find((v) => !['archived', 'superseded'].includes(v.state)) ??
+			target.versions[0];
+		if (!version) {
+			notify(`Could not open "${target.title}" for editing: no editable version was found.`, 'info');
+			return;
+		}
+		openEdit(target, version);
+	}, [notify, openEdit, pendingEditSpec, specs]);
 
 	// Starts Playground in this browser and returns a verifier for builds on this site's surface.
 	const startVerifier = useCallback(async () => {
@@ -514,7 +659,8 @@ function App({ config }: { config: AdminConfig }) {
 					<Button
 						variant="primary"
 						onClick={() => {
-							setAuthoringHandoff(undefined);
+							setProposing(null);
+							setAuthoringHandoff({ session: nextSession() });
 							setAuthoring(true);
 						}}
 					>
@@ -542,7 +688,8 @@ function App({ config }: { config: AdminConfig }) {
 							{...(config.browserVerification ? { startVerifier } : {})}
 							onOpenInEditor={(source, personal) => {
 								setImporting(false);
-								setAuthoringHandoff({ source, personal, imported: true });
+								setProposing(null);
+								setAuthoringHandoff({ session: nextSession(), source, personal, imported: true });
 								setAuthoring(true);
 							}}
 							onCancel={() => setImporting(false)}
@@ -559,10 +706,11 @@ function App({ config }: { config: AdminConfig }) {
 			{config.surface && authoring ? (
 				<Card>
 					<CardHeader>
-						<h2 style={{ margin: 0, fontSize: 'inherit' }}>New customization</h2>
+						<h2 style={{ margin: 0, fontSize: 'inherit' }}>{authoringHandoff?.editing ? `Edit customization: ${authoringHandoff.editing}` : 'New customization'}</h2>
 					</CardHeader>
 					<CardBody>
 						<Authoring
+							key={authoringHandoff?.session ?? 0}
 							surface={config.surface}
 							scopes={config.scopes}
 							aiAvailable={aiAvailable}
@@ -572,9 +720,13 @@ function App({ config }: { config: AdminConfig }) {
 							personalOnly={!admin}
 							selfService={config.selfService ?? []}
 							roles={config.roles ?? []}
-							{...(authoringHandoff
-								? { initialSource: authoringHandoff.source, initialPersonal: authoringHandoff.personal, imported: authoringHandoff.imported }
-								: {})}
+							{...(authoringHandoff?.source !== undefined ? { initialSource: authoringHandoff.source } : {})}
+							{...(authoringHandoff?.personal !== undefined ? { initialPersonal: authoringHandoff.personal } : {})}
+							{...(authoringHandoff?.scope !== undefined ? { initialScope: authoringHandoff.scope } : {})}
+							{...(authoringHandoff?.editingSpecId ? { editingSpecId: authoringHandoff.editingSpecId } : {})}
+							{...(authoringHandoff?.editingOtherOwner ? { editingOtherOwner: authoringHandoff.editingOtherOwner } : {})}
+							{...(authoringHandoff?.imported !== undefined ? { imported: authoringHandoff.imported } : {})}
+							{...(authoringHandoff?.context ? { initialContext: authoringHandoff.context } : {})}
 							{...(config.browserVerification
 								? {
 										startVerifier: async () => {
@@ -597,6 +749,63 @@ function App({ config }: { config: AdminConfig }) {
 						/>
 					</CardBody>
 				</Card>
+			) : null}
+			{config.surface && proposing ? (
+				<ProposeForm
+					key={proposing.session}
+					surface={config.surface}
+					initialSource={proposing.source}
+					heading={proposing.heading}
+					{...(proposing.targetSpecId ? { targetSpecId: proposing.targetSpecId } : {})}
+					{...(proposing.fromSpecId ? { fromSpecId: proposing.fromSpecId } : {})}
+					onCancel={() => setProposing(null)}
+					onSubmitted={(proposal) => {
+						setProposing(null);
+						setProposalsRefresh((n) => n + 1);
+						const message = `Submitted proposal for "${proposal.title}". An administrator will review it.`;
+						setSaved({ message, status: 'success' });
+						notify(message, 'success');
+					}}
+				/>
+			) : null}
+			{config.surface && config.policy.authoring ? (
+				<ProposalsPanel
+					admin={admin}
+					scopes={config.scopes}
+					refreshKey={proposalsRefresh}
+					onNotify={notify}
+					onAccepted={({ version }) => {
+						void load();
+						if (version.state === 'draft') {
+							setImporting(false);
+							setProposing(null);
+							setAuthoringHandoff({
+								session: nextSession(),
+								source: version.source,
+								personal: false,
+								scope: version.scope ?? null,
+								imported: false,
+							});
+							setAuthoring(true);
+						}
+					}}
+				/>
+			) : null}
+			{!admin && config.surface && config.policy.authoring ? (
+				<SharedSpecsPanel
+					onNotify={notify}
+					onFork={(shared) => openFork(shared.source, true, [shared.spec_id])}
+					onProposeEdit={(shared) => {
+						setImporting(false);
+						setAuthoring(false);
+						setProposing({
+							session: nextSession(),
+							source: shared.source,
+							heading: `Propose changes to "${shared.title}"`,
+							targetSpecId: shared.spec_id,
+						});
+					}}
+				/>
 			) : null}
 			{specs === null ? <Spinner /> : null}
 			{specs?.length === 0 ? <p>{admin ? 'No customizations yet.' : 'You have not written any yet.'}</p> : null}
@@ -635,9 +844,30 @@ function App({ config }: { config: AdminConfig }) {
 											managed={spec.managed_by !== null}
 											own={!admin}
 											onEvent={(event) => void onEvent(spec, version, event)}
+											{...(config.surface && config.policy.authoring && spec.managed_by === null
+												? {
+														onEdit: () => openEdit(spec, version),
+														editDisabled: authoring,
+														onFork: () => openFork(version.source, !admin || spec.scope?.type === 'user'),
+													}
+												: {})}
+											{...(!admin && config.surface && config.policy.authoring && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
+												? {
+														onPropose: () => {
+															setImporting(false);
+															setAuthoring(false);
+															setProposing({
+																session: nextSession(),
+																source: version.source,
+																heading: `Propose "${spec.title}" for the site`,
+																fromSpecId: spec.spec_id,
+															});
+														},
+													}
+												: {})}
 											onExport={() => void onExport(spec, version)}
 											{...(admin && i === 0 && spec.scope?.type === 'user' && spec.managed_by === null && !['archived', 'rejected', 'superseded'].includes(version.state)
-												? { onPromote: () => void onPromote(spec) }
+												? { onPromote: () => void onPromote(spec), promoteDisabled: authoring && authoringHandoff?.editingSpecId === spec.spec_id }
 												: {})}
 										/>
 									</div>

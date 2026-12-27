@@ -341,12 +341,17 @@ function discovery_wants_text( WP_REST_Request $request ): bool {
 		return false;
 	}
 
-	$best_text = array(
+	$best_plain    = array(
 		'q'     => -1.0,
 		'spec'  => -1,
 		'order' => PHP_INT_MAX,
 	);
-	$best_json = array(
+	$best_markdown = array(
+		'q'     => -1.0,
+		'spec'  => -1,
+		'order' => PHP_INT_MAX,
+	);
+	$best_json     = array(
 		'q'     => -1.0,
 		'spec'  => -1,
 		'order' => PHP_INT_MAX,
@@ -386,18 +391,26 @@ function discovery_wants_text( WP_REST_Request $request ): bool {
 			continue;
 		}
 
-		$text_spec = -1;
-		if ( 'text/plain' === $range || 'text/markdown' === $range ) {
-			$text_spec = 2;
+		$plain_spec = -1;
+		if ( 'text/plain' === $range ) {
+			$plain_spec = 2;
 		} elseif ( 'text/*' === $range ) {
-			$text_spec = 1;
+			$plain_spec = 1;
 		} elseif ( '*/*' === $range ) {
-			$text_spec = 0;
+			$plain_spec = 0;
 		}
-		if ( $text_spec >= 0 && ( $text_spec > $best_text['spec'] || ( $text_spec === $best_text['spec'] && $q > $best_text['q'] ) ) ) {
-			$best_text = array(
+		if ( $plain_spec >= 0 && ( $plain_spec > $best_plain['spec'] || ( $plain_spec === $best_plain['spec'] && $q > $best_plain['q'] ) ) ) {
+			$best_plain = array(
 				'q'     => $q,
-				'spec'  => $text_spec,
+				'spec'  => $plain_spec,
+				'order' => $index,
+			);
+		}
+
+		if ( 'text/markdown' === $range && ( 2 > $best_markdown['spec'] || $q > $best_markdown['q'] ) ) {
+			$best_markdown = array(
+				'q'     => $q,
+				'spec'  => 2,
 				'order' => $index,
 			);
 		}
@@ -416,6 +429,23 @@ function discovery_wants_text( WP_REST_Request $request ): bool {
 				'spec'  => $json_spec,
 				'order' => $index,
 			);
+		}
+	}
+
+	// Never serve a text/plain response when text/plain itself was explicitly excluded.
+	if ( $best_plain['spec'] >= 0 && $best_plain['q'] <= 0.0 ) {
+		return false;
+	}
+
+	$best_text = $best_plain;
+	if ( $best_markdown['q'] > 0.0 ) {
+		if (
+			$best_text['q'] <= 0.0
+			|| $best_markdown['q'] > $best_text['q']
+			|| ( $best_markdown['q'] === $best_text['q'] && $best_markdown['spec'] > $best_text['spec'] )
+			|| ( $best_markdown['q'] === $best_text['q'] && $best_markdown['spec'] === $best_text['spec'] && $best_markdown['order'] < $best_text['order'] )
+		) {
+			$best_text = $best_markdown;
 		}
 	}
 

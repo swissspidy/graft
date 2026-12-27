@@ -367,6 +367,7 @@ function register_admin_screen(): void {
 						'safeMode'            => safe_mode(),
 						// Administrators manage every customization; everyone else, their own.
 						'admin'               => current_user_can( 'manage_options' ),
+						'userId'              => get_current_user_id(),
 						'selfService'         => self_service_scopes(),
 						'roles'               => array_values( wp_get_current_user()->roles ),
 						// Who triggers run as; null when the site runs none (ADR 0010).

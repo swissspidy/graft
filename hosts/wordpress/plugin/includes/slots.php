@@ -55,7 +55,17 @@ function mount_admin_pages(): void {
 		$title    = esc_html( (string) ( $menu['title'] ?? $entry['record']['title'] ) );
 		$slug     = 'graft-' . $spec_id;
 		$callback = static function () use ( $spec_id ): void {
-			echo '<div class="wrap graft-page">' . mount_point( $spec_id ) . '</div>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- mount_point() escapes.
+			$edit_url = edit_customization_url( $spec_id );
+			echo '<div class="wrap graft-page">' . mount_point( $spec_id ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- mount_point() escapes.
+			if ( null !== $edit_url ) {
+				printf(
+					'<p class="graft-context-link" style="margin-top:12px;"><a href="%1$s" data-graft-edit-spec="%2$s">%3$s</a></p>',
+					esc_url( $edit_url ),
+					esc_attr( $spec_id ),
+					esc_html__( 'Edit customization', 'graft' )
+				);
+			}
+			echo '</div>';
 		};
 		if ( isset( $parents[ $menu['parent'] ?? '' ] ) ) {
 			add_submenu_page( $parents[ $menu['parent'] ], $title, $title, 'read', $slug, $callback );
@@ -75,6 +85,15 @@ function mount_dashboard_widgets(): void {
 			esc_html( (string) ( $entry['build']['mount']['title'] ?? $entry['record']['title'] ) ),
 			static function () use ( $spec_id ): void {
 				echo mount_point( $spec_id ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- mount_point() escapes.
+				$edit_url = edit_customization_url( $spec_id );
+				if ( null !== $edit_url ) {
+					printf(
+						'<p class="graft-context-link" style="margin:8px 0 0;font-size:12px;"><a href="%1$s" data-graft-edit-spec="%2$s">%3$s</a></p>',
+						esc_url( $edit_url ),
+						esc_attr( $spec_id ),
+						esc_html__( 'Edit customization', 'graft' )
+					);
+				}
 			}
 		);
 	}
@@ -183,10 +202,15 @@ function mount_editor_panels(): void {
 			continue;
 		}
 		rendered_specs( $spec_id );
-		$panels[] = array(
+		$panel    = array(
 			'spec'  => $spec_id,
 			'title' => (string) ( $entry['build']['mount']['title'] ?? $entry['record']['title'] ),
 		);
+		$edit_url = edit_customization_url( $spec_id );
+		if ( null !== $edit_url ) {
+			$panel['editUrl'] = $edit_url;
+		}
+		$panels[] = $panel;
 	}
 	if ( $panels ) {
 		editor_runtime_config(

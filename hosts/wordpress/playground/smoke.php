@@ -2305,6 +2305,18 @@ $disc_q0_wild_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
 $disc_q0_wild_req->set_header( 'Accept', 'text/plain;q=0, */*;q=0.5' );
 $disc_q0_wild_res = rest_do_request( $disc_q0_wild_req );
 
+$disc_q0_md_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_q0_md_req->set_header( 'Accept', 'text/plain;q=0, text/markdown;q=1' );
+$disc_q0_md_res = rest_do_request( $disc_q0_md_req );
+
+$disc_md_only_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_md_only_req->set_header( 'Accept', 'text/markdown' );
+$disc_md_only_res = rest_do_request( $disc_md_only_req );
+
+$disc_md_excl_wild_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
+$disc_md_excl_wild_req->set_header( 'Accept', 'text/markdown;q=0, text/*;q=0.8' );
+$disc_md_excl_wild_res = rest_do_request( $disc_md_excl_wild_req );
+
 $disc_q_text_hi_req = new WP_REST_Request( 'GET', '/graft/v1/discover' );
 $disc_q_text_hi_req->set_header( 'Accept', 'application/json;q=0.5, text/plain;q=0.9' );
 $disc_q_text_hi_res = rest_do_request( $disc_q_text_hi_req );
@@ -2317,14 +2329,442 @@ check(
 	'Accept negotiation honors RFC 9110 quality values and excludes q=0',
 	200 === $disc_q0_res->get_status() && is_array( $disc_q0_res->get_data() )
 		&& 200 === $disc_q0_wild_res->get_status() && is_array( $disc_q0_wild_res->get_data() )
+		&& 200 === $disc_q0_md_res->get_status() && is_array( $disc_q0_md_res->get_data() )
+		&& 200 === $disc_md_only_res->get_status() && is_string( $disc_md_only_res->get_data() )
+		&& 200 === $disc_md_excl_wild_res->get_status() && is_string( $disc_md_excl_wild_res->get_data() )
 		&& 200 === $disc_q_text_hi_res->get_status() && is_string( $disc_q_text_hi_res->get_data() )
 		&& 200 === $disc_q_json_hi_res->get_status() && is_array( $disc_q_json_hi_res->get_data() ),
 	array(
 		gettype( $disc_q0_res->get_data() ),
 		gettype( $disc_q0_wild_res->get_data() ),
+		gettype( $disc_q0_md_res->get_data() ),
+		gettype( $disc_md_only_res->get_data() ),
+		gettype( $disc_md_excl_wild_res->get_data() ),
 		gettype( $disc_q_text_hi_res->get_data() ),
 		gettype( $disc_q_json_hi_res->get_data() ),
 	)
+);
+
+// Contextual authoring (ADR 0022).
+require_once ABSPATH . 'wp-admin/includes/class-wp-screen.php';
+require_once ABSPATH . 'wp-admin/includes/screen.php';
+require_once ABSPATH . 'wp-admin/includes/plugin.php';
+wp_set_current_user( $admin );
+$ctx_dash = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check(
+	'contextual_target maps Dashboard to dashboard.widget for admin',
+	is_array( $ctx_dash ) && 'new' === $ctx_dash['action'] && 'dashboard.widget' === ( $ctx_dash['slot'] ?? '' ) && false !== strpos( $ctx_dash['url'], 'slot=dashboard.widget' ),
+	$ctx_dash
+);
+$ctx_posts = Graft\contextual_target( WP_Screen::get( 'edit-post' ) );
+check(
+	'contextual_target maps Posts list to posts.list.row-actions',
+	is_array( $ctx_posts ) && 'posts.list.row-actions' === ( $ctx_posts['slot'] ?? '' ) && 'post' === ( $ctx_posts['post_type'] ?? '' ),
+	$ctx_posts
+);
+$ctx_editor_screen = WP_Screen::get( 'post' );
+$ctx_editor_screen->is_block_editor( true );
+$ctx_editor = Graft\contextual_target( $ctx_editor_screen );
+check(
+	'contextual_target maps block editor to post.editor.panel',
+	is_array( $ctx_editor ) && 'post.editor.panel' === ( $ctx_editor['slot'] ?? '' ) && 'post' === ( $ctx_editor['post_type'] ?? '' ),
+	$ctx_editor
+);
+$ctx_policy_block = static function ( array $p ): array {
+	$p['slots'] = array( 'admin.page' );
+	return $p;
+};
+add_filter( 'graft_policy', $ctx_policy_block, 99 );
+$ctx_blocked = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+remove_filter( 'graft_policy', $ctx_policy_block, 99 );
+check( 'contextual_target respects policy slot restrictions', null === $ctx_blocked, $ctx_blocked );
+
+add_filter( 'graft_safe_mode', '__return_true', 99 );
+$ctx_safe = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+remove_filter( 'graft_safe_mode', '__return_true', 99 );
+check( 'contextual_target returns null in safe mode', null === $ctx_safe, $ctx_safe );
+
+wp_set_current_user( $subscriber );
+$ctx_sub = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check( 'contextual_target returns null for subscriber', null === $ctx_sub, $ctx_sub );
+
+wp_set_current_user( $editor );
+$ctx_ed_dash = Graft\contextual_target( WP_Screen::get( 'dashboard' ) );
+check( 'contextual_target allows personal authoring for editor on Dashboard', is_array( $ctx_ed_dash ) && 'dashboard.widget' === ( $ctx_ed_dash['slot'] ?? '' ), $ctx_ed_dash );
+
+// edit_customization_url() must respect personal authoring capability and policy slot restrictions.
+wp_set_current_user( $self );
+$ctx_own_src                  = str_replace( array( 'id: waiting-posts', 'audience: [editor, administrator]' ), array( 'id: ctx-own-widget', 'audience: [editor, administrator, contributor]' ), $waiting['source'] );
+$ctx_own_man                  = $waiting['manifest'];
+$ctx_own_man['id']            = 'ctx-own-widget';
+$ctx_own_man['audience']      = array( 'editor', 'administrator', 'contributor' );
+$ctx_own_man['mount']         = array( 'slot' => 'dashboard.widget', 'title' => 'Own Widget' );
+$ctx_own_bld                  = $waiting['build'];
+$ctx_own_bld['spec']          = array( 'id' => 'ctx-own-widget', 'hash' => Graft\hash_spec( $ctx_own_src ) );
+$ctx_own_bld['surface']['hash'] = Graft\current_surface()['hash'];
+$ctx_own_bld['mount']         = $ctx_own_man['mount'];
+Graft\create_version( array( 'source' => $ctx_own_src, 'title' => 'Own Widget', 'manifest' => $ctx_own_man, 'scope' => array( 'type' => 'user' ) ) );
+Graft\attach_build( 'ctx-own-widget', 1, $ctx_own_bld, array( 'passed' => true ) );
+$ctx_own_edit_allowed = Graft\edit_customization_url( 'ctx-own-widget' );
+add_filter( 'graft_personal_authoring', '__return_false', 99 );
+$ctx_own_edit_disabled = Graft\edit_customization_url( 'ctx-own-widget' );
+remove_filter( 'graft_personal_authoring', '__return_false', 99 );
+add_filter( 'graft_policy', $ctx_policy_block, 99 );
+$ctx_own_edit_slot_blocked = Graft\edit_customization_url( 'ctx-own-widget' );
+wp_set_current_user( $admin );
+$ctx_admin_edit_slot_blocked = Graft\edit_customization_url( 'ctx-own-widget' );
+remove_filter( 'graft_policy', $ctx_policy_block, 99 );
+check(
+	'edit_customization_url respects personal authoring filter and policy slot restrictions',
+	is_string( $ctx_own_edit_allowed ) && false !== strpos( $ctx_own_edit_allowed, 'spec=ctx-own-widget' )
+		&& null === $ctx_own_edit_disabled
+		&& null === $ctx_own_edit_slot_blocked
+		&& null === $ctx_admin_edit_slot_blocked,
+	array( $ctx_own_edit_allowed, $ctx_own_edit_disabled, $ctx_own_edit_slot_blocked, $ctx_admin_edit_slot_blocked )
+);
+
+// Forking visible specs and spec proposals (ADR 0022).
+wp_set_current_user( $admin );
+$prop_target_source = "---\ngraft: 1\nid: prop-target\nhost: wordpress\nmount:\n  slot: dashboard.widget\n  title: Prop target\naudience: [editor, administrator]\npermissions:\n  - posts:read\n---\n\n# Prop target\n\nLists pending posts.\n\n## Acceptance criteria\n\n- Pending posts are shown {#pending}\n";
+$prop_target_manifest = array(
+	'graft'       => 1,
+	'id'          => 'prop-target',
+	'host'        => 'wordpress',
+	'mount'       => array(
+		'slot'  => 'dashboard.widget',
+		'title' => 'Prop target',
+	),
+	'audience'    => array( 'editor', 'administrator' ),
+	'permissions' => array( 'posts:read' ),
+);
+$prop_target_v1 = Graft\create_version(
+	array(
+		'source'   => $prop_target_source,
+		'manifest' => $prop_target_manifest,
+		'title'    => 'Prop target',
+	)
+);
+$prop_target_build = array(
+	'graft'      => 1,
+	'spec'       => array(
+		'id'   => 'prop-target',
+		'hash' => $prop_target_v1['hash'],
+	),
+	'surface'    => array(
+		'host'        => 'wordpress',
+		'hostVersion' => $known['hostVersion'],
+		'hash'        => $known['hash'],
+	),
+	'mount'      => $prop_target_manifest['mount'],
+	'data'       => (object) array(),
+	'ui'         => array(
+		'protocol'   => Graft\UI_PROTOCOL,
+		'catalogId'  => 'graft:wordpress',
+		'components' => array(),
+	),
+	'events'     => (object) array(),
+	'checks'     => array(),
+	'refs'       => array(
+		'slot'         => 'dashboard.widget',
+		'capabilities' => array(),
+		'scopes'       => array( 'posts:read' ),
+		'catalog'      => (object) array(),
+	),
+	'provenance' => array( 'compiler' => 'smoke' ),
+);
+Graft\attach_build( 'prop-target', 1, $prop_target_build, array( 'passed' => true ) );
+Graft\approve_version( 'prop-target', 1 );
+
+// Editor in audience can read active site-wide spec for forking; contributor outside audience cannot.
+wp_set_current_user( $editor );
+$prop_read_ed = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check(
+	'editor in audience can read active site-wide spec source without builds or grants',
+	200 === $prop_read_ed['status'] && $prop_target_source === ( $prop_read_ed['data']['source'] ?? '' ) && ! isset( $prop_read_ed['data']['builds'] ) && ! isset( $prop_read_ed['data']['grant'] ),
+	$prop_read_ed
+);
+
+wp_set_current_user( $contributor );
+$prop_read_contrib = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check( 'contributor outside audience cannot read site-wide spec', 403 === $prop_read_contrib['status'], $prop_read_contrib );
+
+wp_set_current_user( $subscriber );
+$prop_read_sub = rest( 'GET', '/graft/v1/specs/prop-target/spec' );
+check( 'subscriber cannot read specs or submit proposals', 403 === $prop_read_sub['status'], $prop_read_sub );
+
+// Editor submits an edit proposal requesting a new scope (posts.status:write).
+wp_set_current_user( $editor );
+$prop_edited_source = str_replace( "  - posts:read\n", "  - posts:read\n  - posts.status:write\n", $prop_target_source );
+$prop_edited_manifest = $prop_target_manifest;
+$prop_edited_manifest['permissions'] = array( 'posts:read', 'posts.status:write' );
+$prop_created = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Add one-click approval for editors.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_id = (int) ( $prop_created['data']['id'] ?? 0 );
+check(
+	'editor submits edit proposal with new_scopes computed and nothing activated',
+	201 === $prop_created['status']
+		&& $prop_id > 0
+		&& 'open' === ( $prop_created['data']['status'] ?? '' )
+		&& array( 'posts.status:write' ) === ( $prop_created['data']['new_scopes'] ?? array() )
+		&& 1 === (int) ( $prop_created['data']['base_version'] ?? 0 ),
+	$prop_created
+);
+
+// Contributor sees none of editor's proposals; editor cannot accept own proposal.
+wp_set_current_user( $contributor );
+$prop_list_contrib = rest( 'GET', '/graft/v1/proposals' );
+check( 'other non-admins do not see another user proposals', 200 === $prop_list_contrib['status'] && array() === $prop_list_contrib['data'], $prop_list_contrib );
+
+wp_set_current_user( $editor );
+$prop_ed_accept = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check( 'non-admin cannot accept a proposal', 403 === $prop_ed_accept['status'], $prop_ed_accept );
+
+// Admin sees and accepts the proposal: creates draft v2 on prop-target, keeping v1 active until compiled/verified/approved.
+wp_set_current_user( $admin );
+$prop_list_admin = rest( 'GET', '/graft/v1/proposals' );
+check( 'admin lists submitted proposals', 200 === $prop_list_admin['status'] && count( $prop_list_admin['data'] ) >= 1, $prop_list_admin );
+
+$prop_accepted = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check(
+	'admin accepting proposal creates site-wide draft version without granting newly requested scopes',
+	200 === $prop_accepted['status']
+		&& 'accepted' === ( $prop_accepted['data']['proposal']['status'] ?? '' )
+		&& 'draft' === ( $prop_accepted['data']['version']['state'] ?? '' )
+		&& 2 === (int) ( $prop_accepted['data']['version']['version'] ?? 0 )
+		&& ! in_array( 'posts.status:write', (array) ( $prop_accepted['data']['version']['grant']['scopes'] ?? array() ), true ),
+	$prop_accepted
+);
+
+$prop_accept_twice = rest( 'POST', '/graft/v1/proposals/' . $prop_id . '/accept' );
+check( 'decided proposal cannot be accepted again', 409 === $prop_accept_twice['status'], $prop_accept_twice );
+
+// Editor submits a second proposal and withdraws it; submits a third and admin declines it.
+wp_set_current_user( $editor );
+$prop_w = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Withdraw test.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_w_id = (int) ( $prop_w['data']['id'] ?? 0 );
+$prop_withdrawn = rest( 'POST', '/graft/v1/proposals/' . $prop_w_id . '/withdraw' );
+check( 'author can withdraw own open proposal', 200 === $prop_withdrawn['status'] && 'withdrawn' === ( $prop_withdrawn['data']['status'] ?? '' ), $prop_withdrawn );
+
+$prop_d = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'         => $prop_edited_source,
+		'manifest'       => $prop_edited_manifest,
+		'title'          => 'Prop target',
+		'note'           => 'Decline test.',
+		'target_spec_id' => 'prop-target',
+	)
+);
+$prop_d_id = (int) ( $prop_d['data']['id'] ?? 0 );
+wp_set_current_user( $admin );
+$prop_declined = rest( 'POST', '/graft/v1/proposals/' . $prop_d_id . '/decline', array( 'reason' => 'Not needed yet.' ) );
+check(
+	'admin can decline a proposal with a reason',
+	200 === $prop_declined['status'] && 'declined' === ( $prop_declined['data']['status'] ?? '' ) && 'Not needed yet.' === ( $prop_declined['data']['decision_note'] ?? '' ),
+	$prop_declined
+);
+
+// GET /graft/v1/specs/readable exposes active shared specs to eligible non-admins without builds, grants, or personal specs.
+wp_set_current_user( $editor );
+$prop_readable_ed      = rest( 'GET', '/graft/v1/specs/readable' );
+$prop_readable_ed_ids  = array_column( is_array( $prop_readable_ed['data'] ?? null ) ? $prop_readable_ed['data'] : array(), 'spec_id' );
+wp_set_current_user( $contributor );
+$prop_readable_con     = rest( 'GET', '/graft/v1/specs/readable' );
+$prop_readable_con_ids = array_column( is_array( $prop_readable_con['data'] ?? null ) ? $prop_readable_con['data'] : array(), 'spec_id' );
+check(
+	'GET /graft/v1/specs/readable lists active shared specs for eligible roles and hides out-of-audience specs',
+	200 === $prop_readable_ed['status']
+		&& in_array( 'prop-target', $prop_readable_ed_ids, true )
+		&& 200 === $prop_readable_con['status']
+		&& ! in_array( 'prop-target', $prop_readable_con_ids, true ),
+	array( $prop_readable_ed_ids, $prop_readable_con_ids )
+);
+
+// New-spec proposal (without target_spec_id) cannot target an existing unmanaged org customization id.
+wp_set_current_user( $editor );
+$prop_collision = rest(
+	'POST',
+	'/graft/v1/proposals',
+	array(
+		'source'   => $prop_edited_source,
+		'manifest' => $prop_edited_manifest,
+		'title'    => 'Collision',
+		'note'     => 'Trying to overwrite existing org spec without target_spec_id.',
+	)
+);
+check(
+	'new-spec proposal without target_spec_id is rejected with 409 when spec id already exists',
+	409 === $prop_collision['status'] && 'graft_id_in_use' === ( $prop_collision['code'] ?? '' ),
+	$prop_collision
+);
+
+// Proposal-derived draft has no inherited grant, so attaching a verified build within old scopes still waits for approval;
+// and a second proposal based on the same v1 is rejected with 409 graft_proposal_stale.
+wp_set_current_user( $admin );
+$prop_same_scope_source = str_replace( 'Lists pending posts.', 'Lists pending posts cleanly.', $prop_target_source );
+$prop_fresh_src         = str_replace( 'id: prop-target', 'id: prop-fresh-check', $prop_target_source );
+$prop_fresh_man         = $prop_target_manifest;
+$prop_fresh_man['id']   = 'prop-fresh-check';
+$prop_fresh_v1          = Graft\create_version( array( 'source' => $prop_fresh_src, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check' ) );
+$prop_fresh_b1          = $prop_target_build;
+$prop_fresh_b1['spec']  = array( 'id' => 'prop-fresh-check', 'hash' => $prop_fresh_v1['hash'] );
+Graft\attach_build( 'prop-fresh-check', 1, $prop_fresh_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-fresh-check', 1 );
+
+wp_set_current_user( $editor );
+$prop_f_edit1 = str_replace( 'Lists pending posts.', 'Lists pending posts v2.', $prop_fresh_src );
+$prop_f_edit2 = str_replace( 'Lists pending posts.', 'Lists pending posts v3.', $prop_fresh_src );
+$prop_f1 = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_f_edit1, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check', 'note' => 'First edit.', 'target_spec_id' => 'prop-fresh-check' ) );
+$prop_f2 = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_f_edit2, 'manifest' => $prop_fresh_man, 'title' => 'Fresh check', 'note' => 'Competing edit.', 'target_spec_id' => 'prop-fresh-check' ) );
+
+wp_set_current_user( $admin );
+$prop_f1_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_f1['data']['id'] . '/accept' );
+$prop_f2_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_f2['data']['id'] . '/accept' );
+$prop_f_b2   = $prop_fresh_b1;
+$prop_f_b2['spec']['hash'] = (string) ( $prop_f1_acc['data']['version']['hash'] ?? '' );
+$prop_f2_attached = Graft\attach_build( 'prop-fresh-check', 2, $prop_f_b2, array( 'passed' => true ) );
+check(
+	'accepted proposal draft does not inherit grants (requires approval) and competing stale proposals return 409',
+	200 === $prop_f1_acc['status']
+		&& array_key_exists( 'grant', (array) ( $prop_f1_acc['data']['version'] ?? array() ) )
+		&& null === $prop_f1_acc['data']['version']['grant']
+		&& 'needs_approval' === ( $prop_f2_attached['state'] ?? '' )
+		&& 409 === $prop_f2_acc['status']
+		&& 'graft_proposal_stale' === ( $prop_f2_acc['code'] ?? '' ),
+	array( $prop_f1_acc['status'], $prop_f1_acc['data']['version']['grant'] ?? null, $prop_f2_attached['state'] ?? null, $prop_f2_acc )
+);
+
+// Accepting an edit proposal against a team-scoped customization preserves its team scope.
+wp_set_current_user( $admin );
+$prop_team_src        = str_replace( 'id: prop-target', 'id: prop-team-spec', $prop_target_source );
+$prop_team_man        = $prop_target_manifest;
+$prop_team_man['id']  = 'prop-team-spec';
+$prop_team_v1         = Graft\create_version( array( 'source' => $prop_team_src, 'manifest' => $prop_team_man, 'title' => 'Team spec', 'scope' => array( 'type' => 'team', 'role' => 'editor' ) ) );
+$prop_team_b1         = $prop_target_build;
+$prop_team_b1['spec'] = array( 'id' => 'prop-team-spec', 'hash' => $prop_team_v1['hash'] );
+Graft\attach_build( 'prop-team-spec', 1, $prop_team_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-team-spec', 1 );
+
+wp_set_current_user( $editor );
+$prop_team_edit = str_replace( 'Lists pending posts.', 'Lists team pending posts.', $prop_team_src );
+$prop_team_p    = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_team_edit, 'manifest' => $prop_team_man, 'title' => 'Team spec', 'note' => 'Team update.', 'target_spec_id' => 'prop-team-spec' ) );
+wp_set_current_user( $admin );
+$prop_team_acc  = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_team_p['data']['id'] . '/accept' );
+check(
+	'accepting an edit proposal against a team-scoped customization preserves team scope',
+	200 === $prop_team_acc['status']
+		&& 'team' === ( $prop_team_acc['data']['version']['scope']['type'] ?? '' )
+		&& 'editor' === ( $prop_team_acc['data']['version']['scope']['role'] ?? '' ),
+	$prop_team_acc
+);
+
+// Accepting a proposal whose hash matches a previously rejected latest version creates a fresh draft.
+wp_set_current_user( $admin );
+$prop_rej_src        = str_replace( 'id: prop-target', 'id: prop-rej-target', $prop_target_source );
+$prop_rej_man        = $prop_target_manifest;
+$prop_rej_man['id']  = 'prop-rej-target';
+$prop_rej_v1         = Graft\create_version( array( 'source' => $prop_rej_src, 'manifest' => $prop_rej_man, 'title' => 'Rej target' ) );
+$prop_rej_b1         = $prop_target_build;
+$prop_rej_b1['spec'] = array( 'id' => 'prop-rej-target', 'hash' => $prop_rej_v1['hash'] );
+Graft\attach_build( 'prop-rej-target', 1, $prop_rej_b1, array( 'passed' => true ) );
+Graft\approve_version( 'prop-rej-target', 1 );
+wp_set_current_user( $editor );
+$prop_rej_p = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_rej_src, 'manifest' => $prop_rej_man, 'title' => 'Rej target', 'note' => 'Same-hash proposal.', 'target_spec_id' => 'prop-rej-target' ) );
+wp_set_current_user( $admin );
+$prop_rej_acc = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_rej_p['data']['id'] . '/accept' );
+check(
+	'accepting a same-hash proposal creates a fresh draft version instead of reusing an existing version',
+	200 === $prop_rej_acc['status']
+		&& 2 === (int) ( $prop_rej_acc['data']['version']['version'] ?? 0 )
+		&& 'draft' === ( $prop_rej_acc['data']['version']['state'] ?? '' ),
+	$prop_rej_acc
+);
+
+// Personal promotion proposal rejects stale changes without mutating the owner's live personal customization.
+wp_set_current_user( $editor );
+$prop_pers_src        = str_replace( 'id: prop-target', 'id: prop-personal-promo', $prop_target_source );
+$prop_pers_man        = $prop_target_manifest;
+$prop_pers_man['id']  = 'prop-personal-promo';
+$prop_pers_v1         = Graft\create_version( array( 'source' => $prop_pers_src, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'scope' => array( 'type' => 'user' ) ) );
+$prop_pers_b1         = $prop_target_build;
+$prop_pers_b1['spec'] = array( 'id' => 'prop-personal-promo', 'hash' => $prop_pers_v1['hash'] );
+Graft\attach_build( 'prop-personal-promo', 1, $prop_pers_b1, array( 'passed' => true ) );
+$prop_pers_p = rest( 'POST', '/graft/v1/proposals', array( 'source' => $prop_pers_src, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'note' => 'Share my widget.', 'from_spec_id' => 'prop-personal-promo' ) );
+// Author edits their personal spec while the proposal is open.
+$prop_pers_src_v2 = str_replace( 'Lists pending posts.', 'Lists pending posts updated.', $prop_pers_src );
+Graft\create_version( array( 'source' => $prop_pers_src_v2, 'manifest' => $prop_pers_man, 'title' => 'Personal promo', 'scope' => array( 'type' => 'user' ) ) );
+wp_set_current_user( $admin );
+$prop_pers_stale = rest( 'POST', '/graft/v1/proposals/' . (int) $prop_pers_p['data']['id'] . '/accept' );
+$prop_pers_post  = Graft\get_spec_post( 'prop-personal-promo' );
+$prop_pers_scope = $prop_pers_post ? Graft\get_json_meta( $prop_pers_post->ID, '_graft_scope' ) : null;
+check(
+	'accepting a stale personal promotion proposal returns 409 without mutating the owner personal spec',
+	409 === $prop_pers_stale['status']
+		&& 'graft_proposal_stale' === ( $prop_pers_stale['code'] ?? '' )
+		&& 'user' === ( $prop_pers_scope['type'] ?? '' ),
+	array( $prop_pers_stale, $prop_pers_scope )
+);
+
+// Atomic open_proposal_within_limit() enforces the per-author open-proposal cap in a single SQL UPDATE.
+$quota_user = user_named( 'contributor', 'prop-quota-user' );
+wp_set_current_user( $quota_user );
+$quota_ok_count = 0;
+for ( $q_i = 1; $q_i <= Graft\MAX_OPEN_PROPOSALS_PER_USER; $q_i++ ) {
+	$q_id  = 'prop-quota-' . $q_i;
+	$q_src = str_replace( 'id: prop-target', 'id: ' . $q_id, $prop_target_source );
+	$q_man = $prop_target_manifest;
+	$q_man['id'] = $q_id;
+	$q_res = rest( 'POST', '/graft/v1/proposals', array( 'source' => $q_src, 'manifest' => $q_man, 'title' => 'Quota ' . $q_i, 'note' => 'Proposal ' . $q_i ) );
+	if ( 201 === $q_res['status'] ) {
+		++$quota_ok_count;
+	}
+}
+$q_over_src = str_replace( 'id: prop-target', 'id: prop-quota-over', $prop_target_source );
+$q_over_man = $prop_target_manifest;
+$q_over_man['id'] = 'prop-quota-over';
+$q_over_res = rest( 'POST', '/graft/v1/proposals', array( 'source' => $q_over_src, 'manifest' => $q_over_man, 'title' => 'Quota over', 'note' => 'Too many.' ) );
+// Directly verify open_proposal_within_limit() refuses opening a pending proposal when already at the cap.
+$q_pending_id = wp_insert_post(
+	array(
+		'post_type'   => Graft\PROPOSAL_POST_TYPE,
+		'post_status' => 'private',
+		'post_title'  => 'Pending over cap',
+		'post_author' => $quota_user,
+	)
+);
+update_post_meta( $q_pending_id, '_graft_proposal_status', 'pending' );
+$q_atomic_refused = Graft\open_proposal_within_limit( (int) $q_pending_id, $quota_user, Graft\MAX_OPEN_PROPOSALS_PER_USER );
+$q_pending_status = get_post_meta( (int) $q_pending_id, '_graft_proposal_status', true );
+wp_delete_post( (int) $q_pending_id, true );
+check(
+	'open_proposal_within_limit atomically enforces the per-author open-proposal quota',
+	Graft\MAX_OPEN_PROPOSALS_PER_USER === $quota_ok_count
+		&& 429 === $q_over_res['status']
+		&& 'graft_proposal_limit' === ( $q_over_res['code'] ?? '' )
+		&& false === $q_atomic_refused
+		&& 'pending' === $q_pending_status
+		&& Graft\MAX_OPEN_PROPOSALS_PER_USER === Graft\count_open_proposals( $quota_user ),
+	array( $quota_ok_count, $q_over_res, $q_atomic_refused, $q_pending_status, Graft\count_open_proposals( $quota_user ) )
 );
 
 wp_set_current_user( $admin );
