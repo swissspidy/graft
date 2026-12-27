@@ -954,6 +954,15 @@ function setupAuthoring(): void {
 	section.append(settings, describeBox, clarifyHost, compileStatus, reviewArea);
 	root.replaceChildren(section);
 	updateVisibility();
+
+	const focusAuthoring = () => {
+		if (location.hash === '#author') {
+			section.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+			draftInput.focus();
+		}
+	};
+	focusAuthoring();
+	window.addEventListener('hashchange', focusAuthoring);
 }
 
 /**

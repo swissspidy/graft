@@ -38,6 +38,7 @@ require_once __DIR__ . '/includes/triggers.php';
 require_once __DIR__ . '/includes/runtime.php';
 require_once __DIR__ . '/includes/changes.php';
 require_once __DIR__ . '/includes/slots.php';
+require_once __DIR__ . '/includes/context.php';
 require_once __DIR__ . '/includes/rest.php';
 require_once __DIR__ . '/includes/proposals.php';
 require_once __DIR__ . '/includes/generate.php';
@@ -68,6 +69,7 @@ add_action( 'admin_init', __NAMESPACE__ . '\maybe_sync_managed', 20 );
 add_action( 'rest_api_init', __NAMESPACE__ . '\maybe_sync_managed', 20 );
 add_action( 'admin_notices', __NAMESPACE__ . '\surface_change_notice' );
 add_action( 'admin_menu', __NAMESPACE__ . '\register_admin_screen' );
+add_action( 'admin_bar_menu', __NAMESPACE__ . '\register_admin_bar_customize', 90 );
 add_action( 'graft_spec_transition', __NAMESPACE__ . '\clear_servable_cache', 10, 0 );
 
 // Triggers (ADR 0010): the hourly tick, event jobs, and the automation user.

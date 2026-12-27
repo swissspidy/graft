@@ -2,9 +2,9 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Surface } from '@swissspidy/graft-core';
+import { validateSpec, type Surface } from '@swissspidy/graft-core';
 import surfaceJson from '../../plugin/surfaces/7.1.json' with { type: 'json' };
-import { Authoring, extractRestError, TEMPLATE } from '../src/client/authoring.tsx';
+import { Authoring, extractRestError, parseAuthoringParams, TEMPLATE, templateForContext } from '../src/client/authoring.tsx';
 import { AdvancedSettings } from '../src/client/advanced-settings.tsx';
 import { SpecEditor } from '../src/client/spec-editor.tsx';
 
@@ -278,4 +278,228 @@ describe('AdvancedSettings', () => {
 		expect(el.querySelector('[data-graft-discovery-errors]')?.textContent).toContain('Google');
 	});
 });
+
+describe('contextual authoring (ADR 0022)', () => {
+	it('generates valid starter templates for each supported slot context', () => {
+		for (const ctx of [
+			{ slot: 'dashboard.widget' },
+			{ slot: 'posts.list.row-actions', mountOptions: { post_type: 'post' } },
+			{ slot: 'post.editor.panel', mountOptions: { post_type: 'post' } },
+			{ slot: 'admin.page', mountOptions: { menu: { parent: 'tools' } } },
+		]) {
+			const spec = templateForContext(ctx);
+			const result = validateSpec(spec, { surface: minimalSurface });
+			expect(result.ok, `Expected valid template for ${ctx.slot}: ${JSON.stringify(result.diagnostics)}`).toBe(true);
+			expect(result.spec?.manifest.mount.slot).toBe(ctx.slot);
+		}
+	});
+
+	it('shows the context banner, prioritizes matching ideas, and seeds the manual editor template', () => {
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialContext={{ slot: 'post.editor.panel', screen: 'Post editor', mountOptions: { post_type: 'post' } }}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		const banner = el.querySelector('[data-graft-context-banner="post.editor.panel"]');
+		expect(banner).not.toBeNull();
+		expect(banner?.textContent).toContain('Targeting');
+
+		const chips = Array.from(el.querySelectorAll('[data-graft-ideas] button')).map((btn) => btn.textContent);
+		expect(chips[0]).toBe('Pre-publish checklist');
+
+		act(() => {
+			el.querySelector<HTMLButtonElement>('[data-graft-open-spec]')!.click();
+		});
+		const textarea = el.querySelector<HTMLTextAreaElement>('#graft-spec-source');
+		expect(textarea?.value).toContain('slot: post.editor.panel');
+	});
+
+	it('parses deep-link query params for new and edit intents and ignores unknown slots', () => {
+		expect(parseAuthoringParams('?page=graft-customizations&action=new&slot=dashboard.widget', minimalSurface)).toEqual({
+			action: 'new',
+			context: { slot: 'dashboard.widget', screen: minimalSurface.slots['dashboard.widget']?.title },
+		});
+		expect(parseAuthoringParams('?action=new&slot=posts.list.row-actions&post_type=event', minimalSurface)).toEqual({
+			action: 'new',
+			context: {
+				slot: 'posts.list.row-actions',
+				screen: minimalSurface.slots['posts.list.row-actions']?.title,
+				mountOptions: { post_type: 'event' },
+			},
+		});
+		expect(parseAuthoringParams('?action=new&slot=unknown.slot', minimalSurface)).toEqual({
+			action: 'new',
+		});
+		expect(parseAuthoringParams('?action=edit&spec=review-queue', minimalSurface)).toEqual({
+			action: 'edit',
+			specId: 'review-queue',
+		});
+		expect(parseAuthoringParams('?action=edit&spec=../bad', minimalSurface)).toBeNull();
+	});
+
+	it('quotes YAML keyword and numeric post types and menu parents so starter templates remain valid strings', () => {
+		const scalars = ['true', 'false', 'null', '123'];
+		const customSurface: Surface = {
+			...minimalSurface,
+			slots: {
+				...minimalSurface.slots,
+				'posts.list.row-actions': {
+					...minimalSurface.slots['posts.list.row-actions']!,
+					options: {
+						type: 'object',
+						properties: { post_type: { type: 'string', enum: ['post', 'page', ...scalars] } },
+						additionalProperties: false,
+					},
+				},
+				'post.editor.panel': {
+					...minimalSurface.slots['post.editor.panel']!,
+					options: {
+						type: 'object',
+						required: ['title'],
+						properties: {
+							title: { type: 'string', minLength: 1 },
+							post_type: { type: 'string', enum: ['post', 'page', ...scalars] },
+						},
+						additionalProperties: false,
+					},
+				},
+				'admin.page': {
+					...minimalSurface.slots['admin.page']!,
+					options: {
+						type: 'object',
+						required: ['menu'],
+						properties: {
+							menu: {
+								type: 'object',
+								required: ['parent', 'title'],
+								properties: {
+									parent: { type: 'string', enum: ['posts', 'tools', ...scalars] },
+									title: { type: 'string', minLength: 1 },
+								},
+								additionalProperties: false,
+							},
+						},
+						additionalProperties: false,
+					},
+				},
+			},
+		};
+		for (const scalar of scalars) {
+			const rowSpec = templateForContext({ slot: 'posts.list.row-actions', mountOptions: { post_type: scalar } });
+			const rowRes = validateSpec(rowSpec, { surface: customSurface });
+			expect(rowRes.ok, `Expected valid row-actions template for ${scalar}: ${JSON.stringify(rowRes.diagnostics)}`).toBe(true);
+			expect((rowRes.spec?.manifest.mount as Record<string, unknown>).post_type).toBe(scalar);
+
+			const editorSpec = templateForContext({ slot: 'post.editor.panel', mountOptions: { post_type: scalar } });
+			const editorRes = validateSpec(editorSpec, { surface: customSurface });
+			expect(editorRes.ok, `Expected valid editor panel template for ${scalar}: ${JSON.stringify(editorRes.diagnostics)}`).toBe(true);
+			expect((editorRes.spec?.manifest.mount as Record<string, unknown>).post_type).toBe(scalar);
+
+			const pageSpec = templateForContext({ slot: 'admin.page', mountOptions: { menu: { parent: scalar } } });
+			const pageRes = validateSpec(pageSpec, { surface: customSurface });
+			expect(pageRes.ok, `Expected valid admin.page template for ${scalar}: ${JSON.stringify(pageRes.diagnostics)}`).toBe(true);
+			expect(((pageRes.spec?.manifest.mount as Record<string, unknown>).menu as Record<string, unknown>).parent).toBe(scalar);
+		}
+	});
+
+	it('hides the personal toggle and shows preserved team scope (including restrictive audience) when editing an existing team customization', () => {
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={TEMPLATE}
+				editingSpecId="my-customization"
+				initialScope={{ type: 'team', role: 'editor' }}
+				roles={['administrator']}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		expect(el.querySelector<HTMLElement>('[data-graft-personal-option]')?.hidden).toBe(true);
+		expect(el.querySelector('[data-graft-editing-scope="team"]')?.textContent).toContain('editor');
+		expect(el.querySelector('[data-graft-spec-summary]')?.textContent).toContain('Visible to editor (team)');
+
+		const adminOnlySpec = TEMPLATE.replace('audience: [editor, administrator]', 'audience: [administrator]');
+		const el2 = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={adminOnlySpec}
+				editingSpecId="my-customization"
+				initialScope={{ type: 'team', role: 'editor' }}
+				roles={['administrator']}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		expect(el2.querySelector('[data-graft-spec-summary]')?.textContent).toContain('Visible to editor (team) and administrator');
+	});
+
+	it('allows an administrator to edit another user personal customization without triggering notForMe', () => {
+		const editorOnlySpec = TEMPLATE.replace('audience: [editor, administrator]', 'audience: [editor]');
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={editorOnlySpec}
+				editingSpecId="my-customization"
+				initialPersonal={true}
+				initialScope={{ type: 'user' }}
+				editingOtherOwner="Alex"
+				roles={['administrator']}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		expect(el.querySelector('[data-graft-not-for-me]')).toBeNull();
+		expect(el.querySelector('[data-graft-editing-scope="user"]')?.textContent).toContain('Alex');
+		expect(el.querySelector('[data-graft-spec-summary]')?.textContent).toContain('Only Alex');
+		const buildBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent?.trim() === 'Build it');
+		expect(buildBtn).toBeDefined();
+		expect(buildBtn?.disabled).toBe(false);
+	});
+
+	it('disables Build it and warns when re-drafting an edited spec exhausts retries with a different id', async () => {
+		const renamedSpec = TEMPLATE.replace('id: my-customization', 'id: accidental-duplicate');
+		const model = {
+			generate: vi.fn().mockResolvedValue({
+				output: { spec: renamedSpec, questions: [] },
+				model: 'stub-model',
+			}),
+		};
+		const el = render(
+			<Authoring
+				surface={minimalSurface}
+				initialSource={TEMPLATE}
+				editingSpecId="my-customization"
+				initialScope={{ type: 'org' }}
+				model={model}
+				onSaved={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		const requestInput = el.querySelector<HTMLTextAreaElement>('#graft-spec-request')!;
+		act(() => {
+			const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+			setter.call(requestInput, 'Add a filter by author.');
+			requestInput.dispatchEvent(new Event('input', { bubbles: true }));
+		});
+		const redraftBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent?.trim() === 'Re-draft spec');
+		expect(redraftBtn).toBeDefined();
+		await act(async () => {
+			redraftBtn!.click();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(model.generate).toHaveBeenCalledTimes(2);
+		expect(el.querySelector('[data-graft-id-mismatch]')?.textContent).toContain('my-customization');
+		expect(el.querySelector('[data-graft-id-mismatch]')?.textContent).toContain('accidental-duplicate');
+		const buildBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent?.trim() === 'Build it');
+		expect(buildBtn).toBeDefined();
+		expect(buildBtn?.disabled).toBe(true);
+	});
+});
+
+
 

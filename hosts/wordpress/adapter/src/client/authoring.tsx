@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type DraftContext, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { wordpressA2UIFormat } from '../a2ui.ts';
 import { hostGuide } from '../guide.ts';
 import { ClarifyingQuestions } from './clarifying-questions.tsx';
@@ -36,6 +36,130 @@ Who sees it, what they see, and what they can do.
 
 - One observable behavior per line {#first-behavior}
 `;
+
+const SAFE_SLUG = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const SAFE_OPT = /^[a-z0-9_-]{1,64}$/;
+
+/** Builds a valid starter spec template tailored to a contextual screen/slot. */
+export function templateForContext(context?: DraftContext): string {
+	const slot = context?.slot;
+	if (!slot || slot === 'admin.page') {
+		const rawParent = (context?.mountOptions?.menu as { parent?: unknown } | undefined)?.parent;
+		const parent = typeof rawParent === 'string' && SAFE_OPT.test(rawParent) ? rawParent : 'posts';
+		if (parent === 'posts') {
+			return TEMPLATE;
+		}
+		return TEMPLATE.replace('menu: { parent: posts, title: My page }', `menu: { parent: "${parent}", title: My page }`);
+	}
+	const postType = typeof context?.mountOptions?.post_type === 'string' && SAFE_OPT.test(context.mountOptions.post_type)
+		? context.mountOptions.post_type
+		: undefined;
+	if (slot === 'dashboard.widget') {
+		return `---
+graft: 1
+id: my-dashboard-widget
+host: wordpress
+mount:
+  slot: dashboard.widget
+  title: My widget
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+What this Dashboard widget shows and what people can do from it.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	if (slot === 'posts.list.row-actions') {
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: "${postType}"` : '';
+		return `---
+graft: 1
+id: my-row-action
+host: wordpress
+mount:
+  slot: posts.list.row-actions${postTypeLine}
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+When this row action appears on a row and what clicking it does.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	if (slot === 'post.editor.panel') {
+		const postTypeLine = postType && postType !== 'post' ? `\n  post_type: "${postType}"` : '';
+		return `---
+graft: 1
+id: my-editor-panel
+host: wordpress
+mount:
+  slot: post.editor.panel
+  title: My checklist${postTypeLine}
+audience: [editor, administrator]
+permissions:
+  - posts:read
+---
+
+# What it does
+
+What this block editor sidebar panel checks or lets the writer do.
+
+## Acceptance criteria
+
+- One observable behavior per line {#first-behavior}
+`;
+	}
+	return TEMPLATE;
+}
+
+export type AuthoringUrlIntent =
+	| { action: 'new'; context?: DraftContext }
+	| { action: 'edit'; specId: string };
+
+/** Parses contextual deep-link params (?action=new&slot=... or ?action=edit&spec=...) for Tools → Customizations. */
+export function parseAuthoringParams(search: string, surface: Surface | null): AuthoringUrlIntent | null {
+	const params = new URLSearchParams(search);
+	const action = params.get('action');
+	if (action === 'edit') {
+		const spec = params.get('spec') ?? '';
+		return SAFE_SLUG.test(spec) ? { action: 'edit', specId: spec } : null;
+	}
+	if (action === 'new') {
+		const rawSlot = params.get('slot') ?? '';
+		const slot = rawSlot && surface && Object.prototype.hasOwnProperty.call(surface.slots, rawSlot) ? rawSlot : undefined;
+		const postType = params.get('post_type') ?? '';
+		const parent = params.get('parent') ?? '';
+		const mountOptions: Record<string, unknown> = {};
+		if (slot && (slot === 'posts.list.row-actions' || slot === 'post.editor.panel') && SAFE_OPT.test(postType)) {
+			mountOptions.post_type = postType;
+		}
+		if (slot === 'admin.page' && SAFE_OPT.test(parent)) {
+			mountOptions.menu = { parent };
+		}
+		const screen = slot ? (surface?.slots[slot]?.title ?? slot) : undefined;
+		const context: DraftContext | undefined = slot
+			? {
+					slot,
+					...(screen ? { screen } : {}),
+					...(Object.keys(mountOptions).length > 0 ? { mountOptions } : {}),
+				}
+			: undefined;
+		return { action: 'new', ...(context ? { context } : {}) };
+	}
+	return null;
+}
 
 export interface StarterIdea {
 	label: string;
@@ -250,11 +374,18 @@ function Stepper({ step }: { step: 1 | 2 | 3 }) {
 	);
 }
 
+export interface SpecScope {
+	type: 'org' | 'team' | 'user';
+	role?: string;
+}
+
 function SpecSummaryCard({
 	spec,
 	surface,
 	scopes,
 	personal,
+	scope,
+	editingOtherOwner,
 	sourceVisible,
 	onToggleSource,
 }: {
@@ -262,15 +393,24 @@ function SpecSummaryCard({
 	surface: Surface;
 	scopes: Record<string, string>;
 	personal: boolean;
+	scope?: SpecScope | null;
+	editingOtherOwner?: string;
 	sourceVisible: boolean;
 	onToggleSource(): void;
 }) {
 	const slotTitle = surface.slots[spec.manifest.mount.slot]?.title ?? spec.manifest.mount.slot;
-	const audienceLabel = personal
-		? 'Only you'
-		: spec.manifest.audience && spec.manifest.audience.length > 0
-			? spec.manifest.audience.join(', ')
-			: 'All logged-in users';
+	const manifestAudience = spec.manifest.audience ?? [];
+	const audienceLabel = editingOtherOwner
+		? `Only ${editingOtherOwner}`
+		: personal
+			? 'Only you'
+			: scope?.type === 'team' && scope.role
+				? manifestAudience.length > 0 && !manifestAudience.includes(scope.role)
+					? `${scope.role} (team) and ${manifestAudience.join(', ')}`
+					: `${scope.role} (team)`
+				: manifestAudience.length > 0
+					? manifestAudience.join(', ')
+					: 'All logged-in users';
 
 	return (
 		<div
@@ -358,14 +498,22 @@ export interface AuthoringProps {
 	selfService?: string[];
 	/** The author's roles on the site: a customization of their own is shown to them as one of its audience. */
 	roles?: string[];
-	/** Optional starting spec source (e.g. from importing a spec-only file). */
+	/** Optional starting spec source (e.g. from importing a spec-only file or editing an existing customization). */
 	initialSource?: string;
-	/** Optional starting "Only for me" selection (preserved from import handoff). */
+	/** Optional starting "Only for me" selection (preserved from import/edit handoff). */
 	initialPersonal?: boolean;
-	/** Optional stored scope (e.g. team scope preserved when compiling an accepted proposal). */
-	initialScope?: { type: 'org' | 'team' | 'user'; role?: string } | null;
+	/** Optional full stored scope (preserves org/team/user scope on edits and accepted proposals). */
+	initialScope?: SpecScope | null;
+	/** Existing customization id being edited, so re-drafting keeps the same id and scope cannot be changed. */
+	editingSpecId?: string;
+	/** Owner display name when an administrator is editing another user's personal customization. */
+	editingOtherOwner?: string;
 	/** Whether this spec was imported from outside (preserves import provenance in the change log). */
 	imported?: boolean;
+	/** Optional screen/slot context where the author clicked "Customize" (ADR 0022). */
+	initialContext?: DraftContext;
+	/** Optional model client override (defaults to restModel). */
+	model?: ModelClient;
 }
 
 export function Authoring({
@@ -384,14 +532,19 @@ export function Authoring({
 	initialSource,
 	initialPersonal = false,
 	initialScope = null,
+	editingSpecId,
+	editingOtherOwner,
 	imported = false,
+	initialContext,
+	model = restModel,
 }: AuthoringProps) {
+	const [activeContext, setActiveContext] = useState<DraftContext | undefined>(initialContext);
 	const [request, setRequest] = useState('');
 	const [drafting, setDrafting] = useState(false);
 	const [questions, setQuestions] = useState<ClarifyingQuestion[]>([]);
 	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
 	const [sourceVisible, setSourceVisible] = useState(Boolean(initialSource));
-	const [source, setSource] = useState(initialSource ?? TEMPLATE);
+	const [source, setSource] = useState(() => initialSource ?? templateForContext(initialContext));
 	const [log, setLog] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
@@ -399,8 +552,8 @@ export function Authoring({
 	const [aiReady, setAiReady] = useState(aiAvailable);
 	const requestRef = useRef<HTMLTextAreaElement>(null);
 	// For the person writing it only: a way to live with a customization before the whole audience gets it.
-	const [chosePersonal, setPersonal] = useState(initialPersonal);
-	const personal = personalOnly || chosePersonal;
+	const [chosePersonal, setPersonal] = useState(initialPersonal || initialScope?.type === 'user');
+	const personal = personalOnly || (editingSpecId && initialScope ? initialScope.type === 'user' : chosePersonal);
 
 	useEffect(() => {
 		setAiReady(aiAvailable);
@@ -425,9 +578,18 @@ export function Authoring({
 	const validation = useMemo(() => validateSpec(debounced, { surface }), [debounced, surface]);
 	const current = debounced === source;
 	// A customization for oneself is shown to its author as one of the roles its spec names: its checks ran as those.
+	// Skip this check when an administrator edits another user's personal customization (their own roles do not apply).
 	const audience = validation.spec?.manifest.audience ?? [];
-	const notForMe = personal && audience.length > 0 && !audience.some((role) => roles.includes(role));
-	const ideas = useMemo(() => WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots), [surface.slots]);
+	const notForMe = personal && !editingOtherOwner && audience.length > 0 && !audience.some((role) => roles.includes(role));
+	const idMismatch = Boolean(editingSpecId && validation.spec && validation.spec.manifest.id !== editingSpecId);
+	const ideas = useMemo(() => {
+		const available = WORDPRESS_IDEAS.filter((idea) => idea.slot in surface.slots);
+		const targetSlot = activeContext?.slot;
+		if (!targetSlot) {
+			return available;
+		}
+		return [...available.filter((idea) => idea.slot === targetSlot), ...available.filter((idea) => idea.slot !== targetSlot)];
+	}, [surface.slots, activeContext?.slot]);
 
 	const draft = async (answers?: DraftAnswer[]) => {
 		const isRefinement = Boolean(answers && answers.length > 0);
@@ -442,12 +604,15 @@ export function Authoring({
 			setQuestions([]);
 		}
 		try {
+			const keepPrevious = Boolean(editingSpecId) || (isRefinement && hasSpec);
 			const drafted = await draftSpec({
 				request: trimmed || 'Refine the customization spec based on the clarifying answers.',
 				surface,
-				model: restModel,
-				...(personal ? { scope: 'user' as const, roles } : {}),
-				...(isRefinement ? { answers, ...(hasSpec ? { previousSpec: previousSource } : {}) } : {}),
+				model,
+				...(personal ? (editingOtherOwner ? { scope: 'user' as const } : { scope: 'user' as const, roles }) : {}),
+				...(activeContext ? { context: activeContext } : {}),
+				...(keepPrevious ? { previousSpec: previousSource } : {}),
+				...(isRefinement ? { answers } : {}),
 			});
 			markAiReady();
 			if (!drafted.ok) {
@@ -489,6 +654,10 @@ export function Authoring({
 		}
 		const parsed = validateSpec(source, { surface });
 		if (!parsed.spec) {
+			return;
+		}
+		if (editingSpecId && parsed.spec.manifest.id !== editingSpecId) {
+			reportError(`This edit must keep customization id "${editingSpecId}" (got "${parsed.spec.manifest.id}"). Restore the original id before building.`);
 			return;
 		}
 		setBusy(true);
@@ -541,7 +710,7 @@ export function Authoring({
 				reportError('The build did not succeed. Make the criteria more specific or simplify the spec, then try again.');
 				return;
 			}
-			const saveScope = personal ? { type: 'user' as const } : initialScope ?? undefined;
+			const saveScope = editingSpecId && initialScope ? initialScope : personal ? { type: 'user' as const } : initialScope ?? undefined;
 			const version = await apiFetch<{ version: number }>({
 				path: '/graft/v1/specs',
 				method: 'POST',
@@ -596,8 +765,22 @@ export function Authoring({
 						: 'nothing'}
 					, it goes live as soon as its checks pass. Anything more waits for an administrator.
 				</p>
+			) : editingSpecId ? (
+				editingOtherOwner ? (
+					<p data-graft-editing-scope="user" className="description" style={{ margin: 0 }}>
+						Editing a personal customization for <strong>{editingOtherOwner}</strong>. Its scope stays personal.
+					</p>
+				) : initialScope?.type === 'team' ? (
+					<p data-graft-editing-scope="team" className="description" style={{ margin: 0 }}>
+						Team customization{initialScope.role ? ` (${initialScope.role})` : ''}. Its scope cannot be changed on an existing id.
+					</p>
+				) : personal ? (
+					<p data-graft-editing-scope="user" className="description" style={{ margin: 0 }}>
+						Personal customization (only for you). To share it with everyone, promote it after saving.
+					</p>
+				) : null
 			) : null}
-			<div data-graft-personal-option="" hidden={personalOnly}>
+			<div data-graft-personal-option="" hidden={personalOnly || Boolean(editingSpecId)}>
 				<CheckboxControl
 					__nextHasNoMarginBottom
 					label="Only for me"
@@ -629,6 +812,42 @@ export function Authoring({
 						)}
 					</span>
 				</Notice>
+			) : null}
+			{activeContext?.slot && Object.prototype.hasOwnProperty.call(surface.slots, activeContext.slot) ? (
+				<div
+					data-graft-context-banner={activeContext.slot}
+					style={{
+						display: 'flex',
+						alignItems: 'center',
+						justifyContent: 'space-between',
+						gap: 8,
+						padding: '8px 12px',
+						background: '#f0f6fc',
+						border: '1px solid #c5d9ed',
+						borderRadius: 6,
+						fontSize: 13,
+						color: '#0a4b78',
+					}}
+				>
+					<span>
+						Targeting <strong>{surface.slots[activeContext.slot]?.title ?? activeContext.slot}</strong>
+						{typeof activeContext.mountOptions?.post_type === 'string' ? ` (${activeContext.mountOptions.post_type})` : ''}
+					</span>
+					<Button
+						variant="tertiary"
+						size="compact"
+						disabled={working}
+						onClick={() => {
+							setActiveContext(undefined);
+							if (!hasSpec) {
+								setSource(TEMPLATE);
+								setDebounced(TEMPLATE);
+							}
+						}}
+					>
+						Any location
+					</Button>
+				</div>
 			) : null}
 			<div
 				data-graft-describe-box=""
@@ -765,6 +984,8 @@ export function Authoring({
 							surface={surface}
 							scopes={scopes}
 							personal={personal}
+							scope={editingSpecId ? initialScope : null}
+							{...(editingOtherOwner ? { editingOtherOwner } : {})}
 							sourceVisible={sourceVisible}
 							onToggleSource={() => setSourceVisible((v) => !v)}
 						/>
@@ -840,6 +1061,13 @@ export function Authoring({
 							))}
 						</ol>
 					) : null}
+					{idMismatch && validation.spec ? (
+						<Notice status="warning" isDismissible={false}>
+							<span data-graft-id-mismatch="">
+								This edit must keep customization id <code>{editingSpecId}</code> (currently <code>{validation.spec.manifest.id}</code>). Restore the original id before building.
+							</span>
+						</Notice>
+					) : null}
 					{notForMe ? (
 						<Notice status="warning" isDismissible={false}>
 							<span data-graft-not-for-me="">
@@ -850,7 +1078,7 @@ export function Authoring({
 					) : null}
 					{personalSection}
 					<div style={{ display: 'flex', gap: 8 }}>
-						<Button variant="primary" isBusy={busy} disabled={working || !validation.ok || !current || notForMe} onClick={() => void build()}>
+						<Button variant="primary" isBusy={busy} disabled={working || !validation.ok || !current || notForMe || idMismatch} onClick={() => void build()}>
 							Build it
 						</Button>
 						<Button variant="tertiary" disabled={working} onClick={onCancel}>

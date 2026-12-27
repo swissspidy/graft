@@ -53,6 +53,7 @@ export {
 	draftSpec,
 	type ClarifyingQuestion,
 	type DraftAnswer,
+	type DraftContext,
 	type DraftSpecOptions,
 	type DraftSpecResult,
 } from './compiler/draft.ts';
