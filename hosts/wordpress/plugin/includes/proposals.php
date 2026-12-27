@@ -394,7 +394,7 @@ function count_open_proposals( int $owner ): int {
 			'post_status'      => 'private',
 			'author'           => $owner,
 			'fields'           => 'ids',
-			'numberposts'      => MAX_OPEN_PROPOSALS_PER_USER,
+			'numberposts'      => MAX_OPEN_PROPOSALS_PER_USER + 1,
 			'meta_key'         => '_graft_proposal_status',
 			'meta_value'       => 'open',
 			'suppress_filters' => true,
@@ -404,48 +404,76 @@ function count_open_proposals( int $owner ): int {
 }
 
 /**
- * Acquires a short-lived per-author option lease to serialize open-proposal
- * quota checks and insertions across concurrent requests.
+ * Acquires a short-lived tokenized per-author option lease to serialize
+ * open-proposal quota checks and insertions across concurrent requests.
+ * Returns the opaque lease value on success, or null if another holder owns it.
  *
  * @param int $owner Author user id.
- * @return bool
+ * @return string|null
  */
-function acquire_proposal_submit_lock( int $owner ): bool {
+function acquire_proposal_submit_lock( int $owner ): ?string {
 	global $wpdb;
-	$option  = 'graft_proposal_lock_' . $owner;
-	$now     = time();
-	$expires = (string) ( $now + PROPOSAL_LOCK_TTL );
+	$option = 'graft_proposal_lock_' . $owner;
+	$now    = time();
+	$cutoff = sprintf( '%012d:', $now );
+	$token  = bin2hex( random_bytes( 16 ) );
+	$lease  = sprintf( '%012d:%s', $now + PROPOSAL_LOCK_TTL, $token );
 
-	// Clear stale leases left by an aborted request.
+	// Clear stale leases left by an aborted or paused request.
 	$wpdb->query(
 		$wpdb->prepare(
-			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %s",
 			$option,
-			$now
+			$cutoff
 		)
 	);
 	$inserted = $wpdb->query(
 		$wpdb->prepare(
 			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')",
 			$option,
-			$expires
+			$lease
 		)
 	);
-	return 1 === (int) $inserted;
+	return 1 === (int) $inserted ? $lease : null;
 }
 
 /**
- * Releases the per-author proposal submission lease.
+ * Checks whether the caller still holds an unexpired per-author proposal lease.
  *
- * @param int $owner Author user id.
+ * @param int    $owner Author user id.
+ * @param string $lease Lease value returned by acquire_proposal_submit_lock().
+ * @return bool
  */
-function release_proposal_submit_lock( int $owner ): void {
+function holds_proposal_submit_lock( int $owner, string $lease ): bool {
+	global $wpdb;
+	$option = 'graft_proposal_lock_' . $owner;
+	$cutoff = sprintf( '%012d:', time() );
+	$count  = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s AND option_value >= %s",
+			$option,
+			$lease,
+			$cutoff
+		)
+	);
+	return 1 === $count;
+}
+
+/**
+ * Releases the per-author proposal submission lease only if it still belongs
+ * to the caller's token, so an expired holder can never delete a replacement lease.
+ *
+ * @param int    $owner Author user id.
+ * @param string $lease Lease value returned by acquire_proposal_submit_lock().
+ */
+function release_proposal_submit_lock( int $owner, string $lease ): void {
 	global $wpdb;
 	$option = 'graft_proposal_lock_' . $owner;
 	$wpdb->query(
 		$wpdb->prepare(
-			"DELETE FROM {$wpdb->options} WHERE option_name = %s",
-			$option
+			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+			$option,
+			$lease
 		)
 	);
 	wp_cache_delete( $option, 'options' );
@@ -574,8 +602,8 @@ function list_proposals( int $owner = 0 ): array {
 				'meta_query'  => array(
 					array(
 						'key'     => '_graft_proposal_status',
-						'value'   => array( 'open', 'accepting' ),
-						'compare' => 'NOT IN',
+						'value'   => array( 'accepted', 'declined', 'withdrawn' ),
+						'compare' => 'IN',
 					),
 				),
 			)
@@ -687,12 +715,12 @@ function create_proposal( array $args ) {
 
 	$owner    = get_current_user_id();
 	$is_admin = current_user_can( 'manage_options' );
-	$locked   = false;
+	$lease    = null;
 	if ( ! $is_admin ) {
-		if ( ! acquire_proposal_submit_lock( $owner ) ) {
+		$lease = acquire_proposal_submit_lock( $owner );
+		if ( null === $lease ) {
 			return new WP_Error( 'graft_proposal_busy', __( 'Another proposal submission is already in progress. Try again.', 'graft' ), array( 'status' => 429 ) );
 		}
-		$locked = true;
 	}
 
 	try {
@@ -715,7 +743,7 @@ function create_proposal( array $args ) {
 		}
 
 		$hash = hash_spec( $source );
-		update_post_meta( $post_id, '_graft_proposal_status', 'open' );
+		update_post_meta( $post_id, '_graft_proposal_status', $is_admin ? 'open' : 'pending' );
 		update_post_meta( $post_id, '_graft_proposal_source', wp_slash( $source ) );
 		set_json_meta( $post_id, '_graft_proposal_manifest', $manifest );
 		update_post_meta( $post_id, '_graft_proposal_hash', $hash );
@@ -728,9 +756,21 @@ function create_proposal( array $args ) {
 		update_post_meta( $post_id, '_graft_proposal_base_source', wp_slash( $base_source ) );
 		set_json_meta( $post_id, '_graft_proposal_base_permissions', $base_permissions );
 		update_post_meta( $post_id, '_graft_proposal_created_at', gmdate( 'c' ) );
+
+		if ( ! $is_admin ) {
+			if ( ! holds_proposal_submit_lock( $owner, (string) $lease ) ) {
+				wp_delete_post( $post_id, true );
+				return new WP_Error( 'graft_proposal_busy', __( 'Your proposal submission timed out while waiting for the lock. Try again.', 'graft' ), array( 'status' => 429 ) );
+			}
+			update_post_meta( $post_id, '_graft_proposal_status', 'open' );
+			if ( ! holds_proposal_submit_lock( $owner, (string) $lease ) || count_open_proposals( $owner ) > MAX_OPEN_PROPOSALS_PER_USER ) {
+				wp_delete_post( $post_id, true );
+				return new WP_Error( 'graft_proposal_limit', __( 'You have too many open proposals waiting for review.', 'graft' ), array( 'status' => 429 ) );
+			}
+		}
 	} finally {
-		if ( $locked ) {
-			release_proposal_submit_lock( $owner );
+		if ( null !== $lease ) {
+			release_proposal_submit_lock( $owner, $lease );
 		}
 	}
 

@@ -2516,6 +2516,30 @@ check(
 	array( $prop_pers_stale, $prop_pers_scope )
 );
 
+// Tokenized proposal submit lease: an expired holder cannot pass holds_proposal_submit_lock or delete a replacement lease.
+$lease_1 = Graft\acquire_proposal_submit_lock( $editor );
+$lease_blocked = Graft\acquire_proposal_submit_lock( $editor );
+// Simulate lease_1 expiring so a second request replaces it.
+update_option( 'graft_proposal_lock_' . $editor, sprintf( '%012d:expiredtoken', time() - 10 ), false );
+$lease_1_expired_held = Graft\holds_proposal_submit_lock( $editor, (string) $lease_1 );
+$lease_2 = Graft\acquire_proposal_submit_lock( $editor );
+// Releasing the stale lease_1 must not delete lease_2.
+Graft\release_proposal_submit_lock( $editor, (string) $lease_1 );
+$lease_2_still_held = Graft\holds_proposal_submit_lock( $editor, (string) $lease_2 );
+Graft\release_proposal_submit_lock( $editor, (string) $lease_2 );
+$lease_2_after_release = Graft\holds_proposal_submit_lock( $editor, (string) $lease_2 );
+check(
+	'tokenized proposal submit lock prevents expired holders from confirming or deleting a replacement lease',
+	is_string( $lease_1 )
+		&& null === $lease_blocked
+		&& false === $lease_1_expired_held
+		&& is_string( $lease_2 )
+		&& $lease_1 !== $lease_2
+		&& true === $lease_2_still_held
+		&& false === $lease_2_after_release,
+	array( $lease_1, $lease_blocked, $lease_1_expired_held, $lease_2, $lease_2_still_held, $lease_2_after_release )
+);
+
 wp_set_current_user( $admin );
 
 global $wp_version;
