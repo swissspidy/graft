@@ -5,6 +5,7 @@ import type { Spec } from '../spec/types.ts';
 import { validateSpec } from '../spec/validate.ts';
 import { canonicalJson, hashSurface } from '../surface/hash.ts';
 import type { Surface } from '../surface/types.ts';
+import type { UpgradeDrift } from '../verifier/diff.ts';
 import type { Verification } from '../verifier/run.ts';
 import { describeChange, upgradeBuild, type UpgradeOutcome, type UpgradeResult, type UpgradeStep } from './ladder.ts';
 
@@ -24,6 +25,11 @@ export interface CanaryOptions {
 	/** The UI format of the host (e.g. its A2UI format). */
 	format: UiFormat;
 	verify(build: Build, spec: Spec, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
+	/**
+	 * Optional verifier for the incumbent build on `from` (with `captureSnapshots: true`).
+	 * When provided, each upgraded build's snapshots are diffed against its baseline (ADR 0025).
+	 */
+	baselineVerify?(build: Build, spec: Spec, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
 	regenerate?(args: { spec: Spec; specHash: string; previous: Build; checks: Check[]; surface: Surface }): Promise<Build | undefined>;
 	chooseSlot?(candidates: string[], build: Build): Promise<string | undefined>;
 	onEntry?(entry: CanaryEntry): void;
@@ -43,6 +49,8 @@ export interface CanaryEntry {
 	extraTriggerScopes?: Record<string, string[]>;
 	/** The build to serve on the new surface, when there is one. */
 	build?: Build;
+	/** Semantic snapshot drift against the incumbent build, when baseline snapshots were captured (ADR 0025). */
+	drift?: UpgradeDrift;
 	/** Criteria that still fail, for failed outcomes. */
 	failing?: string[];
 	/** The result was computed for another tenant with the identical spec, build and grant. */
@@ -96,6 +104,9 @@ export async function runCanary(options: CanaryOptions): Promise<CanaryReport> {
 		if (result.build) {
 			entry.build = result.build;
 		}
+		if (result.drift) {
+			entry.drift = result.drift;
+		}
 		if (result.extraScopes) {
 			entry.extraScopes = result.extraScopes;
 		}
@@ -128,6 +139,7 @@ async function upgradeOne(item: CorpusEntry, specHash: string, from: Surface, to
 		const result: UpgradeResult = { outcome: 'failed', changes: [], path: [{ state: 'static_check', note: 'the stored spec is invalid' }] };
 		return { result, spec: item.build.spec.id, specHash };
 	}
+	const baseline = options.baselineVerify ? await options.baselineVerify(item.build, spec, item.grant) : undefined;
 	const result = await upgradeBuild({
 		build: item.build,
 		spec,
@@ -137,6 +149,7 @@ async function upgradeOne(item: CorpusEntry, specHash: string, from: Surface, to
 		to,
 		format: options.format,
 		verify: (build, grant, triggerGrant) => options.verify(build, spec, grant, triggerGrant),
+		...(baseline ? { baseline } : {}),
 		...(options.regenerate
 			? { regenerate: (args: { previous: Build; checks: Check[]; surface: Surface }) => options.regenerate!({ ...args, spec, specHash }) }
 			: {}),
@@ -173,7 +186,8 @@ export function formatCanaryReport(report: CanaryReport): string {
 		} else if (entry.outcome === 'failed') {
 			detail = `${detail}${entry.failing?.length ? `; failing: ${entry.failing.join(', ')}` : ''}`;
 		}
-		lines.push(`${`${entry.tenant} / ${entry.spec}`.padEnd(width)}  ${labels[entry.outcome].padEnd(14)}  ${detail}${entry.shared ? '  (shared)' : ''}`);
+		const driftNote = entry.drift?.hasDrift ? `; snapshot drift in ${entry.drift.checks.length} check(s)` : '';
+		lines.push(`${`${entry.tenant} / ${entry.spec}`.padEnd(width)}  ${labels[entry.outcome].padEnd(14)}  ${detail}${driftNote}${entry.shared ? '  (shared)' : ''}`);
 	}
 	lines.push(
 		'',

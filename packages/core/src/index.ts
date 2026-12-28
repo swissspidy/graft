@@ -62,6 +62,16 @@ export {
 	type SnapshotTable,
 } from './verifier/snapshot.ts';
 export { expectationProblem, matchesRecord, verificationProblem, verifyBuild, type CheckResult, type Verification, type VerifyOptions } from './verifier/run.ts';
+export { auditChecks, isVacuousCheck, type AuditChecksOptions } from './verifier/strength.ts';
+export {
+	diffSnapshots,
+	diffVerifications,
+	formatUpgradeDrift,
+	type CheckDrift,
+	type SnapshotChange,
+	type SnapshotChangeKind,
+	type UpgradeDrift,
+} from './verifier/diff.ts';
 export { buildHash, compileSpec, COMPILER_VERSION } from './compiler/compile.ts';
 export {
 	describeSurfaceForDraft,
@@ -72,6 +82,13 @@ export {
 	type DraftSpecOptions,
 	type DraftSpecResult,
 } from './compiler/draft.ts';
+export {
+	extractSpec,
+	type ExtractSpecOptions,
+	type ExtractSpecResult,
+	type StateContract,
+	type SurfaceGap,
+} from './compiler/extract.ts';
 export { modelAnswers } from './compiler/answers.ts';
 export { assembleChecks, assembleUnverifiable } from './compiler/assemble.ts';
 export { checksOutputSchema, usableCapabilities } from './compiler/schemas.ts';

@@ -26,6 +26,12 @@ interface VerifyOptionsBase {
 	grant?: string[];
 	/** The grant of each trigger's service identity to simulate. Default: the permissions the spec lists for it. */
 	triggerGrant?: Record<string, string[]>;
+	/**
+	 * When true, attach the final rendered snapshots of each check to its
+	 * `CheckResult` so callers can diff an upgraded build against a baseline
+	 * verification (ADR 0025). Default false.
+	 */
+	captureSnapshots?: boolean;
 }
 
 export type VerifyOptions = VerifyOptionsBase &
@@ -53,6 +59,8 @@ export interface CheckResult {
 	passed: boolean;
 	/** Plain-language reasons, empty when passed. */
 	failures: string[];
+	/** Rendered snapshots captured when `captureSnapshots: true` was passed to `verifyBuild`. */
+	snapshots?: Snapshot[];
 }
 
 export interface Verification {
@@ -114,7 +122,13 @@ export async function verifyBuild(options: VerifyOptions): Promise<Verification>
 async function runCheck(options: VerifyOptions, check: Check, index: number): Promise<CheckResult> {
 	const { build, spec, sandbox } = options;
 	const failures: string[] = [];
-	const result = (): CheckResult => ({ criterion: check.criterion, check: index, passed: failures.length === 0, failures });
+	const result = (snapshots?: Snapshot[]): CheckResult => ({
+		criterion: check.criterion,
+		check: index,
+		passed: failures.length === 0,
+		failures,
+		...(snapshots ? { snapshots } : {}),
+	});
 
 	await sandbox.reset();
 	let users: Record<string, string[]>;
@@ -356,7 +370,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			failures.push(failure);
 		}
 	}
-	return result();
+	return result(options.captureSnapshots ? view.map((item) => item.snapshot) : undefined);
 }
 
 /**

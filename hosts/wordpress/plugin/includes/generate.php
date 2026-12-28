@@ -32,7 +32,7 @@ function register_generate_route(): void {
 			'args'                => array(
 				'purpose' => array(
 					'type'     => 'string',
-					'enum'     => array( 'checks', 'ui', 'draft' ),
+					'enum'     => array( 'checks', 'ui', 'draft', 'extract' ),
 					'required' => true,
 				),
 				'system'  => array(
