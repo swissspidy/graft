@@ -1,7 +1,34 @@
-import { compileSchema, FixtureError, SandboxCallError, verifyBuild, type Sandbox, type Surface, type Verification } from '@swissspidy/graft-core';
-import { tabJson, tabsPerform, type Bookmark, type Tab, type TabGroup, type TabGroupColor, type Tabs } from '../browser/tabs.ts';
+import { canonicalJson, compileSchema, FixtureError, SandboxCallError, verifyBuild, type Sandbox, type Surface, type Verification } from '@swissspidy/graft-core';
+import {
+	putStorageEntry,
+	quantizeIdle,
+	stripUrlToPath,
+	tabJson,
+	tabsPerform,
+	validateStorageKey,
+	type AiClassifyInput,
+	type AiClassifyOutput,
+	type AiExtractInput,
+	type AiExtractOutput,
+	type AiSummarizeInput,
+	type AiSummarizeOutput,
+	type Bookmark,
+	type IdleBucket,
+	type IdleStateResult,
+	type IdleThresholdBucket,
+	type NotificationResult,
+	type PageContextData,
+	type RawHistoryItem,
+	type ReadingListAddResult,
+	type ReadingListItem,
+	type Tab,
+	type TabGroup,
+	type TabGroupColor,
+	type Tabs,
+} from '../browser/tabs.ts';
 import { createCan } from '../host/can.ts';
 import { CallError } from '../host/http.ts';
+import { isSafeRecordKey, sameOrigin } from '../host/offers.ts';
 import { runInstalledTrigger, type TriggerState } from '../host/runner.ts';
 import type { Installed } from '../host/gateway.ts';
 import type { VerifyTarget } from './sandbox.ts';
@@ -9,16 +36,17 @@ import { chromeA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * The verification sandbox of the browser surface: an in-memory browser
- * with the tabs, groups and bookmarks a check's fixtures describe, never
- * the person's own. Capability calls run the same functions as the
- * extension (../browser/tabs.ts), and triggers run with the extension's
- * runner and gateway checks (../host/runner.ts), so a check proves the
- * code the extension runs, apart from Chrome itself (the end-to-end tests
- * cover that).
+ * with the tabs, groups, bookmarks, presence, reading list, history, storage,
+ * page context, and deterministic AI fixtures a check describes, never the
+ * person's own. Capability calls run the same functions as the extension
+ * (../browser/tabs.ts), and triggers run with the extension's runner and
+ * gateway checks (../host/runner.ts).
  */
 
 const DAY = 24 * 60 * 60 * 1000;
 const GROUP_COLORS = new Set<string>(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
+const IDLE_STATES = new Set<string>(['active', 'idle', 'locked']);
+const IDLE_BUCKETS = new Set<string>(['active', '1-5m', '5-15m', '15m+']);
 
 /** The person: the only viewer there is. */
 export const PERSON = 'you';
@@ -44,26 +72,96 @@ interface BookmarkFixture {
 	parentId?: unknown;
 }
 
+interface IdleFixture {
+	state?: unknown;
+	bucket?: unknown;
+}
+
+interface ReadingListFixture {
+	title?: unknown;
+	url?: unknown;
+	hasBeenRead?: unknown;
+}
+
+interface HistoryFixture {
+	title?: unknown;
+	url?: unknown;
+	days_ago?: unknown;
+	visitCount?: unknown;
+}
+
+interface PageContextFixture {
+	title?: unknown;
+	url?: unknown;
+	urlPath?: unknown;
+	description?: unknown;
+	selection?: unknown;
+	headings?: unknown;
+}
+
+interface AiClassifyFixture {
+	contains?: unknown;
+	label?: unknown;
+	reason?: unknown;
+}
+
+interface AiExtractFixture {
+	contains?: unknown;
+	values?: unknown;
+}
+
+interface AiSummarizeFixture {
+	contains?: unknown;
+	summary?: unknown;
+	bullets?: unknown;
+}
+
 interface StoredGroup extends TabGroup {
 	tabIds: number[];
 }
 
-/** An in-memory browser. */
+export interface FakeNotification {
+	id: string;
+	title: string;
+	message: string;
+}
+
+/** An in-memory browser used for deterministic verification and unit testing. */
 export class FakeTabs implements Tabs {
 	private tabs: Tab[] = [];
 	private groups: StoredGroup[] = [];
 	private bookmarks: Bookmark[] = [];
+	private idleState: { state: 'active' | 'idle' | 'locked'; bucket?: IdleBucket } = { state: 'active', bucket: 'active' };
+	private notifications: FakeNotification[] = [];
+	private readingList: ReadingListItem[] = [];
+	private history: RawHistoryItem[] = [];
+	private kv: Record<string, unknown> = {};
+	private pageContext: PageContextData | undefined;
+	private aiClassifyFixtures: Array<{ contains?: string; label: string; reason: string }> = [];
+	private aiExtractFixtures: Array<{ contains?: string; values: Record<string, string> }> = [];
+	private aiSummarizeFixtures: Array<{ contains?: string; summary: string; bullets: string[] }> = [];
 	private next = 1;
 	private nextGroup = 1;
 	private nextBookmark = 1;
+	private nextNotification = 1;
 
 	reset(): void {
 		this.tabs = [];
 		this.groups = [];
 		this.bookmarks = [];
+		this.idleState = { state: 'active', bucket: 'active' };
+		this.notifications = [];
+		this.readingList = [];
+		this.history = [];
+		this.kv = {};
+		this.pageContext = undefined;
+		this.aiClassifyFixtures = [];
+		this.aiExtractFixtures = [];
+		this.aiSummarizeFixtures = [];
 		this.next = 1;
 		this.nextGroup = 1;
 		this.nextBookmark = 1;
+		this.nextNotification = 1;
 	}
 
 	seed(fixtures: TabFixture[], now: number): void {
@@ -130,6 +228,164 @@ export class FakeTabs implements Tabs {
 		}
 	}
 
+	seedIdle(fixture: IdleFixture | undefined): void {
+		if (fixture === undefined) {
+			return;
+		}
+		if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+			throw new FixtureError('"idle" must be an object with "state" (active|idle|locked).');
+		}
+		const state = fixture.state === undefined ? 'active' : fixture.state;
+		if (typeof state !== 'string' || !IDLE_STATES.has(state)) {
+			throw new FixtureError(`"idle.state" must be "active", "idle", or "locked".`);
+		}
+		const bucket = fixture.bucket;
+		if (bucket !== undefined && (typeof bucket !== 'string' || !IDLE_BUCKETS.has(bucket))) {
+			throw new FixtureError(`"idle.bucket" must be "active", "1-5m", "5-15m", or "15m+".`);
+		}
+		this.idleState = {
+			state: state as 'active' | 'idle' | 'locked',
+			...(bucket ? { bucket: bucket as IdleBucket } : {}),
+		};
+	}
+
+	seedReadingList(fixtures: ReadingListFixture[]): void {
+		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+				throw new FixtureError('Every reading_list item must be an object with a "title".');
+			}
+			if (typeof fixture.title !== 'string' || fixture.title === '') {
+				throw new FixtureError('Every reading_list item needs a "title".');
+			}
+			const url = fixture.url ?? `https://example.com/${encodeURIComponent(fixture.title.toLowerCase().replace(/\s+/g, '-'))}`;
+			if (typeof url !== 'string') {
+				throw new FixtureError(`"url" of reading_list item "${fixture.title}" must be a string.`);
+			}
+			this.readingList.push({ title: fixture.title, url, hasBeenRead: fixture.hasBeenRead === true });
+		}
+	}
+
+	seedHistory(fixtures: HistoryFixture[], now: number): void {
+		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+				throw new FixtureError('Every history entry must be an object with a "url".');
+			}
+			if (typeof fixture.url !== 'string' || !/^https?:\/\//.test(fixture.url)) {
+				throw new FixtureError('Every history entry needs an http(s) "url".');
+			}
+			const daysAgo = fixture.days_ago ?? 0;
+			if (typeof daysAgo !== 'number' || !Number.isFinite(daysAgo) || daysAgo < 0) {
+				throw new FixtureError('"history[].days_ago" must be a non-negative number.');
+			}
+			const visitCount = fixture.visitCount ?? 1;
+			if (typeof visitCount !== 'number' || !Number.isFinite(visitCount) || visitCount < 1) {
+				throw new FixtureError('"history[].visitCount" must be a positive number.');
+			}
+			this.history.push({
+				title: typeof fixture.title === 'string' ? fixture.title : '',
+				url: fixture.url,
+				lastVisitTime: now - daysAgo * DAY,
+				visitCount: Math.floor(visitCount),
+			});
+		}
+	}
+
+	seedStorage(fixture: Record<string, unknown> | undefined): void {
+		if (fixture === undefined) {
+			return;
+		}
+		if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+			throw new FixtureError('"storage" must be a plain object of key-value pairs.');
+		}
+		let current: Record<string, unknown> = {};
+		for (const [key, value] of Object.entries(fixture)) {
+			try {
+				current = putStorageEntry(current, key, value).next;
+			} catch (error) {
+				throw new FixtureError(error instanceof Error ? error.message : String(error));
+			}
+		}
+		this.kv = current;
+	}
+
+	seedPageContext(fixture: PageContextFixture | undefined): void {
+		if (fixture === undefined) {
+			return;
+		}
+		if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+			throw new FixtureError('"page_context" must be an object.');
+		}
+		const rawUrl = typeof fixture.url === 'string' ? fixture.url : typeof fixture.urlPath === 'string' ? fixture.urlPath : 'https://example.com/';
+		let urlPath = rawUrl;
+		let origin: string | undefined;
+		try {
+			const parsed = new URL(rawUrl);
+			urlPath = stripUrlToPath(rawUrl);
+			origin = parsed.origin;
+		} catch {
+			// Keep provided urlPath if relative.
+		}
+		this.pageContext = {
+			title: typeof fixture.title === 'string' ? fixture.title : '',
+			urlPath,
+			description: typeof fixture.description === 'string' ? fixture.description : '',
+			selection: typeof fixture.selection === 'string' ? fixture.selection : '',
+			headings: Array.isArray(fixture.headings) ? fixture.headings.map(String) : [],
+			...(origin ? { origin } : {}),
+		};
+	}
+
+	seedAiClassify(fixtures: AiClassifyFixture[]): void {
+		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture) || typeof fixture.label !== 'string') {
+				throw new FixtureError('Every ai_classify fixture must be an object with a string "label".');
+			}
+			this.aiClassifyFixtures.push({
+				...(typeof fixture.contains === 'string' ? { contains: fixture.contains } : {}),
+				label: fixture.label,
+				reason: typeof fixture.reason === 'string' ? fixture.reason : '',
+			});
+		}
+	}
+
+	seedAiExtract(fixtures: AiExtractFixture[]): void {
+		for (const fixture of fixtures) {
+			if (
+				!fixture ||
+				typeof fixture !== 'object' ||
+				Array.isArray(fixture) ||
+				!fixture.values ||
+				typeof fixture.values !== 'object' ||
+				Array.isArray(fixture.values)
+			) {
+				throw new FixtureError('Every ai_extract fixture must be an object with a "values" map.');
+			}
+			const values: Record<string, string> = {};
+			for (const [k, v] of Object.entries(fixture.values as Record<string, unknown>)) {
+				if (isSafeRecordKey(k)) {
+					values[k] = String(v ?? '');
+				}
+			}
+			this.aiExtractFixtures.push({
+				...(typeof fixture.contains === 'string' ? { contains: fixture.contains } : {}),
+				values,
+			});
+		}
+	}
+
+	seedAiSummarize(fixtures: AiSummarizeFixture[]): void {
+		for (const fixture of fixtures) {
+			if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture) || typeof fixture.summary !== 'string') {
+				throw new FixtureError('Every ai_summarize fixture must be an object with a string "summary".');
+			}
+			this.aiSummarizeFixtures.push({
+				...(typeof fixture.contains === 'string' ? { contains: fixture.contains } : {}),
+				summary: fixture.summary,
+				bullets: Array.isArray(fixture.bullets) ? fixture.bullets.map(String) : [],
+			});
+		}
+	}
+
 	private withGroup(tab: Tab): Tab {
 		const group = this.groups.find((g) => g.tabIds.includes(tab.id));
 		return group ? { ...tab, groupId: group.id } : { ...tab };
@@ -147,6 +403,35 @@ export class FakeTabs implements Tabs {
 		}
 	}
 
+	/** Internal test helper for incognito / Firefox container isolation (not part of check fixtures). */
+	setContext(id: number, context: { incognito?: boolean; cookieStoreId?: string; windowId?: number }): void {
+		const tab = this.tabs.find((t) => t.id === id);
+		if (!tab) {
+			return;
+		}
+		if ('incognito' in context) {
+			if (context.incognito === undefined) {
+				delete tab.incognito;
+			} else {
+				tab.incognito = context.incognito;
+			}
+		}
+		if ('cookieStoreId' in context) {
+			if (context.cookieStoreId === undefined) {
+				delete tab.cookieStoreId;
+			} else {
+				tab.cookieStoreId = context.cookieStoreId;
+			}
+		}
+		if ('windowId' in context) {
+			if (context.windowId === undefined) {
+				delete tab.windowId;
+			} else {
+				tab.windowId = context.windowId;
+			}
+		}
+	}
+
 	all(): Tab[] {
 		return this.tabs.map((tab) => this.withGroup(tab));
 	}
@@ -157,6 +442,18 @@ export class FakeTabs implements Tabs {
 
 	allBookmarks(): Bookmark[] {
 		return [...this.bookmarks];
+	}
+
+	allNotifications(): FakeNotification[] {
+		return [...this.notifications];
+	}
+
+	allReadingList(): ReadingListItem[] {
+		return this.readingList.map((item) => ({ ...item }));
+	}
+
+	allStorage(): Record<string, unknown> {
+		return structuredClone(this.kv);
 	}
 
 	async query(): Promise<Tab[]> {
@@ -247,7 +544,155 @@ export class FakeTabs implements Tabs {
 		const [removed] = this.bookmarks.splice(index, 1);
 		return { id: removed!.id, title: removed!.title, url: removed!.url };
 	}
+
+	async queryIdleState(thresholdBucket: IdleThresholdBucket): Promise<IdleStateResult> {
+		const base = quantizeIdle(this.idleState.state, thresholdBucket);
+		return {
+			...base,
+			...(this.idleState.bucket ? { bucket: this.idleState.bucket } : {}),
+		};
+	}
+
+	async notify(title: string, message: string): Promise<NotificationResult> {
+		const id = `notif-${this.nextNotification++}`;
+		this.notifications.push({ id, title, message });
+		return { id, title };
+	}
+
+	async listReadingList(options?: { hasBeenRead?: boolean; limit?: number }): Promise<ReadingListItem[]> {
+		const filtered =
+			options?.hasBeenRead === undefined
+				? this.readingList
+				: this.readingList.filter((item) => item.hasBeenRead === options.hasBeenRead);
+		const copy = filtered.map((item) => ({ ...item }));
+		return options?.limit !== undefined ? copy.slice(0, options.limit) : copy;
+	}
+
+	async addReadingList(title: string, url: string, hasBeenRead = false): Promise<ReadingListAddResult> {
+		const existingIndex = this.readingList.findIndex((item) => item.url === url);
+		const previous = existingIndex >= 0 ? { ...this.readingList[existingIndex]! } : undefined;
+		const entry: ReadingListItem = { title, url, hasBeenRead };
+		if (existingIndex >= 0) {
+			this.readingList[existingIndex] = entry;
+		} else {
+			this.readingList.push(entry);
+		}
+		return previous ? { ...entry, previous } : { ...entry };
+	}
+
+	async removeReadingList(url: string): Promise<ReadingListItem | undefined> {
+		const index = this.readingList.findIndex((item) => item.url === url);
+		if (index < 0) {
+			return undefined;
+		}
+		const [removed] = this.readingList.splice(index, 1);
+		return { ...removed! };
+	}
+
+	async searchHistory(options: { query?: string; startTime: number; limit?: number; origin?: string }): Promise<RawHistoryItem[]> {
+		const q = options.query?.toLowerCase();
+		const filtered = this.history
+			.filter((item) => {
+				if (options.origin && !sameOrigin(item.url, options.origin)) {
+					return false;
+				}
+				if (typeof item.lastVisitTime === 'number' && item.lastVisitTime < options.startTime) {
+					return false;
+				}
+				if (q && !(item.title ?? '').toLowerCase().includes(q) && !item.url.toLowerCase().includes(q)) {
+					return false;
+				}
+				return true;
+			})
+			.sort((a, b) => {
+				const ta = typeof a.lastVisitTime === 'number' && Number.isFinite(a.lastVisitTime) ? a.lastVisitTime : 0;
+				const tb = typeof b.lastVisitTime === 'number' && Number.isFinite(b.lastVisitTime) ? b.lastVisitTime : 0;
+				return tb - ta;
+			});
+		return options.limit !== undefined ? filtered.slice(0, options.limit) : filtered;
+	}
+
+	async storageGet(key: string): Promise<{ key: string; value: unknown; found: boolean }> {
+		const safeKey = validateStorageKey(key);
+		if (!Object.hasOwn(this.kv, safeKey)) {
+			return { key: safeKey, value: null, found: false };
+		}
+		return { key: safeKey, value: structuredClone(this.kv[safeKey] ?? null), found: true };
+	}
+
+	async storageSet(key: string, value: unknown): Promise<{ key: string; value: unknown }> {
+		const updated = putStorageEntry(this.kv, key, value);
+		this.kv = updated.next;
+		return { key: updated.key, value: structuredClone(updated.value) };
+	}
+
+	async storageDelete(key: string): Promise<{ key: string; deleted: boolean }> {
+		const safeKey = validateStorageKey(key);
+		if (!Object.hasOwn(this.kv, safeKey)) {
+			return { key: safeKey, deleted: false };
+		}
+		const { [safeKey]: _removed, ...rest } = this.kv;
+		this.kv = rest;
+		return { key: safeKey, deleted: true };
+	}
+
+	async readPageContext(): Promise<PageContextData> {
+		if (this.pageContext) {
+			return structuredClone(this.pageContext);
+		}
+		const target = this.tabs.find((t) => t.active) ?? this.tabs.at(-1);
+		if (!target) {
+			throw new CallError('host_not_found', 'No active web page is open.');
+		}
+		const parsed = new URL(target.url);
+		return {
+			title: target.title,
+			urlPath: stripUrlToPath(target.url),
+			description: target.title,
+			selection: '',
+			headings: [target.title],
+			origin: parsed.origin,
+		};
+	}
+
+	async aiClassify(input: AiClassifyInput): Promise<AiClassifyOutput> {
+		const lower = input.text.toLowerCase();
+		const matched = this.aiClassifyFixtures.find((f) => !f.contains || lower.includes(f.contains.toLowerCase()));
+		if (matched) {
+			const label = input.labels.includes(matched.label) ? matched.label : input.labels[0]!;
+			return { label, reason: matched.reason };
+		}
+		return { label: input.labels[0]!, reason: 'Default sandbox classification.' };
+	}
+
+	async aiExtract(input: AiExtractInput): Promise<AiExtractOutput> {
+		const lower = input.text.toLowerCase();
+		const matched = this.aiExtractFixtures.find((f) => !f.contains || lower.includes(f.contains.toLowerCase()));
+		const values: Record<string, string> = {};
+		for (const field of input.fields) {
+			values[field] = matched && Object.hasOwn(matched.values, field) ? matched.values[field]! : '';
+		}
+		return { values };
+	}
+
+	async aiSummarize(input: AiSummarizeInput): Promise<AiSummarizeOutput> {
+		const lower = input.text.toLowerCase();
+		const maxBullets = input.maxBullets ?? 5;
+		const matched = this.aiSummarizeFixtures.find((f) => !f.contains || lower.includes(f.contains.toLowerCase()));
+		if (matched) {
+			return {
+				summary: matched.summary,
+				bullets: matched.bullets.slice(0, maxBullets),
+			};
+		}
+		return {
+			summary: input.text.slice(0, 140),
+			bullets: [input.text.slice(0, 80)].slice(0, maxBullets),
+		};
+	}
 }
+
+export { FakeTabs as FakeBrowser };
 
 export interface ChromeSandbox extends Sandbox {
 	tabs: FakeTabs;
@@ -276,14 +721,25 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 			states.clear();
 		},
 		async seed(fixtures) {
-			const { tabs: tabList = [], groups: groupList = [], bookmarks: bookmarkList = [], ...rest } = fixtures as {
-				tabs?: unknown;
-				groups?: unknown;
-				bookmarks?: unknown;
-			};
+			const {
+				tabs: tabList = [],
+				groups: groupList = [],
+				bookmarks: bookmarkList = [],
+				idle,
+				reading_list: readingList = [],
+				history: historyList = [],
+				storage,
+				page_context: pageContext,
+				ai_classify: aiClassifyList = [],
+				ai_extract: aiExtractList = [],
+				ai_summarize: aiSummarizeList = [],
+				...rest
+			} = fixtures as Record<string, unknown>;
 			const unknown = Object.keys(rest);
 			if (unknown.length > 0) {
-				throw new FixtureError(`The browser has no fixtures called ${unknown.map((k) => `"${k}"`).join(', ')}: only "tabs", "groups", and "bookmarks".`);
+				throw new FixtureError(
+					`The browser has no fixtures called ${unknown.map((k) => `"${k}"`).join(', ')}: only "tabs", "groups", "bookmarks", "idle", "reading_list", "history", "storage", "page_context", "ai_classify", "ai_extract", and "ai_summarize".`,
+				);
 			}
 			if (!Array.isArray(tabList)) {
 				throw new FixtureError('"tabs" must be a list.');
@@ -294,9 +750,33 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 			if (!Array.isArray(bookmarkList)) {
 				throw new FixtureError('"bookmarks" must be a list.');
 			}
-			tabs.seed(tabList as TabFixture[], Date.now());
+			if (!Array.isArray(readingList)) {
+				throw new FixtureError('"reading_list" must be a list.');
+			}
+			if (!Array.isArray(historyList)) {
+				throw new FixtureError('"history" must be a list.');
+			}
+			if (!Array.isArray(aiClassifyList)) {
+				throw new FixtureError('"ai_classify" must be a list.');
+			}
+			if (!Array.isArray(aiExtractList)) {
+				throw new FixtureError('"ai_extract" must be a list.');
+			}
+			if (!Array.isArray(aiSummarizeList)) {
+				throw new FixtureError('"ai_summarize" must be a list.');
+			}
+			const now = Date.now();
+			tabs.seed(tabList as TabFixture[], now);
 			tabs.seedGroups(groupList as GroupFixture[]);
 			tabs.seedBookmarks(bookmarkList as BookmarkFixture[]);
+			tabs.seedIdle(idle as IdleFixture | undefined);
+			tabs.seedReadingList(readingList as ReadingListFixture[]);
+			tabs.seedHistory(historyList as HistoryFixture[], now);
+			tabs.seedStorage(storage as Record<string, unknown> | undefined);
+			tabs.seedPageContext(pageContext as PageContextFixture | undefined);
+			tabs.seedAiClassify(aiClassifyList as AiClassifyFixture[]);
+			tabs.seedAiExtract(aiExtractList as AiExtractFixture[]);
+			tabs.seedAiSummarize(aiSummarizeList as AiSummarizeFixture[]);
 			return { users: { [PERSON]: [] } };
 		},
 		async scopes(_user, scopes) {
@@ -348,7 +828,33 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 				const want = expected.map(String).sort();
 				return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
 			}
-			return { ok: false, actual: `The browser has no assertion "${kind}" of that shape: use {"tabs": [...]}, {"groups": [...]}, or {"bookmarks": [...]}.` };
+			if (kind === 'reading_list' && Array.isArray(expected)) {
+				const open = tabs
+					.allReadingList()
+					.map((item) => item.title)
+					.sort();
+				const want = expected.map(String).sort();
+				return { ok: JSON.stringify(open) === JSON.stringify(want), actual: open };
+			}
+			if (kind === 'notifications' && Array.isArray(expected)) {
+				const sent = tabs
+					.allNotifications()
+					.map((n) => n.title)
+					.sort();
+				const want = expected.map(String).sort();
+				return { ok: JSON.stringify(sent) === JSON.stringify(want), actual: sent };
+			}
+			if (kind === 'storage' && typeof expected === 'object' && expected !== null && !Array.isArray(expected)) {
+				const actual = tabs.allStorage();
+				const ok = Object.entries(expected as Record<string, unknown>).every(
+					([k, v]) => Object.hasOwn(actual, k) && canonicalJson(actual[k] ?? null) === canonicalJson(v ?? null),
+				);
+				return { ok, actual };
+			}
+			return {
+				ok: false,
+				actual: `The browser has no assertion "${kind}" of that shape: use {"tabs": [...]}, {"groups": [...]}, {"bookmarks": [...]}, {"reading_list": [...]}, {"notifications": [...]}, or {"storage": {...}}.`,
+			};
 		},
 		async fire(options) {
 			const key = options.trigger;
@@ -396,11 +902,23 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 }
 
 /** Verifies builds for the browser surface in one in-memory browser. */
-export async function verifyInChrome(targets: VerifyTarget[], options: { sandbox?: ChromeSandbox; grant?: string[] } = {}): Promise<Verification[]> {
+export async function verifyInChrome(
+	targets: VerifyTarget[],
+	options: { sandbox?: ChromeSandbox; grant?: string[]; triggerGrant?: Record<string, string[]> } = {},
+): Promise<Verification[]> {
 	const sandbox = options.sandbox ?? (await startChromeSandbox());
 	const results: Verification[] = [];
 	for (const target of targets) {
-		results.push(await verifyBuild({ ...target, format: chromeA2UIFormat, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
+		results.push(
+			await verifyBuild({
+				...target,
+				format: chromeA2UIFormat,
+				sandbox,
+				createCan,
+				...(options.grant ? { grant: options.grant } : {}),
+				...(options.triggerGrant ? { triggerGrant: options.triggerGrant } : {}),
+			}),
+		);
 	}
 	return results;
 }

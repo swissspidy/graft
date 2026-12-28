@@ -1,4 +1,4 @@
-import { DataContext, DataModel, SurfaceModel, type ComponentApi } from '@a2ui/web_core/v1_0';
+import { DataContext, DataModel, ExpressionParser, SurfaceModel, type ComponentApi } from '@a2ui/web_core/v1_0';
 import type { Action, EvalContext } from '@swissspidy/graft-core';
 import { createGraftCatalog, PROTOCOL_VERSION } from './catalog.ts';
 import { withContext } from './events.ts';
@@ -48,9 +48,198 @@ export function createSurface(build: A2UIBuild, host: A2UIHost, ctx: Pick<EvalCo
 
 const MAX_VISITS = 5_000;
 
+const expressionParser = new ExpressionParser();
+
+function recordComputedDep(pointer: string, keys: ReadonlySet<string>, out: Set<string>): void {
+	if (!pointer.startsWith('/')) {
+		return;
+	}
+	const dep = modelKey(pointer);
+	if (dep && keys.has(dep)) {
+		out.add(dep);
+	}
+}
+
+function collectTemplateDeps(template: string, keys: ReadonlySet<string>, out: Set<string>): void {
+	if (!template.includes('${')) {
+		return;
+	}
+	const walkExpr = (node: unknown): void => {
+		if (Array.isArray(node)) {
+			node.forEach(walkExpr);
+		} else if (node && typeof node === 'object') {
+			const record = node as Record<string, unknown>;
+			if (typeof record.path === 'string') {
+				recordComputedDep(record.path, keys, out);
+			}
+			if (
+				record.call === 'formatString' &&
+				record.args &&
+				typeof record.args === 'object' &&
+				!Array.isArray(record.args) &&
+				typeof (record.args as Record<string, unknown>).value === 'string'
+			) {
+				collectTemplateDeps((record.args as Record<string, unknown>).value as string, keys, out);
+			}
+			Object.values(record).forEach(walkExpr);
+		}
+	};
+	try {
+		walkExpr(expressionParser.parse(template));
+	} catch {
+		// Linear single-pass fallback so many unmatched "${" openings cannot rescan the remaining suffix.
+		let from = 0;
+		while (from < template.length) {
+			const open = template.indexOf('${', from);
+			if (open === -1) {
+				break;
+			}
+			const close = template.indexOf('}', open + 2);
+			if (close === -1) {
+				break;
+			}
+			const block = template.slice(open + 2, close);
+			for (const match of block.matchAll(/(?:^|[^\w/])\/+([^/}\s,)'"]+)/g)) {
+				const dep = match[1]!.replace(/~1/g, '/').replace(/~0/g, '~');
+				if (dep && keys.has(dep)) {
+					out.add(dep);
+				}
+			}
+			from = close + 1;
+		}
+	}
+}
+
+function collectComputedDeps(value: unknown, keys: ReadonlySet<string>, out: Set<string>, inTemplate = false): void {
+	if (typeof value === 'string') {
+		if (inTemplate) {
+			collectTemplateDeps(value, keys, out);
+		}
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			collectComputedDeps(item, keys, out, inTemplate);
+		}
+		return;
+	}
+	if (value && typeof value === 'object') {
+		const record = value as Record<string, unknown>;
+		if (typeof record['@path'] === 'string') {
+			recordComputedDep(record['@path'], keys, out);
+		}
+		const isFormatString =
+			record['@call'] === 'formatString' &&
+			record.args &&
+			typeof record.args === 'object' &&
+			!Array.isArray(record.args);
+		if (isFormatString) {
+			collectComputedDeps((record.args as Record<string, unknown>).value, keys, out, true);
+		}
+		for (const [k, inner] of Object.entries(record)) {
+			if (isFormatString && k === 'args') {
+				for (const [argKey, argVal] of Object.entries(inner as Record<string, unknown>)) {
+					if (argKey !== 'value') {
+						collectComputedDeps(argVal, keys, out, false);
+					}
+				}
+				continue;
+			}
+			collectComputedDeps(inner, keys, out, inTemplate);
+		}
+	}
+}
+
+function orderSeedEntries(values: Record<string, unknown>, loaded: ReadonlySet<string>): Array<[string, unknown]> {
+	const entries = Object.entries(values).filter(([key]) => key !== '' && !loaded.has(key));
+	if (entries.length <= 1) {
+		return entries;
+	}
+	const keys = new Set(entries.map(([key]) => key));
+	const declOrder = new Map<string, number>();
+	const byKey = new Map<string, unknown>();
+	entries.forEach(([key, value], index) => {
+		declOrder.set(key, index);
+		byKey.set(key, value);
+	});
+
+	const depsOf = (key: string): string[] => {
+		const deps = new Set<string>();
+		collectComputedDeps(byKey.get(key), keys, deps);
+		deps.delete(key);
+		return [...deps];
+	};
+
+	let nextIndex = 0;
+	const indexMap = new Map<string, number>();
+	const lowlink = new Map<string, number>();
+	const onStack = new Set<string>();
+	const tarjanStack: string[] = [];
+	const ordered: Array<[string, unknown]> = [];
+
+	interface Frame {
+		key: string;
+		deps: string[];
+		depIdx: number;
+	}
+
+	for (const [startKey] of entries) {
+		if (indexMap.has(startKey)) {
+			continue;
+		}
+		const callStack: Frame[] = [];
+		const enter = (key: string) => {
+			const idx = nextIndex++;
+			indexMap.set(key, idx);
+			lowlink.set(key, idx);
+			tarjanStack.push(key);
+			onStack.add(key);
+			callStack.push({ key, deps: depsOf(key), depIdx: 0 });
+		};
+
+		enter(startKey);
+		while (callStack.length > 0) {
+			const frame = callStack[callStack.length - 1]!;
+			if (frame.depIdx < frame.deps.length) {
+				const dep = frame.deps[frame.depIdx++]!;
+				if (!indexMap.has(dep)) {
+					enter(dep);
+				} else if (onStack.has(dep)) {
+					lowlink.set(frame.key, Math.min(lowlink.get(frame.key)!, indexMap.get(dep)!));
+				}
+			} else {
+				callStack.pop();
+				if (callStack.length > 0) {
+					const parent = callStack[callStack.length - 1]!;
+					lowlink.set(parent.key, Math.min(lowlink.get(parent.key)!, lowlink.get(frame.key)!));
+				}
+				if (lowlink.get(frame.key) === indexMap.get(frame.key)) {
+					const component: string[] = [];
+					while (true) {
+						const member = tarjanStack.pop()!;
+						onStack.delete(member);
+						component.push(member);
+						if (member === frame.key) {
+							break;
+						}
+					}
+					if (component.length > 1) {
+						component.sort((a, b) => declOrder.get(a)! - declOrder.get(b)!);
+					}
+					for (const member of component) {
+						ordered.push([member, byKey.get(member)]);
+					}
+				}
+			}
+		}
+	}
+	return ordered;
+}
+
 /**
- * Sets `initial` (once) or `computed` (on every change) in the model, each
- * key seeing the ones before it. Values are copied: a literal object would
+ * Sets `initial` (once) or `computed` (on every change) in the model, ordered
+ * by dependencies (so builds survive storage engines like chrome.storage.local
+ * that sort object keys alphabetically). Values are copied: a literal object would
  * otherwise be the build's own, and what the viewer enters would write into it.
  * Unchanged values are skipped so live subscribers are not notified again.
  */
@@ -58,10 +247,7 @@ export function seed(root: DataContext, values: Record<string, unknown> | undefi
 	if (!values || typeof values !== 'object' || Array.isArray(values)) {
 		return;
 	}
-	for (const [key, value] of Object.entries(values)) {
-		if (key === '' || loaded.has(key)) {
-			continue;
-		}
+	for (const [key, value] of orderSeedEntries(values, loaded)) {
 		const pointer = `/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`;
 		const next = root.resolveDynamicValue(value) ?? null;
 		if (JSON.stringify(next) !== JSON.stringify(root.dataModel.get(pointer))) {
@@ -158,7 +344,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
 			drawer.problem(`"${pointer}" is loaded by the host, so nothing entered or set can write to it.`);
 		} else if (pointer?.startsWith('/')) {
-			safely(`Setting "${pointer}"`, () => dataModel.set(pointer, value ?? null));
+			safely(`Setting "${pointer}"`, () => dataModel.set(pointer, structuredClone(value ?? null)));
 		} else {
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}
@@ -173,7 +359,32 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 			return undefined;
 		}
 		const context = Object.fromEntries(Object.entries(action!.event!.context ?? {}).map(([key, value]) => [key, at.resolveDynamicValue(value) ?? null]));
-		return { $action: true, capability: binding.call, input: withContext(binding.input ?? {}, context), then: binding.then ?? [], ...(binding.notice ? { notice: binding.notice } : {}), row: row ?? context };
+		if (Array.isArray(binding.steps) && binding.steps.length > 0) {
+			return {
+				$action: true,
+				capability: binding.steps[0]!.call,
+				input: {},
+				steps: binding.steps.map((step) => ({
+					...(step.as ? { as: step.as } : {}),
+					capability: step.call,
+					input: step.input ?? {},
+					...(step.store ? { store: step.store } : {}),
+				})),
+				context,
+				then: binding.then ?? [],
+				...(binding.notice ? { notice: binding.notice } : {}),
+				row: row ?? context,
+			};
+		}
+		return {
+			$action: true,
+			capability: binding.call ?? '',
+			input: withContext(binding.input ?? {}, context),
+			...(binding.store ? { store: binding.store } : {}),
+			then: binding.then ?? [],
+			...(binding.notice ? { notice: binding.notice } : {}),
+			row: row ?? context,
+		};
 	};
 
 	/** A button or row action: a local `set`, or an event's capability call. */

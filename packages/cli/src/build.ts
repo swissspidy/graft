@@ -7,7 +7,7 @@ export interface BuildCommandOptions {
 	surface: string;
 	spec?: string;
 	fixRefs?: boolean;
-	/** Also audit the build's checks for vacuity, audience gaps, and missing host-state assertions (ADR 0023). */
+	/** Also audit the build's checks for vacuity, audience gaps, and missing host-state assertions (ADR 0024). */
 	audit?: boolean;
 }
 

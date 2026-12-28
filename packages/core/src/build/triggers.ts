@@ -74,6 +74,9 @@ export function triggerCallRefusal(trigger: Trigger, capability: string, surface
 	if (!declared || !surface.triggers?.capabilities.includes(capability)) {
 		return 'graft_capability_not_unattended';
 	}
+	if (declared.guards?.userActivation === true) {
+		return 'graft_user_activation_required';
+	}
 	if (!declared.scopes.every((scope) => grant.includes(scope))) {
 		return 'graft_not_granted';
 	}

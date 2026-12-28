@@ -97,7 +97,7 @@ const EXTRACT_SCHEMA: Record<string, unknown> = {
 
 function extractSystem(surface: Surface): string {
 	return [
-		'You extract a valid Graft customization spec from existing legacy host code (ADR 0023).',
+		'You extract a valid Graft customization spec from existing legacy host code (ADR 0024).',
 		'',
 		'Read the legacy code carefully and translate the parts that fit the target surface into a clean, minimal Graft spec in Markdown.',
 		'',
@@ -193,7 +193,7 @@ function normalizeStateContracts(raw: unknown): StateContract[] {
  * Extracts a validated Graft spec from legacy host code (e.g. a WordPress
  * snippet or utility plugin), explicitly reporting any behaviors that fall
  * outside the target surface (`gaps`) and persistent data contracts
- * (`stateContracts`) that regenerated builds must preserve (ADR 0023).
+ * (`stateContracts`) that regenerated builds must preserve (ADR 0024).
  */
 export async function extractSpec(options: ExtractSpecOptions): Promise<ExtractSpecResult> {
 	if (!options.code.trim()) {

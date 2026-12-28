@@ -14,6 +14,7 @@ import {
 import { extensionA2UIFormat } from './a2ui.ts';
 import { guarded, unservable, type GatewayHooks, type Installed, type Perform } from './gateway.ts';
 import { CallError } from './http.ts';
+import { isSafeTriggerId } from './offers.ts';
 
 /**
  * Triggers in the extension (ADR 0010, ADR 0017): a build's scheduled
@@ -82,6 +83,9 @@ export function stateFor(installed: Installed, trigger: string, states: Record<s
 
 /** Why a customization's trigger may not run on this surface now, or undefined when it may. */
 export async function unrunnable(installed: Installed, surface: Surface, id: string): Promise<string | undefined> {
+	if (!isSafeTriggerId(id)) {
+		return `Invalid trigger id "${typeof id === 'string' ? id : ''}".`;
+	}
 	if (!surface.triggers) {
 		return 'This app does not run customizations on their own.';
 	}
@@ -185,42 +189,46 @@ export interface RunOptions extends GatewayHooks {
 
 /** Runs a trigger once through the gateway, and returns the run with the trigger's state after it. */
 export async function runInstalledTrigger(options: RunOptions): Promise<{ run: TriggerRun; state: TriggerState }> {
-	const { installed, surface, now } = options;
-	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, options.trigger) ? installed.build.triggers[options.trigger]! : undefined;
-	if (!trigger) {
-		throw new Error(`It has no trigger "${options.trigger}".`);
+	const { installed, surface, now, trigger: triggerId, perform, state: initialState, subject, dryRun, onDrift, onCall } = options;
+	if (typeof triggerId !== 'string') {
+		throw new Error('Invalid trigger id "".');
 	}
-	const grant = installed.triggerGrants && Object.hasOwn(installed.triggerGrants, options.trigger) ? (installed.triggerGrants[options.trigger] ?? []) : [];
+	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, triggerId) ? installed.build.triggers[triggerId]! : undefined;
+	if (!trigger) {
+		throw new Error(`It has no trigger "${triggerId}".`);
+	}
+	const grant = installed.triggerGrants && Object.hasOwn(installed.triggerGrants, triggerId) ? (installed.triggerGrants[triggerId] ?? []) : [];
 	const declaredManifest =
-		installed.manifest.triggers && Object.hasOwn(installed.manifest.triggers, options.trigger) ? installed.manifest.triggers[options.trigger] : undefined;
-	const handled = new Set(options.state.handled);
+		installed.manifest.triggers && Object.hasOwn(installed.manifest.triggers, triggerId) ? installed.manifest.triggers[triggerId] : undefined;
+	const hooks: GatewayHooks = { ...(onDrift ? { onDrift } : {}), ...(onCall ? { onCall } : {}) };
+	const handled = new Set(initialState.handled);
 	const run = await runTrigger({
-		id: options.trigger,
+		id: triggerId,
 		trigger,
 		limit: triggerLimit(declaredManifest, surface),
 		now,
-		...(options.subject !== undefined ? { subject: options.subject } : {}),
+		...(subject !== undefined ? { subject } : {}),
 		handled,
-		...(options.dryRun ? { dryRun: true } : {}),
+		...(dryRun ? { dryRun: true } : {}),
 		call: (capability, input) => {
 			const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
 			const value = input ?? {};
 			const code = triggerCallRefusal(trigger, capability, surface, grant);
 			const refusal = code
-				? new CallError(code, `"${options.trigger}" may not call "${capability}".`)
+				? new CallError(code, `"${triggerId}" may not call "${capability}".`)
 				: declared && !compileSchema(declared.input as object)(value)
 					? new CallError('graft_invalid_input', `Invalid input for "${capability}".`)
 					: undefined;
-			return guarded(capability, declared, value, refusal, options.perform, options);
+			return guarded(capability, declared, value, refusal, perform, hooks);
 		},
 	});
-	if (options.dryRun) {
-		return { run, state: options.state };
+	if (dryRun) {
+		return { run, state: initialState };
 	}
-	const failures = run.status === 'failed' ? options.state.failures + 1 : 0;
-	const eventRuns = trigger.event ? [...(options.state.eventRuns ?? []).filter((t) => now - t < HOUR), now] : options.state.eventRuns;
+	const failures = run.status === 'failed' ? initialState.failures + 1 : 0;
+	const eventRuns = trigger.event ? [...(initialState.eventRuns ?? []).filter((t) => now - t < HOUR), now] : initialState.eventRuns;
 	const state: TriggerState = {
-		...options.state,
+		...initialState,
 		lastRun: now,
 		...(trigger.schedule ? { nextRun: nextRun(trigger.schedule, now, true) } : {}),
 		...(eventRuns ? { eventRuns } : {}),
@@ -232,7 +240,7 @@ export async function runInstalledTrigger(options: RunOptions): Promise<{ run: T
 }
 
 /** A trigger as the options page shows it, in plain language. */
-export function describeTrigger(installed: Installed, surface: Surface | undefined, id: string): { when: string; limit: number; may: string[] } {
+export function describeTrigger(installed: Pick<Installed, 'build' | 'manifest'>, surface: Surface | undefined, id: string): { when: string; limit: number; may: string[] } {
 	const trigger = installed.build.triggers && Object.hasOwn(installed.build.triggers, id) ? installed.build.triggers[id] : undefined;
 	const declared = installed.manifest.triggers && Object.hasOwn(installed.manifest.triggers, id) ? installed.manifest.triggers[id] : undefined;
 	return {
@@ -272,13 +280,19 @@ export const SAFE_MODE_REASON = 'Safe mode is on: nothing is shown or run.';
  * run started, and for a scheduled or event run, Pause all or its own pause.
  */
 export async function stopReason(peek: Peek, installed: Installed, trigger: string, how: 'schedule' | 'event' | 'manual' | 'dry-run'): Promise<string | undefined> {
+	if (!isSafeTriggerId(trigger)) {
+		return `Invalid trigger id "${typeof trigger === 'string' ? trigger : ''}".`;
+	}
 	// A dry run makes no write, and safe mode leaves dry runs working (ADR 0018); a revocation still stops it.
 	if (how !== 'dry-run' && (await peek('safeMode', false))) {
 		return SAFE_MODE_REASON;
 	}
-	const granted = installed.triggerGrants?.[trigger] ?? [];
-	const current = (await peek<Record<string, Installed>>('customizations', {}))[installed.id];
-	if (!current?.grant || current.specHash !== installed.specHash || !granted.every((scope) => current.triggerGrants?.[trigger]?.includes(scope))) {
+	const granted = installed.triggerGrants && Object.hasOwn(installed.triggerGrants, trigger) ? (installed.triggerGrants[trigger] ?? []) : [];
+	const currentMap = await peek<Record<string, Installed>>('customizations', {});
+	const current = Object.hasOwn(currentMap, installed.id) ? currentMap[installed.id] : undefined;
+	const currentGranted =
+		current?.triggerGrants && Object.hasOwn(current.triggerGrants, trigger) ? current.triggerGrants[trigger] : undefined;
+	if (!current?.grant || current.specHash !== installed.specHash || !granted.every((scope) => currentGranted?.includes(scope))) {
 		return 'Its approval was revoked.';
 	}
 	if ((how === 'schedule' || how === 'event') && ((await peek('triggersPaused', false)) || stateFor(current, trigger, await peek<Record<string, TriggerState>>('triggers', {})).paused)) {
@@ -293,13 +307,13 @@ export async function stopReason(peek: Peek, installed: Installed, trigger: stri
  * revocation is saved, and none of them is saved while a call is starting.
  */
 export function stoppable(exclusive: <T>(step: (peek: Peek) => Promise<T>) => Promise<T>, check: (peek: Peek) => Promise<string | undefined>, perform: Perform): Perform {
-	return (name, capability, input) =>
+	return (name, capability, input, signal, meta) =>
 		exclusive(async (peek) => {
 			const why = await check(peek);
 			if (why) {
 				throw new CallError('graft_trigger_stopped', why);
 			}
-			return perform(name, capability, input);
+			return perform(name, capability, input, signal, meta);
 		});
 }
 

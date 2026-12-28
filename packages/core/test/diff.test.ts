@@ -86,6 +86,39 @@ describe('diffSnapshots', () => {
 		const instanceDiff = diffSnapshots([before], [before, before]);
 		expect(instanceDiff[0]?.kind).toBe('instance-count-changed');
 	});
+
+	it('matches duplicate-label rows without reporting false drift on unchanged snapshots', () => {
+		const duplicateRows = snapshot({
+			tables: [
+				{
+					columns: ['Title', 'Status'],
+					rows: [
+						{
+							label: 'Same title',
+							record: { id: 1, title: 'Same title', status: 'open' },
+							cells: { Title: { text: 'Same title' }, Status: { text: 'open' } },
+							actions: [],
+						},
+						{
+							label: 'Same title',
+							record: { id: 2, title: 'Same title', status: 'done' },
+							cells: { Title: { text: 'Same title' }, Status: { text: 'done' } },
+							actions: [],
+						},
+					],
+				},
+			],
+		});
+
+		expect(diffSnapshots([duplicateRows], [structuredClone(duplicateRows)])).toEqual([]);
+
+		const mutated = structuredClone(duplicateRows);
+		mutated.tables[0]!.rows[1]!.cells!.Status = { text: 'archived' };
+		const changes = diffSnapshots([duplicateRows], [mutated]);
+		expect(changes).toHaveLength(1);
+		expect(changes[0]?.kind).toBe('cells-changed');
+		expect(changes[0]?.detail).toContain('"done" -> "archived"');
+	});
 });
 
 describe('verifyBuild captureSnapshots and differential upgrade oracle', () => {

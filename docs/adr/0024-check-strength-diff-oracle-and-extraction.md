@@ -1,4 +1,4 @@
-# ADR 0023: Check-strength auditing, differential upgrade snapshots, and legacy spec extraction
+# ADR 0024: Check-strength auditing, differential upgrade snapshots, and legacy spec extraction
 
 - Status: Accepted
 - Date: 2026-12-28

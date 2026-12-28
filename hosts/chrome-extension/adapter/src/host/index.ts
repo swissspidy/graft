@@ -23,31 +23,44 @@ export {
 	type CallRecord,
 	type Context,
 	type GatewayHooks,
+	type GatewayOptions,
+	type InputValidator,
 	type Installed,
 	type Mount,
 	type MountRender,
 	type PageContext,
 	type Perform,
+	type PerformMeta,
+	type PreviousApproved,
+	type SiteOfferRef,
+	type StagedUpdate,
+	type StagedUpdateReason,
 } from './gateway.ts';
 export { activityFrom, appendActivity, describeActivity, undoRefusal, worthRecording, ACTIVITY_LIMIT, type Activity, type ActivitySource } from './activity.ts';
-export { undoCall, undoOf, undoProblems, type Undo, type UndoCall, type UndoValue } from './undo.ts';
+export { undoCall, undoOf, undoProblems, validateUndoCall, type Undo, type UndoCall, type UndoValue } from './undo.ts';
 export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstalledTrigger, stateFor, triggerKey, unrunnable, type RunOptions, type TriggerState } from './runner.ts';
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
-export { listTabs, originScopedTabs, tabJson, tabsPerform, type OriginScopeOptions, type Tab, type Tabs } from '../browser/tabs.ts';
+export { listTabs, originScopedTabs, tabJson, tabsPerform, validateChromeInput, type OriginScopeOptions, type ReadingListAddResult, type Tab, type Tabs } from '../browser/tabs.ts';
 export {
 	BUILD_CACHE_LIMIT,
 	buildCacheKey,
 	checkSiteBuildBounds,
 	cleanOfferText,
 	collectBuildLiteralUrls,
+	COMPILE_INTENT_TTL_MS,
 	computeIntegrity,
 	decodeOfferText,
 	fetchOfferBytes,
 	hasUrlCredentials,
+	isLoopbackOrigin,
+	isSafeRecordKey,
+	isSafeTriggerId,
 	isSiteFrom,
 	isTrustworthyOrigin,
 	MAX_BUILD_CACHE_BYTES,
 	MAX_BUNDLE_BYTES,
+	MAX_COMPILE_INTENTS,
+	MAX_INCOGNITO_SITE_INSTALLS,
 	MAX_JSON_DEPTH,
 	MAX_LITERAL_URLS,
 	MAX_OFFER_HREF,
@@ -68,10 +81,13 @@ export {
 	normalizeOfferLinks,
 	OfferError,
 	parseIntegrity,
+	pruneCompileIntents,
 	putBuildCache,
+	putCompileIntent,
 	readBoundedBytes,
 	resolveOfferUrl,
 	sameOrigin,
+	SITE_CACHE_PROMPT_HASH,
 	SITE_CACHE_VERSION,
 	SITE_PREFIX,
 	siteCompilerNotes,
@@ -89,6 +105,7 @@ export {
 	type RawOfferLink,
 	type SriAlgorithm,
 	type SriToken,
+	type StagedCompileIntent,
 } from './offers.ts';
 export { isLandmark, nameOf, proposeSelector, resolveAnchor, roleOf, type Resolved } from './anchor.ts';
 export { chromeDescribers, describers, describersFor } from './describe.ts';

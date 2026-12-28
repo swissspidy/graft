@@ -338,6 +338,9 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 				if (!host.capabilities.includes(trigger.targets.call)) {
 					error('build-trigger-capability', `${path}/targets/call`, `Triggers may not use "${trigger.targets.call}". They may use: ${host.capabilities.join(', ')}.`);
 				}
+				if (capability.guards?.userActivation === true) {
+					error('build-trigger-user-activation', `${path}/targets/call`, `Trigger "${id}" may not read targets from "${trigger.targets.call}", which requires user activation.`);
+				}
 				checkAgainstSchema(capability.input, trigger.targets.input ?? null, `${path}/targets/input`, `Input for "${trigger.targets.call}"`, diagnostics, trigger.targets.input === undefined);
 				itemSchema = listItemSchema(capability.output, trigger.targets.items ?? 'items');
 			}
@@ -355,6 +358,9 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 		} else {
 			if (!host.capabilities.includes(trigger.call)) {
 				error('build-trigger-capability', `${path}/call`, `Triggers may not use "${trigger.call}". They may use: ${host.capabilities.join(', ')}.`);
+			}
+			if (capability.guards?.userActivation === true) {
+				error('build-trigger-user-activation', `${path}/call`, `Trigger "${id}" may not call "${trigger.call}", which requires user activation.`);
 			}
 			checkAgainstSchema(capability.input, trigger.input ?? null, `${path}/input`, `Input for "${trigger.call}"`, diagnostics, trigger.input === undefined);
 		}

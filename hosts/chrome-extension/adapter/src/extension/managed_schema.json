@@ -1,0 +1,15 @@
+{
+	"type": "object",
+	"properties": {
+		"disableSiteOffers": {
+			"type": "boolean",
+			"title": "Disable site-offered customizations",
+			"description": "When true, disables discovery, installation, previewing, and running of site-offered customizations (ADR 0021)."
+		},
+		"safeMode": {
+			"type": "boolean",
+			"title": "Enforce safe mode",
+			"description": "When true, forces Graft safe mode on so no customizations are shown, previewed, or run."
+		}
+	}
+}

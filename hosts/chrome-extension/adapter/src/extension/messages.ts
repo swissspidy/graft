@@ -1,7 +1,8 @@
-import type { Surface, TriggerRun } from '@swissspidy/graft-core';
+import type { Build, Check, Surface, TriggerRun, UpgradeOutcome, UpgradeStep } from '@swissspidy/graft-core';
 import type { ViewNode } from '../host/a2ui.ts';
 import type { Activity } from '../host/activity.ts';
-import type { OfferErrorCode, OfferKind, OfferProblem } from '../host/offers.ts';
+import type { StagedUpdateReason } from '../host/gateway.ts';
+import type { OfferErrorCode, OfferKind, OfferProblem, StagedCompileIntent } from '../host/offers.ts';
 import type { Anchor } from '../host/surface.ts';
 
 /**
@@ -19,9 +20,9 @@ export type ContentMessage =
 	| { type: 'anchor'; slot: string; status: 'moved' | 'broken'; reason: string };
 
 export type PanelMessage =
-	| { type: 'panel-mounts' }
-	| { type: 'panel-render'; id: string; state?: Record<string, unknown> }
-	| { type: 'panel-act'; id: string; key: string; state?: Record<string, unknown> }
+	| { type: 'panel-mounts'; tabId?: number }
+	| { type: 'panel-render'; id: string; tabId?: number; state?: Record<string, unknown> }
+	| { type: 'panel-act'; id: string; key: string; tabId?: number; state?: Record<string, unknown>; userActivated?: boolean }
 	| { type: 'panel-offers'; tabId?: number }
 	| { type: 'panel-offer-add'; tabId: number; kind: OfferKind; url: string; integrity: string };
 
@@ -31,23 +32,83 @@ export interface AuthoringConfig {
 	provider: AuthoringProvider;
 	model: string;
 	apiKey: string;
+	/** Optional trustworthy (https or loopback http) provider API base URL override. */
+	baseUrl?: string;
+}
+
+export interface ManagedPolicy {
+	disableSiteOffers: boolean;
+	safeMode: boolean;
+}
+
+export interface BuildCacheStats {
+	entries: number;
+	bytes: number;
+	limit: number;
+	maxBytes: number;
+}
+
+export interface CustomizationSourceReply {
+	id: string;
+	title: string;
+	source: string;
+	specHash: string;
+	buildHash?: string;
+	origin?: string;
+	buildSource?: 'compiled' | 'bundle';
+	incognito?: boolean;
+	permissions: Array<{ scope: string; title: string }>;
+	criteria: Array<{ id: string; text: string }>;
+	checks: Check[];
+	previousBuild: Build;
+}
+
+export type CheckSiteUpdateReply =
+	| { status: 'up-to-date'; message: string }
+	| { status: 'already-staged'; message: string }
+	| { status: 'update-available'; message: string; offer: { kind: OfferKind; url: string; integrity: string; title?: string }; tabId: number }
+	| { status: 'staged' | 'pending'; message: string; id: string; title: string; cached: boolean }
+	| { status: 'needs-compile'; message: string; compileToken: string; title: string; origin: string }
+	| { status: 'needs-visit'; message: string };
+
+export interface UpgradeCustomizationReply {
+	outcome: UpgradeOutcome;
+	grantPreserved: boolean;
+	staged?: boolean;
+	needsRegenerate?: boolean;
+	extraScopes?: string[];
+	extraTriggerScopes?: Record<string, string[]>;
+	changes: string[];
+	path: UpgradeStep[];
 }
 
 export type OptionsMessage =
 	| { type: 'list' }
 	| { type: 'surfaces' }
 	| { type: 'install-bundle'; bundle: unknown }
-	| { type: 'remove'; id: string }
+	| { type: 'remove'; id: string; incognito?: boolean }
 	| { type: 'authoring-config' }
 	| { type: 'save-authoring-config'; config: Partial<AuthoringConfig> }
-	| { type: 'approve'; id: string; specHash?: string; buildHash?: string }
-	| { type: 'revoke'; id: string }
+	| { type: 'approve'; id: string; specHash?: string; buildHash?: string; persistLoopback?: boolean; incognito?: boolean }
+	| { type: 'revoke'; id: string; incognito?: boolean }
 	| { type: 'activity' }
 	| { type: 'undo'; entry: string }
 	| { type: 'trigger'; id: string; trigger: string; op: 'pause' | 'resume' | 'run' | 'dry-run' }
 	| { type: 'pause-all'; paused: boolean }
 	| { type: 'safe-mode'; on: boolean }
-	| { type: 'preview'; id: string; on: boolean };
+	| { type: 'preview'; id: string; on: boolean; incognito?: boolean }
+	| { type: 'get-compile-intent'; token: string }
+	| { type: 'discard-compile-intent'; token: string }
+	| { type: 'commit-site-compile'; token: string; bundle: unknown }
+	| { type: 'get-customization-source'; id: string; incognito?: boolean }
+	| { type: 'rebuild-site-customization'; id: string; incognito?: boolean; bundle?: unknown; useCache?: boolean }
+	| { type: 'approve-staged'; id: string; specHash: string; buildHash: string; persistLoopback?: boolean; incognito?: boolean }
+	| { type: 'discard-staged'; id: string; incognito?: boolean }
+	| { type: 'rollback'; id: string; incognito?: boolean }
+	| { type: 'check-site-update'; id: string; incognito?: boolean; stage?: boolean }
+	| { type: 'upgrade-customization'; id: string; incognito?: boolean; bundle?: unknown; expectedSpecHash?: string; expectedBuildHash?: string }
+	| { type: 'build-cache-stats' }
+	| { type: 'clear-build-cache' };
 
 export type PageMessage = PanelMessage | OptionsMessage;
 
@@ -68,6 +129,18 @@ export interface PanelInfo {
 	origin?: string;
 	/** Content hash of the verified build currently mounted, so views reset if replaced. */
 	buildHash?: string;
+	/** True for ephemeral private-window site installs. */
+	incognito?: boolean;
+	/** Whether the grant is session-only (loopback default / incognito) or persistent. */
+	grantScope?: 'persistent' | 'session';
+	/** True when an update is staged waiting for review on the options page. */
+	hasStagedUpdate?: boolean;
+}
+
+export interface PanelMountsReply {
+	/** Origin of the active web tab, if any (for partitioning "This site" vs "Other sites"). */
+	activeOrigin?: string;
+	mounts: PanelInfo[];
 }
 
 /** A `<link rel="graft-spec|graft-bundle">` discovered on the active page (ADR 0021). */
@@ -77,8 +150,8 @@ export interface SiteOfferInfo {
 	integrity: string;
 	title?: string;
 	error?: OfferProblem;
-	/** Whether this exact offer is already added for this origin. */
-	installed?: { id: string; status: 'pending' | 'approved' };
+	/** Whether this offer (or an earlier/staged version of it) is already added for this origin. */
+	installed?: { id: string; status: 'pending' | 'approved' | 'update-available' | 'staged'; hasStaged?: boolean };
 }
 
 export interface PanelOffersReply {
@@ -87,6 +160,8 @@ export interface PanelOffersReply {
 	offers: SiteOfferInfo[];
 	/** True when safe mode suppresses site-offer discovery and installation. */
 	safeMode?: boolean;
+	/** True when enterprise managed policy disables site-offered customizations. */
+	policyDisabled?: boolean;
 	/** True when the extension needs `activeTab` (toolbar click) to inspect this tab. */
 	needsPermission?: boolean;
 	/** Whether an AI provider API key is configured (boolean only; never the key). */
@@ -101,7 +176,9 @@ export interface PanelOfferAddReply {
 	specHash: string;
 	buildSource: 'compiled' | 'bundle';
 	cached: boolean;
-	status: 'pending' | 'already-pending' | 'already-approved';
+	status: 'pending' | 'already-pending' | 'already-approved' | 'staged' | 'needs-compile';
+	/** Short-lived `storage.session` token opened on `options.html?compileOffer=<token>` on cache miss. */
+	compileToken?: string;
 }
 
 export interface RenderReply {
@@ -127,6 +204,41 @@ export interface ListedTrigger {
 	nextRun?: string;
 }
 
+export interface ListedStagedTrigger {
+	id: string;
+	/** "every day", in words. */
+	when: string;
+	limit: number;
+	/** Scopes and plain-language descriptions that approving this staged update grants to the trigger. */
+	permissions: Array<{ scope: string; title: string }>;
+	/** Plain-language descriptions (matches `ListedTrigger.may`). */
+	may: string[];
+}
+
+export interface ListedStaged {
+	title: string;
+	specHash: string;
+	buildHash?: string;
+	buildSource: 'compiled' | 'bundle';
+	reason: StagedUpdateReason;
+	stagedAt: string;
+	permissions: Array<{ scope: string; title: string }>;
+	/** Browser optional_permissions required by the staged update's scopes. */
+	optionalPermissions?: string[];
+	/** Subset of `optionalPermissions` not yet granted by the browser. */
+	missingOptionalPermissions?: string[];
+	/** Present when the staged update declares or implements any triggers, so humans review trigger permissions before approving. */
+	triggers?: ListedStagedTrigger[];
+	criteria: Array<{ text: string; checks: string[] }>;
+}
+
+export interface ListedUpgrade {
+	reason: 'outdated-format' | 'surface-changed';
+	canAutoReverify: boolean;
+	changes: string[];
+	summary: string;
+}
+
 /** A customization as the options page lists it. */
 export interface Listed {
 	id: string;
@@ -141,14 +253,34 @@ export interface Listed {
 	origin?: string;
 	/** For a site-offered customization: compiled locally from the spec, or a site-supplied bundle. */
 	buildSource?: 'compiled' | 'bundle';
+	/** True when a matching locally compiled build already exists in `buildCache` (for explicit user choice, never silent swap). */
+	hasCachedCompiled?: boolean;
+	/** Whether the grant is session-only (loopback default / incognito) or persistent. */
+	grantScope?: 'persistent' | 'session';
+	/** True when installed inside a private/incognito window (session-only). */
+	incognito?: boolean;
+	/** True when `origin` is a loopback origin (`127.0.0.0/8`, `localhost`, `[::1]`). */
+	loopback?: boolean;
 	slot: string;
 	permissions: Array<{ scope: string; title: string }>;
+	/** Browser optional_permissions required by this customization's scopes. */
+	optionalPermissions?: string[];
+	/** Subset of `optionalPermissions` not yet granted by the browser. */
+	missingOptionalPermissions?: string[];
 	criteria: Array<{ text: string; checks: string[] }>;
 	approved: boolean;
 	/** Why it is not served, if it is not. */
 	blocked?: string;
 	/** For a verified customization waiting for approval: what a preview would read, for how long, and until when it runs if it does. */
 	preview?: { reads: string[]; minutes: number; until?: string };
+	/** Pending update staged alongside an approved customization (ADR 0021 Q10). */
+	staged?: ListedStaged;
+	/** True when a previous approved version is available for one-step rollback. */
+	hasPrevious?: boolean;
+	previousTitle?: string;
+	previousBuildSource?: 'compiled' | 'bundle';
+	/** Present when the installed build needs an ADR 0019 format upgrade or surface-hash upgrade. */
+	upgrade?: ListedUpgrade;
 	triggers: ListedTrigger[];
 	/** Who its triggers act as, in words. */
 	identity?: string;
@@ -171,6 +303,8 @@ export interface ActivityReply {
 	runs: RunRecord[];
 	paused: boolean;
 	safeMode: boolean;
+	/** Managed enterprise policy currently enforced by the browser, if any. */
+	policy?: ManagedPolicy;
 }
 
 /** What the service worker noticed about the app drifting from its surface. */
@@ -197,6 +331,18 @@ export interface OptionsReplies {
 	'pause-all': null;
 	'safe-mode': null;
 	preview: null;
+	'get-compile-intent': StagedCompileIntent | null;
+	'discard-compile-intent': null;
+	'commit-site-compile': PanelOfferAddReply;
+	'get-customization-source': CustomizationSourceReply;
+	'rebuild-site-customization': { id: string; title: string; status: 'updated' | 'staged' };
+	'approve-staged': null;
+	'discard-staged': null;
+	rollback: null;
+	'check-site-update': CheckSiteUpdateReply;
+	'upgrade-customization': UpgradeCustomizationReply;
+	'build-cache-stats': BuildCacheStats;
+	'clear-build-cache': { cleared: number };
 }
 
 export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferErrorCode };

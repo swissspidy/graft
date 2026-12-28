@@ -93,7 +93,7 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 	// What triggers rely on: that the host still lets them use their capabilities, and their events.
 	if (triggers) {
 		for (const name of triggers.capabilities) {
-			if (Object.hasOwn(to.capabilities, name) && !to.triggers?.capabilities.includes(name)) {
+			if (Object.hasOwn(to.capabilities, name) && (!to.triggers?.capabilities.includes(name) || to.capabilities[name]?.guards?.userActivation === true)) {
 				const existing = changes.find((c) => c.kind === 'capability' && c.symbol === name);
 				if (!existing) {
 					add({ kind: 'capability', symbol: name, change: 'changed' });

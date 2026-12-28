@@ -98,11 +98,14 @@ function extractViewedRoles(check: Check): string[] {
 }
 
 function hasHostStateExpectation(check: Check): boolean {
-	return check.expect.some((expectation) => Object.keys(expectation).some((key) => !VIEW_EXPECTATION_KEYS.has(key)));
+	return check.expect.some((expectation) => {
+		const keys = Object.keys(expectation);
+		return keys.length > 0 && !keys.some((key) => VIEW_EXPECTATION_KEYS.has(key));
+	});
 }
 
 /**
- * Audits a spec's checks for common verification blind spots (ADR 0023):
+ * Audits a spec's checks for common verification blind spots (ADR 0024):
  *
  * - `checks-suite-vacuous` (error): every check in the suite passes trivially
  *   on an empty/unmounted surface, so a blank build would pass verification.

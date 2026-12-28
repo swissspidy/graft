@@ -31,6 +31,8 @@ export const MINIMUM_FIREFOX = '140.0';
  * is enforced with no policy allowed: any string written to an HTML or
  * script sink throws.
  */
+const CHROME_ONLY_OPTIONAL_PERMISSIONS = new Set(['readingList']);
+
 export function extensionManifest(surfaces: Surface[], version: string, options?: string | ManifestOptions): Record<string, unknown> {
 	const opts: ManifestOptions = typeof options === 'string' ? { versionName: options } : (options ?? {});
 	const target: ExtensionTarget = opts.target ?? 'chrome';
@@ -40,6 +42,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 	const origins = new Set<string>();
 	const pages = new Set<string>();
 	const permissions = new Set<string>(['storage']);
+	const optionalPermissions = new Set<string>();
 	const browserSurface = surfaces.find((surface) => surface.host === CHROME);
 	for (const surface of surfaces.filter((s) => s.host === HOST)) {
 		const model = appModel(surface);
@@ -51,7 +54,16 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		}
 	}
 	if (browserSurface) {
-		Object.values(browserModel(browserSurface).permissions).flat().forEach((permission) => permissions.add(permission));
+		const model = browserModel(browserSurface);
+		Object.values(model.permissions).flat().forEach((permission) => permissions.add(permission));
+		Object.values(model.optionalPermissions ?? {})
+			.flat()
+			.forEach((permission) => {
+				if (target !== 'firefox' || !CHROME_ONLY_OPTIONAL_PERMISSIONS.has(permission)) {
+					optionalPermissions.add(permission);
+				}
+			});
+		optionalPermissions.add('nativeMessaging');
 		// On-demand discovery of site-offered <link rel="graft-spec|graft-bundle"> tags (ADR 0021), without <all_urls>.
 		permissions.add('activeTab');
 		permissions.add('scripting');
@@ -69,7 +81,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		...(target === 'chrome' && opts.versionName ? { version_name: opts.versionName } : {}),
 		description: 'Customizations for web apps you use and for your browser, verified against their acceptance criteria.',
 		...(target === 'chrome'
-			? { minimum_chrome_version: MINIMUM_CHROME_EXTENSION }
+			? { minimum_chrome_version: MINIMUM_CHROME_EXTENSION, storage: { managed_schema: 'managed_schema.json' } }
 			: {
 					browser_specific_settings: {
 						gecko: {
@@ -81,6 +93,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 					},
 				}),
 		permissions: [...permissions].sort(),
+		...(optionalPermissions.size > 0 ? { optional_permissions: [...optionalPermissions].sort() } : {}),
 		host_permissions: [...origins].sort(),
 		background: target === 'firefox' ? { scripts: ['background.js'], type: 'module' } : { service_worker: 'background.js', type: 'module' },
 		...(pages.size > 0 ? { content_scripts: [{ matches: [...pages].sort(), js: ['content.js'], run_at: 'document_idle', all_frames: false }] } : {}),

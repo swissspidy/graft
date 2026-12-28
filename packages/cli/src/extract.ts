@@ -14,7 +14,7 @@ export interface ExtractCommandOptions {
 /**
  * Extracts a validated Graft spec from a legacy source file (e.g. a WordPress
  * snippet or plugin file), reporting any persistent state contracts and
- * behaviors outside the target surface (ADR 0023).
+ * behaviors outside the target surface (ADR 0024).
  */
 export async function extractFile(file: string, options: ExtractCommandOptions): Promise<ExtractSpecResult> {
 	const surface = await loadSurface(options.surface);

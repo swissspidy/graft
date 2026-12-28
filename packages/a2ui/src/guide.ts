@@ -40,6 +40,8 @@ Components (every component also takes "visible": <boolean value>; false hides i
 - Any component may take "@accessibility": {"label": <string value>, "description": <string value>} for assistive technologies, e.g. a Button whose label is not enough on its own.
 - Table {"rows": {"@path": "/<source>/items"}, "fields": [{"id": "<relative JSON Pointer into the row, e.g. author/name>", "label": "<column label>", "type": "string"|"user"|"datetime"|"integer"|"boolean", "primary": true for the row label}], "rowActions": [{"id": "<action id>", "label": "...", "variant": "primary"|"default", "visible": <boolean value in the row's scope>, "action": {"event": {"name": "<event>", "context": {"id": {"@path": "id"}}}}}], "empty": "<text when there are no rows>"}. A field may compute its value in the row's scope with "value": <value>, and its mark with "tone": <"success"|"warning"|"error"|"info" value>; "id" then just names it.
 
-Events: a button or row action sends an event with its resolved context; "events" binds each event name to a capability call:
-{"call": "<capability>", "input": <JSON where {"$context": "<key>"} is replaced by the event's context value>, "then": ["refresh:<source>" | "remove-row:<source>" | "reload:page"], "notice": "<text shown after it succeeded>"}.
-An event has no other effect: only capabilities change anything.`;
+Events: a button or row action sends an event with its resolved context; "events" binds each event name to either a single capability call:
+{"call": "<capability>", "input": <JSON where {"$context": "<key>"} is replaced by the event's context value>, "store": "</local/pointer (optional: writes the call output into local UI state)>", "then": ["refresh:<source>" | "remove-row:<source>" | "reload:page"], "notice": "<text shown after it succeeded>"}
+or a bounded sequence of 1 to 5 sequential calls (for example reading active-page context and summarizing it on one click):
+{"steps": [{"as": "<alias>", "call": "<capability>", "input": <JSON with {"$context": "<key>"} or {"$step": "<earlierAlias>.<path>"}>, "store": "</local/pointer>"}], "then": [...], "notice": "..."}.
+"store" cannot overwrite /slot or a data source. An event has no other effect: only capabilities change anything.`;

@@ -1,0 +1,561 @@
+{
+	"graft": 1,
+	"kind": "customization",
+	"title": "Reading digest",
+	"spec": {
+		"source": "---\ngraft: 1\nid: reading-digest\nhost: chrome\nmount:\n  slot: side-panel\n  title: Reading digest\npermissions:\n  - tabs:read\n  - presence:read\n  - page_context:read\n  - ai:read\n  - reading_list:write\n---\n\n# Reading digest\n\nHelps you summarize the active page on this site using your own configured AI\nprovider and save it to your browser reading list. Summarization only runs when\nyou click **Summarize page**, never passively on load or during a preview, and\nreports your quantized presence bucket alongside the summary. Saving to the\nreading list is undoable from the extension's activity log.\n\n## Acceptance criteria\n\n- Shows the most recently active page title, or \"No open pages\" when no tab is open {#current-page}\n- \"Summarize page\" summarizes the active page and displays the summary, bullet points, and quantized presence bucket {#summarize}\n- \"Save to reading list\" adds the current page to the browser reading list {#save-reading-list}\n- When no tab is open, \"Save to reading list\" is not available {#empty}\n\n## Out of scope\n\n- Running AI summarization automatically on page load or during a preview\n- Sending browser history or tabs from other sites to the AI provider\n",
+		"manifest": {
+			"graft": 1,
+			"id": "reading-digest",
+			"host": "chrome",
+			"mount": {
+				"slot": "side-panel",
+				"title": "Reading digest"
+			},
+			"permissions": [
+				"tabs:read",
+				"presence:read",
+				"page_context:read",
+				"ai:read",
+				"reading_list:write"
+			]
+		},
+		"hash": "sha256:33aa1ee7723b436dde04e1315aa40d78e0980e29300907582f50bb2bfe7e3641"
+	},
+	"builds": [
+		{
+			"build": {
+				"graft": 1,
+				"spec": {
+					"id": "reading-digest",
+					"hash": "sha256:33aa1ee7723b436dde04e1315aa40d78e0980e29300907582f50bb2bfe7e3641"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:8f610311100480afa1f39d8b3db62a7bee2ad3edcf6c1a1b947ad1280091a4cb"
+				},
+				"mount": {
+					"slot": "side-panel",
+					"title": "Reading digest"
+				},
+				"data": {
+					"open_tabs": {
+						"call": "tabs.list",
+						"input": {}
+					}
+				},
+				"ui": {
+					"protocol": "a2ui/v1.0",
+					"catalogId": "graft:browser",
+					"initial": {
+						"digest": {
+							"summary": "",
+							"bullets": []
+						},
+						"presence": {
+							"bucket": ""
+						}
+					},
+					"computed": {
+						"sorted_tabs": {
+							"@call": "sort",
+							"args": {
+								"items": {
+									"@path": "/open_tabs/tabs"
+								},
+								"by": "lastUsed",
+								"descending": true
+							}
+						},
+						"tab_count": {
+							"@call": "count",
+							"args": {
+								"value": {
+									"@path": "/sorted_tabs"
+								}
+							}
+						},
+						"has_tab": {
+							"@call": "greaterThan",
+							"args": {
+								"a": {
+									"@path": "/tab_count"
+								},
+								"b": 0
+							}
+						},
+						"no_tabs": {
+							"@call": "equals",
+							"args": {
+								"a": {
+									"@path": "/tab_count"
+								},
+								"b": 0
+							}
+						},
+						"has_digest": {
+							"@call": "notEquals",
+							"args": {
+								"a": {
+									"@path": "/digest/summary"
+								},
+								"b": ""
+							}
+						},
+						"bullet_text": {
+							"@call": "join",
+							"args": {
+								"values": {
+									"@path": "/digest/bullets"
+								},
+								"separator": " • "
+							}
+						}
+					},
+					"components": [
+						{
+							"id": "root",
+							"component": "Column",
+							"children": [
+								"heading",
+								"page_title",
+								"empty_text",
+								"actions_row",
+								"digest_card"
+							]
+						},
+						{
+							"id": "heading",
+							"component": "Text",
+							"text": "## Reading digest",
+							"variant": "body"
+						},
+						{
+							"id": "page_title",
+							"component": "Text",
+							"visible": {
+								"@path": "/has_tab"
+							},
+							"text": {
+								"@path": "/sorted_tabs/0/title"
+							},
+							"variant": "caption"
+						},
+						{
+							"id": "empty_text",
+							"component": "Text",
+							"visible": {
+								"@path": "/no_tabs"
+							},
+							"text": "No open pages",
+							"variant": "body"
+						},
+						{
+							"id": "actions_row",
+							"component": "Row",
+							"children": [
+								"summarize_btn",
+								"save_btn"
+							]
+						},
+						{
+							"id": "summarize_btn",
+							"component": "Button",
+							"actionId": "summarize",
+							"child": "summarize_label",
+							"variant": "primary",
+							"visible": {
+								"@call": "and",
+								"args": {
+									"values": [
+										{
+											"@path": "/has_tab"
+										},
+										{
+											"@call": "can",
+											"args": {
+												"scope": "page_context:read"
+											}
+										},
+										{
+											"@call": "can",
+											"args": {
+												"scope": "ai:read"
+											}
+										},
+										{
+											"@call": "can",
+											"args": {
+												"scope": "presence:read"
+											}
+										}
+									]
+								}
+							},
+							"action": {
+								"event": {
+									"name": "summarize_page"
+								}
+							}
+						},
+						{
+							"id": "summarize_label",
+							"component": "Text",
+							"text": "Summarize page",
+							"variant": "body"
+						},
+						{
+							"id": "save_btn",
+							"component": "Button",
+							"actionId": "save_reading_list",
+							"child": "save_label",
+							"variant": "default",
+							"visible": {
+								"@call": "and",
+								"args": {
+									"values": [
+										{
+											"@path": "/has_tab"
+										},
+										{
+											"@call": "can",
+											"args": {
+												"scope": "reading_list:write"
+											}
+										}
+									]
+								}
+							},
+							"action": {
+								"event": {
+									"name": "save_reading_list",
+									"context": {
+										"title": {
+											"@path": "/sorted_tabs/0/title"
+										},
+										"url": {
+											"@path": "/sorted_tabs/0/url"
+										}
+									}
+								}
+							}
+						},
+						{
+							"id": "save_label",
+							"component": "Text",
+							"text": "Save to reading list",
+							"variant": "body"
+						},
+						{
+							"id": "digest_card",
+							"component": "Card",
+							"visible": {
+								"@path": "/has_digest"
+							},
+							"child": "digest_col"
+						},
+						{
+							"id": "digest_col",
+							"component": "Column",
+							"children": [
+								"digest_presence",
+								"digest_summary",
+								"digest_bullets"
+							]
+						},
+						{
+							"id": "digest_presence",
+							"component": "Text",
+							"text": {
+								"@call": "formatString",
+								"args": {
+									"value": "Presence: ${/presence/bucket}"
+								}
+							},
+							"variant": "caption"
+						},
+						{
+							"id": "digest_summary",
+							"component": "Text",
+							"text": {
+								"@path": "/digest/summary"
+							},
+							"variant": "body"
+						},
+						{
+							"id": "digest_bullets",
+							"component": "Text",
+							"text": {
+								"@path": "/bullet_text"
+							},
+							"variant": "caption"
+						}
+					]
+				},
+				"events": {
+					"summarize_page": {
+						"steps": [
+							{
+								"as": "page",
+								"call": "page.context",
+								"input": {}
+							},
+							{
+								"as": "presence",
+								"call": "idle.state",
+								"input": {
+									"thresholdBucket": "5m"
+								},
+								"store": "/presence"
+							},
+							{
+								"as": "digest",
+								"call": "ai.summarize",
+								"input": {
+									"text": {
+										"$step": "page.description"
+									},
+									"instruction": "Summarize this page concisely for a reader.",
+									"format": "bullets",
+									"maxBullets": 3
+								},
+								"store": "/digest"
+							}
+						],
+						"notice": "Digest ready."
+					},
+					"save_reading_list": {
+						"call": "reading-list.add",
+						"input": {
+							"title": {
+								"$context": "title"
+							},
+							"url": {
+								"$context": "url"
+							}
+						},
+						"notice": "Saved to reading list."
+					}
+				},
+				"checks": [
+					{
+						"criterion": "current-page",
+						"view_as": "you",
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Older Article",
+									"url": "https://fieldnotes.example/older",
+									"unused_days": 3
+								},
+								{
+									"title": "Adaptive Reading Digest",
+									"url": "https://fieldnotes.example/digest",
+									"active": true,
+									"unused_days": 0
+								}
+							]
+						},
+						"expect": [
+							{
+								"text": "Adaptive Reading Digest"
+							},
+							{
+								"action": "summarize",
+								"available": true
+							},
+							{
+								"action": "save_reading_list",
+								"available": true
+							}
+						]
+					},
+					{
+						"criterion": "summarize",
+						"view_as": "you",
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Adaptive Reading Digest",
+									"url": "https://fieldnotes.example/digest",
+									"active": true
+								}
+							],
+							"idle": {
+								"state": "idle",
+								"bucket": "5-15m"
+							},
+							"page_context": {
+								"title": "Adaptive Reading Digest",
+								"url": "https://fieldnotes.example/digest?ref=newsletter",
+								"description": "Graft runs declarative customizations behind capability gateways without generated JavaScript.",
+								"headings": [
+									"Adaptive Reading Digest"
+								]
+							},
+							"ai_summarize": [
+								{
+									"contains": "capability gateways",
+									"summary": "Declarative customizations run through guarded capability gateways.",
+									"bullets": [
+										"Zero generated JavaScript",
+										"Bounded user-LLM capabilities"
+									]
+								}
+							]
+						},
+						"steps": [
+							{
+								"action": "summarize"
+							}
+						],
+						"expect": [
+							{
+								"text": "Declarative customizations run through guarded capability gateways."
+							},
+							{
+								"text": "Zero generated JavaScript"
+							},
+							{
+								"text": "Presence: 5-15m"
+							}
+						]
+					},
+					{
+						"criterion": "save-reading-list",
+						"view_as": "you",
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "Adaptive Reading Digest",
+									"url": "https://fieldnotes.example/digest",
+									"active": true
+								}
+							],
+							"reading_list": []
+						},
+						"steps": [
+							{
+								"action": "save_reading_list"
+							}
+						],
+						"expect": [
+							{
+								"reading_list": [
+									"Adaptive Reading Digest"
+								]
+							}
+						]
+					},
+					{
+						"criterion": "empty",
+						"view_as": "you",
+						"fixtures": {
+							"tabs": []
+						},
+						"expect": [
+							{
+								"text": "No open pages"
+							},
+							{
+								"action": "summarize",
+								"available": false
+							},
+							{
+								"action": "save_reading_list",
+								"available": false
+							}
+						]
+					}
+				],
+				"refs": {
+					"slot": "side-panel",
+					"capabilities": [
+						"ai.summarize",
+						"idle.state",
+						"page.context",
+						"reading-list.add",
+						"tabs.list"
+					],
+					"scopes": [
+						"ai:read",
+						"page_context:read",
+						"presence:read",
+						"reading_list:write",
+						"tabs:read"
+					],
+					"catalog": {
+						"Button": [
+							"action",
+							"actionId",
+							"child",
+							"variant",
+							"visible"
+						],
+						"Card": [
+							"child",
+							"visible"
+						],
+						"Column": [
+							"children"
+						],
+						"Row": [
+							"children"
+						],
+						"Text": [
+							"text",
+							"variant",
+							"visible"
+						]
+					}
+				},
+				"provenance": {
+					"compiler": "graft/0.1",
+					"strategy": "handwritten"
+				}
+			},
+			"verification": {
+				"passed": true,
+				"build": "sha256:c86c4273c1d5e46f901a504cdd308fee92ef11f979527a2847fe921e08ef1ef6",
+				"spec": {
+					"id": "reading-digest",
+					"hash": "sha256:33aa1ee7723b436dde04e1315aa40d78e0980e29300907582f50bb2bfe7e3641"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:8f610311100480afa1f39d8b3db62a7bee2ad3edcf6c1a1b947ad1280091a4cb"
+				},
+				"results": [
+					{
+						"criterion": "current-page",
+						"check": 0,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "summarize",
+						"check": 1,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "save-reading-list",
+						"check": 2,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "empty",
+						"check": 3,
+						"passed": true,
+						"failures": []
+					}
+				],
+				"unchecked": [],
+				"verifiedAt": "2026-12-28T01:27:54.149Z"
+			}
+		}
+	]
+}

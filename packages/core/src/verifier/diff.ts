@@ -1,6 +1,6 @@
 import { canonicalJson } from '../surface/hash.ts';
 import type { Verification } from './run.ts';
-import { allActions, type Snapshot } from './snapshot.ts';
+import { allActions, type Snapshot, type SnapshotRow } from './snapshot.ts';
 
 export type SnapshotChangeKind =
 	| 'instance-count-changed'
@@ -64,7 +64,7 @@ function uniqueTexts(snapshot: Snapshot): string[] {
 
 /**
  * Compares the semantic snapshots rendered by an incumbent build against a
- * candidate build on the same fixtures (ADR 0023). Captures unasserted visual
+ * candidate build on the same fixtures (ADR 0024). Captures unasserted visual
  * and behavioral drift (column changes, row ordering, cell formatting, added
  * or removed actions, inputs, and visible text) even when frozen checks pass.
  */
@@ -116,10 +116,30 @@ export function diffSnapshots(before: Snapshot[], after: Snapshot[]): SnapshotCh
 				});
 			}
 
-			const afterByLabel = new Map(atTable.rows.map((row) => [row.label, row]));
-			const cellDiffs: string[] = [];
+			// Match rows without collapsing duplicate labels: consume exact cell matches first, then pair remaining same-label rows in order.
+			const afterByLabel = new Map<string, SnapshotRow[]>();
+			for (const row of atTable.rows) {
+				const bucket = afterByLabel.get(row.label) ?? [];
+				bucket.push(row);
+				afterByLabel.set(row.label, bucket);
+			}
+			const unmatched: SnapshotRow[] = [];
 			for (const row of bt.rows) {
-				const matched = afterByLabel.get(row.label);
+				const bucket = afterByLabel.get(row.label);
+				if (!bucket || bucket.length === 0) {
+					continue;
+				}
+				const targetCells = canonicalJson(row.cells ?? {});
+				const exactIndex = bucket.findIndex((candidate) => canonicalJson(candidate.cells ?? {}) === targetCells);
+				if (exactIndex !== -1) {
+					bucket.splice(exactIndex, 1);
+				} else {
+					unmatched.push(row);
+				}
+			}
+			const cellDiffs: string[] = [];
+			for (const row of unmatched) {
+				const matched = afterByLabel.get(row.label)?.shift();
 				if (!matched) {
 					continue;
 				}
@@ -194,7 +214,7 @@ export function diffSnapshots(before: Snapshot[], after: Snapshot[]): SnapshotCh
 /**
  * Compares baseline verification snapshots (from an incumbent build) against
  * candidate verification snapshots (from an upgraded build) for every shared
- * check that captured snapshots (ADR 0023).
+ * check that captured snapshots (ADR 0024).
  */
 export function diffVerifications(baseline: Verification, candidate: Verification): UpgradeDrift {
 	const baselineByKey = new Map(baseline.results.map((r) => [`${r.criterion}#${r.check}`, r]));

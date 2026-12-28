@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useReducer } from 'react';
 import { ComponentContext, DataContext, type ComponentApi } from '@a2ui/web_core/v1_0';
-import { createGraftCatalog, PROTOCOL_VERSION, seed, tableField, truthy, withContext, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
+import { createGraftCatalog, PROTOCOL_VERSION, seed, tableField, truthy, withContext, writesLoaded, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
 import { A2UIProcessor, A2UIRenderer, implementComponents, toText, wordPressViews, type ActionMessage, type View, type ViewProps } from '@swissspidy/a2ui-wp';
 import type { UiRootProps } from '@graft/renderer-react';
 import type { Field } from '../cells.ts';
@@ -25,6 +25,18 @@ import { Table as GraftTable } from './table.tsx';
  */
 
 export const surfaceId = 'graft';
+
+const UNSAFE_POINTER_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasUnsafePointerSegment = (pointer: string): boolean =>
+	pointer.split('/').some((seg) => seg !== '' && UNSAFE_POINTER_SEGMENTS.has(seg.replace(/~1/g, '/').replace(/~0/g, '~')));
+
+/** Stores an event output in local UI state, blocking host-loaded keys and prototype segments. */
+export function applyStore(processor: A2UIProcessor, loaded: ReadonlySet<string>, pointer: string, value: unknown): void {
+	if (!pointer.startsWith('/') || writesLoaded(pointer, loaded) || hasUnsafePointerSegment(pointer)) {
+		return;
+	}
+	processor.processMessage({ version: PROTOCOL_VERSION, updateDataModel: { surfaceId, path: pointer, value: value ?? null } });
+}
 
 interface RowAction {
 	id: string;
@@ -185,21 +197,48 @@ export function A2UIRoot({ build: raw, data, slot, can, invoke }: UiRootProps) {
 
 	// An action event: the capability call it is bound to, run through GraftRoot's invoke.
 	const onAction = async ({ action }: ActionMessage) => {
-		const binding = build.events[action.name];
+		const binding = Object.hasOwn(build.events, action.name) ? build.events[action.name] : undefined;
 		if (!binding) {
 			console.warn(`Graft: the action event "${action.name}" is not bound.`);
 			return;
 		}
 		const context = (action.context ?? {}) as Record<string, unknown>;
-		await invoke({
-			$action: true,
-			capability: binding.call,
-			input: withContext(binding.input ?? {}, context),
-			then: binding.then ?? [],
-			...(binding.notice ? { notice: binding.notice } : {}),
-			// remove-row matches by id; the event's context carries it.
-			row: context,
-		});
+		const loaded = new Set(['slot', ...Object.keys(build.data ?? {}), ...Object.keys(data)]);
+		const onStore = (pointer: string, value: unknown) => applyStore(processor, loaded, pointer, value);
+		if (Array.isArray(binding.steps) && binding.steps.length > 0) {
+			await invoke(
+				{
+					$action: true,
+					capability: binding.steps[0]!.call,
+					input: {},
+					steps: binding.steps.map((step) => ({
+						...(step.as ? { as: step.as } : {}),
+						capability: step.call,
+						input: step.input ?? {},
+						...(step.store ? { store: step.store } : {}),
+					})),
+					context,
+					then: binding.then ?? [],
+					...(binding.notice ? { notice: binding.notice } : {}),
+					row: context,
+				},
+				onStore,
+			);
+			return;
+		}
+		await invoke(
+			{
+				$action: true,
+				capability: binding.call ?? '',
+				input: withContext(binding.input ?? {}, context),
+				...(binding.store ? { store: binding.store } : {}),
+				then: binding.then ?? [],
+				...(binding.notice ? { notice: binding.notice } : {}),
+				// remove-row matches by id; the event's context carries it.
+				row: context,
+			},
+			onStore,
+		);
 	};
 
 	return (

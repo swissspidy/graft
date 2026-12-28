@@ -5,8 +5,14 @@ with no plugin API. A Manifest V3 extension draws verified A2UI builds
 into the app's own pages, and a gateway in its service worker makes
 every call to the app's API with your session, only as far as you
 approved. The same extension also customizes the browser itself: a
-second surface whose capabilities cover your tabs, tab groups and
-bookmarks, and whose slot is the extension's side panel. Everything
+second surface whose capabilities cover your tabs, tab groups,
+bookmarks, quantized presence (`idle.state`), notifications, reading list,
+privacy-quantized history search, isolated per-customization storage,
+user-activated active-page context, and bounded user AI (`ai.classify`,
+`ai.extract`, `ai.summarize`), and whose slot is the extension's side panel.
+Higher-sensitivity browser APIs (`idle`, `notifications`, `readingList`,
+`history`) live behind MV3 `optional_permissions` requested on approval rather
+than at install time. Everything
 customizations change is in an activity log, with Undo where the change
 can be put back, and customizations can run on their own on a schedule or
 on tab events. Websites can also offer `host: chrome` customizations for
@@ -16,8 +22,9 @@ scopes them to the offering origin, and waits for your approval. The
 design and its limits are in
 [ADR 0011](../../docs/adr/0011-browser-extension-host.md),
 [ADR 0017](../../docs/adr/0017-browser-activity-undo-and-triggers.md),
-[ADR 0018](../../docs/adr/0018-preview-and-safe-mode-in-the-extension.md)
-and [ADR 0021](../../docs/adr/0021-site-offered-customizations.md).
+[ADR 0018](../../docs/adr/0018-preview-and-safe-mode-in-the-extension.md),
+[ADR 0021](../../docs/adr/0021-site-offered-customizations.md)
+and [ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md).
 
 The target app here is **Tasklet** (`fixtures/tasklet`), a small task
 tracker standing in for a third-party app: pages with ARIA landmarks, a
@@ -92,12 +99,19 @@ persistent host permission; http://127.0.0.1:4491 also works via the
 fixture Tasklet host permission) and click the Graft toolbar button to
 open the side panel. Nothing is fetched or compiled until you click
 **Verify & add** (re-verifies the pre-built bundle in the local sandbox)
-or **Build & verify** (reuses a cached locally compiled build or compiles
-the spec with your configured AI provider). Review, preview, and approve
-it on the options page; it is limited to tabs, tab groups, and bookmarks
-on that origin. Visit http://localhost:4491/bad-offers to see missing
-integrity, cross-origin links, SRI mismatches, unsupported scopes, forged
-bundles, and redirects refused. (Note: Firefox enforces page
+or **Build & verify** (reuses a cached locally compiled build or opens
+the options page to review the spec and confirm AI compilation cost
+before compiling). Review, preview, and approve it on the options page:
+approvals for localhost / loopback origins default to session-only
+(cleared on browser restart unless you opt in), and approved site offers
+show in the side panel for their matching origin (with other origins
+kept inside a collapsed, lazy **Other sites** section). On the options
+page you can also rebuild a site bundle's checks and UI locally, copy a
+site spec to user customizations, check for and stage updates without
+disrupting the active version, roll back one step, or clear the build
+cache. Visit http://localhost:4491/bad-offers to see missing integrity,
+cross-origin links, SRI mismatches, unsupported scopes, forged bundles,
+and redirects refused. (Note: Firefox enforces page
 `CSP: connect-src 'none'` inside isolated worlds, so strict-CSP sites
 that want Firefox `activeTab` support without host permissions can serve
 CORS headers on `/graft/*`.)
@@ -107,13 +121,13 @@ CORS headers on `/graft/*`.)
 | Path | What |
 | --- | --- |
 | `fixtures/tasklet/server.ts` | The target app, and the fixture protocol (`/__fixture/*`) that makes a copy of it a sandbox |
-| `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, plus `/spec-only` and `/bad-offers` |
+| `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, `reading-digest` at `/digest`, plus `/spec-only` and `/bad-offers` |
 | `adapter/src/apps/tasklet.ts` | Tasklet described from the outside: slots as DOM anchors, capabilities as API bindings, scopes as app roles, and where the drift probe looks. A description may also list `locked` areas (a payment form, legal text): an anchor found inside one is broken, never re-anchored there ([ADR 0013](../../docs/adr/0013-operating-and-recovering.md)) |
 | `adapter/src/host` | The browser host: surface model, URL patterns, HTTP bindings and output projection, anchor resolution, the `graft:browser` catalog and view renderer, the gateway |
 | `adapter/src/host/offers.ts` | Site-offered customizations: origin checks, SRI verification, bounded credential-less fetching, local bundle re-verification, and the shared build cache ([ADR 0021](../../docs/adr/0021-site-offered-customizations.md)) |
 | `adapter/src/host/undo.ts`, `activity.ts`, `runner.ts` | Undo declared next to a write's binding, the activity log, and running triggers through the gateway |
-| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, tab/tab-group/bookmark capabilities, and `originScopedTabs` for site-offered customizations |
-| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, store, activity, undo, triggers on `alarms` and tab events), content script, side panel/sidebar, options page, generated manifest |
+| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, privacy-quantized browser capabilities, bounded AI bindings, and `originScopedTabs` for site-offered customizations |
+| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, activity, undo, triggers), content script, side panel/sidebar, options page, generated manifest |
 | `adapter/src/node` | The sandbox, the drift probe, upgrading after drift, and the CLI |
 | `adapter/surfaces/tasklet.json` | The Tasklet surface, fingerprinted against Tasklet 1 |
 | `adapter/surfaces/chrome.json` | The browser surface, generated from `src/browser` |
@@ -123,8 +137,8 @@ The example customizations are in
 [`examples/chrome-extension`](../../examples/chrome-extension) (for
 Tasklet) and [`examples/browser`](../../examples/browser) (for the
 browser): their specs, builds, and bundles (`my-tasks` and `stale-tabs`
-ship inside the extension; `open-pages` is offered by the Fieldnotes
-fixture site rather than bundled into the extension).
+ship inside the extension; `open-pages` and `reading-digest` are offered
+by the Fieldnotes fixture site rather than bundled into the extension).
 
 ## Commands
 
@@ -145,12 +159,14 @@ slots and capabilities drifted, writes the observed surface, and with
 the changed app. It exits 1 when the app drifted.
 
 A build made for an earlier version of Graft, which drew customizations
-in another A2UI version, is not served, previewed or triggered. The
-options page says so. Every update of the extension reinstalls its
-packaged bundles (leaving user-installed and site-offered customizations
-in place), so compile packaged specs again and ship the new bundles, and
-re-add or recompile user/site installs when formats change
-([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)).
+in another A2UI version, or for an older `chrome.json` surface hash, is
+not served, previewed or triggered. The options page says so and runs
+the upgrade ladder ([ADR 0019](../../docs/adr/0019-ui-format-upgrades.md)):
+compatible surface bumps re-verify locally with zero model calls while
+keeping your grant, and A2UI format bumps offer cost-confirmed local
+recompilation reusing the frozen checks. Every update of the extension
+reinstalls its packaged bundles while leaving user-installed and
+site-offered customizations in place.
 
 The drift probe, the surface command and the end-to-end tests need
 Chromium: Playwright's own (`pnpm exec playwright install chromium`), or

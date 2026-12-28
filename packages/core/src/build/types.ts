@@ -123,11 +123,26 @@ export interface Trigger {
 	once?: boolean;
 }
 
-/** What an action event of the UI does: a capability call. */
-export interface EventBinding {
+/** One capability call inside a multi-step action event binding. */
+export interface EventStep {
+	/** Local step alias referenced by later steps via `{"$step": "<as>.<path>"}`. */
+	as?: string;
 	call: string;
+	/** Step input; `{"$context": "<key>"}` reads event context and `{"$step": "<as>.<path>"}` reads an earlier step's output. */
+	input?: unknown;
+	/** Absolute JSON Pointer in local UI state where this step's output is stored. */
+	store?: string;
+}
+
+/** What an action event of the UI does: a capability call or a bounded sequence of calls. */
+export interface EventBinding {
+	call?: string;
 	/** The call's input; `{"$context": "<key>"}` stands for a value of the event's context. */
 	input?: unknown;
+	/** Absolute JSON Pointer in local UI state where the call's output is stored. */
+	store?: string;
+	/** Bounded sequence of 1..5 capability calls run in order. */
+	steps?: EventStep[];
 	then?: string[];
 	notice?: string;
 }

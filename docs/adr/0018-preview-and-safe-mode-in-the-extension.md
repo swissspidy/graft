@@ -87,9 +87,9 @@ the browser.
   reads nothing and shows little.
 - Views already drawn when safe mode or a preview's end arrives stay
   until the page reloads. Their next render or click is refused.
-- Not done yet: an organization turning safe mode on by policy
-  (`chrome.storage.managed`), and a preview of a trigger's dry run before
-  approval.
+- Organization-enforced safe mode via `browser.storage.managed` is now
+  implemented in `hosts/chrome-extension`. Not done yet: a preview of a
+  trigger's dry run before approval.
 
 ## Alternatives considered
 

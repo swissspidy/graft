@@ -94,6 +94,22 @@ describe('auditChecks', () => {
 		expect(codes).toContain('check-write-state-unverified');
 	});
 
+	it('does not treat UI expectation modifiers (in, row, available, value) as host-state assertions', () => {
+		const uiModifiersOnly: Check[] = [
+			{ criterion: 'open-only', fixtures, view_as: 'm', expect: [{ rows: ['Open A'], in: 'open' }] },
+			{
+				criterion: 'close',
+				fixtures,
+				view_as: 'm',
+				steps: [{ action: 'close', row: { title: 'Open A' } }],
+				expect: [{ action: 'close', row: { title: 'Open A' }, available: false }, { input: 'title', value: 'Open A', row: { title: 'Open A' } }],
+			},
+			{ criterion: 'clerks', fixtures, view_as: 'c', expect: [{ rows: ['Open A'] }, { action: 'close', row: { title: 'Open A' }, available: false }] },
+		];
+		const codes = auditChecks(spec, uiModifiersOnly, { surface }).map((d) => d.code);
+		expect(codes).toContain('check-write-state-unverified');
+	});
+
 	it('does not warn on audience gap or host-state for read-only specs', () => {
 		const readOnlySpec = {
 			...spec,

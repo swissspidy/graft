@@ -4,7 +4,7 @@ import { BASE_COMPONENTS, PROTOCOL } from './catalog.ts';
 import { CATALOG_GUIDE } from './guide.ts';
 import { snapshotA2UI } from './snapshot.ts';
 import type { A2UIHost } from './walk.ts';
-import { isA2UIBuild, type A2UIBuild, type A2UIComponent, type EventBinding } from './types.ts';
+import { isA2UIBuild, type A2UIBuild, type A2UIComponent, type EventBinding, type EventStep } from './types.ts';
 import { collectScopes, validateA2UI } from './validate.ts';
 
 export interface A2UIFormatHost extends A2UIHost {
@@ -65,8 +65,14 @@ export function a2uiRefs(build: A2UIBuild): Pick<Refs, 'capabilities' | 'scopes'
 		}
 		Object.keys(props).forEach((prop) => used.add(prop));
 	}
+	const eventCapabilities = Object.values(build.events ?? {}).flatMap((event) => {
+		if (Array.isArray(event.steps)) {
+			return event.steps.map((step) => step.call);
+		}
+		return typeof event.call === 'string' ? [event.call] : [];
+	});
 	return {
-		capabilities: [...new Set(Object.values(build.events ?? {}).map((event) => event.call))].sort(),
+		capabilities: [...new Set(eventCapabilities)].sort(),
 		scopes: [...collectScopes(build.ui, new Set())].sort(),
 		catalog: Object.fromEntries(
 			[...catalog.entries()]
@@ -105,7 +111,14 @@ export function migrateA2UI(build: A2UIBuild, migration: Migration): A2UIBuild |
 	if (kind === 'capability') {
 		return {
 			...build,
-			events: Object.fromEntries(Object.entries(build.events).map(([name, binding]) => [name, { ...binding, call: binding.call === from ? to : binding.call }])),
+			events: Object.fromEntries(
+				Object.entries(build.events).map(([name, binding]) => [
+					name,
+					Array.isArray(binding.steps)
+						? { ...binding, steps: binding.steps.map((step) => ({ ...step, call: step.call === from ? to : step.call })) }
+						: { ...binding, call: binding.call === from ? to : binding.call },
+				]),
+			),
 		};
 	}
 	if (kind === 'scope') {
@@ -193,7 +206,7 @@ const names = (values: readonly string[]) => (values.length > 0 ? { type: 'strin
 /** The model's output: a flat component list fits structured outputs (no recursion) as it is. */
 export function a2uiOutputSchema(spec: Spec, surface: Surface, components: string[]): Record<string, unknown> {
 	const usable = usableCapabilities(spec, surface);
-	const reads = usable.filter((name) => surface.capabilities[name]?.kind === 'read');
+	const reads = usable.filter((name) => surface.capabilities[name]?.kind === 'read' && surface.capabilities[name]?.guards?.userActivation !== true);
 	return {
 		type: 'object',
 		additionalProperties: false,
@@ -235,11 +248,13 @@ export function a2uiOutputSchema(spec: Spec, surface: Surface, components: strin
 				items: {
 					type: 'object',
 					additionalProperties: false,
-					required: ['name', 'call', 'input_json', 'then', 'notice'],
+					required: ['name', 'call', 'input_json', 'store', 'steps_json', 'then', 'notice'],
 					properties: {
 						name: { type: 'string' },
-						call: names(usable),
-						input_json: { type: 'string', description: 'JSON input; {"$context": "<key>"} is replaced by the event context value.' },
+						call: { anyOf: [names(usable), { type: 'null' }] },
+						input_json: { type: 'string', description: 'JSON input; {"$context": "<key>"} is replaced by the event context value. Use "null" when steps_json is provided.' },
+						store: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional absolute JSON Pointer (e.g. "/digest") in local UI state to store the single call output, or null.' },
+						steps_json: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional JSON array of 1..5 steps [{as?, call, input?, store?}] instead of a single call, or null.' },
 						then: { type: 'array', items: { type: 'string' } },
 						notice: { anyOf: [{ type: 'string' }, { type: 'null' }] },
 					},
@@ -304,7 +319,15 @@ export function answerA2UI(build: A2UIBuild, dataInput?: Record<string, unknown>
 		initial_json: JSON.stringify(build.ui.initial ?? {}),
 		computed_json: JSON.stringify(build.ui.computed ?? {}),
 		data: Object.entries(build.data).map(([name, source]) => ({ name, call: source.call, input_json: JSON.stringify(dataInput?.[name] ?? source.input ?? null) })),
-		events: Object.entries(build.events).map(([name, e]) => ({ name, call: e.call, input_json: JSON.stringify(e.input ?? null), then: e.then ?? [], notice: e.notice ?? null })),
+		events: Object.entries(build.events).map(([name, e]) => ({
+			name,
+			call: e.call ?? null,
+			input_json: JSON.stringify(e.input ?? null),
+			store: e.store ?? null,
+			steps_json: e.steps ? JSON.stringify(e.steps) : null,
+			then: e.then ?? [],
+			notice: e.notice ?? null,
+		})),
 	};
 }
 
@@ -342,12 +365,35 @@ export function assembleA2UI(output: unknown, catalogId: string): { value?: Pick
 		data[item.name] = input === null || input === undefined ? { call: item.call } : { call: item.call, input: input as never };
 	}
 	const events: Record<string, EventBinding> = {};
-	for (const item of output.events as Array<{ name: string; call: string; input_json: string; then: string[]; notice: string | null }>) {
+	for (const item of output.events as Array<{ name: string; call: string | null; input_json: string; store?: string | null; steps_json?: string | null; then: string[]; notice: string | null }>) {
 		if (events[item.name]) {
 			problems.push(`Event "${item.name}" is bound twice.`);
 		}
+		const stepsRaw = typeof item.steps_json === 'string' && item.steps_json.trim() !== '' && item.steps_json.trim() !== 'null' ? parse(item.steps_json, `Steps of event "${item.name}"`, problems) : undefined;
+		if (stepsRaw !== undefined) {
+			if (!Array.isArray(stepsRaw)) {
+				problems.push(`Steps of event "${item.name}" must be an array.`);
+				continue;
+			}
+			events[item.name] = {
+				steps: stepsRaw as EventStep[],
+				...(item.then.length ? { then: item.then } : {}),
+				...(item.notice ? { notice: item.notice } : {}),
+			};
+			continue;
+		}
+		if (typeof item.call !== 'string' || !item.call) {
+			problems.push(`Event "${item.name}" must specify "call" or "steps_json".`);
+			continue;
+		}
 		const input = parse(item.input_json, `Input of event "${item.name}"`, problems);
-		events[item.name] = { call: item.call, ...(input !== undefined && input !== null ? { input } : {}), ...(item.then.length ? { then: item.then } : {}), ...(item.notice ? { notice: item.notice } : {}) };
+		events[item.name] = {
+			call: item.call,
+			...(input !== undefined && input !== null ? { input } : {}),
+			...(item.store ? { store: item.store } : {}),
+			...(item.then.length ? { then: item.then } : {}),
+			...(item.notice ? { notice: item.notice } : {}),
+		};
 	}
 	if (problems.length > 0) {
 		return { problems };

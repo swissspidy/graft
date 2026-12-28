@@ -56,6 +56,11 @@ export interface SiteOffersServer {
 	name: string;
 	specIntegrity: string;
 	bundleIntegrity: string;
+	bundleV2Integrity: string;
+	digestSpecIntegrity: string;
+	digestBundleIntegrity: string;
+	/** Switches the served bundle between v1 (default) and v2 (a second valid build with a different buildHash and SRI). */
+	setBundleVariant(variant: 'v1' | 'v2'): void;
 	/** Requests received, oldest first: e.g. `"GET /graft/open-pages.md"`. */
 	log(): string[];
 	clearLog(): void;
@@ -98,6 +103,25 @@ async function makeForgedBundle(valid: CustomizationBundle): Promise<Uint8Array>
 	return Buffer.from(JSON.stringify(forged, null, 2), 'utf8');
 }
 
+/**
+ * Builds a second valid, passing bundle of the same spec (distinct notice text
+ * -> distinct buildHash and SRI) to exercise staged updates and rollback.
+ */
+async function makeBundleV2(valid: CustomizationBundle): Promise<Uint8Array> {
+	const v2 = structuredClone(valid);
+	const entry = v2.builds[0]!;
+	const events = entry.build.events as Record<string, { notice?: string }>;
+	if (events.bookmark_tab) {
+		events.bookmark_tab.notice = 'Saved to bookmarks (v2)';
+	}
+	entry.verification = {
+		...entry.verification,
+		build: await buildHash(entry.build),
+		verifiedAt: new Date().toISOString(),
+	};
+	return Buffer.from(JSON.stringify(v2, null, 2), 'utf8');
+}
+
 function htmlPage(title: string, headLinks: string, body: string): string {
 	return `<!doctype html>
 <html lang="en">
@@ -119,19 +143,36 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 	const name = options.name ?? 'Fieldnotes';
 	const specBytes = await readFile(`${repo}examples/browser/specs/open-pages.md`);
 	const bundleBytes = await readFile(`${repo}examples/browser/bundles/open-pages.json`);
+	const digestSpecBytes = await readFile(`${repo}examples/browser/specs/reading-digest.md`);
+	const digestBundleBytes = await readFile(`${repo}examples/browser/bundles/reading-digest.json`);
 	const validBundle = JSON.parse(bundleBytes.toString('utf8')) as CustomizationBundle;
+	const bundleV2Bytes = await makeBundleV2(validBundle);
 	const forgedBytes = await makeForgedBundle(validBundle);
 	const unsupportedBytes = Buffer.from(UNSUPPORTED_SPEC, 'utf8');
 
 	const specIntegrity = sri384(specBytes);
 	const bundleIntegrity = sri384(bundleBytes);
+	const bundleV2Integrity = sri384(bundleV2Bytes);
+	const digestSpecIntegrity = sri384(digestSpecBytes);
+	const digestBundleIntegrity = sri384(digestBundleBytes);
 	const forgedIntegrity = sri384(forgedBytes);
 	const unsupportedIntegrity = sri384(unsupportedBytes);
 	const wrongIntegrity = sri384(Buffer.from('not the real file', 'utf8'));
 
-	const bothLinks = [
-		`<link rel="graft-bundle" href="/graft/open-pages.bundle.json" integrity="${bundleIntegrity}" title="Open pages (pre-built)">`,
-		`<link rel="graft-spec" href="/graft/open-pages.md" integrity="${specIntegrity}" title="Open pages (from spec)">`,
+	let variant: 'v1' | 'v2' = 'v1';
+	const activeBundleBytes = () => (variant === 'v2' ? bundleV2Bytes : bundleBytes);
+	const activeBundleIntegrity = () => (variant === 'v2' ? bundleV2Integrity : bundleIntegrity);
+
+	const bothLinks = () =>
+		[
+			`<link rel="graft-bundle" href="/graft/open-pages.bundle.json" integrity="${activeBundleIntegrity()}" title="Open pages (pre-built)">`,
+			`<link rel="graft-spec" href="/graft/open-pages.md" integrity="${specIntegrity}" title="Open pages (from spec)">`,
+		].join('\n');
+
+	const digestLinks = [
+		`<meta name="description" content="Fieldnotes explains how Graft runs declarative customizations through guarded browser capabilities and bounded AI without generated JavaScript.">`,
+		`<link rel="graft-bundle" href="/graft/reading-digest.bundle.json" integrity="${digestBundleIntegrity}" title="Reading digest (pre-built)">`,
+		`<link rel="graft-spec" href="/graft/reading-digest.md" integrity="${digestSpecIntegrity}" title="Reading digest (from spec)">`,
 	].join('\n');
 
 	const specOnlyLinks = `<link rel="graft-spec" href="/graft/open-pages.md" integrity="${specIntegrity}" title="Open pages">`;
@@ -145,7 +186,7 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 		`<link rel="graft-spec" href="/graft/redirect.md" integrity="${specIntegrity}" title="Redirecting spec">`,
 	].join('\n');
 
-	const nav = `<nav><a href="/">Home</a> · <a href="/guide">Guide</a> · <a href="/reference">Reference</a> · <a href="/spec-only">Spec only</a> · <a href="/bad-offers">Bad offers</a></nav>`;
+	const nav = `<nav><a href="/">Home</a> · <a href="/guide">Guide</a> · <a href="/reference">Reference</a> · <a href="/digest">Reading digest</a> · <a href="/spec-only">Spec only</a> · <a href="/bad-offers">Bad offers</a></nav>`;
 	const requests: string[] = [];
 	const MAX_REQUEST_LOG = 500;
 
@@ -184,7 +225,7 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 					'text/html; charset=utf-8',
 					htmlPage(
 						`${name} — Home`,
-						bothLinks,
+						bothLinks(),
 						`<h1>${escapeHtml(name)}</h1>${nav}<p>This site offers a Graft side-panel customization in its <code>&lt;head&gt;</code>. Open the Graft side panel to inspect, verify, preview, and approve it.</p>`,
 					),
 				);
@@ -194,7 +235,7 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 					res,
 					200,
 					'text/html; charset=utf-8',
-					htmlPage(`${name} — Guide`, bothLinks, `<h1>${escapeHtml(name)} Guide</h1>${nav}<p>A sample documentation page.</p>`),
+					htmlPage(`${name} — Guide`, bothLinks(), `<h1>${escapeHtml(name)} Guide</h1>${nav}<p>A sample documentation page.</p>`),
 				);
 				return;
 			case '/reference':
@@ -202,7 +243,19 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 					res,
 					200,
 					'text/html; charset=utf-8',
-					htmlPage(`${name} — Reference`, bothLinks, `<h1>${escapeHtml(name)} Reference</h1>${nav}<p>Another sample documentation page.</p>`),
+					htmlPage(`${name} — Reference`, bothLinks(), `<h1>${escapeHtml(name)} Reference</h1>${nav}<p>Another sample documentation page.</p>`),
+				);
+				return;
+			case '/digest':
+				send(
+					res,
+					200,
+					'text/html; charset=utf-8',
+					htmlPage(
+						`${name} — Adaptive Reading Digest`,
+						digestLinks,
+						`<article><h1>${escapeHtml(name)} Reading Digest</h1>${nav}<h2>Capability Gateways</h2><p>Graft runs declarative customizations behind guarded capability gateways without arbitrary generated JavaScript.</p><h2>Bounded User AI</h2><p>Summarization runs only on user click, wraps untrusted text in randomized tags, and enforces daily quotas.</p></article><form aria-label="Private notes"><input type="password" value="never-read-this-secret" aria-label="Secret"></form>`,
+					),
 				);
 				return;
 			case '/spec-only':
@@ -225,7 +278,13 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 				send(res, 200, 'text/markdown; charset=utf-8', specBytes);
 				return;
 			case '/graft/open-pages.bundle.json':
-				send(res, 200, 'application/json; charset=utf-8', bundleBytes);
+				send(res, 200, 'application/json; charset=utf-8', activeBundleBytes());
+				return;
+			case '/graft/reading-digest.md':
+				send(res, 200, 'text/markdown; charset=utf-8', digestSpecBytes);
+				return;
+			case '/graft/reading-digest.bundle.json':
+				send(res, 200, 'application/json; charset=utf-8', digestBundleBytes);
 				return;
 			case '/graft/unsupported.md':
 				send(res, 200, 'text/markdown; charset=utf-8', unsupportedBytes);
@@ -259,6 +318,12 @@ export async function startSiteOffers(options: SiteOffersOptions = {}): Promise<
 		name,
 		specIntegrity,
 		bundleIntegrity,
+		bundleV2Integrity,
+		digestSpecIntegrity,
+		digestBundleIntegrity,
+		setBundleVariant: (next) => {
+			variant = next;
+		},
 		log: () => [...requests],
 		clearLog: () => {
 			requests.length = 0;

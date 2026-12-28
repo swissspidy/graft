@@ -1,7 +1,7 @@
 import type { Surface } from '@swissspidy/graft-core';
 import type { CallRecord } from './gateway.ts';
 import { CallError } from './http.ts';
-import { undoCall, type UndoCall } from './undo.ts';
+import { undoCall, validateUndoCall, type UndoCall } from './undo.ts';
 
 /**
  * The extension's activity log: what customizations did and what the
@@ -24,8 +24,14 @@ export interface Activity {
 	source: ActivitySource;
 	/** The surface the call was made on, by hash; an undo runs on the same one. */
 	surface: string;
-	/** For an app, the origin the request went to; an undo goes there too. */
+	/** For an app or site-offered customization, the origin the request went to; an undo goes there too. */
 	origin?: string;
+	/** True when recorded in a private/incognito context (kept in session storage only, never disk). */
+	incognito?: boolean;
+	/** Firefox container cookie store ID, so Undo reopens closed tabs in the same container. */
+	cookieStoreId?: string;
+	/** Browser window ID where the call ran, so Undo reopens closed tabs in the same window/mode. */
+	windowId?: number;
 	capability: string;
 	kind: 'read' | 'write';
 	/** The capability's description, as the surface words it. */
@@ -56,11 +62,39 @@ let counter = 0;
 /** A log entry for a call the gateway reported. */
 export function activityFrom(
 	record: CallRecord,
-	where: { customization: string; title: string; source: ActivitySource; surface: Surface; origin?: string },
+	where: {
+		customization: string;
+		title: string;
+		source: ActivitySource;
+		surface: Surface;
+		origin?: string;
+		incognito?: boolean;
+		cookieStoreId?: string;
+		windowId?: number;
+	},
 	now: number = Date.now(),
 ): Activity {
-	const declared = where.surface.capabilities[record.capability];
-	const undo = record.outcome === 'ok' && record.kind === 'write' ? undoCall(declared, record.input, record.output, where.surface.capabilities) : undefined;
+	const declared = Object.hasOwn(where.surface.capabilities, record.capability)
+		? where.surface.capabilities[record.capability]
+		: undefined;
+	const undo =
+		record.outcome === 'ok' && record.kind === 'write'
+			? record.undo === null
+				? undefined
+				: record.undo !== undefined
+					? validateUndoCall(declared, record.undo, where.surface.capabilities)
+					: undoCall(declared, record.input, record.output, where.surface.capabilities)
+			: undefined;
+	const rawInput =
+		record.capability === 'notifications.notify' &&
+		where.origin &&
+		typeof record.input === 'object' &&
+		record.input !== null &&
+		!Array.isArray(record.input) &&
+		typeof (record.input as Record<string, unknown>).title === 'string' &&
+		!(record.input as { title: string }).title.startsWith(`[${where.origin}] `)
+			? { ...(record.input as Record<string, unknown>), title: `[${where.origin}] ${(record.input as { title: string }).title}` }
+			: record.input;
 	counter = (counter + 1) % 1_000_000;
 	return {
 		id: `${now.toString(36)}-${counter.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -70,11 +104,14 @@ export function activityFrom(
 		source: where.source,
 		surface: where.surface.hash ?? '',
 		...(where.origin ? { origin: where.origin } : {}),
+		...(where.incognito ? { incognito: true } : {}),
+		...(where.cookieStoreId ? { cookieStoreId: where.cookieStoreId } : {}),
+		...(typeof where.windowId === 'number' ? { windowId: where.windowId } : {}),
 		capability: record.capability,
 		kind: record.kind,
 		...(declared?.description ? { description: declared.description } : {}),
 		// Kept as shown: an Undo has its own input (`undo`), so nothing needs the raw one.
-		input: shown(record.input),
+		input: shown(rawInput),
 		outcome: record.outcome,
 		...(record.code ? { code: record.code } : {}),
 		...(record.error ? { error: record.error } : {}),
@@ -101,8 +138,8 @@ export function undoRefusal(entry: Activity | undefined, surface: Surface | unde
 	if (!surface || surface.hash !== entry.surface) {
 		return 'The extension no longer has the version of the app this was done on.';
 	}
-	const original = surface.capabilities[entry.capability];
-	const reverse = surface.capabilities[entry.undo.capability];
+	const original = Object.hasOwn(surface.capabilities, entry.capability) ? surface.capabilities[entry.capability] : undefined;
+	const reverse = Object.hasOwn(surface.capabilities, entry.undo.capability) ? surface.capabilities[entry.undo.capability] : undefined;
 	if (!original || !reverse || reverse.kind !== 'write') {
 		return 'This version of the app has no way to undo it.';
 	}
@@ -136,13 +173,14 @@ export function describeActivity(entry: Pick<Activity, 'description' | 'capabili
 	return input && input !== '{}' && input !== 'null' ? `${what} (${input})` : what;
 }
 
-/** Refusals by the host that are known to change nothing: the app said no before acting, or the tab was gone. */
-const HOST_REFUSALS = new Set(['host_unauthorized', 'host_forbidden', 'host_not_found']);
+/** Refusals by the host that are known to change nothing: the app said no before acting, the permission is missing, or the tab was gone. */
+const HOST_REFUSALS = new Set(['host_unauthorized', 'host_forbidden', 'host_not_found', 'host_permission_missing', 'host_unsupported']);
+const POST_EXECUTION_GRAFT_ERRORS = new Set(['graft_drift', 'graft_timeout', 'graft_output_too_large']);
 
 /**
  * Whether a failed call is known to have changed nothing, so it may be
  * tried again: the gateway's own refusals (before any request), and the
- * host's refusals above. Not an unreachable host, an answer that does not
+ * host's refusals above. Not an unreachable host, a timeout, an answer that does not
  * match (drift), or any other host error such as a 500, which can come
  * after the change took effect.
  */
@@ -150,5 +188,5 @@ export function changedNothing(error: unknown): boolean {
 	if (!(error instanceof CallError)) {
 		return false;
 	}
-	return (error.code.startsWith('graft_') && error.code !== 'graft_drift') || HOST_REFUSALS.has(error.code);
+	return (error.code.startsWith('graft_') && !POST_EXECUTION_GRAFT_ERRORS.has(error.code)) || HOST_REFUSALS.has(error.code);
 }

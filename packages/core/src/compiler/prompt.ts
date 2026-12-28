@@ -54,7 +54,7 @@ export function describeTriggers(spec: Spec, surface: Surface): string {
 		lines.push(`\nTrigger "${id}" runs ${describeWhen(trigger, surface)} and may use (anything else is refused):`);
 		for (const name of host.capabilities) {
 			const capability = surface.capabilities[name];
-			if (capability && capability.scopes.every((scope) => trigger.permissions.includes(scope))) {
+			if (capability && capability.guards?.userActivation !== true && capability.scopes.every((scope) => trigger.permissions.includes(scope))) {
 				lines.push(`- ${name} (${capability.kind}): ${capability.description ?? ''}`, `  input: ${json(capability.input)}`, `  output: ${json(capability.output)}`);
 			}
 		}
@@ -81,6 +81,7 @@ export function describeSurface(spec: Spec, surface: Surface): string {
 			`- ${name} (${capability.kind}, scopes ${capability.scopes.join(', ')}): ${capability.description ?? ''}`,
 			`  input: ${json(capability.input)}`,
 			`  output: ${json(capability.output)}`,
+			...(capability.guards ? [`  guards: ${json(capability.guards)}`] : []),
 		);
 	}
 	lines.push('\nPermission scopes:');
