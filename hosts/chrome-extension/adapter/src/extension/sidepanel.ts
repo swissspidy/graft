@@ -1,5 +1,15 @@
 import { isLoopbackOrigin } from '../host/offers.ts';
-import type { PanelInfo, PanelMessage, PanelMountsReply, PanelOfferAddReply, PanelOffersReply, RenderReply, Reply, SiteOfferInfo } from './messages.ts';
+import type {
+	PanelInfo,
+	PanelMessage,
+	PanelMountsReply,
+	PanelOfferAddReply,
+	PanelOffersReply,
+	PanelSurfaceEnableReply,
+	RenderReply,
+	Reply,
+	SiteOfferInfo,
+} from './messages.ts';
 import { reconcile } from './reconcile.ts';
 import { CustomizationView, el } from './view.ts';
 
@@ -182,11 +192,13 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 	if (offer.error) {
 		head.append(el('span', 'pill error', 'Refused'));
 	} else {
-		head.append(el('span', 'pill', offer.kind === 'bundle' ? 'Pre-built bundle' : 'Spec'));
+		const pillText = offer.kind === 'surface' ? 'App surface' : offer.kind === 'bundle' ? 'Pre-built bundle' : 'Spec';
+		head.append(el('span', 'pill', pillText));
 	}
 	card.append(head);
 	if (offer.url) {
-		card.append(el('p', 'offer-url', offer.error?.code === 'offer-cross-origin' ? offer.url : offerPath(offer)));
+		const showFullUrl = offer.error?.code === 'offer-cross-origin' || offer.error?.code === 'surface-cross-origin';
+		card.append(el('p', 'offer-url', showFullUrl ? offer.url : offerPath(offer)));
 	}
 	if (offer.error) {
 		card.dataset.code = offer.error.code;
@@ -203,7 +215,34 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		feedback = undefined;
 	}
 	const row = el('div', 'row');
-	if (offer.installed?.status === 'approved') {
+	if (offer.kind === 'surface') {
+		if (offer.surfaceStatus === 'enabled') {
+			row.append(el('span', 'pill ok', 'Enabled'), optionsButton('Manage'));
+		} else if (offer.surfaceStatus === 'update-available') {
+			row.append(el('span', 'pill warn', 'Update available'));
+			const btn = el('button', undefined, feedback?.tone === 'busy' ? 'Checking…' : 'Update surface');
+			btn.type = 'button';
+			btn.disabled = feedback?.tone === 'busy';
+			btn.addEventListener('click', () => {
+				void enableSurface(tabId, origin, offer);
+			});
+			row.append(btn);
+		} else {
+			if (offer.surfaceStatus === 'disabled') {
+				row.append(el('span', 'pill warn', 'Disabled'));
+			}
+			const btn = el('button', undefined, feedback?.tone === 'busy' ? 'Checking…' : 'Enable surface');
+			btn.type = 'button';
+			btn.disabled = feedback?.tone === 'busy';
+			btn.addEventListener('click', () => {
+				void enableSurface(tabId, origin, offer);
+			});
+			row.append(btn);
+		}
+		if (feedback?.openOptions) {
+			row.append(optionsButton(feedback.openOptions, true, feedback.openUrl));
+		}
+	} else if (offer.installed?.status === 'approved') {
 		row.append(el('span', 'pill ok', 'Approved'));
 		if (offer.installed.hasStaged) {
 			row.append(el('span', 'pill warn', 'Update staged'), optionsButton('Review update', false));
@@ -234,7 +273,7 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		});
 		row.append(btn);
 	}
-	if (feedback?.openOptions && (!offer.installed || offer.installed.status === 'update-available')) {
+	if (offer.kind !== 'surface' && feedback?.openOptions && (!offer.installed || offer.installed.status === 'update-available')) {
 		row.append(optionsButton(feedback.openOptions, true, feedback.openUrl));
 	}
 	card.append(row);
@@ -245,10 +284,58 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		status.setAttribute('role', feedback.tone === 'error' ? 'alert' : 'status');
 		if (feedback.code) {
 			status.dataset.code = feedback.code;
+			card.dataset.code = feedback.code;
 		}
 		card.append(status);
 	}
 	return card;
+}
+
+async function enableSurface(tabId: number, origin: string, offer: SiteOfferInfo): Promise<void> {
+	const key = offerKey(origin, offer);
+	if (offerFeedback.get(key)?.tone === 'busy') {
+		return;
+	}
+	offerFeedback.set(key, {
+		tone: 'busy',
+		text: 'Fetching and validating the site-declared app surface…',
+	});
+	await drawOffers();
+	try {
+		const result = await send<PanelSurfaceEnableReply>({
+			type: 'panel-surface-enable',
+			tabId,
+			url: offer.url,
+			integrity: offer.integrity,
+		});
+		if (result.needsHostPermission) {
+			offerFeedback.set(key, {
+				tone: 'ok',
+				text: `Validated app surface "${result.title}". Grant host permission on the options page to enable it.`,
+				openOptions: 'Enable in Options',
+			});
+		} else if (result.status === 'update-staged') {
+			offerFeedback.set(key, {
+				tone: 'ok',
+				text: `Detected updated app surface "${result.title}" (${result.hostVersion}). Review and approve updates on the options page.`,
+				openOptions: 'Review in Options',
+			});
+		} else {
+			offerFeedback.set(key, {
+				tone: 'ok',
+				text: `Enabled app surface "${result.title}" (${result.hostVersion}).`,
+				openOptions: 'Manage',
+			});
+		}
+	} catch (error) {
+		const code = error instanceof PanelError ? error.code : undefined;
+		offerFeedback.set(key, {
+			tone: 'error',
+			text: error instanceof Error ? error.message : String(error),
+			...(code ? { code } : {}),
+		});
+	}
+	await drawOffers();
 }
 
 async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Promise<void> {
@@ -262,6 +349,9 @@ async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Pr
 	});
 	await drawOffers();
 	try {
+		if (offer.kind !== 'spec' && offer.kind !== 'bundle') {
+			return;
+		}
 		const result = await send<PanelOfferAddReply>({
 			type: 'panel-offer-add',
 			tabId,
@@ -351,6 +441,22 @@ async function drawOffers(): Promise<void> {
 		return;
 	}
 	if (reply.offers.length === 0) {
+		if (reply.error) {
+			root.hidden = false;
+			const heading = el('h2', undefined, `Not available on ${reply.origin}`);
+			const list = el('ul', 'offer-list');
+			const card = el('li', 'offer-card');
+			card.dataset.code = reply.error.code;
+			const head = el('div', 'offer-head');
+			head.append(el('span', 'offer-title', reply.origin), el('span', 'pill error', 'Refused'));
+			const msg = el('p', 'offer-status error', reply.error.message);
+			msg.setAttribute('role', 'alert');
+			msg.dataset.code = reply.error.code === 'offer-insecure-origin' ? 'surface-insecure-origin' : reply.error.code;
+			card.append(head, msg);
+			list.append(card);
+			root.replaceChildren(heading, list);
+			return;
+		}
 		root.hidden = true;
 		root.replaceChildren();
 		return;
@@ -485,8 +591,8 @@ window.addEventListener('pagehide', () => {
 // What is shown changes with approvals, session grants, incognito installs, previews, policy, safe mode, tabs, bookmarks, and tab groups.
 browser.storage.onChanged.addListener((changes, area) => {
 	if (
-		(area === 'local' && ['customizations', 'previews', 'safeMode'].some((key) => key in changes)) ||
-		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews'].some((key) => key in changes)) ||
+		(area === 'local' && ['customizations', 'previews', 'safeMode', 'siteSurfaces'].some((key) => key in changes)) ||
+		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {
 		refresh();

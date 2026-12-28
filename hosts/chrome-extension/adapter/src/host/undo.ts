@@ -47,7 +47,7 @@ function pointer(value: unknown, path: string): unknown {
 		.replace(/^\//, '')
 		.split('/')
 		.map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
-		.reduce<unknown>((inner, key) => (isObject(inner) ? inner[key] : Array.isArray(inner) ? inner[Number(key)] : undefined), value);
+		.reduce<unknown>((inner, key) => (isObject(inner) && Object.hasOwn(inner, key) ? inner[key] : Array.isArray(inner) ? inner[Number(key)] : undefined), value);
 }
 
 /**
@@ -64,13 +64,13 @@ export function undoCall(capability: Capability | undefined, input: unknown, out
 	}
 	const fields: Record<string, unknown> = {};
 	for (const [name, from] of Object.entries(undo.input)) {
-		const value = 'input' in from ? (isObject(input) ? input[from.input] : undefined) : pointer(output, from.output);
+		const value = 'input' in from ? (isObject(input) && Object.hasOwn(input, from.input) ? input[from.input] : undefined) : pointer(output, from.output);
 		if (value === undefined) {
 			return undefined;
 		}
 		fields[name] = value;
 	}
-	const reverse = capabilities?.[undo.capability];
+	const reverse = capabilities && Object.hasOwn(capabilities, undo.capability) ? capabilities[undo.capability] : undefined;
 	if (capabilities && (!reverse || !compileSchema(reverse.input as object)(fields))) {
 		return undefined;
 	}
@@ -107,7 +107,7 @@ export function undoProblems(capabilities: Record<string, Capability>): string[]
 		if (!undo) {
 			continue;
 		}
-		const reverse = capabilities[undo.capability];
+		const reverse = Object.hasOwn(capabilities, undo.capability) ? capabilities[undo.capability] : undefined;
 		if (capability.kind !== 'write') {
 			problems.push(`"${name}" is not a write, so it has nothing to undo.`);
 		}

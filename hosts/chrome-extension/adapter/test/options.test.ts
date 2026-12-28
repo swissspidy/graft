@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
+import { hashSpec, hashSurface, type Check, type ModelClient, type Surface } from '@swissspidy/graft-core';
+import { compileAndVerifyBrowserSpec, normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
 import type { AuthoringConfig, OptionsMessage } from '../src/extension/messages.ts';
+import { appSurface } from '../src/host/surface.ts';
 
 function setupOptionsDom(): void {
 	document.body.innerHTML = `
@@ -112,7 +114,22 @@ async function mountOptionsPage(options: {
 	};
 }
 
+const activeObservers: MutationObserver[] = [];
+const NativeMutationObserver = globalThis.MutationObserver;
+if (typeof NativeMutationObserver === 'function') {
+	class TrackedMutationObserver extends NativeMutationObserver {
+		constructor(callback: MutationCallback) {
+			super(callback);
+			activeObservers.push(this);
+		}
+	}
+	globalThis.MutationObserver = TrackedMutationObserver;
+}
+
 afterEach(() => {
+	while (activeObservers.length > 0) {
+		activeObservers.pop()!.disconnect();
+	}
 	vi.unstubAllGlobals();
 	document.body.innerHTML = '';
 });
@@ -258,5 +275,504 @@ describe('Options page Load models button lifecycle', () => {
 		});
 		expect([...ui.modelList.querySelectorAll('option')].map((o) => o.value)).toEqual(['new-model']);
 		expect(ui.configStatus.textContent).toBe('Loaded 1 models.');
+	});
+});
+
+describe('Site-declared app surfaces UI and content script SPA lifecycle', () => {
+	it('requests optional host permission synchronously inside the Enable surface click handler before any await', async () => {
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main>
+				<p id="message" class="error" role="alert"></p>
+				<div id="safe-mode"></div>
+				<div id="compile-offer"></div>
+				<div id="site-surfaces"></div>
+				<div id="customizations"></div>
+				<div id="install-bundle"></div>
+				<div id="authoring"></div>
+				<div id="storage-cache"></div>
+				<div id="activity"></div>
+			</main>
+		`;
+
+		const callOrder: string[] = [];
+		let enabled = false;
+		const sendMessage = vi.fn(async (msg: { type: string }) => {
+			if (msg.type === 'enable-site-surface') {
+				callOrder.push('send:enable-site-surface');
+				enabled = true;
+				return { ok: true, value: { origin: 'https://issues.example', enabled: true } };
+			}
+			if (msg.type === 'site-surfaces') {
+				return {
+					ok: true,
+					value: [
+						{
+							origin: 'https://issues.example',
+							title: 'IssueDesk',
+							url: 'https://issues.example/graft/surface.json',
+							integrity: 'sha384-abc',
+							hash: `sha256:${'1'.repeat(64)}`,
+							hostVersion: '1.0',
+							enabled,
+							hasHostPermission: enabled,
+							loopback: false,
+							slots: [{ id: 'board.sidebar', title: 'Board sidebar' }],
+							capabilitiesCount: 3,
+							scopesCount: 2,
+							addedAt: new Date().toISOString(),
+							updatedAt: new Date().toISOString(),
+						},
+					],
+				};
+			}
+			if (msg.type === 'list') return { ok: true, value: [] };
+			if (msg.type === 'activity') return { ok: true, value: { activity: [], runs: [], paused: false, safeMode: false, policy: { disableSiteOffers: false, safeMode: false } } };
+			if (msg.type === 'build-cache-stats') return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+			if (msg.type === 'authoring-config') return { ok: true, value: { provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' } };
+			return { ok: true, value: null };
+		});
+
+		const requestPerm = vi.fn((req: { origins?: string[] }) => {
+			callOrder.push(`permissions.request:${req.origins?.join(',')}`);
+			return Promise.resolve(true);
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			permissions: { request: requestPerm },
+			storage: { onChanged: { addListener: vi.fn() } },
+		});
+
+		await import('../src/extension/options.ts');
+
+		await vi.waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>('#site-surfaces button');
+			expect(btn?.textContent).toBe('Enable surface');
+		});
+
+		const enableBtn = document.querySelector<HTMLButtonElement>('#site-surfaces button')!;
+		enableBtn.click();
+		// Synchronous check immediately after `.click()` BEFORE microtasks flush!
+		expect(callOrder[0]).toBe('permissions.request:https://issues.example/*');
+
+		await vi.waitFor(() => {
+			expect(callOrder).toEqual(['permissions.request:https://issues.example/*', 'send:enable-site-surface']);
+		});
+	});
+
+	it('guards content.ts against duplicate injection and tears down / remounts views on SPA route changes', async () => {
+		vi.resetModules();
+		delete (globalThis as Record<string, unknown>).__graftContentActive;
+		delete (globalThis as Record<string, unknown>).__graftContentRefresh;
+
+		history.replaceState(null, '', '/about');
+		document.body.innerHTML = '<main><h1>About</h1></main>';
+
+		let onMessageListener: ((msg: unknown) => void) | undefined;
+		const sendMessage = vi.fn(async (msg: { type: string; id?: string }) => {
+			if (msg.type === 'mounts') {
+				if (location.pathname === '/boards/core') {
+					return {
+						ok: true,
+						value: [
+							{
+								id: 'app:http://localhost#triage',
+								title: 'Triage',
+								slot: 'board.sidebar',
+								anchor: { pages: ['/boards/:board'], selectors: ['[data-testid="board-sidebar"]'], insert: 'append' },
+							},
+						],
+					};
+				}
+				return { ok: true, value: [] };
+			}
+			if (msg.type === 'render') {
+				return { ok: true, value: { view: [{ kind: 'text', text: 'Core issue' }], state: {} } };
+			}
+			return { ok: true, value: null };
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				onMessage: {
+					addListener: vi.fn((fn: (msg: unknown) => void) => {
+						onMessageListener = fn;
+					}),
+				},
+			},
+		});
+
+		// 1. Initial load on unslotted `/about` keeps script active (does NOT exit early).
+		await import('../src/extension/content.ts');
+		await vi.waitFor(() => {
+			expect(sendMessage).toHaveBeenCalledWith({ type: 'mounts' });
+		});
+		expect(document.querySelectorAll('graft-customization')).toHaveLength(0);
+
+		// 2. Client-side pushState to `/boards/core` + DOM mutation mounts exactly ONE view.
+		history.pushState(null, '', '/boards/core');
+		document.body.innerHTML = '<main><aside data-testid="board-sidebar"></aside></main>';
+		await vi.waitFor(() => {
+			expect(document.querySelectorAll('graft-customization')).toHaveLength(1);
+		});
+
+		// 3. Re-invoking refresh (duplicate injection path) does NOT duplicate the mounted view.
+		(globalThis as unknown as { __graftContentRefresh?: () => void }).__graftContentRefresh?.();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(document.querySelectorAll('graft-customization')).toHaveLength(1);
+
+		// 4. Route change message back to `/about` tears down the connected shadow host cleanly.
+		expect(onMessageListener).toBeTypeOf('function');
+		const connectedHost = document.querySelector('graft-customization');
+		expect(connectedHost?.isConnected).toBe(true);
+		history.pushState(null, '', '/about');
+		onMessageListener!({ type: 'graft-route-change', url: location.href });
+		await vi.waitFor(() => {
+			expect(document.querySelectorAll('graft-customization')).toHaveLength(0);
+			expect(connectedHost?.isConnected).toBe(false);
+		});
+	});
+
+	it('refreshes the connected content.ts view when buildHash changes while preserving unchanged duplicate injections (Finding 10)', async () => {
+		vi.resetModules();
+		delete (globalThis as Record<string, unknown>).__graftContentActive;
+		delete (globalThis as Record<string, unknown>).__graftContentRefresh;
+
+		history.replaceState(null, '', '/boards/core');
+		document.body.innerHTML = '<main><aside data-testid="board-sidebar"></aside></main>';
+
+		let activeBuildHash = 'sha256:build-v1';
+		let activeLabel = 'Rendered v1';
+		let renderCount = 0;
+		let onMessageListener: ((msg: unknown) => void) | undefined;
+
+		const sendMessage = vi.fn(async (msg: { type: string }) => {
+			if (msg.type === 'mounts') {
+				return {
+					ok: true,
+					value: [
+						{
+							id: 'app:http://localhost#triage',
+							title: 'Triage',
+							slot: 'board.sidebar',
+							buildHash: activeBuildHash,
+							anchor: { pages: ['/boards/:board'], selectors: ['[data-testid="board-sidebar"]'], insert: 'append' },
+						},
+					],
+				};
+			}
+			if (msg.type === 'render') {
+				renderCount++;
+				return { ok: true, value: { view: [{ type: 'text', variant: 'body', text: activeLabel }], state: {} } };
+			}
+			return { ok: true, value: null };
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				onMessage: {
+					addListener: vi.fn((fn: (msg: unknown) => void) => {
+						onMessageListener = fn;
+					}),
+				},
+			},
+		});
+
+		await import('../src/extension/content.ts');
+		await vi.waitFor(() => {
+			const host = document.querySelector('graft-customization');
+			expect(host?.shadowRoot?.textContent).toContain('Rendered v1');
+		});
+		const firstHost = document.querySelector('graft-customization');
+		expect(renderCount).toBe(1);
+
+		// Duplicate injection with identical buildHash preserves the existing view without re-rendering.
+		(globalThis as unknown as { __graftContentRefresh?: () => void }).__graftContentRefresh?.();
+		await new Promise((r) => setTimeout(r, 25));
+		expect(document.querySelector('graft-customization')).toBe(firstHost);
+		expect(renderCount).toBe(1);
+
+		// Upgrade changes ONLY buildHash (every other MountInfo field stays identical) -> view refreshes to v2!
+		activeBuildHash = 'sha256:build-v2';
+		activeLabel = 'Rendered v2';
+		onMessageListener!({ type: 'graft-mounts-changed' });
+		await vi.waitFor(() => {
+			const host = document.querySelector('graft-customization');
+			expect(host).not.toBe(firstHost);
+			expect(host?.shadowRoot?.textContent).toContain('Rendered v2');
+		});
+		expect(renderCount).toBe(2);
+
+		// Rollback changes buildHash back to v1 -> view refreshes back to v1!
+		activeBuildHash = 'sha256:build-v1';
+		activeLabel = 'Rendered v1';
+		onMessageListener!({ type: 'graft-mounts-changed' });
+		await vi.waitFor(() => {
+			const host = document.querySelector('graft-customization');
+			expect(host?.shadowRoot?.textContent).toContain('Rendered v1');
+		});
+		expect(renderCount).toBe(3);
+	});
+
+	it('invalidates drift-report state when an anchor is replaced or a mount is removed, while suppressing duplicate reports for the same anchor (Finding 11)', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.resetModules();
+			delete (globalThis as Record<string, unknown>).__graftContentActive;
+			delete (globalThis as Record<string, unknown>).__graftContentRefresh;
+
+			history.replaceState(null, '', '/boards/core');
+			// Landmark matches (`complementary` named `Board sidebar`) while selector misses -> triggers `moved` report!
+			document.body.innerHTML = '<main><aside aria-label="Board sidebar"></aside></main>';
+
+			let currentMounts: Array<Record<string, unknown>> = [
+				{
+					id: 'app:http://localhost#triage',
+					title: 'Triage',
+					slot: 'board.sidebar',
+					buildHash: 'sha256:v1',
+					anchor: {
+						pages: ['/boards/:board'],
+						selectors: ['[data-testid="missing-v1"]'],
+						landmark: { role: 'complementary', name: 'Board sidebar' },
+						insert: 'append',
+					},
+				},
+			];
+			const anchorReports: Array<{ slot: string; status: string }> = [];
+			let onMessageListener: ((msg: unknown) => void) | undefined;
+
+			const sendMessage = vi.fn(async (msg: { type: string; slot?: string; status?: string }) => {
+				if (msg.type === 'mounts') {
+					return { ok: true, value: currentMounts };
+				}
+				if (msg.type === 'render') {
+					return { ok: true, value: { view: [{ type: 'text', variant: 'body', text: 'OK' }], state: {} } };
+				}
+				if (msg.type === 'anchor') {
+					anchorReports.push({ slot: msg.slot!, status: msg.status! });
+					return { ok: true, value: null };
+				}
+				return { ok: true, value: null };
+			});
+
+			vi.stubGlobal('browser', {
+				runtime: {
+					sendMessage,
+					onMessage: {
+						addListener: vi.fn((fn: (msg: unknown) => void) => {
+							onMessageListener = fn;
+						}),
+					},
+				},
+			});
+
+			await import('../src/extension/content.ts');
+			await vi.advanceTimersByTimeAsync(50);
+			expect(anchorReports).toEqual([{ slot: 'board.sidebar', status: 'moved' }]);
+
+			// Repeated refresh with the same anchor suppresses duplicate `moved` reports.
+			onMessageListener!({ type: 'graft-mounts-changed' });
+			await vi.advanceTimersByTimeAsync(50);
+			expect(anchorReports).toHaveLength(1);
+
+			// Replace anchor with a missing selector and no matching landmark -> must emit `broken` after timeout!
+			currentMounts = [
+				{
+					id: 'app:http://localhost#triage',
+					title: 'Triage',
+					slot: 'board.sidebar',
+					buildHash: 'sha256:v2',
+					anchor: {
+						pages: ['/boards/:board'],
+						selectors: ['[data-testid="never-appears"]'],
+						insert: 'append',
+					},
+				},
+			];
+			onMessageListener!({ type: 'graft-mounts-changed' });
+			await vi.advanceTimersByTimeAsync(6_500);
+			expect(anchorReports).toEqual([
+				{ slot: 'board.sidebar', status: 'moved' },
+				{ slot: 'board.sidebar', status: 'broken' },
+			]);
+
+			// Removing the mount clears obsolete reporting state so re-adding the same missing anchor later reports again.
+			currentMounts = [];
+			onMessageListener!({ type: 'graft-mounts-changed' });
+			await vi.advanceTimersByTimeAsync(50);
+
+			currentMounts = [
+				{
+					id: 'app:http://localhost#triage',
+					title: 'Triage',
+					slot: 'board.sidebar',
+					buildHash: 'sha256:v2',
+					anchor: {
+						pages: ['/boards/:board'],
+						selectors: ['[data-testid="never-appears"]'],
+						insert: 'append',
+					},
+				},
+			];
+			onMessageListener!({ type: 'graft-mounts-changed' });
+			await vi.advanceTimersByTimeAsync(6_500);
+			expect(anchorReports).toEqual([
+				{ slot: 'board.sidebar', status: 'moved' },
+				{ slot: 'board.sidebar', status: 'broken' },
+				{ slot: 'board.sidebar', status: 'broken' },
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('regenerates browser specs against multi-hop renamed mount slots and feeds build-bound violations back to the model (Findings 1 & 2)', async () => {
+		const rawTarget = appSurface({
+			id: 'issuedesk',
+			title: 'IssueDesk',
+			origins: ['https://issues.example/*'],
+			roles: ['maintainer'],
+			viewer: { binding: { method: 'GET', path: '/api/me' }, role: '/role' },
+			slots: {
+				'new.panel': {
+					kind: 'extension',
+					title: 'New panel',
+					provides: { type: 'object', properties: { board: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } } },
+					at: { pages: ['/boards/:board'], selectors: ['[data-testid="new-panel"]'], insert: 'append' },
+				},
+			},
+			capabilities: {
+				'issues.list': {
+					kind: 'read',
+					input: { type: 'object', properties: { board: { type: 'string' } }, additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { issues: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' } }, required: ['id', 'title'] } } },
+						required: ['issues'],
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/issues', query: ['board'] },
+				},
+			},
+			scopes: {
+				'issues:read': { title: 'Read issues', host: ['maintainer'] },
+			},
+		});
+		const renamedSurface: Surface = {
+			...rawTarget,
+			hostVersion: '2.0',
+			migrations: [
+				{ op: 'rename', kind: 'slot', from: 'old.panel', to: 'mid.panel' },
+				{ op: 'rename', kind: 'slot', from: 'mid.panel', to: 'new.panel' },
+			],
+		};
+		renamedSurface.hash = await hashSurface(renamedSurface);
+
+		const oldSpecSource = `---
+graft: 1
+id: triage-regen
+host: browser
+mount:
+  slot: old.panel
+  title: Triage
+permissions:
+  - issues:read
+audience:
+  - maintainer
+---
+
+# Triage
+
+Lists issues.
+
+## Acceptance criteria
+
+- Shows open issues {#list}
+`;
+		const originalSpecHash = await hashSpec(oldSpecSource);
+		const frozenChecks: Check[] = [
+			{
+				criterion: 'list',
+				fixtures: {
+					users: [{ as: 'alice', role: 'maintainer' }],
+					slots: { 'old.panel': [{ board: { id: 'core' } }] },
+					issues: [{ id: 'i1', title: 'Renamed slot bug' }],
+				},
+				view_as: 'alice',
+				expect: [{ rows: ['Renamed slot bug'] }],
+			},
+		];
+
+		// Attempt 1 deliberately violates MAX_SITE_DATA_SOURCES (21 data sources); attempt 2 corrects it.
+		const promptsSeen: string[] = [];
+		let uiAttempt = 0;
+		const model: ModelClient = {
+			generate: vi.fn(async (req) => {
+				promptsSeen.push(req.prompt);
+				uiAttempt++;
+				const dataSources =
+					uiAttempt === 1
+						? Array.from({ length: 21 }, (_, idx) => ({
+								name: `src_${idx}`,
+								call: 'issues.list',
+								input_json: JSON.stringify({ board: { $slot: 'board.id' } }),
+							}))
+						: [{ name: 'open', call: 'issues.list', input_json: JSON.stringify({ board: { $slot: 'board.id' } }) }];
+				const rowsPath = uiAttempt === 1 ? '/src_0/issues' : '/open/issues';
+				return {
+					model: 'mock-model',
+					output: {
+						components: [
+							{ id: 'root', component: 'Column', props_json: JSON.stringify({ children: ['tbl'] }) },
+							{
+								id: 'tbl',
+								component: 'Table',
+								props_json: JSON.stringify({
+									rows: { '@path': rowsPath },
+									empty: 'None',
+									fields: [{ id: 'title', label: 'Issue', primary: true }],
+								}),
+							},
+						],
+						data: dataSources,
+						events: [],
+					},
+				};
+			}),
+		};
+
+		const result = await compileAndVerifyBrowserSpec({
+			source: oldSpecSource,
+			surface: renamedSurface,
+			model,
+			untrusted: true,
+			checks: frozenChecks,
+		});
+
+		expect(result.ok).toBe(true);
+		expect(uiAttempt).toBe(2);
+		// Attempt 2 received the build-bounds violation from Attempt 1 as compiler feedback!
+		expect(promptsSeen[1]).toContain('data sources');
+		expect(result.bundle?.spec.hash).toBe(originalSpecHash);
+		expect(result.bundle?.spec.source).toBe(oldSpecSource);
+		expect(result.bundle?.spec.manifest.mount.slot).toBe('old.panel');
+		expect(result.bundle?.builds[0]?.build.mount.slot).toBe('new.panel');
+		expect(result.bundle?.builds[0]?.build.checks).toEqual(frozenChecks);
+
+		// A spec naming an unmigrated unknown slot still fails before calling the model.
+		const badModel: ModelClient = { generate: vi.fn() };
+		const unmigrated = await compileAndVerifyBrowserSpec({
+			source: oldSpecSource.replace('old.panel', 'totally.unknown'),
+			surface: renamedSurface,
+			model: badModel,
+			untrusted: true,
+			checks: frozenChecks,
+		});
+		expect(unmigrated.ok).toBe(false);
+		expect(badModel.generate).not.toHaveBeenCalled();
 	});
 });

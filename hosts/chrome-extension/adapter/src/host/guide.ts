@@ -1,4 +1,4 @@
-import type { HostGuide } from '@swissspidy/graft-core';
+import type { HostGuide, Surface } from '@swissspidy/graft-core';
 import { a2uiNotes, chromeA2UINotes } from './a2ui.ts';
 
 /** What the compiler needs to know about the browser host beyond the surface (for the Tasklet fixture app). */
@@ -11,6 +11,43 @@ export const hostGuide: HostGuide = {
 "projects" defaults to one project with id "demo"; a task's project defaults to the first project, its status to "open", its due date and assignee to none. The slot renders once per project page. view_as is a user alias from "users". App roles: guests read tasks; members and owners also mark tasks done.`,
 	assertions: `{"task": {"title": "<title>", "status": "open|done"}}: the task with that title exists and has that status after the steps.`,
 };
+
+function derivedGuideRoles(surface: Surface): string[] {
+	if (surface.audiences?.length) {
+		return [...surface.audiences];
+	}
+	const roles: string[] = [];
+	const seen = new Set<string>();
+	for (const scope of Object.values(surface.scopes ?? {})) {
+		const hostRoles = Array.isArray(scope?.host) ? scope.host : typeof scope?.host === 'string' ? [scope.host] : [];
+		for (const role of hostRoles) {
+			if (typeof role === 'string' && role.trim() && !seen.has(role)) {
+				seen.add(role);
+				roles.push(role);
+			}
+		}
+	}
+	return roles;
+}
+
+/** What the compiler needs to know about a site-declared app surface (`host: browser`), verified offline in ContractSandbox. */
+export function contractHostGuide(surface: Surface): HostGuide {
+	const roleList = derivedGuideRoles(surface);
+	const userFixtureExample = roleList.length > 0 ? `{"users": [{"as": "<alias>", "role": "${roleList.join('|')}"}],` : `{"users": [{"as": "<alias>"}],`;
+	return {
+		notes: a2uiNotes,
+		fixtures: `A JSON object for offline contract verification (no live server):
+${userFixtureExample}
+ "slots": {"<slot id>": [{"<prop>": {"id": "<id>"}}]},
+ "responses": {"<capability>": <output JSON> | {"output": <output JSON>, "updates": {"<read capability>": <updated output JSON>}} | {"sequence": [<output1>, <output2>]}},
+ "errors": {"<capability>": {"code": "host_forbidden|host_error", "role": "<optional role>"}}}
+Or seed domain collections (arrays of objects matching capability output items, e.g. "issues": [...]) and the sandbox filters reads and applies writes automatically. view_as is a user alias from "users".`,
+		assertions: `{"called": "<capability>" | {"capability": "<capability>", "input": {...}, "count": <n>}}: a matching capability call occurred.
+{"not_called": "<capability>" | {"capability": "<capability>", "input": {...}}}: no matching call occurred.
+{"mutations": [{"capability": "<write capability>", "input": {...}}]}: exact sequence of write calls.
+{"<singular collection>": {"title": "<title>", "status": "<status>"}}: a seeded domain record matches after the steps.`,
+	};
+}
 
 /** What the compiler needs to know about the browser's own surface (`host: chrome`), verified in an in-memory browser. */
 export const chromeHostGuide: HostGuide = {

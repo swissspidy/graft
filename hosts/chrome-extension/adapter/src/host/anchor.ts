@@ -100,23 +100,58 @@ export function proposeSelector(element: Element, root: ParentNode): string | un
 	});
 }
 
+/** Default locked DOM areas enforced unconditionally on every anchor, even if a site omits them (ADR 0024). */
+export const DEFAULT_LOCKED_AREAS = ['input[type="password"]', '[data-graft-locked]'] as const;
+
+/** Merges app-declared locked selectors with the mandatory default locked areas (keeping app selectors first). */
+export function mergeLockedAreas(locked?: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const selector of [...(locked ?? []), ...DEFAULT_LOCKED_AREAS]) {
+		if (!seen.has(selector)) {
+			seen.add(selector);
+			out.push(selector);
+		}
+	}
+	return out;
+}
+
 const describe = (element: Element) => ({ tag: element.localName, role: roleOf(element), name: nameOf(element) });
 
 /** The locked area an anchor's element would be drawn into, if any. */
 export function lockedArea(anchor: Anchor, element: Element): string | undefined {
 	const changed = anchor.insert === 'before' || anchor.insert === 'after' ? element.parentElement : element;
-	return (anchor.locked ?? []).find((selector) => {
+	if (!changed) {
+		return undefined;
+	}
+	for (const selector of mergeLockedAreas(anchor.locked)) {
 		try {
-			return changed?.closest(selector) != null;
+			if (changed.closest(selector) != null) {
+				return selector;
+			}
 		} catch {
 			// A selector that cannot be read locks: an area the app meant to rule out is not opened by a typo.
-			return true;
+			return selector;
 		}
-	});
+	}
+	// `input[type="password"]` is a void leaf element, so `changed.closest(...)` alone misses
+	// targeting the input directly with `before`/`after` or mounting inside its enclosing form/label/container.
+	if (
+		element.matches('input[type="password"]') ||
+		changed.closest('form')?.querySelector('input[type="password"]') != null ||
+		changed.closest('label')?.querySelector('input[type="password"]') != null ||
+		Array.from(changed.children).some((child) => child.matches('input[type="password"]'))
+	) {
+		return 'input[type="password"]';
+	}
+	return undefined;
 }
 
 export function resolveAnchor(anchor: Anchor, root: ParentNode): Resolved {
 	const found = locate(anchor, root);
+	if (found.element && (anchor.insert === 'before' || anchor.insert === 'after') && !found.element.parentElement) {
+		return { status: 'broken', reason: 'anchor has no parent element' };
+	}
 	const locked = found.element ? lockedArea(anchor, found.element) : undefined;
 	// Not "moved": nothing is proposed for a place the app's description rules out.
 	// Compared with undefined: a selector that locks may be the empty string, which cannot be read and so locks.

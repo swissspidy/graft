@@ -71,6 +71,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 			permissions.add('sidePanel');
 		}
 	}
+	const optionalHostPermissions = browserSurface ? ['http://127.0.0.1/*', 'http://localhost/*', 'https://*/*'] : [];
 	if (surfaces.some((surface) => surface.triggers)) {
 		permissions.add('alarms');
 	}
@@ -95,6 +96,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		permissions: [...permissions].sort(),
 		...(optionalPermissions.size > 0 ? { optional_permissions: [...optionalPermissions].sort() } : {}),
 		host_permissions: [...origins].sort(),
+		...(optionalHostPermissions.length > 0 ? { optional_host_permissions: optionalHostPermissions } : {}),
 		background: target === 'firefox' ? { scripts: ['background.js'], type: 'module' } : { service_worker: 'background.js', type: 'module' },
 		...(pages.size > 0 ? { content_scripts: [{ matches: [...pages].sort(), js: ['content.js'], run_at: 'document_idle', all_frames: false }] } : {}),
 		options_ui: { page: 'options.html', open_in_tab: true },

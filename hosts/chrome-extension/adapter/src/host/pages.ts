@@ -30,9 +30,32 @@ export function matchPage(pattern: string, pathname: string): Record<string, str
 	return params;
 }
 
+/**
+ * Whether `pathname` falls inside `basePath` on a strict path-segment boundary
+ * (`/app1` matches `/app1` and `/app1/boards`, never `/app10/boards`).
+ */
+export function pathWithinBasePath(pathname: string, basePath: string): boolean {
+	if (!basePath.startsWith('/')) {
+		return false;
+	}
+	const normalized = basePath === '/' ? '/' : basePath.replace(/\/+$/, '');
+	if (normalized === '/') {
+		return pathname.startsWith('/');
+	}
+	return pathname === normalized || pathname.startsWith(`${normalized}/`);
+}
+
 /** The props a slot gets on a page (`{ project: { id } }`), or undefined when the anchor is not on that page. */
-export function slotProps(anchor: Anchor, url: string): Record<string, unknown> | undefined {
-	const { pathname } = new URL(url);
+export function slotProps(anchor: Anchor, url: string, basePath?: string): Record<string, unknown> | undefined {
+	let pathname: string;
+	try {
+		pathname = new URL(url).pathname;
+	} catch {
+		return undefined;
+	}
+	if (basePath !== undefined && !pathWithinBasePath(pathname, basePath)) {
+		return undefined;
+	}
 	for (const page of anchor.pages) {
 		const params = matchPage(page, pathname);
 		if (params) {
@@ -40,6 +63,28 @@ export function slotProps(anchor: Anchor, url: string): Record<string, unknown> 
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Whether `url` has the exact same serialized origin (scheme, host, and port)
+ * as `expectedOrigin`, and falls inside `basePath` when one is set.
+ */
+export function exactOriginMatches(expectedOrigin: string, url: string, basePath?: string): boolean {
+	if (!expectedOrigin || expectedOrigin === 'null') {
+		return false;
+	}
+	try {
+		const parsed = new URL(url);
+		if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== expectedOrigin) {
+			return false;
+		}
+		if (basePath !== undefined && !pathWithinBasePath(parsed.pathname, basePath)) {
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**
