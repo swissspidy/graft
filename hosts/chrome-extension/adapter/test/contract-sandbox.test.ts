@@ -972,4 +972,170 @@ describe('ContractSandbox zero-network verification and v1 -> v2 migration survi
 		expect(verification?.passed).toBe(false);
 		expect(verification?.results[0]?.failures.join(' ')).toMatch(/due_in_days|out of range/i);
 	});
+
+	it('resolves capability fixtures and assertions with one declared-order migration rule on [B->C, A->B] (Finding 6)', async () => {
+		const base = await makeSurface(2);
+		const reverseCOnly: Surface = {
+			...base,
+			migrations: [
+				{ op: 'rename', kind: 'capability', from: 'issues.mid', to: 'issues.resolve' },
+				{ op: 'rename', kind: 'capability', from: 'issues.old', to: 'issues.mid' },
+			],
+		};
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(reverseCOnly);
+
+		// Case 1: With [B->C, A->B] where only C ('issues.resolve') is declared:
+		// A ('issues.old') maps to B ('issues.mid'), NOT C — so fixture under A MUST NOT match C,
+		// matching assert('called', 'issues.old') === false!
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'issues.old': { id: 'i1', board: 'core', title: 'From A', priority: 'high', status: 'closed' },
+			},
+		});
+		// Since A's fixture does NOT match C and no collection holds i1, calling C fails with host_not_found (never consumes A's fixture).
+		await expect(sandbox.call('alice', 'issues.resolve', { id: 'i1' })).rejects.toMatchObject({ code: 'host_not_found' });
+
+		// Whereas fixture under B ('issues.mid') DOES map to C ('issues.resolve'), and assert('called', ...) agrees!
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'issues.old': { id: 'i1', board: 'core', title: 'From A', priority: 'high', status: 'closed' },
+				'issues.mid': { id: 'i1', board: 'core', title: 'From B', priority: 'high', status: 'closed' },
+			},
+		});
+		const outC = await sandbox.call('alice', 'issues.resolve', { id: 'i1' });
+		expect(outC).toEqual({ id: 'i1', board: 'core', title: 'From B', priority: 'high', status: 'closed' });
+		expect((await sandbox.assert('called', 'issues.resolve')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.mid')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.old')).ok).toBe(false);
+
+		// Case 2: Shift pattern [B->C, A->B] where BOTH B ('issues.mid') and C ('issues.resolve') are declared:
+		// Calling B consumes A's fixture and matches assert('called', 'issues.old') while NOT matching C!
+		const reverseBothBC: Surface = {
+			...reverseCOnly,
+			capabilities: {
+				...reverseCOnly.capabilities,
+				'issues.mid': {
+					...reverseCOnly.capabilities['issues.resolve']!,
+					binding: { method: 'POST', path: '/api/issues/{id}/mid' },
+				},
+			},
+		};
+		await sandbox.prepare!(reverseBothBC);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'issues.old': { id: 'i1', board: 'core', title: 'Shifted A->B', priority: 'high', status: 'closed' },
+				'issues.resolve': { id: 'i1', board: 'core', title: 'Live C', priority: 'high', status: 'closed' },
+			},
+		});
+		const outB = await sandbox.call('alice', 'issues.mid', { id: 'i1' });
+		expect(outB).toEqual({ id: 'i1', board: 'core', title: 'Shifted A->B', priority: 'high', status: 'closed' });
+		expect((await sandbox.assert('called', 'issues.old')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.mid')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.resolve')).ok).toBe(false);
+
+		// Case 3: Forward-ordered [A->B, B->C] chains A -> B -> C consistently for fixtures and assertions.
+		const forwardABC: Surface = {
+			...base,
+			migrations: [
+				{ op: 'rename', kind: 'capability', from: 'issues.old', to: 'issues.mid' },
+				{ op: 'rename', kind: 'capability', from: 'issues.mid', to: 'issues.resolve' },
+			],
+		};
+		await sandbox.prepare!(forwardABC);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'issues.old': { id: 'i1', board: 'core', title: 'Forward A->B->C', priority: 'high', status: 'closed' },
+			},
+		});
+		expect(await sandbox.call('alice', 'issues.resolve', { id: 'i1' })).toEqual({
+			id: 'i1',
+			board: 'core',
+			title: 'Forward A->B->C',
+			priority: 'high',
+			status: 'closed',
+		});
+		expect((await sandbox.assert('called', 'issues.old')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.mid')).ok).toBe(true);
+		expect((await sandbox.assert('called', 'issues.resolve')).ok).toBe(true);
+	});
+
+	it('supports output: { type: "null" } on collection-backed DELETE and update writes while preserving collection mutations (Finding 7)', async () => {
+		const base = await makeSurface(1);
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'issues.get': {
+					kind: 'read',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/issues/{id}' },
+				},
+				'issues.delete': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: { type: 'null' },
+					scopes: ['issues:write'],
+					binding: { method: 'DELETE', path: '/api/issues/{id}' },
+				},
+				'issues.purge': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: { type: 'null' },
+					scopes: ['issues:write'],
+					binding: { method: 'DELETE', path: '/api/issues/{id}/purge' },
+				},
+				'issues.closeQuiet': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' } }, required: ['id', 'status'], additionalProperties: false },
+					output: { type: 'null' },
+					scopes: ['issues:write'],
+					binding: { method: 'POST', path: '/api/issues/{id}/close-quiet', body: ['status'] },
+				},
+				'issues.brokenOutput': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: {
+						anyOf: [
+							{ type: 'object', properties: { id: { type: 'string' }, missingRequired: { type: 'string' } }, required: ['id', 'missingRequired'] },
+							{ type: 'null' },
+						],
+					},
+					scopes: ['issues:write'],
+					binding: { method: 'POST', path: '/api/issues/{id}/broken' },
+				},
+			},
+		};
+
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			issues: [
+				{ id: 'i1', board: 'core', title: 'Delete me', priority: 'high', status: 'open' },
+				{ id: 'i2', board: 'core', title: 'Purge me', priority: 'normal', status: 'open' },
+				{ id: 'i3', board: 'core', title: 'Close quietly', priority: 'low', status: 'open' },
+			],
+		});
+
+		// DELETE with output: { type: 'null' } returns null (no graft_drift) AND removes i1 from the collection.
+		await expect(sandbox.call('alice', 'issues.delete', { id: 'i1' })).resolves.toBeNull();
+		// DELETE method even without 'delete'/'remove' suffix also deletes i2 and returns null.
+		await expect(sandbox.call('alice', 'issues.purge', { id: 'i2' })).resolves.toBeNull();
+		// Update write with output: { type: 'null' } returns null AND updates i3's status in the collection.
+		await expect(sandbox.call('alice', 'issues.closeQuiet', { id: 'i3', status: 'closed' })).resolves.toBeNull();
+
+		const remaining = (await sandbox.call('alice', 'issues.list', { board: 'core' })) as { issues: Array<{ id: string; status: string }> };
+		expect(remaining.issues).toEqual([expect.objectContaining({ id: 'i3', status: 'closed' })]);
+		await expect(sandbox.call('alice', 'issues.delete', { id: 'i1' })).rejects.toMatchObject({ code: 'host_not_found' });
+
+		// Nullable-object union output still catches genuine object drift instead of silently returning null.
+		await expect(sandbox.call('alice', 'issues.brokenOutput', { id: 'i3' })).rejects.toMatchObject({ code: 'graft_drift' });
+	});
 });

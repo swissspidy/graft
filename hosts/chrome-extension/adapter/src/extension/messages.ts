@@ -145,7 +145,7 @@ export type OptionsMessage =
 	| { type: 'approve'; id: string; specHash?: string; buildHash?: string; persistLoopback?: boolean; incognito?: boolean }
 	| { type: 'revoke'; id: string; incognito?: boolean }
 	| { type: 'activity' }
-	| { type: 'undo'; entry: string }
+	| { type: 'undo'; entry: string; incognito?: boolean }
 	| { type: 'trigger'; id: string; trigger: string; op: 'pause' | 'resume' | 'run' | 'dry-run' }
 	| { type: 'pause-all'; paused: boolean }
 	| { type: 'safe-mode'; on: boolean }
@@ -287,6 +287,8 @@ export interface ListedStaged {
 	/** Present when the staged update declares or implements any triggers, so humans review trigger permissions before approving. */
 	triggers?: ListedStagedTrigger[];
 	criteria: Array<{ text: string; checks: string[] }>;
+	/** True when this widening staged update is approved and waiting for sibling customizations to finish updating before atomic promotion. */
+	waitingForSiblings?: boolean;
 }
 
 export interface ListedUpgrade {

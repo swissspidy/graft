@@ -32,7 +32,13 @@ const text = (value: unknown) => (typeof value === 'string' ? value : typeof val
 const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
 
 /** The request a binding makes for an input on an origin (and optional multi-tenant `basePath`). */
-export function buildRequest(binding: HttpBinding, input: unknown, origin: string, basePath?: string): { url: string; init: RequestInit } {
+export function buildRequest(
+	binding: HttpBinding,
+	input: unknown,
+	origin: string,
+	basePath?: string,
+	credentials: RequestCredentials = 'include',
+): { url: string; init: RequestInit } {
 	if (!binding.path.startsWith('/') || binding.path.startsWith('//') || binding.path.includes('\\') || /[?#\u0000-\u001f\u007f]/.test(binding.path)) {
 		throw new CallError('graft_invalid_binding', 'The binding path must stay on the app’s origin.');
 	}
@@ -72,7 +78,7 @@ export function buildRequest(binding: HttpBinding, input: unknown, origin: strin
 		}
 	}
 	const headers: Record<string, string> = { accept: 'application/json', ...binding.headers };
-	const init: RequestInit = { method: binding.method, headers, credentials: 'include', redirect: 'error', cache: 'no-store' };
+	const init: RequestInit = { method: binding.method, headers, credentials, redirect: 'error', cache: 'no-store' };
 	if (binding.body) {
 		headers['content-type'] = 'application/json';
 		init.body = JSON.stringify(
@@ -122,9 +128,10 @@ export async function perform(
 	fetch: Fetch,
 	basePath?: string,
 	signal?: AbortSignal,
+	credentials: RequestCredentials = 'include',
 ): Promise<unknown> {
 	const binding = httpBinding(capability);
-	const { url, init } = buildRequest(binding, input, origin, basePath);
+	const { url, init } = buildRequest(binding, input, origin, basePath, credentials);
 	const requestInit: RequestInit = signal ? { ...init, signal } : init;
 	let response: Response;
 	try {
@@ -215,8 +222,14 @@ function resolveJsonPointer(root: unknown, pointer: string): unknown {
 }
 
 /** The viewer's role from the app's "who am I" endpoint. */
-export async function viewerRole(viewer: { binding: HttpBinding; role: string }, origin: string, fetch: Fetch, basePath?: string): Promise<string | undefined> {
-	const { url, init } = buildRequest(viewer.binding, {}, origin, basePath);
+export async function viewerRole(
+	viewer: { binding: HttpBinding; role: string },
+	origin: string,
+	fetch: Fetch,
+	basePath?: string,
+	credentials: RequestCredentials = 'include',
+): Promise<string | undefined> {
+	const { url, init } = buildRequest(viewer.binding, {}, origin, basePath, credentials);
 	const response = await fetch(url, init);
 	if (!response.ok) {
 		return undefined;

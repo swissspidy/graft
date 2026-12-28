@@ -370,24 +370,7 @@ function isResponseEnvelopeFor(value: unknown, declared: Capability): value is R
 	return true;
 }
 
-/** Collects `name` plus any historical names renamed to `name` via `surface.migrations`. */
-function aliasesFor(surface: Surface, kind: 'slot' | 'capability', name: string): string[] {
-	const result = [name];
-	const migrations = surface.migrations ?? [];
-	let changed = true;
-	while (changed) {
-		changed = false;
-		for (const m of migrations) {
-			if (m.op === 'rename' && m.kind === kind && result.includes(m.to) && !result.includes(m.from)) {
-				result.push(m.from);
-				changed = true;
-			}
-		}
-	}
-	return result;
-}
-
-/** Resolves a possibly-old capability name forward through `surface.migrations` to its current name. */
+/** Resolves a possibly-old symbol name forward through `surface.migrations` in declared order (matching core's `applyMigrations`). */
 function canonicalName(surface: Surface, kind: 'slot' | 'capability', name: string): string {
 	let current = name;
 	const seen = new Set<string>();
@@ -398,6 +381,36 @@ function canonicalName(surface: Surface, kind: 'slot' | 'capability', name: stri
 		}
 	}
 	return current;
+}
+
+/** Collects `name` plus every historical `m.from` whose single declared-order `canonicalName` resolves to `name`. */
+function aliasesForCanonical(surface: Surface, kind: 'slot' | 'capability', name: string): string[] {
+	const result = [name];
+	for (const m of surface.migrations ?? []) {
+		if (m.op === 'rename' && m.kind === kind && !result.includes(m.from) && canonicalName(surface, kind, m.from) === name) {
+			result.push(m.from);
+		}
+	}
+	return result;
+}
+
+function schemaIsNullOnly(schema: unknown): boolean {
+	if (!isRecord(schema)) {
+		return false;
+	}
+	if (schema.type === 'null') {
+		return true;
+	}
+	if (Array.isArray(schema.type) && schema.type.length === 1 && schema.type[0] === 'null') {
+		return true;
+	}
+	if (Object.hasOwn(schema, 'const') && schema.const === null) {
+		return true;
+	}
+	if (Array.isArray(schema.enum) && schema.enum.length === 1 && schema.enum[0] === null) {
+		return true;
+	}
+	return false;
 }
 
 function normalizeRecordForSchema(item: Record<string, unknown>, schema: unknown): Record<string, unknown> {
@@ -508,19 +521,31 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 		return id;
 	};
 
-	const findKeyByAliases = <T>(map: Map<string, T>, kind: 'slot' | 'capability', name: string): { key: string; value: T } | undefined => {
+	const findKeyByCanonical = <T>(map: Map<string, T>, kind: 'slot' | 'capability', name: string): { key: string; value: T } | undefined => {
+		if (map.has(name)) {
+			return { key: name, value: map.get(name)! };
+		}
 		const current = requireSurface();
-		for (const candidate of aliasesFor(current, kind, name)) {
-			if (map.has(candidate)) {
-				return { key: candidate, value: map.get(candidate)! };
+		for (const [key, value] of map.entries()) {
+			if (canonicalName(current, kind, key) === name) {
+				return { key, value };
+			}
+		}
+		if (kind === 'slot' && !Object.hasOwn(current.slots, name)) {
+			const resolved = canonicalName(current, kind, name);
+			if (resolved !== name && map.has(resolved)) {
+				return { key: resolved, value: map.get(resolved)! };
 			}
 		}
 		return undefined;
 	};
 
 	const capMatches = (actual: string, expected: string): boolean => {
+		if (actual === expected) {
+			return true;
+		}
 		const current = requireSurface();
-		return actual === expected || canonicalName(current, 'capability', actual) === canonicalName(current, 'capability', expected);
+		return canonicalName(current, 'capability', expected) === actual;
 	};
 
 	const applyUpdates = (updates: Record<string, unknown> | undefined): void => {
@@ -532,11 +557,15 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			if (!isSafeRecordKey(key)) {
 				continue;
 			}
-			const canonical = canonicalName(current, 'capability', key);
-			responses.set(canonical, cloneJson(value));
 			responses.set(key, cloneJson(value));
-			sequenceIndex.delete(canonical);
 			sequenceIndex.delete(key);
+			if (!Object.hasOwn(current.capabilities, key)) {
+				const canonical = canonicalName(current, 'capability', key);
+				if (canonical !== key) {
+					responses.set(canonical, cloneJson(value));
+					sequenceIndex.delete(canonical);
+				}
+			}
 		}
 	};
 
@@ -561,7 +590,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 		}
 		const current = requireSurface();
 		const byCap = new Map<string, Array<Record<string, unknown>>>();
-		for (const alias of aliasesFor(current, 'capability', capabilityName)) {
+		for (const alias of aliasesForCanonical(current, 'capability', capabilityName)) {
 			const parts = alias.split(/[./:]/).filter(Boolean);
 			if (parts.length > 0) {
 				const hit = findCollectionEntry(parts[0]!.toLowerCase());
@@ -663,6 +692,16 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 	const writeToCollections = (capabilityName: string, declared: Capability, inputObj: Record<string, unknown>): unknown => {
 		const targetId = typeof inputObj.id === 'string' ? inputObj.id : undefined;
 		const suffix = capabilityName.split(/[./_-]/).pop()?.toLowerCase() ?? '';
+		let method: string | undefined;
+		try {
+			method = httpBinding(declared).method;
+		} catch {
+			method = undefined;
+		}
+		const formatWriteOutput = (record: Record<string, unknown>): unknown =>
+			schemaIsNullOnly(declared.output) && checkOutput(declared, null).problems.length === 0
+				? null
+				: normalizeRecordForSchema(record, declared.output);
 		const target = resolveTargetCollection(capabilityName, declared);
 		if (!target) {
 			if (collections.size > 1) {
@@ -683,10 +722,10 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 				throw new SandboxCallError('host_not_found', `No record found with id "${targetId}".`);
 			}
 			const existing = items[idx]!;
-			if (suffix === 'delete' || suffix === 'remove') {
+			if (suffix === 'delete' || suffix === 'remove' || method === 'DELETE') {
 				items.splice(idx, 1);
 				collections.set(colName, items);
-				return normalizeRecordForSchema(existing, declared.output);
+				return formatWriteOutput(existing);
 			}
 			const updated: Record<string, unknown> = { ...existing };
 			for (const [k, v] of Object.entries(inputObj)) {
@@ -701,7 +740,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 				}
 			}
 			items[idx] = updated;
-			return normalizeRecordForSchema(updated, declared.output);
+			return formatWriteOutput(updated);
 		}
 		// Create new record when writing without an explicit id.
 		const id = allocateCollectionId(colName, items);
@@ -710,7 +749,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			allocatedIds.get(colName)?.add(created.id);
 		}
 		items.push(created);
-		return normalizeRecordForSchema(created, declared.output);
+		return formatWriteOutput(created);
 	};
 
 	return {
@@ -904,7 +943,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 				return [];
 			}
 			const declared = current.slots[slot]!;
-			const explicit = findKeyByAliases(seededSlots, 'slot', slot)?.value ?? defaultSlotInstances;
+			const explicit = findKeyByCanonical(seededSlots, 'slot', slot)?.value ?? defaultSlotInstances;
 			if (explicit) {
 				if (declared.provides) {
 					const validate = compileSchema(declared.provides as object);
@@ -988,7 +1027,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			const inputObj = isRecord(value) ? value : {};
 
 			// Check explicit error fixtures first.
-			const errMatch = findKeyByAliases(errors, 'capability', capability);
+			const errMatch = findKeyByCanonical(errors, 'capability', capability);
 			if (errMatch) {
 				const hit = errMatch.value.find(
 					(spec) => (!spec.role || roles.includes(spec.role)) && (!spec.when || matchesRecord(spec.when, inputObj)),
@@ -1003,7 +1042,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			let pendingUpdates: Record<string, unknown> | undefined;
 			let handledByFixture = false;
 
-			const respMatch = findKeyByAliases(responses, 'capability', capability);
+			const respMatch = findKeyByCanonical(responses, 'capability', capability);
 			if (respMatch) {
 				handledByFixture = true;
 				const spec = respMatch.value;

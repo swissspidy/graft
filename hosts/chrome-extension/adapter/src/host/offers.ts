@@ -720,22 +720,31 @@ export function decodeOfferText(bytes: Uint8Array): string {
 }
 
 /**
- * Follows declared rename migrations in `surface.migrations` (including multi-hop chains).
- * Returns `undefined` when the rename graph reachable from `symbol` contains a cycle
- * (including self-loops) or conflicting/ambiguous rename targets for the same `from`.
+ * Resolves `symbol` through declared rename migrations in `surface.migrations` using
+ * core's single declared-order pass (so forward-ordered `[A->B, B->C]` chains to `C`,
+ * while reverse-ordered `[B->C, A->B]` maps `A` to `B` and `B` to `C`, matching
+ * `applyMigrations`). Returns `undefined` when the rename graph reachable from `symbol`
+ * contains a cycle (including self-loops) or conflicting/ambiguous rename targets for
+ * the same `from`.
  */
 function resolveRenameChain(symbol: string, migrations: Surface['migrations'], kind: 'slot' | 'scope'): string | undefined {
-	let current = symbol;
-	const visited = new Set<string>([current]);
-	for (;;) {
-		const targets = new Set<string>();
-		for (const migration of migrations ?? []) {
-			if (migration.op === 'rename' && migration.kind === kind && migration.from === current) {
-				targets.add(migration.to);
+	const outgoing = new Map<string, Set<string>>();
+	for (const migration of migrations ?? []) {
+		if (migration.op === 'rename' && migration.kind === kind) {
+			let targets = outgoing.get(migration.from);
+			if (!targets) {
+				targets = new Set<string>();
+				outgoing.set(migration.from, targets);
 			}
+			targets.add(migration.to);
 		}
-		if (targets.size === 0) {
-			return current;
+	}
+	let cursor = symbol;
+	const visited = new Set<string>([cursor]);
+	for (;;) {
+		const targets = outgoing.get(cursor);
+		if (!targets || targets.size === 0) {
+			break;
 		}
 		if (targets.size > 1) {
 			return undefined;
@@ -745,8 +754,15 @@ function resolveRenameChain(symbol: string, migrations: Surface['migrations'], k
 			return undefined;
 		}
 		visited.add(next);
-		current = next;
+		cursor = next;
 	}
+	let current = symbol;
+	for (const migration of migrations ?? []) {
+		if (migration.op === 'rename' && migration.kind === kind && migration.from === current) {
+			current = migration.to;
+		}
+	}
+	return current;
 }
 
 function directMigrationProblem(spec: Spec, surface: Surface): string | undefined {

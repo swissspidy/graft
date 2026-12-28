@@ -33,6 +33,7 @@ export {
 	type PerformMeta,
 	type PreviousApproved,
 	type SiteOfferRef,
+	type StagedPromotionApproval,
 	type StagedUpdate,
 	type StagedUpdateReason,
 } from './gateway.ts';

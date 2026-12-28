@@ -47,6 +47,7 @@ import {
 	type PageContext,
 	type PreviousApproved,
 	type SiteOfferRef,
+	type StagedPromotionApproval,
 	type StagedUpdate,
 	type StagedUpdateReason,
 } from '../host/gateway.ts';
@@ -181,6 +182,7 @@ interface SessionGrantRecord {
 interface SessionGrantEntry {
 	active?: SessionGrantRecord;
 	previous?: SessionGrantRecord;
+	staged?: SessionGrantRecord;
 }
 
 interface TabContext {
@@ -323,27 +325,10 @@ async function persistGuardState(incognito: boolean): Promise<void> {
 	});
 }
 
-async function removeGuardStateInLock(tx: StateLockContext, prefix: string, incognito: boolean): Promise<void> {
-	for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, prefix)))) {
-		guardTracker.clearHistory(key);
-	}
-	const current = incognito
-		? await tx.readSession<GuardSnapshot>('incognitoGuardState', {})
-		: await tx.readLocal<GuardSnapshot>('guardState', {});
-	const filtered = Object.fromEntries(Object.entries(current).filter(([k]) => !matchesGuardKeyPrefix(k, prefix)));
-	if (Object.keys(filtered).length !== Object.keys(current).length) {
-		if (incognito) {
-			await tx.writeSession('incognitoGuardState', filtered);
-		} else {
-			await tx.writeLocal('guardState', filtered);
-		}
-	}
-}
-
 function withoutSessionGrant(
 	current: Record<string, SessionGrantEntry>,
 	id: string,
-	which: 'all' | 'active' | 'previous' = 'all',
+	which: 'all' | 'active' | 'previous' | 'staged' = 'all',
 ): Record<string, SessionGrantEntry> {
 	if (!Object.hasOwn(current, id)) {
 		return current;
@@ -353,11 +338,12 @@ function withoutSessionGrant(
 		return rest;
 	}
 	const entry = current[id]!;
-	const nextEntry: SessionGrantEntry =
-		which === 'active'
-			? { ...(entry.previous ? { previous: entry.previous } : {}) }
-			: { ...(entry.active ? { active: entry.active } : {}) };
-	if (!nextEntry.active && !nextEntry.previous) {
+	const nextEntry: SessionGrantEntry = {
+		...(which !== 'active' && entry.active ? { active: entry.active } : {}),
+		...(which !== 'previous' && entry.previous ? { previous: entry.previous } : {}),
+		...(which !== 'staged' && entry.staged ? { staged: entry.staged } : {}),
+	};
+	if (!nextEntry.active && !nextEntry.previous && !nextEntry.staged) {
 		const { [id]: _removed, ...rest } = current;
 		return rest;
 	}
@@ -496,6 +482,10 @@ function stripSessionGrantForDisk(item: Installed): Installed {
 	if (next.previous?.grantScope === 'session') {
 		const { approvedAt: _a, triggerGrants: _t, ...prevRest } = next.previous;
 		next = { ...next, previous: { ...prevRest, grant: [] } };
+	}
+	if (next.staged?.readyToPromote?.grantScope === 'session') {
+		const { triggerGrants: _t, ...approvalRest } = next.staged.readyToPromote;
+		next = { ...next, staged: { ...next.staged, readyToPromote: { ...approvalRest, grant: [] } } };
 	}
 	return next;
 }
@@ -726,13 +716,25 @@ function promoteSiteSurfaceEntry(
 	return updatedSite;
 }
 
+let dynamicScriptSyncChain: Promise<void> = Promise.resolve();
+
 /**
  * Reconciles MV3 dynamic content scripts (`graft-site-*` for normal persistent origins and
  * `graft-site-private-*` with `persistAcrossSessions: false` for session-only private paths)
- * with currently enabled site-declared surfaces whose host permission is granted. Idempotent
- * and safe to invoke on startup, enable, disable, remove, managed policy change, and `permissions.onRemoved`.
+ * with currently enabled site-declared surfaces whose host permission is granted. Serialized
+ * through a single promise chain so a slower earlier sync cannot overwrite a later disable/remove
+ * unregister call, and a prior rejection never wedges subsequent syncs.
  */
-async function syncDynamicContentScripts(): Promise<void> {
+function syncDynamicContentScripts(): Promise<void> {
+	const run = dynamicScriptSyncChain.then(() => syncDynamicContentScriptsOnce());
+	dynamicScriptSyncChain = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	return run;
+}
+
+async function syncDynamicContentScriptsOnce(): Promise<void> {
 	if (
 		typeof browser.scripting?.getRegisteredContentScripts !== 'function' ||
 		typeof browser.scripting?.registerContentScripts !== 'function' ||
@@ -910,6 +912,14 @@ async function injectAndNotifyOriginTabs(origin: string, basePath?: string, inco
 	if (typeof browser.tabs?.query !== 'function') {
 		return;
 	}
+	let allowExecuteScript: boolean | undefined;
+	const canExecuteScript = async (): Promise<boolean> => {
+		if (allowExecuteScript === undefined) {
+			const [policy, localSafe] = await Promise.all([readManagedPolicy(), read('safeMode', false)]);
+			allowExecuteScript = !policy.disableSiteOffers && !policy.safeMode && !localSafe;
+		}
+		return allowExecuteScript;
+	};
 	try {
 		const tabs = await browser.tabs.query({});
 		for (const tab of tabs) {
@@ -928,7 +938,7 @@ async function injectAndNotifyOriginTabs(origin: string, basePath?: string, inco
 					delivered = false;
 				}
 			}
-			if (!delivered && typeof browser.scripting?.executeScript === 'function') {
+			if (!delivered && typeof browser.scripting?.executeScript === 'function' && (await canExecuteScript())) {
 				try {
 					await browser.scripting.executeScript({
 						target: { tabId: tab.id, frameIds: [0] },
@@ -1353,8 +1363,13 @@ function appPage(surface: Surface, url: string, installed: Installed, incognito 
 		surface,
 		url,
 		fetch: (input, init) => fetch(input, init),
+		// In Chrome spanning mode the service worker runs in the normal profile; omit cookies for private windows
+		// so private-window reads/writes can never act against the normal profile's authenticated session.
+		credentials: isIncognito ? 'omit' : 'include',
 		guards: guardTracker,
 		guardKeyPrefix: isIncognito ? `incognito:${installed.id}` : `normal:${installed.id}`,
+		beforeGuardCheck: () => ensureGuardsHydrated(),
+		onGuardAdmitted: () => persistGuardState(isIncognito),
 		userActivated,
 		onDrift: (capability, details) => void recordDrift({ kind: 'capability', symbol: capability, url, details }, isIncognito).catch(() => {}),
 		onCall: recorder(installed, surface, { kind: 'view' }, parseWebOrigin(url), { incognito: isIncognito }),
@@ -2602,6 +2617,9 @@ async function installSiteCustomizationInLock(
 						: {}),
 			};
 			await writePool({ ...latest, [id]: nextEntry });
+			if (clearedStaged && !input.incognito && Object.hasOwn(sessionGrants, id) && sessionGrants[id]?.staged) {
+				await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'staged'));
+			}
 		}
 		return { id, status };
 	}
@@ -2638,6 +2656,9 @@ async function installSiteCustomizationInLock(
 				staged: stagedCandidate,
 			},
 		});
+		if (!input.incognito && Object.hasOwn(sessionGrants, id) && sessionGrants[id]?.staged) {
+			await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'staged'));
+		}
 		return { id, status: 'staged' as const };
 	}
 
@@ -3380,32 +3401,44 @@ browser.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
 const undoing = new Set<string>();
 
 /** Puts back what a logged write did, with the reverse its capability declares, as the person; once, however often it is asked. */
-async function undo(id: string): Promise<Activity> {
+async function undo(id: string, requestedIncognito?: boolean): Promise<Activity> {
 	if (undoing.has(id)) {
 		throw new Error('It is being undone.');
 	}
 	undoing.add(id);
 	try {
-		return await undoOnce(id);
+		return await undoOnce(id, requestedIncognito);
 	} finally {
 		undoing.delete(id);
 	}
 }
 
-async function undoOnce(id: string): Promise<Activity> {
+async function undoOnce(id: string, requestedIncognito?: boolean): Promise<Activity> {
 	const [localLog, incognitoLog] = await Promise.all([
-		read<Activity[]>('activity', []),
-		readSession<Activity[]>('incognitoActivity', []),
+		requestedIncognito === true ? Promise.resolve<Activity[]>([]) : read<Activity[]>('activity', []),
+		requestedIncognito === false ? Promise.resolve<Activity[]>([]) : readSession<Activity[]>('incognitoActivity', []),
 	]);
 	let isIncognitoEntry = false;
-	let entry = localLog.find((e) => e.id === id);
-	if (!entry) {
+	let entry: Activity | undefined;
+	if (requestedIncognito === true) {
 		entry = incognitoLog.find((e) => e.id === id);
-		if (entry) {
-			isIncognitoEntry = true;
+		isIncognitoEntry = entry !== undefined;
+	} else if (requestedIncognito === false) {
+		entry = localLog.find((e) => e.id === id);
+	} else {
+		entry = localLog.find((e) => e.id === id);
+		if (!entry) {
+			entry = incognitoLog.find((e) => e.id === id);
+			if (entry) {
+				isIncognitoEntry = true;
+			}
 		}
 	}
-	const surface = entry ? await findSurfaceByHash(entry.surface, entry.origin, entry.incognito) : undefined;
+	const entryIncognito = Boolean(isIncognitoEntry || entry?.incognito);
+	if (entry && requestedIncognito !== undefined && entryIncognito !== requestedIncognito) {
+		throw new Error('There is nothing to undo there.');
+	}
+	const surface = entry ? await findSurfaceByHash(entry.surface, entry.origin, entryIncognito) : undefined;
 	const refused = undoRefusal(entry, surface);
 	if (refused) {
 		throw new Error(refused);
@@ -3433,7 +3466,7 @@ async function undoOnce(id: string): Promise<Activity> {
 		const hasWindowsGetAll = typeof browser.windows?.getAll === 'function';
 		const isTabWindow = (w: chrome.windows.Window): boolean => w.type === undefined || w.type === 'normal';
 		const isValidWindowId = (id: unknown): id is number => typeof id === 'number' && Number.isInteger(id) && id >= 0;
-		if (entry!.incognito) {
+		if (entryIncognito) {
 			if (hasWindowsGetAll) {
 				const windows = await browser.windows.getAll({});
 				const openIncognito = windows.filter((w) => w.incognito === true && isValidWindowId(w.id) && isTabWindow(w));
@@ -3469,13 +3502,13 @@ async function undoOnce(id: string): Promise<Activity> {
 					entry!.origin || isSiteFrom(entry!.customization)
 						? originScopedTabs(undoTabsApi, entry!.origin ?? '', {
 								restrictUrls: false,
-								incognito: Boolean(entry!.incognito),
+								incognito: entryIncognito,
 								...(entry!.cookieStoreId ? { cookieStoreId: entry!.cookieStoreId } : {}),
 							})
 						: undoTabsApi,
 				)
-			: httpPerform(entry!.origin!, (input, init) => fetch(input, init), hostBasePath);
-	const installed = { id: entry!.customization, title: entry!.title, ...(entry!.incognito ? { incognito: true } : {}) } as Installed;
+			: httpPerform(entry!.origin!, (input, init) => fetch(input, init), hostBasePath, entryIncognito ? 'omit' : 'include');
+	const installed = { id: entry!.customization, title: entry!.title, ...(entryIncognito ? { incognito: true } : {}) } as Installed;
 	const updateLog = (fn: (current: Activity[]) => Activity[]) =>
 		isIncognitoEntry ? updateSession<Activity[]>('incognitoActivity', [], fn) : update<Activity[]>('activity', [], fn);
 	// Marked before the reverse runs: if saving its outcome fails afterwards, the entry is not offered again.
@@ -3489,7 +3522,7 @@ async function undoOnce(id: string): Promise<Activity> {
 	try {
 		await guarded(reverse.capability, declared, reverse.input, refusal, perform, {
 			onCall: recorder(installed, surface!, { kind: 'undo', of: entry!.id }, entry!.origin, {
-				...(entry!.incognito ? { incognito: true } : {}),
+				...(entryIncognito ? { incognito: true } : {}),
 				...(entry!.cookieStoreId ? { cookieStoreId: entry!.cookieStoreId } : {}),
 				...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
 			}),
@@ -3613,6 +3646,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 		buildCache,
 		localHist,
 		incHist,
+		localSessionGrants,
 	] = await Promise.all([
 		localStored(),
 		incognitoStored(),
@@ -3626,6 +3660,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 		read<Record<string, CachedBuild>>('buildCache', {}),
 		localSurfaceHistory(),
 		incognitoSurfaceHistory(),
+		readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
 	]);
 	const safe = localSafe || policy.safeMode;
 	const entries: Array<{ installed: Installed; previewing: Map<string, Preview> }> = [
@@ -3722,6 +3757,12 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 				]),
 			];
 			const stagedOpt = await optionalPermissionsForScopes(stagedSurface, stagedAllScopes);
+			const waitingForSiblings = isValidReadyToPromote(
+				installed,
+				siteSurfaceEntry?.pendingUpdate?.surface.hash,
+				localSessionGrants,
+				Boolean(installed.incognito),
+			);
 			stagedInfo = {
 				title: installed.staged.title,
 				specHash: installed.staged.specHash,
@@ -3737,6 +3778,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 				...(stagedOpt.missingOptionalPermissions.length > 0 ? { missingOptionalPermissions: stagedOpt.missingOptionalPermissions } : {}),
 				...(stagedTriggers.length > 0 ? { triggers: stagedTriggers } : {}),
 				criteria: describeCriteriaFor(installed.staged.source, installed.staged.build, installed.staged.manifest.host),
+				...(waitingForSiblings ? { waitingForSiblings: true } : {}),
 			};
 		}
 
@@ -3948,10 +3990,254 @@ async function requireInstalled(id: string, incognito?: boolean): Promise<{ inst
 	return found;
 }
 
+interface VerifiedPromotionApproval {
+	grant: string[];
+	triggerGrants?: Record<string, string[]>;
+	grantScope: 'persistent' | 'session';
+	approvedAt: string;
+}
+
+function stripStagedReadyToPromote(staged: StagedUpdate): StagedUpdate {
+	if (!staged.readyToPromote) {
+		return staged;
+	}
+	const { readyToPromote: _dropped, ...rest } = staged;
+	return rest;
+}
+
+function isValidReadyToPromote(
+	item: Installed,
+	targetSurfaceHash: string | undefined,
+	sessionGrants: Record<string, SessionGrantEntry>,
+	incognito: boolean,
+): boolean {
+	const staged = item.staged;
+	const approval = staged?.readyToPromote;
+	if (!targetSurfaceHash || !staged || !approval) {
+		return false;
+	}
+	const stagedBuildHash = staged.verification.build ?? '';
+	if (
+		staged.build.surface.hash !== targetSurfaceHash ||
+		approval.surfaceHash !== targetSurfaceHash ||
+		approval.specHash !== staged.specHash ||
+		approval.buildHash !== stagedBuildHash
+	) {
+		return false;
+	}
+	if (!incognito && approval.grantScope === 'session') {
+		const liveStaged = Object.hasOwn(sessionGrants, item.id) ? sessionGrants[item.id]?.staged : undefined;
+		if (!liveStaged || liveStaged.specHash !== staged.specHash || liveStaged.buildHash !== stagedBuildHash) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function promoteOneStagedInstalled(
+	rawCurrent: Installed,
+	surface: Surface,
+	canArchiveRawCurrent: boolean,
+	approval: VerifiedPromotionApproval,
+	sessionGrants: Record<string, SessionGrantEntry>,
+	incognito: boolean,
+): { promoted: Installed; nextSessionEntry: SessionGrantEntry | undefined } {
+	const id = rawCurrent.id;
+	const staged = rawCurrent.staged!;
+	const hydrated = hydrateInstalled(rawCurrent, sessionGrants);
+
+	let archivedPrevious: PreviousApproved | undefined = canArchiveRawCurrent ? rawCurrent.previous : undefined;
+	let previousSessionGrant: SessionGrantRecord | undefined =
+		canArchiveRawCurrent && Object.hasOwn(sessionGrants, id) ? sessionGrants[id]?.previous : undefined;
+
+	if (hydrated.grant !== null) {
+		if (canArchiveRawCurrent) {
+			const oldGrantScope: 'persistent' | 'session' = incognito ? 'session' : (rawCurrent.grantScope ?? 'persistent');
+			archivedPrevious = {
+				title: rawCurrent.title,
+				source: rawCurrent.source,
+				manifest: rawCurrent.manifest,
+				specHash: rawCurrent.specHash,
+				build: rawCurrent.build,
+				verification: rawCurrent.verification,
+				grant: !incognito && oldGrantScope === 'session' ? [] : [...hydrated.grant],
+				...(hydrated.triggerGrants && (incognito || oldGrantScope !== 'session') ? { triggerGrants: hydrated.triggerGrants } : {}),
+				...(hydrated.approvedAt && (incognito || oldGrantScope !== 'session') ? { approvedAt: hydrated.approvedAt } : {}),
+				...(rawCurrent.buildSource ? { buildSource: rawCurrent.buildSource } : {}),
+				...(rawCurrent.offer ? { offer: rawCurrent.offer } : {}),
+				...(rawCurrent.surfaceSnapshot ? { surfaceSnapshot: rawCurrent.surfaceSnapshot } : {}),
+				grantScope: oldGrantScope,
+			};
+			if (!incognito && oldGrantScope === 'session') {
+				previousSessionGrant = {
+					grant: [...hydrated.grant],
+					...(hydrated.triggerGrants ? { triggerGrants: hydrated.triggerGrants } : {}),
+					approvedAt: hydrated.approvedAt ?? approval.approvedAt,
+					specHash: rawCurrent.specHash,
+					buildHash: rawCurrent.verification.build ?? '',
+				};
+			} else {
+				previousSessionGrant = undefined;
+			}
+		} else {
+			archivedPrevious = undefined;
+			previousSessionGrant = undefined;
+		}
+	}
+
+	const newGrant = [...approval.grant];
+	const newTriggerGrants = approval.triggerGrants;
+	const hasTriggerGrants = Boolean(newTriggerGrants && Object.keys(newTriggerGrants).length > 0);
+	let activeSessionGrant: SessionGrantRecord | undefined;
+	if (!incognito && approval.grantScope === 'session') {
+		activeSessionGrant = {
+			grant: newGrant,
+			...(hasTriggerGrants ? { triggerGrants: newTriggerGrants } : {}),
+			approvedAt: approval.approvedAt,
+			specHash: staged.specHash,
+			buildHash: staged.verification.build ?? '',
+		};
+	}
+
+	const { staged: _staged, approvedAt: _oldAt, triggerGrants: _oldTrig, previous: _oldPrevious, ...rest } = rawCurrent;
+	const promoted: Installed = {
+		...rest,
+		title: staged.title,
+		source: staged.source,
+		manifest: staged.manifest,
+		specHash: staged.specHash,
+		build: staged.build,
+		verification: staged.verification,
+		buildSource: staged.buildSource,
+		...(staged.offer ? { offer: staged.offer } : {}),
+		surfaceSnapshot: staged.surfaceSnapshot ?? surface,
+		grant: !incognito && approval.grantScope === 'session' ? null : newGrant,
+		...(hasTriggerGrants && (incognito || approval.grantScope !== 'session') ? { triggerGrants: newTriggerGrants } : {}),
+		...(incognito || approval.grantScope !== 'session' ? { approvedAt: approval.approvedAt } : {}),
+		grantScope: approval.grantScope,
+		...(archivedPrevious ? { previous: archivedPrevious } : {}),
+	};
+	const nextSessionEntry: SessionGrantEntry | undefined =
+		activeSessionGrant || previousSessionGrant
+			? {
+					...(activeSessionGrant ? { active: activeSessionGrant } : {}),
+					...(previousSessionGrant ? { previous: previousSessionGrant } : {}),
+				}
+			: undefined;
+	return { promoted, nextSessionEntry };
+}
+
+async function collectVerifiedReadySiblings(
+	pool: Record<string, Installed>,
+	origin: string,
+	targetSurface: Surface,
+	sessionGrants: Record<string, SessionGrantEntry>,
+	incognito: boolean,
+	excludeId?: string,
+): Promise<Map<string, VerifiedPromotionApproval>> {
+	const ready = new Map<string, VerifiedPromotionApproval>();
+	for (const other of Object.values(pool)) {
+		if (other.id === excludeId || appOriginOf(other) !== origin) {
+			continue;
+		}
+		if (!isValidReadyToPromote(other, targetSurface.hash, sessionGrants, incognito)) {
+			continue;
+		}
+		const staged = other.staged!;
+		const approval = staged.readyToPromote!;
+		const liveStaged = !incognito && approval.grantScope === 'session' ? sessionGrants[other.id]?.staged : undefined;
+		const effectiveGrant = liveStaged ? [...liveStaged.grant] : [...approval.grant];
+		const effectiveTriggerGrants = liveStaged ? liveStaged.triggerGrants : approval.triggerGrants;
+		const effectiveApprovedAt = liveStaged?.approvedAt ?? approval.approvedAt;
+		const hydratedOther = hydrateInstalled(other, sessionGrants);
+		const unsafeTrigger =
+			findUnsafeTriggerId(staged.manifest.triggers, staged.build.triggers, effectiveTriggerGrants) ??
+			findUnsafeTriggerId(other.manifest.triggers, other.build.triggers, other.triggerGrants) ??
+			findUnsafeTriggerId(undefined, undefined, hydratedOther.triggerGrants);
+		if (unsafeTrigger !== undefined) {
+			continue;
+		}
+		const candidate: Installed = {
+			...other,
+			title: staged.title,
+			source: staged.source,
+			manifest: staged.manifest,
+			specHash: staged.specHash,
+			build: staged.build,
+			verification: staged.verification,
+			buildSource: staged.buildSource,
+			...(staged.offer ? { offer: staged.offer } : {}),
+			surfaceSnapshot: staged.surfaceSnapshot ?? targetSurface,
+			grant: effectiveGrant,
+			...(effectiveTriggerGrants && Object.keys(effectiveTriggerGrants).length > 0 ? { triggerGrants: effectiveTriggerGrants } : {}),
+		};
+		if ((await unverified(candidate, targetSurface)) !== undefined || (await unservable(candidate, targetSurface)) !== undefined) {
+			continue;
+		}
+		ready.set(other.id, {
+			grant: effectiveGrant,
+			...(effectiveTriggerGrants && Object.keys(effectiveTriggerGrants).length > 0 ? { triggerGrants: effectiveTriggerGrants } : {}),
+			grantScope: approval.grantScope,
+			approvedAt: effectiveApprovedAt,
+		});
+	}
+	return ready;
+}
+
+async function applyVerifiedReadySiblings(
+	verifiedReadySiblings: Map<string, VerifiedPromotionApproval>,
+	sourcePool: Record<string, Installed>,
+	nextPool: Record<string, Installed>,
+	nextPreviews: Record<string, Preview>,
+	nextSessionGrants: Record<string, SessionGrantEntry>,
+	existingSite: StoredSiteSurface,
+	targetSurface: Surface,
+	history: Record<string, Surface>,
+	incognito: boolean,
+): Promise<{ previewsChanged: boolean; sessionGrantsChanged: boolean }> {
+	let previewsChanged = false;
+	let sessionGrantsChanged = false;
+	for (const [sibId, sibApproval] of verifiedReadySiblings) {
+		const sibRaw = Object.hasOwn(sourcePool, sibId) ? sourcePool[sibId] : undefined;
+		if (!sibRaw?.staged) {
+			continue;
+		}
+		const sibHydrated = hydrateInstalled(sibRaw, nextSessionGrants);
+		const sibCanArchive = (await resolveAppSurfaceFor(sibHydrated, existingSite, history)) !== undefined;
+		const { promoted: sibPromoted, nextSessionEntry } = promoteOneStagedInstalled(
+			sibRaw,
+			targetSurface,
+			sibCanArchive,
+			sibApproval,
+			nextSessionGrants,
+			incognito,
+		);
+		nextPool[sibId] = sibPromoted;
+		if (Object.hasOwn(nextPreviews, sibId)) {
+			delete nextPreviews[sibId];
+			previewsChanged = true;
+		}
+		if (!incognito) {
+			if (nextSessionEntry) {
+				nextSessionGrants[sibId] = nextSessionEntry;
+				sessionGrantsChanged = true;
+			} else if (Object.hasOwn(nextSessionGrants, sibId)) {
+				delete nextSessionGrants[sibId];
+				sessionGrantsChanged = true;
+			}
+		}
+	}
+	return { previewsChanged, sessionGrantsChanged };
+}
+
 /** Removes a user-installed or site-offered customization and its preview/session/trigger state. */
 async function removeUserCustomization(id: string, incognito?: boolean): Promise<void> {
 	const target = await requireInstalled(id, incognito);
+	let promotedOrigin: string | undefined;
+	let promotedSiteBasePath: string | undefined;
+	let promotedSiteEnabled = false;
 	await withStateLock(async (tx) => {
+		const nowIso = new Date().toISOString();
 		if (target.incognito) {
 			const latest = await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {});
 			const installed = Object.hasOwn(latest, id) ? latest[id] : undefined;
@@ -3959,16 +4245,83 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 				throw new Error('No such customization.');
 			}
 			const { [id]: _removed, ...rest } = latest;
-			await tx.writeSession('incognitoCustomizations', rest);
+			const nextPool: Record<string, Installed> = { ...rest };
 			const kv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
+			const previews = await tx.readSession<Record<string, Preview>>('incognitoPreviews', {});
+			const nextPreviews: Record<string, Preview> = { ...previews };
+			let previewsChanged = false;
+			if (Object.hasOwn(nextPreviews, id)) {
+				delete nextPreviews[id];
+				previewsChanged = true;
+			}
+			const sessionPatch: Record<string, unknown> = { incognitoCustomizations: nextPool };
 			if (Object.hasOwn(kv, id)) {
 				const { [id]: _kvRemoved, ...kvRest } = kv;
-				await tx.writeSession('incognitoCustomizationState', kvRest);
+				sessionPatch.incognitoCustomizationState = kvRest;
 			}
-			await removeGuardStateInLock(tx, `incognito:${id}:`, true);
-			await clearPreviewInLock(tx, id, true);
+			const guardSnap = await tx.readSession<GuardSnapshot>('incognitoGuardState', {});
+			const guardPrefix = `incognito:${id}:`;
+			const filteredGuards = Object.fromEntries(Object.entries(guardSnap).filter(([k]) => !matchesGuardKeyPrefix(k, guardPrefix)));
+			if (Object.keys(filteredGuards).length !== Object.keys(guardSnap).length) {
+				sessionPatch.incognitoGuardState = filteredGuards;
+			}
+			const origin = appOriginOf(installed);
+			if (isAppFrom(installed.from) && origin) {
+				const [siteMap, history] = await Promise.all([
+					tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {}),
+					tx.readSession<Record<string, Surface>>('incognitoSurfaceHistory', {}),
+				]);
+				const existingSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+				if (existingSite?.pendingUpdate && existingSite.pendingUpdate.surface.hash !== existingSite.surface.hash) {
+					const [livePolicy, localSafe] = await Promise.all([readManagedPolicy(), tx.readLocal('safeMode', false)]);
+					if (!livePolicy.disableSiteOffers && !livePolicy.safeMode && !localSafe) {
+						const pendingSurface = existingSite.pendingUpdate.surface;
+						const verifiedReady = await collectVerifiedReadySiblings(nextPool, origin, pendingSurface, {}, true);
+						const othersStillOnActive = Object.values(nextPool).some(
+							(other) =>
+								appOriginOf(other) === origin &&
+								other.build.surface.hash === existingSite.surface.hash &&
+								!verifiedReady.has(other.id),
+						);
+						if (verifiedReady.size > 0 && !othersStillOnActive) {
+							const sibResult = await applyVerifiedReadySiblings(
+								verifiedReady,
+								rest,
+								nextPool,
+								nextPreviews,
+								{},
+								existingSite,
+								pendingSurface,
+								history,
+								true,
+							);
+							if (sibResult.previewsChanged) {
+								previewsChanged = true;
+							}
+							const updatedSite = promoteSiteSurfaceEntry(existingSite, pendingSurface, nowIso);
+							sessionPatch.incognitoSiteSurfaces = { ...siteMap, [origin]: updatedSite };
+							sessionPatch.incognitoSurfaceHistory = mergeSurfaceHistory(
+								history,
+								[existingSite.surface, pendingSurface],
+								referencedSurfaceHashes(nextPool),
+							);
+							promotedOrigin = origin;
+							promotedSiteBasePath = updatedSite.basePath;
+							promotedSiteEnabled = updatedSite.enabled;
+						}
+					}
+				}
+			}
+			if (previewsChanged) {
+				sessionPatch.incognitoPreviews = nextPreviews;
+			}
+			await tx.writeSessionMany(sessionPatch);
+			for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, guardPrefix)))) {
+				guardTracker.clearHistory(key);
+			}
 			return;
 		}
+
 		const latest = await tx.readLocal<Record<string, Installed>>('customizations', {});
 		const installed = Object.hasOwn(latest, id) ? latest[id] : undefined;
 		if (!installed) {
@@ -3978,41 +4331,156 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 			throw new Error('Customizations shipped with the extension cannot be removed; revoke them instead.');
 		}
 		const { [id]: _removed, ...rest } = latest;
-		await tx.writeLocal('customizations', rest);
+		const nextPool: Record<string, Installed> = { ...rest };
+		const localPatch: Record<string, unknown> = { customizations: nextPool };
+		const rollbackLocalPatch: Record<string, unknown> = { customizations: latest };
+		const sessionPatch: Record<string, unknown> = {};
+
 		const kv = await tx.readLocal<Record<string, Record<string, unknown>>>('customizationState', {});
 		if (Object.hasOwn(kv, id)) {
 			const { [id]: _kvRemoved, ...kvRest } = kv;
-			await tx.writeLocal('customizationState', kvRest);
+			localPatch.customizationState = kvRest;
+			rollbackLocalPatch.customizationState = kv;
 		}
-		await removeGuardStateInLock(tx, `normal:${id}:`, false);
+		const normalGuardPrefix = `normal:${id}:`;
+		const normalGuardSnap = await tx.readLocal<GuardSnapshot>('guardState', {});
+		const filteredNormalGuards = Object.fromEntries(Object.entries(normalGuardSnap).filter(([k]) => !matchesGuardKeyPrefix(k, normalGuardPrefix)));
+		if (Object.keys(filteredNormalGuards).length !== Object.keys(normalGuardSnap).length) {
+			localPatch.guardState = filteredNormalGuards;
+			rollbackLocalPatch.guardState = normalGuardSnap;
+		}
 		const incInstalled = await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {});
+		const clearIncGuardPrefix = !Object.hasOwn(incInstalled, id) ? `incognito:${id}:` : undefined;
 		if (!Object.hasOwn(incInstalled, id)) {
 			const incKv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
 			if (Object.hasOwn(incKv, id)) {
 				const { [id]: _incKvRemoved, ...incKvRest } = incKv;
-				await tx.writeSession('incognitoCustomizationState', incKvRest);
+				sessionPatch.incognitoCustomizationState = incKvRest;
 			}
-			await removeGuardStateInLock(tx, `incognito:${id}:`, true);
+			const incGuardSnap = await tx.readSession<GuardSnapshot>('incognitoGuardState', {});
+			const filteredIncGuards = Object.fromEntries(Object.entries(incGuardSnap).filter(([k]) => !matchesGuardKeyPrefix(k, clearIncGuardPrefix!)));
+			if (Object.keys(filteredIncGuards).length !== Object.keys(incGuardSnap).length) {
+				sessionPatch.incognitoGuardState = filteredIncGuards;
+			}
 		}
 		const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
-		if (Object.hasOwn(sessionGrants, id)) {
-			await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'all'));
+		const nextSessionGrants: Record<string, SessionGrantEntry> = { ...sessionGrants };
+		let sessionGrantsChanged = false;
+		if (Object.hasOwn(nextSessionGrants, id)) {
+			delete nextSessionGrants[id];
+			sessionGrantsChanged = true;
 		}
-		await clearPreviewInLock(tx, id, false);
+		const previews = await tx.readLocal<Record<string, Preview>>('previews', {});
+		const nextPreviews: Record<string, Preview> = { ...previews };
+		let previewsChanged = false;
+		if (Object.hasOwn(nextPreviews, id)) {
+			delete nextPreviews[id];
+			previewsChanged = true;
+		}
 		const states = await tx.readLocal<Record<string, TriggerState>>('triggers', {});
-		const filtered = Object.fromEntries(Object.entries(states).filter(([key]) => !key.startsWith(`${id}/`)));
-		if (Object.keys(filtered).length !== Object.keys(states).length) {
-			await tx.writeLocal('triggers', filtered);
+		const filteredTriggers = Object.fromEntries(Object.entries(states).filter(([key]) => !key.startsWith(`${id}/`)));
+		if (Object.keys(filteredTriggers).length !== Object.keys(states).length) {
+			localPatch.triggers = filteredTriggers;
+			rollbackLocalPatch.triggers = states;
+		}
+
+		const origin = appOriginOf(installed);
+		if (isAppFrom(installed.from) && origin) {
+			const [siteMap, history] = await Promise.all([
+				tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {}),
+				tx.readLocal<Record<string, Surface>>('surfaceHistory', {}),
+			]);
+			const existingSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+			if (existingSite?.pendingUpdate && existingSite.pendingUpdate.surface.hash !== existingSite.surface.hash) {
+				const [livePolicy, localSafe] = await Promise.all([readManagedPolicy(), tx.readLocal('safeMode', false)]);
+				if (!livePolicy.disableSiteOffers && !livePolicy.safeMode && !localSafe) {
+					const pendingSurface = existingSite.pendingUpdate.surface;
+					const verifiedReady = await collectVerifiedReadySiblings(nextPool, origin, pendingSurface, nextSessionGrants, false);
+					const othersStillOnActive = Object.values(nextPool).some(
+						(other) =>
+							appOriginOf(other) === origin &&
+							other.build.surface.hash === existingSite.surface.hash &&
+							!verifiedReady.has(other.id),
+					);
+					if (verifiedReady.size > 0 && !othersStillOnActive) {
+						const sibResult = await applyVerifiedReadySiblings(
+							verifiedReady,
+							rest,
+							nextPool,
+							nextPreviews,
+							nextSessionGrants,
+							existingSite,
+							pendingSurface,
+							history,
+							false,
+						);
+						if (sibResult.previewsChanged) {
+							previewsChanged = true;
+						}
+						if (sibResult.sessionGrantsChanged) {
+							sessionGrantsChanged = true;
+						}
+						const updatedSite = promoteSiteSurfaceEntry(existingSite, pendingSurface, nowIso);
+						localPatch.siteSurfaces = { ...siteMap, [origin]: updatedSite };
+						rollbackLocalPatch.siteSurfaces = siteMap;
+						localPatch.surfaceHistory = mergeSurfaceHistory(
+							history,
+							[existingSite.surface, pendingSurface],
+							referencedSurfaceHashes(nextPool),
+						);
+						rollbackLocalPatch.surfaceHistory = history;
+						promotedOrigin = origin;
+						promotedSiteBasePath = updatedSite.basePath;
+						promotedSiteEnabled = updatedSite.enabled;
+					}
+				}
+			}
+		}
+
+		if (previewsChanged) {
+			localPatch.previews = nextPreviews;
+			rollbackLocalPatch.previews = previews;
+		}
+		if (sessionGrantsChanged) {
+			sessionPatch.sessionGrants = nextSessionGrants;
+		}
+
+		await tx.writeLocalMany(localPatch);
+		if (Object.keys(sessionPatch).length > 0) {
+			try {
+				await tx.writeSessionMany(sessionPatch);
+			} catch (sessionError) {
+				try {
+					await tx.writeLocalMany(rollbackLocalPatch);
+				} catch {
+					// Preserve original session write error.
+				}
+				throw sessionError;
+			}
+		}
+		for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, normalGuardPrefix)))) {
+			guardTracker.clearHistory(key);
+		}
+		if (clearIncGuardPrefix) {
+			for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, clearIncGuardPrefix)))) {
+				guardTracker.clearHistory(key);
+			}
 		}
 	});
 	const appOrigin = appOriginOf(target.installed);
-	if (appOrigin) {
+	if (promotedOrigin) {
+		await syncDynamicContentScripts();
+		await notifyOriginTabsMountsChanged(promotedOrigin);
+		if (promotedSiteEnabled && (await hasOriginPermission(promotedOrigin))) {
+			await injectAndNotifyOriginTabs(promotedOrigin, promotedSiteBasePath, target.incognito);
+		}
+	} else if (appOrigin) {
 		void notifyOriginTabsMountsChanged(appOrigin).catch(() => {});
 	}
 }
 
 type OptionsHandlers = {
-	[K in OptionsMessage['type']]: (message: Extract<OptionsMessage, { type: K }>, now: number) => Promise<OptionsReplies[K]>;
+	[K in OptionsMessage['type']]: (message: Extract<OptionsMessage, { type: K }>, now: number, senderIncognito?: boolean) => Promise<OptionsReplies[K]>;
 };
 
 async function approveOrRevoke(
@@ -4057,7 +4525,12 @@ async function approveOrRevoke(
 
 		if (action === 'revoke') {
 			const { approvedAt: _approvedAt, triggerGrants: _triggerGrants, previous: _previous, ...rest } = current;
-			await writePool({ ...latest, [id]: { ...rest, grant: null } });
+			const nextRevoked: Installed = {
+				...rest,
+				grant: null,
+				...(rest.staged ? { staged: stripStagedReadyToPromote(rest.staged) } : {}),
+			};
+			await writePool({ ...latest, [id]: nextRevoked });
 			if (!incognito) {
 				const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 				if (Object.hasOwn(sessionGrants, id)) {
@@ -4382,6 +4855,9 @@ async function rebuildSiteCustomization(
 				surfaceSnapshot: surface,
 			};
 			await writePool({ ...latest, [installed.id]: { ...rawCurrent, staged } });
+			if (!incognito && Object.hasOwn(sessionGrants, installed.id) && sessionGrants[installed.id]?.staged) {
+				await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, installed.id, 'staged'));
+			}
 		} else {
 			status = 'updated';
 			const { staged: _dropped, grantScope: _droppedScope, ...rest } = rawCurrent;
@@ -4511,6 +4987,7 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 	const approvedAt = new Date(now).toISOString();
 	let promotedSiteBasePath: string | undefined;
 	let promotedSiteEnabled = false;
+	let deferredForSiblings = false;
 
 	await withStateLock(async (tx) => {
 		const latest = incognito
@@ -4562,90 +5039,47 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 			canArchiveRawCurrent = (await resolveAppSurfaceFor(hydrated, existingSite, history)) !== undefined;
 		}
 
-		let archivedPrevious: PreviousApproved | undefined = canArchiveRawCurrent ? rawCurrent.previous : undefined;
-		let previousSessionGrant: SessionGrantRecord | undefined =
-			canArchiveRawCurrent && Object.hasOwn(sessionGrants, id) ? sessionGrants[id]?.previous : undefined;
+		const newGrant = [...staged.manifest.permissions];
+		const newTriggerGrants = Object.fromEntries(Object.entries(staged.manifest.triggers ?? {}).map(([tid, trigger]) => [tid, [...trigger.permissions]]));
+		const approval: VerifiedPromotionApproval = {
+			grant: newGrant,
+			...(Object.keys(newTriggerGrants).length > 0 ? { triggerGrants: newTriggerGrants } : {}),
+			grantScope: newGrantScope,
+			approvedAt,
+		};
+		const { promoted, nextSessionEntry } = promoteOneStagedInstalled(
+			rawCurrent,
+			surface,
+			canArchiveRawCurrent,
+			approval,
+			sessionGrants,
+			incognito,
+		);
 
-		if (hydrated.grant !== null) {
-			if (canArchiveRawCurrent) {
-				const oldGrantScope: 'persistent' | 'session' = incognito ? 'session' : (rawCurrent.grantScope ?? 'persistent');
-				archivedPrevious = {
-					title: rawCurrent.title,
-					source: rawCurrent.source,
-					manifest: rawCurrent.manifest,
-					specHash: rawCurrent.specHash,
-					build: rawCurrent.build,
-					verification: rawCurrent.verification,
-					grant: !incognito && oldGrantScope === 'session' ? [] : [...hydrated.grant],
-					...(hydrated.triggerGrants && (incognito || oldGrantScope !== 'session') ? { triggerGrants: hydrated.triggerGrants } : {}),
-					...(hydrated.approvedAt && (incognito || oldGrantScope !== 'session') ? { approvedAt: hydrated.approvedAt } : {}),
-					...(rawCurrent.buildSource ? { buildSource: rawCurrent.buildSource } : {}),
-					...(rawCurrent.offer ? { offer: rawCurrent.offer } : {}),
-					...(rawCurrent.surfaceSnapshot ? { surfaceSnapshot: rawCurrent.surfaceSnapshot } : {}),
-					grantScope: oldGrantScope,
-				};
-				if (!incognito && oldGrantScope === 'session') {
-					previousSessionGrant = {
-						grant: [...hydrated.grant],
-						...(hydrated.triggerGrants ? { triggerGrants: hydrated.triggerGrants } : {}),
-						approvedAt: hydrated.approvedAt ?? approvedAt,
-						specHash: rawCurrent.specHash,
-						buildHash: rawCurrent.verification.build ?? '',
-					};
-				} else {
-					previousSessionGrant = undefined;
-				}
-			} else {
-				archivedPrevious = undefined;
-				previousSessionGrant = undefined;
+		const nextPool: Record<string, Installed> = { ...latest, [id]: promoted };
+		const nextPreviews: Record<string, Preview> = { ...currentPreviews };
+		let previewsChanged = false;
+		if (Object.hasOwn(nextPreviews, id)) {
+			delete nextPreviews[id];
+			previewsChanged = true;
+		}
+		const nextSessionGrants: Record<string, SessionGrantEntry> = { ...sessionGrants };
+		let sessionGrantsChanged = false;
+		if (!incognito) {
+			if (nextSessionEntry) {
+				nextSessionGrants[id] = nextSessionEntry;
+				sessionGrantsChanged = true;
+			} else if (Object.hasOwn(nextSessionGrants, id)) {
+				delete nextSessionGrants[id];
+				sessionGrantsChanged = true;
 			}
 		}
 
-		const newGrant = [...staged.manifest.permissions];
-		const newTriggerGrants = Object.fromEntries(Object.entries(staged.manifest.triggers ?? {}).map(([tid, trigger]) => [tid, [...trigger.permissions]]));
-		let activeSessionGrant: SessionGrantRecord | undefined;
-		if (!incognito && newGrantScope === 'session') {
-			activeSessionGrant = {
-				grant: newGrant,
-				...(Object.keys(newTriggerGrants).length > 0 ? { triggerGrants: newTriggerGrants } : {}),
-				approvedAt,
-				specHash: staged.specHash,
-				buildHash: staged.verification.build ?? '',
-			};
-		}
-
-		const { staged: _staged, approvedAt: _oldAt, triggerGrants: _oldTrig, previous: _oldPrevious, ...rest } = rawCurrent;
-		const promoted: Installed = {
-			...rest,
-			title: staged.title,
-			source: staged.source,
-			manifest: staged.manifest,
-			specHash: staged.specHash,
-			build: staged.build,
-			verification: staged.verification,
-			buildSource: staged.buildSource,
-			...(staged.offer ? { offer: staged.offer } : {}),
-			surfaceSnapshot: staged.surfaceSnapshot ?? surface,
-			grant: !incognito && newGrantScope === 'session' ? null : newGrant,
-			...(Object.keys(newTriggerGrants).length > 0 && (incognito || newGrantScope !== 'session') ? { triggerGrants: newTriggerGrants } : {}),
-			...(incognito || newGrantScope !== 'session' ? { approvedAt } : {}),
-			grantScope: newGrantScope,
-			...(archivedPrevious ? { previous: archivedPrevious } : {}),
-		};
-		const nextPool: Record<string, Installed> = { ...latest, [id]: promoted };
-
 		// Prepare a single atomic storage-area patch (customizations + siteSurfaces + surfaceHistory + previews).
-		const areaPatch: Record<string, unknown> = {
-			[incognito ? 'incognitoCustomizations' : 'customizations']: nextPool,
-		};
+		const areaPatch: Record<string, unknown> = {};
 		const rollbackLocalPatch: Record<string, unknown> = {
 			customizations: latest,
 		};
-		if (Object.hasOwn(currentPreviews, id)) {
-			const { [id]: _removedPreview, ...restPreviews } = currentPreviews;
-			areaPatch[incognito ? 'incognitoPreviews' : 'previews'] = restPreviews;
-			rollbackLocalPatch.previews = currentPreviews;
-		}
 
 		// Coordinate shared-surface promotion across all customizations on `origin` and commit atomically (ADR 0024).
 		if (isAppFrom(rawCurrent.from) && origin && siteMap && history && existingSite) {
@@ -4654,6 +5088,109 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 			if (!resolvedInLock && !matchesPending) {
 				throw new Error('Cannot approve update: the site surface changed while the page was open. Reload and review it before approving.');
 			}
+			const requiresSurfacePromotion = existingSite.surface.hash !== surface.hash && !resolvedInLock && matchesPending;
+			const verifiedReadySiblings =
+				existingSite.surface.hash !== surface.hash
+					? await collectVerifiedReadySiblings(latest, origin, surface, sessionGrants, incognito, id)
+					: new Map<string, VerifiedPromotionApproval>();
+			const othersStillOnActiveSurface = Object.values(latest).some(
+				(other) =>
+					other.id !== id &&
+					appOriginOf(other) === origin &&
+					other.build.surface.hash === existingSite.surface.hash &&
+					!verifiedReadySiblings.has(other.id),
+			);
+
+			if (requiresSurfacePromotion && othersStillOnActiveSurface) {
+				// Keep the narrower build active and mounted while siblings still pin the active surface;
+				// record this approval on `staged.readyToPromote` so all ready builds promote atomically together.
+				deferredForSiblings = true;
+				const readyToPromote: StagedPromotionApproval = {
+					surfaceHash: surface.hash ?? '',
+					specHash: staged.specHash,
+					buildHash: staged.verification.build ?? '',
+					grant: !incognito && newGrantScope === 'session' ? [] : newGrant,
+					...(Object.keys(newTriggerGrants).length > 0 && (incognito || newGrantScope !== 'session') ? { triggerGrants: newTriggerGrants } : {}),
+					grantScope: newGrantScope,
+					approvedAt,
+				};
+				const deferredPool: Record<string, Installed> = {
+					...latest,
+					[id]: {
+						...rawCurrent,
+						staged: { ...staged, readyToPromote },
+					},
+				};
+				areaPatch[incognito ? 'incognitoCustomizations' : 'customizations'] = deferredPool;
+				if (!incognito) {
+					const stagedSessionGrants: Record<string, SessionGrantEntry> = { ...sessionGrants };
+					let stagedSessionChanged = false;
+					if (newGrantScope === 'session') {
+						stagedSessionGrants[id] = {
+							...(Object.hasOwn(sessionGrants, id) ? sessionGrants[id] : {}),
+							staged: {
+								grant: newGrant,
+								...(Object.keys(newTriggerGrants).length > 0 ? { triggerGrants: newTriggerGrants } : {}),
+								approvedAt,
+								specHash: staged.specHash,
+								buildHash: staged.verification.build ?? '',
+							},
+						};
+						stagedSessionChanged = true;
+					} else if (Object.hasOwn(sessionGrants, id) && sessionGrants[id]?.staged) {
+						const cleaned = withoutSessionGrant(sessionGrants, id, 'staged');
+						for (const key of Object.keys(stagedSessionGrants)) {
+							delete stagedSessionGrants[key];
+						}
+						Object.assign(stagedSessionGrants, cleaned);
+						stagedSessionChanged = true;
+					}
+					await tx.writeLocalMany(areaPatch);
+					if (stagedSessionChanged) {
+						try {
+							await tx.writeSession('sessionGrants', stagedSessionGrants);
+						} catch (sessionError) {
+							await tx.writeLocalMany(rollbackLocalPatch).catch(() => {});
+							throw sessionError;
+						}
+					}
+				} else {
+					await tx.writeSessionMany(areaPatch);
+				}
+				return;
+			}
+
+			promotedSiteBasePath = existingSite.basePath;
+			promotedSiteEnabled = existingSite.enabled;
+			if (
+				existingSite.surface.hash !== surface.hash &&
+				(matchesPending || rawCurrent.build.surface.hash === existingSite.surface.hash) &&
+				!othersStillOnActiveSurface
+			) {
+				if (verifiedReadySiblings.size > 0) {
+					const sibResult = await applyVerifiedReadySiblings(
+						verifiedReadySiblings,
+						latest,
+						nextPool,
+						nextPreviews,
+						nextSessionGrants,
+						existingSite,
+						surface,
+						history,
+						incognito,
+					);
+					if (sibResult.previewsChanged) {
+						previewsChanged = true;
+					}
+					if (sibResult.sessionGrantsChanged) {
+						sessionGrantsChanged = true;
+					}
+				}
+				const updatedSite = promoteSiteSurfaceEntry(existingSite, surface, approvedAt);
+				areaPatch[incognito ? 'incognitoSiteSurfaces' : 'siteSurfaces'] = { ...siteMap, [origin]: updatedSite };
+				rollbackLocalPatch.siteSurfaces = siteMap;
+				promotedSiteBasePath = updatedSite.basePath;
+			}
 			const surfacesToRecord = [existingSite.surface, surface];
 			areaPatch[incognito ? 'incognitoSurfaceHistory' : 'surfaceHistory'] = mergeSurfaceHistory(
 				history,
@@ -4661,49 +5198,30 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 				referencedSurfaceHashes(nextPool),
 			);
 			rollbackLocalPatch.surfaceHistory = history;
+		}
 
-			promotedSiteBasePath = existingSite.basePath;
-			promotedSiteEnabled = existingSite.enabled;
-			if (
-				existingSite.surface.hash !== surface.hash &&
-				(matchesPending || rawCurrent.build.surface.hash === existingSite.surface.hash)
-			) {
-				const othersStillOnActiveSurface = Object.values(nextPool).some(
-					(other) => other.id !== id && appOriginOf(other) === origin && other.build.surface.hash === existingSite.surface.hash,
-				);
-				if (!othersStillOnActiveSurface) {
-					const updatedSite = promoteSiteSurfaceEntry(existingSite, surface, approvedAt);
-					areaPatch[incognito ? 'incognitoSiteSurfaces' : 'siteSurfaces'] = { ...siteMap, [origin]: updatedSite };
-					rollbackLocalPatch.siteSurfaces = siteMap;
-					promotedSiteBasePath = updatedSite.basePath;
-				}
-			}
+		areaPatch[incognito ? 'incognitoCustomizations' : 'customizations'] = nextPool;
+		if (previewsChanged) {
+			areaPatch[incognito ? 'incognitoPreviews' : 'previews'] = nextPreviews;
+			rollbackLocalPatch.previews = currentPreviews;
 		}
 
 		if (incognito) {
 			await tx.writeSessionMany(areaPatch);
 		} else {
 			await tx.writeLocalMany(areaPatch);
-			try {
-				if (activeSessionGrant || previousSessionGrant) {
-					await tx.writeSession('sessionGrants', {
-						...sessionGrants,
-						[id]: {
-							...(activeSessionGrant ? { active: activeSessionGrant } : {}),
-							...(previousSessionGrant ? { previous: previousSessionGrant } : {}),
-						},
-					});
-				} else if (Object.hasOwn(sessionGrants, id)) {
-					await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'all'));
+			if (sessionGrantsChanged) {
+				try {
+					await tx.writeSession('sessionGrants', nextSessionGrants);
+				} catch (sessionError) {
+					// Best-effort restore of local storage if the paired sessionGrants write failed.
+					await tx.writeLocalMany(rollbackLocalPatch).catch(() => {});
+					throw sessionError;
 				}
-			} catch (sessionError) {
-				// Best-effort restore of local storage if the paired sessionGrants write failed.
-				await tx.writeLocalMany(rollbackLocalPatch).catch(() => {});
-				throw sessionError;
 			}
 		}
 	});
-	if (isAppFrom(installed.from) && origin) {
+	if (isAppFrom(installed.from) && origin && !deferredForSiblings) {
 		await syncDynamicContentScripts();
 		await notifyOriginTabsMountsChanged(origin);
 		if (promotedSiteEnabled && (await hasOriginPermission(origin))) {
@@ -4718,19 +5236,34 @@ async function discardStaged(message: Extract<OptionsMessage, { type: 'discard-s
 	const rawIncognito = message.incognito;
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
 	const id = installed.id;
-	const mutate = (latest: Record<string, Installed>): Record<string, Installed> => {
+	await withStateLock(async (tx) => {
+		if (incognito) {
+			const latest = await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {});
+			const current = Object.hasOwn(latest, id) ? latest[id] : undefined;
+			if (!current || !current.staged) {
+				return;
+			}
+			const { staged: _removed, ...rest } = current;
+			await tx.writeSession('incognitoCustomizations', { ...latest, [id]: rest });
+			return;
+		}
+		const latest = await tx.readLocal<Record<string, Installed>>('customizations', {});
 		const current = Object.hasOwn(latest, id) ? latest[id] : undefined;
 		if (!current || !current.staged) {
-			return latest;
+			return;
 		}
+		const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 		const { staged: _removed, ...rest } = current;
-		return { ...latest, [id]: rest };
-	};
-	if (incognito) {
-		await updateSession<Record<string, Installed>>('incognitoCustomizations', {}, mutate);
-	} else {
-		await update<Record<string, Installed>>('customizations', {}, mutate);
-	}
+		await tx.writeLocal('customizations', { ...latest, [id]: rest });
+		if (Object.hasOwn(sessionGrants, id) && sessionGrants[id]?.staged) {
+			try {
+				await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'staged'));
+			} catch (sessionError) {
+				await tx.writeLocal('customizations', latest).catch(() => {});
+				throw sessionError;
+			}
+		}
+	});
 	return null;
 }
 
@@ -4761,7 +5294,7 @@ function buildRestoredInstalled(
 		...(previous.buildSource ? { buildSource: previous.buildSource } : {}),
 		...(previous.offer ? { offer: previous.offer } : {}),
 		...(previous.surfaceSnapshot ? { surfaceSnapshot: previous.surfaceSnapshot } : {}),
-		...(base.staged ? { staged: base.staged } : {}),
+		...(base.staged ? { staged: stripStagedReadyToPromote(base.staged) } : {}),
 		grantScope: effectiveGrantScope,
 	};
 }
@@ -5185,7 +5718,16 @@ async function stageAppSurfaceMigration(
 		if (incognito) {
 			await tx.writeSession('incognitoCustomizations', { ...latest, [installed.id]: { ...current, staged } });
 		} else {
+			const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 			await tx.writeLocal('customizations', { ...latest, [installed.id]: { ...current, staged } });
+			if (Object.hasOwn(sessionGrants, installed.id) && sessionGrants[installed.id]?.staged) {
+				try {
+					await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, installed.id, 'staged'));
+				} catch (sessionError) {
+					await tx.writeLocal('customizations', latest).catch(() => {});
+					throw sessionError;
+				}
+			}
 		}
 		didStage = true;
 	});
@@ -5881,6 +6423,8 @@ async function upgradeCustomization(
 			}
 		}
 
+		const nextSessionGrants: Record<string, SessionGrantEntry> = { ...sessionGrants };
+		let sessionGrantsChanged = false;
 		if (shouldStage) {
 			const staged: StagedUpdate = {
 				title: rawCurrent.title,
@@ -5896,6 +6440,14 @@ async function upgradeCustomization(
 				surfaceSnapshot: targetSurface,
 			};
 			areaPatch[incognito ? 'incognitoCustomizations' : 'customizations'] = { ...latest, [installed.id]: { ...rawCurrent, staged } };
+			if (!incognito && Object.hasOwn(nextSessionGrants, installed.id) && nextSessionGrants[installed.id]?.staged) {
+				const cleaned = withoutSessionGrant(nextSessionGrants, installed.id, 'staged');
+				for (const key of Object.keys(nextSessionGrants)) {
+					delete nextSessionGrants[key];
+				}
+				Object.assign(nextSessionGrants, cleaned);
+				sessionGrantsChanged = true;
+			}
 		} else {
 			const stripSupersededStaged =
 				rawCurrent.staged !== undefined &&
@@ -5913,7 +6465,8 @@ async function upgradeCustomization(
 				delete nextEntry.staged;
 			}
 			const nextPool: Record<string, Installed> = { ...latest, [installed.id]: nextEntry };
-			areaPatch[incognito ? 'incognitoCustomizations' : 'customizations'] = nextPool;
+			const nextPreviews: Record<string, Preview> = { ...currentPreviews };
+			let previewsChanged = false;
 			if (!incognito && rawCurrent.grantScope === 'session' && hydrated.grant !== null) {
 				nextSessionGrantActive = {
 					grant: [...hydrated.grant],
@@ -5922,13 +6475,69 @@ async function upgradeCustomization(
 					specHash: rawCurrent.specHash,
 					buildHash: upgradeResult.verification!.build ?? '',
 				};
+				nextSessionGrants[installed.id] = {
+					...(Object.hasOwn(nextSessionGrants, installed.id) ? nextSessionGrants[installed.id] : {}),
+					active: nextSessionGrantActive,
+				};
+				sessionGrantsChanged = true;
 			}
-			if (!wasApproved && Object.hasOwn(currentPreviews, installed.id)) {
-				const { [installed.id]: _removedPreview, ...restPreviews } = currentPreviews;
-				areaPatch[incognito ? 'incognitoPreviews' : 'previews'] = restPreviews;
-				rollbackLocalPatch.previews = currentPreviews;
+			if (stripSupersededStaged && !incognito && Object.hasOwn(nextSessionGrants, installed.id) && nextSessionGrants[installed.id]?.staged) {
+				const cleaned = withoutSessionGrant(nextSessionGrants, installed.id, 'staged');
+				for (const key of Object.keys(nextSessionGrants)) {
+					delete nextSessionGrants[key];
+				}
+				Object.assign(nextSessionGrants, cleaned);
+				sessionGrantsChanged = true;
+			}
+			if (!wasApproved && Object.hasOwn(nextPreviews, installed.id)) {
+				delete nextPreviews[installed.id];
+				previewsChanged = true;
 			}
 			if (isAppFrom(rawCurrent.from) && origin && existingSite && lockedSiteMap && lockedSiteHistory) {
+				upgradedSiteBasePath = existingSite.basePath;
+				upgradedSiteEnabled = existingSite.enabled;
+				if (existingSite.surface.hash !== targetSurface.hash) {
+					const verifiedReadySiblings = await collectVerifiedReadySiblings(
+						nextPool,
+						origin,
+						targetSurface,
+						nextSessionGrants,
+						incognito,
+						installed.id,
+					);
+					const othersStillOnActiveSurface = Object.values(nextPool).some(
+						(other) =>
+							other.id !== installed.id &&
+							appOriginOf(other) === origin &&
+							other.build.surface.hash === existingSite.surface.hash &&
+							!verifiedReadySiblings.has(other.id),
+					);
+					if (!othersStillOnActiveSurface) {
+						if (verifiedReadySiblings.size > 0) {
+							const sibResult = await applyVerifiedReadySiblings(
+								verifiedReadySiblings,
+								latest,
+								nextPool,
+								nextPreviews,
+								nextSessionGrants,
+								existingSite,
+								targetSurface,
+								lockedSiteHistory,
+								incognito,
+							);
+							if (sibResult.previewsChanged) {
+								previewsChanged = true;
+							}
+							if (sibResult.sessionGrantsChanged) {
+								sessionGrantsChanged = true;
+							}
+						}
+						const updatedSite = promoteSiteSurfaceEntry(existingSite, targetSurface, new Date().toISOString());
+						areaPatch[incognito ? 'incognitoSiteSurfaces' : 'siteSurfaces'] = { ...lockedSiteMap, [origin]: updatedSite };
+						rollbackLocalPatch.siteSurfaces = lockedSiteMap;
+						upgradedSiteBasePath = updatedSite.basePath;
+					}
+				}
 				const surfacesToRecord = [existingSite.surface, targetSurface];
 				areaPatch[incognito ? 'incognitoSurfaceHistory' : 'surfaceHistory'] = mergeSurfaceHistory(
 					lockedSiteHistory,
@@ -5936,19 +6545,11 @@ async function upgradeCustomization(
 					referencedSurfaceHashes(nextPool),
 				);
 				rollbackLocalPatch.surfaceHistory = lockedSiteHistory;
-				upgradedSiteBasePath = existingSite.basePath;
-				upgradedSiteEnabled = existingSite.enabled;
-				if (existingSite.surface.hash !== targetSurface.hash) {
-					const othersStillOnActiveSurface = Object.values(nextPool).some(
-						(other) => other.id !== installed.id && appOriginOf(other) === origin && other.build.surface.hash === existingSite.surface.hash,
-					);
-					if (!othersStillOnActiveSurface) {
-						const updatedSite = promoteSiteSurfaceEntry(existingSite, targetSurface, new Date().toISOString());
-						areaPatch[incognito ? 'incognitoSiteSurfaces' : 'siteSurfaces'] = { ...lockedSiteMap, [origin]: updatedSite };
-						rollbackLocalPatch.siteSurfaces = lockedSiteMap;
-						upgradedSiteBasePath = updatedSite.basePath;
-					}
-				}
+			}
+			areaPatch[incognito ? 'incognitoCustomizations' : 'customizations'] = nextPool;
+			if (previewsChanged) {
+				areaPatch[incognito ? 'incognitoPreviews' : 'previews'] = nextPreviews;
+				rollbackLocalPatch.previews = currentPreviews;
 			}
 		}
 
@@ -5970,15 +6571,9 @@ async function upgradeCustomization(
 			await tx.writeSessionMany(areaPatch);
 		} else {
 			await tx.writeLocalMany(areaPatch);
-			if (nextSessionGrantActive) {
+			if (sessionGrantsChanged) {
 				try {
-					await tx.writeSession('sessionGrants', {
-						...sessionGrants,
-						[installed.id]: {
-							...(Object.hasOwn(sessionGrants, installed.id) ? sessionGrants[installed.id] : {}),
-							active: nextSessionGrantActive,
-						},
-					});
+					await tx.writeSession('sessionGrants', nextSessionGrants);
 				} catch (sessionError) {
 					await tx.writeLocalMany(rollbackLocalPatch).catch(() => {});
 					throw sessionError;
@@ -6012,18 +6607,25 @@ function countBlockingSurfaceCustomizations(
 	origin: string,
 	pendingHash: string | undefined,
 	installedPool: Record<string, Installed>,
+	sessionGrants: Record<string, SessionGrantEntry> = {},
+	incognito = false,
 ): number {
 	return Object.values(installedPool).filter(
 		(item) =>
 			appOriginOf(item) === origin &&
-			(item.build.surface.hash !== pendingHash || item.staged?.reason === 'surface-upgrade'),
+			(item.build.surface.hash !== pendingHash || item.staged?.reason === 'surface-upgrade') &&
+			!isValidReadyToPromote(item, pendingHash, sessionGrants, incognito),
 	).length;
 }
 
-async function formatListedSiteSurface(entry: StoredSiteSurface, installedPool?: Record<string, Installed>): Promise<ListedSiteSurface> {
+async function formatListedSiteSurface(
+	entry: StoredSiteSurface,
+	installedPool?: Record<string, Installed>,
+	sessionGrants: Record<string, SessionGrantEntry> = {},
+): Promise<ListedSiteSurface> {
 	const blocking =
 		entry.pendingUpdate && installedPool
-			? countBlockingSurfaceCustomizations(entry.origin, entry.pendingUpdate.surface.hash, installedPool)
+			? countBlockingSurfaceCustomizations(entry.origin, entry.pendingUpdate.surface.hash, installedPool, sessionGrants, Boolean(entry.incognito))
 			: 0;
 	return {
 		origin: entry.origin,
@@ -6059,14 +6661,15 @@ async function formatListedSiteSurface(entry: StoredSiteSurface, installedPool?:
 }
 
 async function listSiteSurfaces(): Promise<ListedSiteSurface[]> {
-	const [localMap, incMap, localPool, incPool] = await Promise.all([
+	const [localMap, incMap, localPool, incPool, localSessionGrants] = await Promise.all([
 		localSiteSurfaces(),
 		incognitoSiteSurfaces(),
 		localStored(),
 		incognitoStored(),
+		readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
 	]);
 	return Promise.all([
-		...Object.values(localMap).map((entry) => formatListedSiteSurface(entry, localPool)),
+		...Object.values(localMap).map((entry) => formatListedSiteSurface(entry, localPool, localSessionGrants)),
 		...Object.values(incMap).map((entry) => formatListedSiteSurface(entry, incPool)),
 	]);
 }
@@ -6114,8 +6717,11 @@ async function setSiteSurfaceEnabled(
 	} else {
 		await notifyOriginTabsMountsChanged(origin);
 	}
-	const pool = incognito ? await incognitoStored() : await localStored();
-	return formatListedSiteSurface(updatedEntry!, pool);
+	const [pool, sessionGrants] = await Promise.all([
+		incognito ? incognitoStored() : localStored(),
+		incognito ? Promise.resolve<Record<string, SessionGrantEntry>>({}) : readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
+	]);
+	return formatListedSiteSurface(updatedEntry!, pool, sessionGrants);
 }
 
 async function removeSiteSurface(origin: string, incognito = false): Promise<null> {
@@ -6126,21 +6732,20 @@ async function removeSiteSurface(origin: string, incognito = false): Promise<nul
 		const map = incognito
 			? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
 			: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
-		if (!Object.hasOwn(map, origin)) {
-			return;
-		}
+		const hasExisting = Object.hasOwn(map, origin);
 		const { [origin]: _removed, ...rest } = map;
 		const pool = incognito
 			? await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {})
 			: await tx.readLocal<Record<string, Installed>>('customizations', {});
-		const revokedIds: string[] = [];
+		const appIdPrefix = `app:${origin}#`;
+		const revokedIds = new Set<string>();
 		let poolChanged = false;
 		const nextPool: Record<string, Installed> = { ...pool };
 		for (const [id, item] of Object.entries(pool)) {
 			if (!Object.hasOwn(pool, id) || !isSafeRecordKey(id) || appOriginOf(item) !== origin) {
 				continue;
 			}
-			revokedIds.push(id);
+			revokedIds.add(id);
 			const { approvedAt: _approvedAt, triggerGrants: _triggerGrants, previous: _previous, staged: _staged, ...itemRest } = item;
 			if (
 				item.grant !== null ||
@@ -6153,30 +6758,34 @@ async function removeSiteSurface(origin: string, incognito = false): Promise<nul
 				poolChanged = true;
 			}
 		}
+		const matchesOriginAppId = (id: string): boolean => revokedIds.has(id) || id.startsWith(appIdPrefix);
 		const compileIntents = await tx.readSession<Record<string, StagedCompileIntent>>('compileIntents', {});
 		const { next: nextCompileIntents, changed: compileIntentsChanged } = pruneAppCompileIntents(compileIntents, origin, incognito);
 		if (incognito) {
 			const previews = await tx.readSession<Record<string, Preview>>('incognitoPreviews', {});
 			let previewsChanged = false;
 			const nextPreviews: Record<string, Preview> = { ...previews };
-			for (const id of revokedIds) {
-				if (Object.hasOwn(nextPreviews, id)) {
+			for (const id of Object.keys(nextPreviews)) {
+				if (Object.hasOwn(nextPreviews, id) && matchesOriginAppId(id)) {
 					delete nextPreviews[id];
 					previewsChanged = true;
 				}
 			}
-			await tx.writeSessionMany({
-				incognitoSiteSurfaces: rest,
+			const sessionPatch: Record<string, unknown> = {
+				...(hasExisting ? { incognitoSiteSurfaces: rest } : {}),
 				...(poolChanged ? { incognitoCustomizations: nextPool } : {}),
 				...(previewsChanged ? { incognitoPreviews: nextPreviews } : {}),
 				...(compileIntentsChanged ? { compileIntents: nextCompileIntents } : {}),
-			});
+			};
+			if (Object.keys(sessionPatch).length > 0) {
+				await tx.writeSessionMany(sessionPatch);
+			}
 		} else {
 			const previews = await tx.readLocal<Record<string, Preview>>('previews', {});
 			let previewsChanged = false;
 			const nextPreviews: Record<string, Preview> = { ...previews };
-			for (const id of revokedIds) {
-				if (Object.hasOwn(nextPreviews, id)) {
+			for (const id of Object.keys(nextPreviews)) {
+				if (Object.hasOwn(nextPreviews, id) && matchesOriginAppId(id)) {
 					delete nextPreviews[id];
 					previewsChanged = true;
 				}
@@ -6184,22 +6793,42 @@ async function removeSiteSurface(origin: string, incognito = false): Promise<nul
 			const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 			let nextSessionGrants = sessionGrants;
 			let sessionGrantsChanged = false;
-			for (const id of revokedIds) {
-				if (Object.hasOwn(nextSessionGrants, id)) {
+			for (const id of Object.keys(sessionGrants)) {
+				if (Object.hasOwn(sessionGrants, id) && matchesOriginAppId(id)) {
 					nextSessionGrants = withoutSessionGrant(nextSessionGrants, id, 'all');
 					sessionGrantsChanged = true;
 				}
 			}
-			await tx.writeLocalMany({
-				siteSurfaces: rest,
+			const localPatch: Record<string, unknown> = {
+				...(hasExisting ? { siteSurfaces: rest } : {}),
 				...(poolChanged ? { customizations: nextPool } : {}),
 				...(previewsChanged ? { previews: nextPreviews } : {}),
-			});
-			if (sessionGrantsChanged || compileIntentsChanged) {
-				await tx.writeSessionMany({
-					...(sessionGrantsChanged ? { sessionGrants: nextSessionGrants } : {}),
-					...(compileIntentsChanged ? { compileIntents: nextCompileIntents } : {}),
-				});
+			};
+			const previousLocal: Record<string, unknown> = {
+				...(hasExisting ? { siteSurfaces: map } : {}),
+				...(poolChanged ? { customizations: pool } : {}),
+				...(previewsChanged ? { previews } : {}),
+			};
+			const sessionPatch: Record<string, unknown> = {
+				...(sessionGrantsChanged ? { sessionGrants: nextSessionGrants } : {}),
+				...(compileIntentsChanged ? { compileIntents: nextCompileIntents } : {}),
+			};
+			if (Object.keys(localPatch).length > 0) {
+				await tx.writeLocalMany(localPatch);
+			}
+			if (Object.keys(sessionPatch).length > 0) {
+				try {
+					await tx.writeSessionMany(sessionPatch);
+				} catch (sessionError) {
+					if (Object.keys(previousLocal).length > 0) {
+						try {
+							await tx.writeLocalMany(previousLocal);
+						} catch {
+							// Best-effort rollback; preserve and rethrow the original session-write error.
+						}
+					}
+					throw sessionError;
+				}
 			}
 		}
 	});
@@ -6310,8 +6939,11 @@ async function checkSiteSurfaceUpdate(origin: string, incognito = false): Promis
 			upgradedIds.push(item.id);
 		}
 	}
-	const latestPool = incognito ? await incognitoStored() : await localStored();
-	const blocking = countBlockingSurfaceCustomizations(origin, newSurface.hash, latestPool);
+	const [latestPool, sessionGrants] = await Promise.all([
+		incognito ? incognitoStored() : localStored(),
+		incognito ? Promise.resolve<Record<string, SessionGrantEntry>>({}) : readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
+	]);
+	const blocking = countBlockingSurfaceCustomizations(origin, newSurface.hash, latestPool, sessionGrants, incognito);
 	return {
 		status: 'updated',
 		message:
@@ -6357,6 +6989,10 @@ async function applySiteSurfaceUpdate(origin: string, expectedHash?: string, inc
 		const history = incognito
 			? await tx.readSession<Record<string, Surface>>('incognitoSurfaceHistory', {})
 			: await tx.readLocal<Record<string, Surface>>('surfaceHistory', {});
+		const sessionGrants = incognito ? {} : await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
+		const currentPreviews = incognito
+			? await tx.readSession<Record<string, Preview>>('incognitoPreviews', {})
+			: await tx.readLocal<Record<string, Preview>>('previews', {});
 		const existing = Object.hasOwn(map, origin) ? map[origin] : undefined;
 		if (!existing?.pendingUpdate) {
 			throw new Error(`There is no pending surface update for ${origin}.`);
@@ -6365,28 +7001,42 @@ async function applySiteSurfaceUpdate(origin: string, expectedHash?: string, inc
 			throw new Error('The pending surface update changed while the page was open. Reload and try again.');
 		}
 		const pending = existing.pendingUpdate;
-		const blocking = countBlockingSurfaceCustomizations(origin, pending.surface.hash, installedPool);
+		const verifiedReady = await collectVerifiedReadySiblings(installedPool, origin, pending.surface, sessionGrants, incognito);
+		const blocking = Object.values(installedPool).filter(
+			(item) =>
+				appOriginOf(item) === origin &&
+				(item.build.surface.hash !== pending.surface.hash || item.staged?.reason === 'surface-upgrade') &&
+				!verifiedReady.has(item.id),
+		).length;
 		if (blocking > 0) {
 			throw new Error(
 				`Cannot apply surface update yet: ${blocking} customization${blocking === 1 ? '' : 's'} for ${origin} still require migration approval. Approve or remove ${blocking === 1 ? 'it' : 'them'} first.`,
 			);
 		}
-		const nextBasePath = appModel(pending.surface).app.basePath;
-		updatedEntry = {
-			...existing,
-			title: pending.title,
-			url: pending.url,
-			integrity: pending.integrity,
-			surface: pending.surface,
-			previousHash: existing.surface.hash,
-			...(nextBasePath !== undefined ? { basePath: nextBasePath } : {}),
-			updatedAt: new Date().toISOString(),
-		};
-		if (nextBasePath === undefined) {
-			delete updatedEntry.basePath;
+		const nextPool: Record<string, Installed> = { ...installedPool };
+		const nextPreviews: Record<string, Preview> = { ...currentPreviews };
+		const nextSessionGrants: Record<string, SessionGrantEntry> = { ...sessionGrants };
+		let poolChanged = false;
+		let previewsChanged = false;
+		let sessionGrantsChanged = false;
+		if (verifiedReady.size > 0) {
+			const sibResult = await applyVerifiedReadySiblings(
+				verifiedReady,
+				installedPool,
+				nextPool,
+				nextPreviews,
+				nextSessionGrants,
+				existing,
+				pending.surface,
+				history,
+				incognito,
+			);
+			poolChanged = true;
+			previewsChanged = sibResult.previewsChanged;
+			sessionGrantsChanged = sibResult.sessionGrantsChanged;
 		}
-		delete updatedEntry.pendingUpdate;
-		const nextHistory = mergeSurfaceHistory(history, [existing.surface, pending.surface], referencedSurfaceHashes(installedPool));
+		updatedEntry = promoteSiteSurfaceEntry(existing, pending.surface, new Date().toISOString());
+		const nextHistory = mergeSurfaceHistory(history, [existing.surface, pending.surface], referencedSurfaceHashes(nextPool));
 		const prunedIntents = pruneAppCompileIntents(
 			await tx.readSession<Record<string, StagedCompileIntent>>('compileIntents', {}),
 			origin,
@@ -6397,15 +7047,39 @@ async function applySiteSurfaceUpdate(origin: string, expectedHash?: string, inc
 			await tx.writeSessionMany({
 				incognitoSiteSurfaces: { ...map, [origin]: updatedEntry },
 				incognitoSurfaceHistory: nextHistory,
+				...(poolChanged ? { incognitoCustomizations: nextPool } : {}),
+				...(previewsChanged ? { incognitoPreviews: nextPreviews } : {}),
 				...(prunedIntents.changed ? { compileIntents: prunedIntents.next } : {}),
 			});
 		} else {
-			await tx.writeLocalMany({
+			const localPatch: Record<string, unknown> = {
 				siteSurfaces: { ...map, [origin]: updatedEntry },
 				surfaceHistory: nextHistory,
-			});
-			if (prunedIntents.changed) {
-				await tx.writeSession('compileIntents', prunedIntents.next);
+				...(poolChanged ? { customizations: nextPool } : {}),
+				...(previewsChanged ? { previews: nextPreviews } : {}),
+			};
+			const previousLocal: Record<string, unknown> = {
+				siteSurfaces: map,
+				surfaceHistory: history,
+				...(poolChanged ? { customizations: installedPool } : {}),
+				...(previewsChanged ? { previews: currentPreviews } : {}),
+			};
+			const sessionPatch: Record<string, unknown> = {
+				...(sessionGrantsChanged ? { sessionGrants: nextSessionGrants } : {}),
+				...(prunedIntents.changed ? { compileIntents: prunedIntents.next } : {}),
+			};
+			await tx.writeLocalMany(localPatch);
+			if (Object.keys(sessionPatch).length > 0) {
+				try {
+					await tx.writeSessionMany(sessionPatch);
+				} catch (sessionError) {
+					try {
+						await tx.writeLocalMany(previousLocal);
+					} catch {
+						// Preserve original session write error.
+					}
+					throw sessionError;
+				}
 			}
 		}
 	});
@@ -6414,8 +7088,11 @@ async function applySiteSurfaceUpdate(origin: string, expectedHash?: string, inc
 		await notifyOriginTabsMountsChanged(origin);
 		await injectAndNotifyOriginTabs(origin, updatedEntry!.basePath, incognito);
 	}
-	const pool = incognito ? await incognitoStored() : await localStored();
-	return formatListedSiteSurface(updatedEntry!, pool);
+	const [pool, sessionGrants] = await Promise.all([
+		incognito ? incognitoStored() : localStored(),
+		incognito ? Promise.resolve<Record<string, SessionGrantEntry>>({}) : readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
+	]);
+	return formatListedSiteSurface(updatedEntry!, pool, sessionGrants);
 }
 
 const optionsHandlers: OptionsHandlers = {
@@ -6474,13 +7151,17 @@ const optionsHandlers: OptionsHandlers = {
 		});
 	},
 	activity: () => activity(),
-	undo: async (message) => {
+	undo: async (message, _now, senderIncognito) => {
 		// The page redraws from the log; the entry itself, with the reverse call's input, stays here.
 		const entry = message.entry;
 		if (typeof entry !== 'string') {
 			throw new Error('There is nothing to undo there.');
 		}
-		await undo(entry);
+		const requestedIncognito = typeof message.incognito === 'boolean' ? message.incognito : undefined;
+		if (senderIncognito && requestedIncognito === false) {
+			throw new Error('There is nothing to undo there.');
+		}
+		await undo(entry, senderIncognito ? true : requestedIncognito);
 		return null;
 	},
 	'safe-mode': async (message) => {
@@ -6745,13 +7426,17 @@ const optionsHandlers: OptionsHandlers = {
 	},
 };
 
-async function fromOptions<M extends OptionsMessage>(message: M, now: number = Date.now()): Promise<OptionsReplies[M['type']]> {
+async function fromOptions<M extends OptionsMessage>(
+	message: M,
+	now: number = Date.now(),
+	senderIncognito = false,
+): Promise<OptionsReplies[M['type']]> {
 	const type = message.type;
 	if (typeof type !== 'string' || !Object.hasOwn(optionsHandlers, type)) {
 		throw new Error('Unknown message.');
 	}
-	const handler = optionsHandlers[type] as unknown as (msg: M, now: number) => Promise<OptionsReplies[M['type']]>;
-	return handler(message, now);
+	const handler = optionsHandlers[type] as unknown as (msg: M, now: number, senderIncognito?: boolean) => Promise<OptionsReplies[M['type']]>;
+	return handler(message, now, senderIncognito);
 }
 
 function isExtensionPage(senderUrl: string, page: 'options.html' | 'sidepanel.html'): boolean {
@@ -6821,7 +7506,8 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 				return { ok: true, value: await fromPanel(rawType, message as Extract<PageMessage, { type: `panel-${string}` }>, safeSender) };
 			}
 			if (isExtensionPage(senderUrl, 'options.html')) {
-				return { ok: true, value: await fromOptions(message as OptionsMessage) };
+				const safeTab = snapshotSenderTab(rawSenderTab);
+				return { ok: true, value: await fromOptions(message as OptionsMessage, Date.now(), Boolean(safeTab?.incognito)) };
 			}
 			throw new Error('Refused.');
 		}

@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { CustomizationBundle, Surface } from '@swissspidy/graft-core';
+import { createGuardTracker, type CapabilityGuards, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
 import { startTasklet, type TaskletServer } from '../../fixtures/tasklet/server.ts';
 import { activityFrom } from '../src/host/activity.ts';
-import { act, fromBundle, gatewayCall, guarded, httpPerform, mountsFor, previewGrant, renderMount, stripUndefined, unservable, type CallRecord, type Installed, type PageContext } from '../src/host/gateway.ts';
+import { act, fromBundle, gatewayCall, guarded, httpPerform, mountsFor, pageContext, previewGrant, renderMount, stripUndefined, unservable, type CallRecord, type Installed, type PageContext } from '../src/host/gateway.ts';
 import type { Fetch } from '../src/host/http.ts';
 import type { ViewNode } from '../src/host/a2ui.ts';
 
@@ -222,5 +222,109 @@ describe('the gateway', () => {
 		expect(await mountsFor([{ ...base, origin: 'http://127.0.0.1' }], surface, url)).toEqual([]);
 		// Packaged customizations continue mounting cleanly on packaged fallback.
 		expect(await mountsFor([base], surface, url)).toMatchObject([{ installed: { id: base.id }, slot: 'project.sidebar' }]);
+	});
+
+	it('forwards credentials, beforeGuardCheck, and onGuardAdmitted from PageContext through pageContext(), renderMount(), and act()', async () => {
+		const installed = await approved();
+		const url = `${app.url}/projects/launch`;
+		const [mount] = await mountsFor([installed], surface, url);
+
+		// Build a surface copy with a cooldown guard on tasks.list so both renderMount and act exercise guard hooks.
+		const guardedSurface: Surface = {
+			...surface,
+			capabilities: {
+				...surface.capabilities,
+				'tasks.list': {
+					...surface.capabilities['tasks.list']!,
+					guards: { cooldownMs: 60_000 },
+				},
+			},
+		};
+		const events: string[] = [];
+		const seenCredentials: Array<{ url: string; credentials: RequestCredentials | undefined }> = [];
+		const baseFetch = await session('ada');
+		const trackedFetch: Fetch = async (reqUrl, init) => {
+			seenCredentials.push({ url: reqUrl, credentials: init.credentials });
+			return baseFetch(reqUrl, init);
+		};
+		const guards = createGuardTracker();
+		const page: PageContext = {
+			surface: guardedSurface,
+			url,
+			fetch: trackedFetch,
+			credentials: 'omit',
+			guards,
+			guardKeyPrefix: 'incognito:my-tasks',
+			beforeGuardCheck: (key: string, g: CapabilityGuards) => {
+				events.push(`before:${key}:${g.cooldownMs}`);
+			},
+			onGuardAdmitted: (key: string, g: CapabilityGuards) => {
+				events.push(`admitted:${key}:${g.cooldownMs}`);
+			},
+		};
+
+		const ctx = pageContext(page);
+		expect(ctx.beforeGuardCheck).toBe(page.beforeGuardCheck);
+		expect(ctx.onGuardAdmitted).toBe(page.onGuardAdmitted);
+
+		const firstRender = await renderMount(page, mount!);
+		expect(firstRender.view.some((n) => n.type === 'notice' && n.tone === 'error')).toBe(false);
+		expect(events).toEqual(['before:incognito:my-tasks:tasks.list:60000', 'admitted:incognito:my-tasks:tasks.list:60000']);
+		// Both viewerRole (/api/me) and tasks.list carried credentials: 'omit'.
+		expect(seenCredentials.length).toBeGreaterThanOrEqual(2);
+		expect(seenCredentials.every((c) => c.credentials === 'omit')).toBe(true);
+
+		// Second immediate render hits the cooldown: beforeGuardCheck fires, onGuardAdmitted does NOT.
+		events.length = 0;
+		const secondRender = await renderMount(page, mount!);
+		expect(events).toEqual(['before:incognito:my-tasks:tasks.list:60000']);
+		expect(secondRender.view[0]).toMatchObject({ type: 'notice', tone: 'error', text: expect.stringMatching(/wait|cooldown/i) });
+
+		// Now exercise act() directly with a cooldown guard on tasks.complete and credentials: 'omit'.
+		const completeAction = firstRender.actions.find((a) => a.available && a.key.endsWith(':t1'));
+		expect(completeAction).toBeDefined();
+		const guardedWriteSurface: Surface = {
+			...surface,
+			capabilities: {
+				...surface.capabilities,
+				'tasks.complete': {
+					...surface.capabilities['tasks.complete']!,
+					guards: { cooldownMs: 60_000 },
+				},
+			},
+		};
+		const actEvents: string[] = [];
+		const actSeenCredentials: Array<{ url: string; method: string | undefined; credentials: RequestCredentials | undefined }> = [];
+		const actTrackedFetch: Fetch = async (reqUrl, init) => {
+			actSeenCredentials.push({ url: reqUrl, method: init.method, credentials: init.credentials });
+			return baseFetch(reqUrl, init);
+		};
+		const actPage: PageContext = {
+			surface: guardedWriteSurface,
+			url,
+			fetch: actTrackedFetch,
+			credentials: 'omit',
+			guards: createGuardTracker(),
+			guardKeyPrefix: 'incognito:my-tasks',
+			beforeGuardCheck: (key: string, g: CapabilityGuards) => {
+				actEvents.push(`before:${key}:${g.cooldownMs}`);
+			},
+			onGuardAdmitted: (key: string, g: CapabilityGuards) => {
+				actEvents.push(`admitted:${key}:${g.cooldownMs}`);
+			},
+		};
+
+		const firstAct = await act(actPage, mount!, completeAction!.key);
+		expect(firstAct.notice).toEqual({ tone: 'success', text: 'Marked done.' });
+		expect(actEvents).toEqual(['before:incognito:my-tasks:tasks.complete:60000', 'admitted:incognito:my-tasks:tasks.complete:60000']);
+		expect(actSeenCredentials.some((c) => c.method === 'POST' && c.url.endsWith('/api/tasks/t1/complete'))).toBe(true);
+		expect(actSeenCredentials.every((c) => c.credentials === 'omit')).toBe(true);
+
+		// Reopen t1 so the second immediate act() reaches the tasks.complete cooldown guard rather than an unavailable button.
+		await guarded('tasks.reopen', surface.capabilities['tasks.reopen'], { id: 't1' }, undefined, httpPerform(app.url, baseFetch));
+		actEvents.length = 0;
+		const secondAct = await act(actPage, mount!, completeAction!.key);
+		expect(actEvents).toEqual(['before:incognito:my-tasks:tasks.complete:60000']);
+		expect(secondAct.notice).toMatchObject({ tone: 'error', text: expect.stringMatching(/wait|cooldown/i) });
 	});
 });

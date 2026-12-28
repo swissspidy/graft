@@ -60,6 +60,18 @@ export interface SiteOfferRef {
 
 export type StagedUpdateReason = 'offer-update' | 'local-rebuild' | 'format-upgrade' | 'surface-upgrade';
 
+/** Approval recorded on a staged widening surface-upgrade build while sibling customizations still pin the narrower active surface. */
+export interface StagedPromotionApproval {
+	surfaceHash: string;
+	specHash: string;
+	buildHash: string;
+	/** Approved scopes when persistent (or incognito); empty on disk when `grantScope === 'session'` in normal storage (live grant stays in storage.session). */
+	grant: string[];
+	triggerGrants?: Record<string, string[]>;
+	grantScope: 'persistent' | 'session';
+	approvedAt: string;
+}
+
 /** A pending replacement staged alongside an approved customization until the user approves or discards it. */
 export interface StagedUpdate {
 	title: string;
@@ -74,6 +86,8 @@ export interface StagedUpdate {
 	reason: StagedUpdateReason;
 	/** Surface this staged build was verified against, for future upgrades. */
 	surfaceSnapshot?: Surface;
+	/** Recorded approval waiting for sibling customizations on a narrower surface to finish updating before atomic promotion. */
+	readyToPromote?: StagedPromotionApproval;
 }
 
 /** The last approved version archived when a staged update or upgrade replaced it, for one-step rollback. */
@@ -360,9 +374,9 @@ export type Perform = ((
 	validateInput?: InputValidator;
 };
 
-/** Capability calls as requests to the app on `origin`, with the session `fetch` carries. */
-export function httpPerform(origin: string, fetch: Fetch, basePath?: string): Perform {
-	return (_name, capability, input, signal) => perform(capability, input, origin, fetch, basePath, signal);
+/** Capability calls as requests to the app on `origin`, with the session `fetch` carries (or `'omit'` in private windows). */
+export function httpPerform(origin: string, fetch: Fetch, basePath?: string, credentials: RequestCredentials = 'include'): Perform {
+	return (_name, capability, input, signal) => perform(capability, input, origin, fetch, basePath, signal, credentials);
 }
 
 /** A call the gateway refused or made, as it reports it. */
@@ -641,9 +655,15 @@ export interface PageContext extends GatewayHooks {
 	/** The page's URL, as the browser reports the sender's (never as the page claims). */
 	url: string;
 	fetch: Fetch;
+	/** Credentials mode for app HTTP requests (`'include'` for normal tabs, `'omit'` for private windows). */
+	credentials?: RequestCredentials;
 	/** Guard tracker enforcing cooldown, rateLimit, and maxConcurrency across calls. */
 	guards?: GuardTracker;
 	guardKeyPrefix?: string;
+	/** Optional hook run before `guards.checkGuards` (e.g. hydrating persisted guard timestamps). */
+	beforeGuardCheck?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
+	/** Optional hook run after `guards.checkGuards` admits a call (e.g. persisting updated timestamps). */
+	onGuardAdmitted?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
 	userActivated?: boolean;
 }
 
@@ -655,12 +675,14 @@ export function pageContext(page: PageContext | Context): Context {
 	const basePath = appModel(page.surface).app.basePath;
 	return {
 		surface: page.surface,
-		perform: httpPerform(new URL(page.url).origin, page.fetch, basePath),
+		perform: httpPerform(new URL(page.url).origin, page.fetch, basePath, page.credentials),
 		role: () => pageRole(page),
 		...(page.onDrift ? { onDrift: page.onDrift } : {}),
 		...(page.onCall ? { onCall: page.onCall } : {}),
 		...(page.guards ? { guards: page.guards } : {}),
 		...(page.guardKeyPrefix ? { guardKeyPrefix: page.guardKeyPrefix } : {}),
+		...(page.beforeGuardCheck ? { beforeGuardCheck: page.beforeGuardCheck } : {}),
+		...(page.onGuardAdmitted ? { onGuardAdmitted: page.onGuardAdmitted } : {}),
 		...(page.userActivated !== undefined ? { userActivated: page.userActivated } : {}),
 	};
 }
@@ -674,7 +696,7 @@ export interface MountRender extends Rendered {
 export async function pageRole(page: PageContext): Promise<string | undefined> {
 	try {
 		const model = appModel(page.surface);
-		return await viewerRole(model.viewer, new URL(page.url).origin, page.fetch, model.app.basePath);
+		return await viewerRole(model.viewer, new URL(page.url).origin, page.fetch, model.app.basePath, page.credentials);
 	} catch {
 		return undefined;
 	}

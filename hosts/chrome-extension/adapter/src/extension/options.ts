@@ -1071,9 +1071,11 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			stagedBox.append(
 				el(
 					'p',
-					staged.buildSource === 'bundle'
-						? 'The site supplied this updated build and its checks (re-verified locally). Your current approved version stays active until you approve.'
-						: 'This extension built this update and its checks locally. Your current approved version stays active until you approve.',
+					staged.waitingForSiblings
+						? 'Approved — waiting for other customizations on this site to update before activating. Your current version stays active until they update.'
+						: staged.buildSource === 'bundle'
+							? 'The site supplied this updated build and its checks (re-verified locally). Your current approved version stays active until you approve.'
+							: 'This extension built this update and its checks locally. Your current approved version stays active until you approve.',
 					'muted',
 				),
 			);
@@ -1277,7 +1279,7 @@ function drawActivity(loaded: ActivityReply | Error): void {
 			li.append(el('span', ` Undoing it failed: ${entry.undo.error}`, 'error'));
 		}
 		if (entry.canUndo) {
-			li.append(' ', button('Undo', `undo/${entry.id}`, () => send({ type: 'undo', entry: entry.id }), { secondary: true, describedBy: text.id }));
+			li.append(' ', button('Undo', `undo/${entry.id}`, () => send({ type: 'undo', entry: entry.id, incognito: Boolean(entry.incognito) }), { secondary: true, describedBy: text.id }));
 		}
 		list.append(li);
 	}
