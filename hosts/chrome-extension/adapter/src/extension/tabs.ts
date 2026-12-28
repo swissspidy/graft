@@ -6,7 +6,18 @@ import type { Bookmark, Tab, TabGroupColor, Tabs } from '../browser/tabs.ts';
  * asks for.
  */
 
+export interface ChromeTabsContext {
+	windowId?: number;
+	cookieStoreId?: string;
+}
+
+export function cookieStoreIdOf(tab: chrome.tabs.Tab | undefined): string | undefined {
+	const raw = (tab as { cookieStoreId?: unknown } | undefined)?.cookieStoreId;
+	return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
 export function toTab(tab: chrome.tabs.Tab): Tab {
+	const cookieStoreId = cookieStoreIdOf(tab);
 	return {
 		id: tab.id ?? -1,
 		title: tab.title ?? '',
@@ -16,6 +27,9 @@ export function toTab(tab: chrome.tabs.Tab): Tab {
 		active: tab.active,
 		...(typeof (tab as { lastAccessed?: number }).lastAccessed === 'number' ? { lastAccessed: (tab as { lastAccessed?: number }).lastAccessed! } : {}),
 		...(typeof tab.groupId === 'number' && tab.groupId >= 0 ? { groupId: tab.groupId } : {}),
+		...(typeof tab.incognito === 'boolean' ? { incognito: tab.incognito } : {}),
+		...(cookieStoreId ? { cookieStoreId } : {}),
+		...(typeof tab.windowId === 'number' ? { windowId: tab.windowId } : {}),
 	};
 }
 
@@ -35,7 +49,7 @@ function flattenBookmarks(nodes: chrome.bookmarks.BookmarkTreeNode[]): chrome.bo
 	return out;
 }
 
-export function chromeTabs(): Tabs {
+export function chromeTabs(context?: ChromeTabsContext): Tabs {
 	return {
 		async query() {
 			return (await browser.tabs.query({})).filter((tab) => typeof tab.id === 'number').map(toTab);
@@ -51,7 +65,13 @@ export function chromeTabs(): Tabs {
 			await browser.tabs.remove(id);
 		},
 		async create(url) {
-			return toTab(await browser.tabs.create({ url, active: false }));
+			const createProperties: chrome.tabs.CreateProperties & { cookieStoreId?: string } = {
+				url,
+				active: false,
+				...(typeof context?.windowId === 'number' ? { windowId: context.windowId } : {}),
+				...(typeof context?.cookieStoreId === 'string' && context.cookieStoreId.length > 0 ? { cookieStoreId: context.cookieStoreId } : {}),
+			};
+			return toTab(await browser.tabs.create(createProperties));
 		},
 		async focus(id) {
 			const tab = await browser.tabs.update(id, { active: true });

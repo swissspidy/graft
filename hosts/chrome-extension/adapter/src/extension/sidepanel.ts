@@ -1,17 +1,19 @@
-import type { PanelInfo, PanelMessage, PanelOfferAddReply, PanelOffersReply, RenderReply, Reply, SiteOfferInfo } from './messages.ts';
+import { isLoopbackOrigin } from '../host/offers.ts';
+import type { PanelInfo, PanelMessage, PanelMountsReply, PanelOfferAddReply, PanelOffersReply, RenderReply, Reply, SiteOfferInfo } from './messages.ts';
 import { reconcile } from './reconcile.ts';
 import { CustomizationView, el } from './view.ts';
 
 /**
  * The side panel (sidebar in Firefox): the slot the browser surface owns. It
- * draws every approved customization for it, as the content script does in an
- * app's page, and draws them again when tabs change, since what they show is
- * the person's tabs.
+ * draws global browser customizations, approved customizations offered by the
+ * active tab's origin, and active previews in the primary section; approved
+ * customizations for other origins stay inside a collapsed, lazy "Other sites"
+ * disclosure that renders nothing until expanded (ADR 0021 Q2).
  *
  * Below the mounted customizations, it lists `<link rel="graft-spec">` and
  * `<link rel="graft-bundle">` offers declared by the active page (ADR 0021).
- * Nothing is fetched or compiled until the person clicks, and approval always
- * happens on the options page.
+ * Nothing is fetched or compiled until the person clicks, and cost confirmation
+ * and approval always happen on the options page.
  */
 
 class PanelError extends Error {
@@ -42,17 +44,68 @@ function pinnedTabId(): number | undefined {
 	return undefined;
 }
 
-/** The views drawn, by customization id: kept across refreshes so each keeps its state. */
+/** The views drawn, by customization key: kept across refreshes so each keeps its state. */
 const views = new Map<string, CustomizationView>();
 /** The latest draw started: an older one whose reply arrives late must not overwrite it. */
 let drawing = 0;
+
+/** Persistent containers so opening "Other sites" survives 300ms refreshes and focus stays intact. */
+const primaryContainer = el('div', 'panel-primary');
+primaryContainer.id = 'panel-primary';
+const otherDetails = el('details', 'other-sites');
+otherDetails.id = 'other-sites';
+const otherSummary = el('summary', undefined, 'Other sites (0)');
+const otherList = el('div', 'other-sites-list');
+otherDetails.append(otherSummary, otherList);
+
+let latestOther: PanelInfo[] = [];
+let latestTabId: number | undefined;
+
+const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}:${info.incognito ? 'inc' : 'std'}`;
+
+function getOrCreateView(info: PanelInfo, tabId: number | undefined): CustomizationView {
+	const id = viewKey(info);
+	let view = views.get(id);
+	if (!view) {
+		view = new CustomizationView(
+			info.id,
+			info.title,
+			{
+				render: (state) => send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state }),
+				act: (key, state) => send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state }),
+			},
+			info.origin ? `From ${info.origin}` : undefined,
+		);
+		views.set(id, view);
+	}
+	return view;
+}
+
+function renderOtherSites(): void {
+	if (!otherDetails.open) {
+		otherList.replaceChildren();
+		return;
+	}
+	const hosts: HTMLElement[] = [];
+	for (const info of latestOther) {
+		const view = getOrCreateView(info, latestTabId);
+		hosts.push(view.host);
+		void view.render();
+	}
+	reconcile(otherList, hosts);
+}
+
+otherDetails.addEventListener('toggle', () => {
+	renderOtherSites();
+});
 
 interface OfferFeedback {
 	tone: 'busy' | 'ok' | 'error';
 	text: string;
 	code?: string;
 	openOptions?: string;
-	installedStatus?: 'pending' | 'approved';
+	openUrl?: string;
+	installedStatus?: 'pending' | 'approved' | 'update-available' | 'staged';
 }
 
 const offerFeedback = new Map<string, OfferFeedback>();
@@ -80,10 +133,16 @@ function offerPath(offer: SiteOfferInfo): string {
 	}
 }
 
-function optionsButton(label: string, secondary = true): HTMLButtonElement {
+function optionsButton(label: string, secondary = true, url?: string): HTMLButtonElement {
 	const btn = el('button', secondary ? 'secondary' : undefined, label);
 	btn.type = 'button';
-	btn.addEventListener('click', () => void browser.runtime.openOptionsPage());
+	btn.addEventListener('click', () => {
+		if (url && typeof browser.tabs?.create === 'function') {
+			void browser.tabs.create({ url });
+			return;
+		}
+		void browser.runtime.openOptionsPage();
+	});
 	return btn;
 }
 
@@ -141,12 +200,29 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 	}
 	const row = el('div', 'row');
 	if (offer.installed?.status === 'approved') {
-		row.append(el('span', 'pill ok', 'Approved'), optionsButton('Manage'));
+		row.append(el('span', 'pill ok', 'Approved'));
+		if (offer.installed.hasStaged) {
+			row.append(el('span', 'pill warn', 'Update staged'), optionsButton('Review update', false));
+		} else {
+			row.append(optionsButton('Manage'));
+		}
 	} else if (offer.installed?.status === 'pending') {
 		row.append(el('span', 'pill warn', 'Waiting for approval'), optionsButton('Review & approve', false));
+	} else if (offer.installed?.status === 'staged') {
+		row.append(el('span', 'pill warn', 'Update staged'), optionsButton('Review update', false));
+	} else if (offer.installed?.status === 'update-available') {
+		row.append(el('span', 'pill warn', 'Update available'));
+		const updateLabel = offer.kind === 'bundle' ? 'Stage update' : 'Build update';
+		const btn = el('button', undefined, feedback?.tone === 'busy' ? (offer.kind === 'bundle' ? 'Verifying…' : 'Preparing…') : updateLabel);
+		btn.type = 'button';
+		btn.disabled = feedback?.tone === 'busy';
+		btn.addEventListener('click', () => {
+			void addOffer(tabId, origin, offer);
+		});
+		row.append(btn);
 	} else {
 		const actionLabel = offer.kind === 'bundle' ? 'Verify & add' : 'Build & verify';
-		const btn = el('button', undefined, feedback?.tone === 'busy' ? (offer.kind === 'bundle' ? 'Verifying…' : 'Building…') : actionLabel);
+		const btn = el('button', undefined, feedback?.tone === 'busy' ? (offer.kind === 'bundle' ? 'Verifying…' : 'Preparing…') : actionLabel);
 		btn.type = 'button';
 		btn.disabled = feedback?.tone === 'busy';
 		btn.addEventListener('click', () => {
@@ -154,8 +230,8 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		});
 		row.append(btn);
 	}
-	if (feedback?.openOptions && !offer.installed) {
-		row.append(optionsButton(feedback.openOptions));
+	if (feedback?.openOptions && (!offer.installed || offer.installed.status === 'update-available')) {
+		row.append(optionsButton(feedback.openOptions, true, feedback.openUrl));
 	}
 	card.append(row);
 
@@ -178,7 +254,7 @@ async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Pr
 	}
 	offerFeedback.set(key, {
 		tone: 'busy',
-		text: offer.kind === 'bundle' ? 'Fetching and verifying in the local sandbox…' : 'Fetching spec and checking cache or building…',
+		text: offer.kind === 'bundle' ? 'Fetching and verifying in the local sandbox…' : 'Fetching spec and checking cache…',
 	});
 	await drawOffers();
 	try {
@@ -189,20 +265,37 @@ async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Pr
 			url: offer.url,
 			integrity: offer.integrity,
 		});
-		const text =
-			result.status === 'already-approved'
-				? `"${result.title}" is already approved for this site.`
-				: result.status === 'already-pending'
-					? `"${result.title}" is already waiting for approval.`
-					: result.cached
-						? `Added "${result.title}" from the cached verified build. Review and approve it on the options page.`
-						: `Verified and added "${result.title}". Review and approve it on the options page.`;
-		offerFeedback.set(key, {
-			tone: 'ok',
-			text,
-			installedStatus: result.status === 'already-approved' ? 'approved' : 'pending',
-			...(result.status !== 'already-approved' ? { openOptions: 'Review & approve' } : {}),
-		});
+		if (result.status === 'needs-compile' && result.compileToken) {
+			const targetUrl = browser.runtime.getURL(`options.html?compileOffer=${encodeURIComponent(result.compileToken)}`);
+			if (typeof browser.tabs?.create === 'function') {
+				await browser.tabs.create({ url: targetUrl });
+			}
+			offerFeedback.set(key, {
+				tone: 'ok',
+				text: `Opened the options page to review cost and build "${result.title}".`,
+				openOptions: 'Open build review',
+				openUrl: targetUrl,
+			});
+		} else {
+			const text =
+				result.status === 'already-approved'
+					? `"${result.title}" is already approved for this site.`
+					: result.status === 'already-pending'
+						? `"${result.title}" is already waiting for approval.`
+						: result.status === 'staged'
+							? `Staged update for "${result.title}". Your current approved version keeps running until you review and approve the update on the options page.`
+							: result.cached
+								? `Added "${result.title}" from the cached verified build. Review and approve it on the options page.`
+								: `Verified and added "${result.title}". Review and approve it on the options page.`;
+			offerFeedback.set(key, {
+				tone: 'ok',
+				text,
+				installedStatus: result.status === 'already-approved' ? 'approved' : result.status === 'staged' ? 'staged' : 'pending',
+				...(result.status !== 'already-approved'
+					? { openOptions: result.status === 'staged' ? 'Review update' : 'Review & approve' }
+					: {}),
+			});
+		}
 	} catch (error) {
 		const code = error instanceof PanelError ? error.code : undefined;
 		offerFeedback.set(key, {
@@ -236,6 +329,11 @@ async function drawOffers(): Promise<void> {
 	if (mine !== scanning) {
 		return;
 	}
+	if (reply.policyDisabled) {
+		root.hidden = false;
+		root.replaceChildren(el('p', 'muted', 'Site-offered customizations are disabled by your organization’s policy.'));
+		return;
+	}
 	if (reply.safeMode || !reply.origin || reply.tabId === undefined) {
 		root.hidden = true;
 		root.replaceChildren();
@@ -256,6 +354,16 @@ async function drawOffers(): Promise<void> {
 	root.hidden = false;
 	const heading = el('h2', undefined, `Offered by ${reply.origin}`);
 	const note = el('p', 'muted', 'Nothing runs until you review and approve it. Each one is limited to this site.');
+	const nodes: HTMLElement[] = [heading, note];
+	if (isLoopbackOrigin(reply.origin)) {
+		const warn = el(
+			'p',
+			'offer-warning',
+			'Localhost / loopback origin: another local server later using this port shares this origin. Approvals for loopback sites clear on browser restart unless you opt in on the options page.',
+		);
+		warn.setAttribute('role', 'note');
+		nodes.push(warn);
+	}
 	const list = el('ul', 'offer-list');
 	for (const offer of reply.offers) {
 		list.append(drawOfferCard(reply.tabId, reply.origin, offer));
@@ -265,20 +373,23 @@ async function drawOffers(): Promise<void> {
 	refreshBtn.addEventListener('click', () => void drawOffers());
 	const footer = el('div', 'row');
 	footer.append(refreshBtn);
-	root.replaceChildren(heading, note, list, footer);
+	nodes.push(list, footer);
+	root.replaceChildren(...nodes);
 }
 
 /**
- * Draws the side panel's customizations as the background script lists them
- * now: one approved, revoked, previewed or stopped by safe mode since the
- * last time appears or goes, and the others draw again.
+ * Draws the side panel's customizations partitioned by active tab origin:
+ * global browser mounts, active-origin site offers, and active Previews appear
+ * in the primary list; other-origin approved site offers stay inside a collapsed
+ * lazy `<details id="other-sites">` that makes zero `panel-render` calls while closed.
  */
 async function draw(): Promise<void> {
 	const root = document.getElementById('panel')!;
 	const mine = ++drawing;
-	let infos: PanelInfo[];
+	const tabId = pinnedTabId();
+	let reply: PanelMountsReply;
 	try {
-		infos = await send<PanelInfo[]>({ type: 'panel-mounts' });
+		reply = await send<PanelMountsReply>({ type: 'panel-mounts', ...(tabId !== undefined ? { tabId } : {}) });
 	} catch (error) {
 		if (mine === drawing) {
 			root.replaceChildren(el('p', 'error', `Could not load the customizations: ${(error as Error).message}`));
@@ -288,12 +399,26 @@ async function draw(): Promise<void> {
 	if (mine !== drawing) {
 		return;
 	}
-	const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}`;
-	const ids = new Set(infos.map(viewKey));
-	for (const id of [...views.keys()].filter((id) => !ids.has(id))) {
-		views.delete(id);
+	latestTabId = tabId;
+	const infos = reply.mounts;
+	const activeOrigin = reply.activeOrigin;
+	const primary = infos.filter((info) => !info.origin || info.preview === true || (activeOrigin !== undefined && info.origin === activeOrigin));
+	const other = infos.filter((info) => Boolean(info.origin) && !info.preview && (activeOrigin === undefined || info.origin !== activeOrigin));
+	latestOther = other;
+
+	const keepKeys = new Set(primary.map(viewKey));
+	if (otherDetails.open) {
+		for (const info of other) {
+			keepKeys.add(viewKey(info));
+		}
 	}
-	if (infos.length === 0) {
+	for (const key of [...views.keys()].filter((k) => !keepKeys.has(k))) {
+		views.delete(key);
+	}
+
+	if (primary.length === 0 && other.length === 0) {
+		otherDetails.open = false;
+		otherList.replaceChildren();
 		const empty = el('p', undefined, 'Nothing here yet. Customizations for the side panel show up here once you approve them. ');
 		const link = el('button', undefined, 'Open the customizations');
 		link.type = 'button';
@@ -302,46 +427,70 @@ async function draw(): Promise<void> {
 		root.replaceChildren(empty);
 		return;
 	}
-	const hosts: HTMLElement[] = [];
-	for (const info of infos) {
-		const id = viewKey(info);
-		let view = views.get(id);
-		if (!view) {
-			view = new CustomizationView(
-				info.id,
-				info.title,
-				{
-					render: (state) => send<RenderReply>({ type: 'panel-render', id: info.id, state }),
-					act: (key, state) => send<RenderReply>({ type: 'panel-act', id: info.id, key, state }),
-				},
-				info.origin ? `From ${info.origin}` : undefined,
-			);
-			views.set(id, view);
+
+	if (primary.length === 0) {
+		const note = el('p', 'muted', activeOrigin ? 'No customizations for this site.' : 'No customizations for this tab.');
+		primaryContainer.replaceChildren(note);
+	} else {
+		const primaryHosts: HTMLElement[] = [];
+		for (const info of primary) {
+			const view = getOrCreateView(info, tabId);
+			primaryHosts.push(view.host);
+			void view.render();
 		}
-		hosts.push(view.host);
-		void view.render();
+		// In place: a view that stays is never detached, so a focused button in it keeps its focus.
+		reconcile(primaryContainer, primaryHosts);
 	}
-	// In place: a view that stays is never detached, so a focused button in it keeps its focus.
-	reconcile(root, hosts);
+
+	const sections: HTMLElement[] = [primaryContainer];
+	if (other.length > 0) {
+		otherSummary.textContent = `Other sites (${other.length})`;
+		if (otherDetails.open) {
+			renderOtherSites();
+		} else {
+			otherList.replaceChildren();
+		}
+		sections.push(otherDetails);
+	} else {
+		otherDetails.open = false;
+		otherList.replaceChildren();
+	}
+	reconcile(root, sections);
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined;
+let unloading = false;
 function refresh(): void {
+	if (unloading) {
+		return;
+	}
 	clearTimeout(timer);
 	timer = setTimeout(() => {
+		if (unloading) {
+			return;
+		}
 		void draw();
 		void drawOffers();
 	}, 300);
 }
+window.addEventListener('pagehide', () => {
+	unloading = true;
+	clearTimeout(timer);
+});
 
-// What is shown changes with approvals, previews and safe mode, as well as with tabs, bookmarks and tab groups.
+// What is shown changes with approvals, session grants, incognito installs, previews, policy, safe mode, tabs, bookmarks, and tab groups.
 browser.storage.onChanged.addListener((changes, area) => {
-	if (area === 'local' && ['customizations', 'previews', 'safeMode'].some((key) => key in changes)) {
+	if (
+		(area === 'local' && ['customizations', 'previews', 'safeMode'].some((key) => key in changes)) ||
+		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews'].some((key) => key in changes)) ||
+		area === 'managed'
+	) {
 		refresh();
 	}
 });
 browser.runtime.onMessage?.addListener((message: unknown) => {
-	if (typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'panel-rescan') {
+	if (!unloading && typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'panel-rescan') {
+		void draw();
 		void drawOffers();
 	}
 });
@@ -353,6 +502,7 @@ browser.tabs.onUpdated.addListener((_id, change) => {
 	}
 });
 browser.tabs.onActivated.addListener(refresh);
+browser.windows?.onFocusChanged?.addListener(refresh);
 browser.bookmarks?.onCreated?.addListener(refresh);
 browser.bookmarks?.onRemoved?.addListener(refresh);
 browser.bookmarks?.onChanged?.addListener(refresh);

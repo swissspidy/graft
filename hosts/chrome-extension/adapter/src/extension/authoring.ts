@@ -3,6 +3,8 @@ import {
 	createBundle,
 	hashSpec,
 	validateSpec,
+	type Build,
+	type Check,
 	type CompileEvent,
 	type CustomizationBundle,
 	type ModelClient,
@@ -367,9 +369,13 @@ export async function compileAndVerifyChromeSpec(options: {
 	model: ModelClient;
 	/** Set when compiling a spec offered by an untrusted website (ADR 0021). */
 	untrusted?: boolean;
+	/** Frozen checks from an earlier build of the same spec version (ADR 0019 regeneration). */
+	checks?: Check[];
+	/** Earlier build being replaced as layout/wording reference (ADR 0019 regeneration). */
+	previous?: Build;
 	onEvent?: (event: CompileEvent) => void;
 }): Promise<CompileInBrowserResult> {
-	const { source, surface, model, untrusted, onEvent } = options;
+	const { source, surface, model, untrusted, checks, previous, onEvent } = options;
 	const validation = validateSpec(source, { surface });
 	if (!validation.ok || !validation.spec) {
 		return {
@@ -397,6 +403,8 @@ export async function compileAndVerifyChromeSpec(options: {
 		format: chromeA2UIFormat,
 		model: compileModel,
 		host,
+		...(checks ? { checks } : {}),
+		...(previous ? { previous } : {}),
 		onEvent: (event) => {
 			if (event.type === 'rejected') {
 				problems.splice(0, problems.length, ...event.problems);

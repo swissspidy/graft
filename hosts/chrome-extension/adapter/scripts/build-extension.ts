@@ -74,6 +74,9 @@ const results = await Promise.all([
 await copyFile(`${root}src/extension/options.html`, `${out}/options.html`);
 await copyFile(`${root}src/extension/sidepanel.html`, `${out}/sidepanel.html`);
 await copyFile(`${root}src/extension/options.css`, `${out}/options.css`);
+if (target === 'chrome') {
+	await copyFile(`${root}src/extension/managed_schema.json`, `${out}/managed_schema.json`);
+}
 
 const loaded = await Promise.all(surfaces.map(async (file) => JSON.parse(await readFile(file, 'utf8')) as Surface));
 const loadedBundles = await Promise.all(bundles.map(async (file) => JSON.parse(await readFile(file, 'utf8')) as CustomizationBundle));

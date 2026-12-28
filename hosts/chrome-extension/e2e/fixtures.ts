@@ -23,6 +23,49 @@ export interface Fixtures {
 	approve(title: string): Promise<void>;
 }
 
+export async function warmUpExtensionWorker(worker: Worker): Promise<void> {
+	await worker.evaluate(async () => {
+		type Graft = { whenReady?: () => Promise<void>; readManagedPolicy?: () => Promise<unknown> };
+		const getGraft = () => (globalThis as unknown as { graft?: Graft }).graft;
+		for (let i = 0; i < 200 && !getGraft(); i++) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		const graft = getGraft();
+		if (!graft) {
+			throw new Error('Extension service worker did not expose globalThis.graft during warm-up.');
+		}
+		await Promise.all([graft.whenReady?.(), graft.readManagedPolicy?.()]);
+	});
+}
+
+export async function closePersistentContext(context: BrowserContext): Promise<void> {
+	// Unload chrome-extension:// pages first so debounced storage/tab/bookmark listeners
+	// cannot fire runtime/scripting calls while Chromium tears down tabs and renderers.
+	for (const page of context.pages()) {
+		if (page.isClosed() || !page.url().startsWith('chrome-extension://')) {
+			continue;
+		}
+		if (context.pages().filter((p) => !p.isClosed()).length > 1) {
+			await page.close().catch(() => {});
+		} else {
+			await page.goto('about:blank', { timeout: 5_000 }).catch(() => {});
+		}
+	}
+	// Close remaining non-blank web pages while leaving one blank tab so closing the last
+	// tab does not race with context.close().
+	for (const page of context.pages()) {
+		if (page.isClosed() || page.url() === 'about:blank') {
+			continue;
+		}
+		if (context.pages().filter((p) => !p.isClosed()).length > 1) {
+			await page.close().catch(() => {});
+		} else {
+			await page.goto('about:blank', { timeout: 5_000 }).catch(() => {});
+		}
+	}
+	await context.close();
+}
+
 export const test = base.extend<Fixtures>({
 	app: async ({}, use) => {
 		const app = await startTasklet();
@@ -36,10 +79,11 @@ export const test = base.extend<Fixtures>({
 			args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
 		});
 		await use(context);
-		await context.close();
+		await closePersistentContext(context);
 	},
 	worker: async ({ context }, use) => {
 		const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+		await warmUpExtensionWorker(worker);
 		await use(worker);
 	},
 	extensionId: async ({ worker }, use) => {

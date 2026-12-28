@@ -1,8 +1,23 @@
 import { draftSpec, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
+import { isLoopbackOrigin, type StagedCompileIntent } from '../host/offers.ts';
 import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './clarify.ts';
 import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, listProviderModels, STARTER_SPEC } from './authoring.ts';
-import type { ActivityReply, AuthoringConfig, AuthoringProvider, Listed, ListedTrigger, OptionsMessage, OptionsReplies, Reply, RunRecord } from './messages.ts';
+import type {
+	ActivityReply,
+	AuthoringConfig,
+	AuthoringProvider,
+	BuildCacheStats,
+	CheckSiteUpdateReply,
+	CustomizationSourceReply,
+	Listed,
+	ListedTrigger,
+	ManagedPolicy,
+	OptionsMessage,
+	OptionsReplies,
+	Reply,
+	RunRecord,
+} from './messages.ts';
 import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
 
 /**
@@ -14,10 +29,19 @@ import { registerWebMcpTools, type ModelContext } from './webmcp.ts';
  * specs in-browser, and the activity log.
  */
 
+class UiError extends Error {
+	readonly code: string;
+
+	constructor(code: string, message: string) {
+		super(message);
+		this.code = code;
+	}
+}
+
 async function send<M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['type']]> {
 	const reply = (await browser.runtime.sendMessage(message)) as Reply<OptionsReplies[M['type']]>;
 	if (!reply.ok) {
-		throw new Error(reply.error);
+		throw reply.code ? new UiError(reply.code, reply.error) : new Error(reply.error);
 	}
 	return reply.value;
 }
@@ -54,10 +78,14 @@ function button(label: string, key: string, onClick: () => Promise<unknown>, opt
 		busy = true;
 		const message = document.getElementById('message')!;
 		message.textContent = '';
+		delete message.dataset.code;
 		try {
 			await onClick();
 		} catch (error) {
 			message.textContent = (error as Error).message;
+			if (error instanceof UiError) {
+				message.dataset.code = error.code;
+			}
 		}
 		busy = false;
 		await draw(key);
@@ -109,6 +137,8 @@ function drawTrigger(item: Listed, trigger: ListedTrigger, index: number): HTMLL
 	return li;
 }
 
+const itemDomKey = (item: Pick<Listed, 'id' | 'incognito'>) => `${item.id}${item.incognito ? ':incognito' : ''}`;
+
 function drawPreview(item: Listed, index: number): HTMLElement {
 	const preview = item.preview!;
 	const box = el('div', undefined, 'preview');
@@ -120,26 +150,403 @@ function drawPreview(item: Listed, index: number): HTMLElement {
 	);
 	text.id = `customization-${index}-preview`;
 	box.append(text);
-	const key = `${item.id}/preview`;
+	const key = `${itemDomKey(item)}/preview`;
+	const incognito = Boolean(item.incognito);
 	box.append(
 		preview.until
-			? button('Stop the preview', key, () => send({ type: 'preview', id: item.id, on: false }), { secondary: true, describedBy: `customization-${index} ${text.id}` })
-			: button('Preview', key, () => send({ type: 'preview', id: item.id, on: true }), { secondary: true, describedBy: `customization-${index} ${text.id}` }),
+			? button('Stop the preview', key, () => send({ type: 'preview', id: item.id, on: false, incognito }), { secondary: true, describedBy: `customization-${index} ${text.id}` })
+			: button('Preview', key, () => send({ type: 'preview', id: item.id, on: true, incognito }), { secondary: true, describedBy: `customization-${index} ${text.id}` }),
 	);
 	return box;
 }
 
-function drawSafeMode(on: boolean): void {
+const PROVIDER_LABELS: Record<AuthoringProvider, string> = {
+	gemini: 'Gemini',
+	anthropic: 'Anthropic',
+	openai: 'OpenAI',
+};
+
+const STAGED_REASON_LABELS: Record<NonNullable<Listed['staged']>['reason'], string> = {
+	'offer-update': 'Site update',
+	'local-rebuild': 'Local rebuild',
+	'format-upgrade': 'Format upgrade',
+	'surface-upgrade': 'Surface upgrade',
+};
+
+const openRebuildChoiceKeys = new Set<string>();
+const updateCheckFeedback = new Map<string, CheckSiteUpdateReply | { status: 'error'; message: string }>();
+const loopbackPersistChoices = new Map<string, boolean>();
+let authoringSpecLoader: ((source: string, fromOrigin?: string) => void) | undefined;
+
+function clearCompileOfferParam(): void {
+	try {
+		const url = new URL(location.href);
+		if (url.searchParams.has('compileOffer')) {
+			url.searchParams.delete('compileOffer');
+			history.replaceState(null, '', url.pathname + url.search + url.hash);
+		}
+	} catch {
+		// Ignore history errors in non-standard test environments.
+	}
+}
+
+type CompileCardJob =
+	| { mode: 'offer'; intent: StagedCompileIntent }
+	| { mode: 'rebuild'; source: CustomizationSourceReply }
+	| { mode: 'upgrade'; source: CustomizationSourceReply };
+
+async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
+	const host = document.getElementById('compile-offer');
+	if (!host) {
+		return;
+	}
+	let config: AuthoringConfig;
+	try {
+		config = await send({ type: 'authoring-config' });
+	} catch {
+		config = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
+	}
+
+	const title = job.mode === 'offer' ? job.intent.title : job.source.title;
+	const origin = job.mode === 'offer' ? job.intent.origin : job.source.origin;
+	const sourceText = job.mode === 'offer' ? job.intent.source : job.source.source;
+	const incognito = job.mode === 'offer' ? job.intent.incognito : Boolean(job.source.incognito);
+	const permissions = job.mode === 'offer' ? job.intent.permissions : job.source.permissions;
+	const criteria = job.mode === 'offer' ? job.intent.criteria : job.source.criteria;
+
+	const card = el('section', undefined, 'compile-offer-card');
+	card.dataset.mode = job.mode;
+	if (job.mode === 'offer') {
+		card.dataset.token = job.intent.token;
+	} else {
+		card.dataset.targetId = job.source.id;
+	}
+
+	const headingText =
+		job.mode === 'offer'
+			? `Build offered customization: ${title}`
+			: job.mode === 'rebuild'
+				? `Rebuild checks and UI locally: ${title}`
+				: `Upgrade customization: ${title}`;
+	card.append(el('h2', headingText));
+
+	if (origin) {
+		const badgeRow = el('div', undefined, 'row');
+		const badge = el('span', `From ${origin}`, 'origin-badge');
+		badge.dir = 'ltr';
+		badgeRow.append(badge, el('span', 'Side panel · limited to this site', 'pill'));
+		if (incognito) {
+			badgeRow.append(el('span', 'Private window · session only', 'pill warn'));
+		}
+		card.append(badgeRow);
+		if (isLoopbackOrigin(origin)) {
+			const warn = el(
+				'p',
+				'Localhost / loopback origin: another local server later started on this port shares this origin. Approvals for loopback origins default to session-only.',
+				'offer-warning',
+			);
+			warn.setAttribute('role', 'note');
+			card.append(warn);
+		}
+	}
+	if (incognito) {
+		const incWarn = el(
+			'p',
+			'Private browsing: this build will stay in session storage only and will not be saved to disk or to the shared build cache.',
+			'offer-warning',
+		);
+		incWarn.setAttribute('role', 'note');
+		card.append(incWarn);
+	}
+	if (job.mode === 'rebuild') {
+		card.append(
+			el(
+				'p',
+				'Rebuilding replaces both the site-supplied verification checks and the UI with ones compiled locally by this extension from the spec.',
+				'muted',
+			),
+		);
+	} else if (job.mode === 'upgrade') {
+		card.append(
+			el(
+				'p',
+				'Upgrading regenerates the UI for the current browser surface / A2UI format while keeping the customization’s frozen checks unchanged (ADR 0019).',
+				'muted',
+			),
+		);
+	}
+
+	if (permissions.length > 0) {
+		card.append(el('h3', 'Requested permissions'));
+		const permList = el('ul');
+		for (const perm of permissions) {
+			permList.append(el('li', perm.title));
+		}
+		card.append(permList);
+	}
+
+	if (criteria.length > 0) {
+		card.append(el('h3', 'Acceptance criteria'));
+		const critList = el('ul');
+		for (const criterion of criteria) {
+			critList.append(el('li', criterion.text));
+		}
+		card.append(critList);
+	}
+
+	const specDetails = el('details');
+	specDetails.append(el('summary', 'Inspect spec source'));
+	const pre = el('pre', sourceText, 'spec-preview');
+	specDetails.append(pre);
+	card.append(specDetails);
+
+	const kib = (new TextEncoder().encode(sourceText).byteLength / 1024).toFixed(1);
+	const providerLabel = PROVIDER_LABELS[config.provider];
+	const modelName = config.model.trim() || DEFAULT_MODELS[config.provider];
+	const requestRange = job.mode === 'upgrade' ? '1–3 model requests (UI regeneration with frozen checks)' : '2–6 model requests (frozen checks + UI + retries)';
+	const payloadDesc = job.mode === 'upgrade' ? 'this customization’s spec, frozen checks, and earlier build' : `this spec (${kib} KiB)`;
+	const confirmLabel = job.mode === 'upgrade' ? 'Upgrade & verify' : job.mode === 'rebuild' ? 'Confirm rebuild' : 'Build & verify';
+	const costBox = el('div', undefined, 'cost-disclosure');
+	costBox.append(
+		el(
+			'p',
+			`AI cost disclosure: clicking ${confirmLabel} sends ${payloadDesc} to ${providerLabel} (${modelName}) — typically ${requestRange}, billed to your API key. Nothing is sent until you click below.`,
+		),
+	);
+	if (!config.apiKey.trim()) {
+		costBox.append(el('p', 'No AI provider API key is configured yet. Add one under Write a customization → AI provider below.', 'error'));
+	}
+	card.append(costBox);
+
+	const statusLine = el('p', '', 'status');
+	statusLine.setAttribute('role', 'status');
+	card.append(statusLine);
+
+	const confirmBtn = el('button', confirmLabel);
+	confirmBtn.type = 'button';
+	confirmBtn.disabled = !config.apiKey.trim();
+	const cancelBtn = el('button', 'Cancel', 'secondary');
+	cancelBtn.type = 'button';
+
+	let busy = false;
+	const closeCard = () => {
+		host.replaceChildren();
+		if (job.mode === 'offer') {
+			clearCompileOfferParam();
+		}
+	};
+
+	cancelBtn.addEventListener('click', async () => {
+		if (busy) {
+			return;
+		}
+		if (job.mode === 'offer') {
+			try {
+				await send({ type: 'discard-compile-intent', token: job.intent.token });
+			} catch {
+				// Ignore cleanup errors on cancel.
+			}
+		}
+		closeCard();
+	});
+
+	confirmBtn.addEventListener('click', async () => {
+		if (busy) {
+			return;
+		}
+		busy = true;
+		confirmBtn.disabled = true;
+		cancelBtn.disabled = true;
+		statusLine.className = 'status';
+		statusLine.textContent = 'Starting local compilation and sandbox verification…';
+		try {
+			const freshConfig = await send({ type: 'authoring-config' });
+			if (!freshConfig.apiKey.trim()) {
+				throw new Error('Configure an AI provider API key under AI provider settings before building.');
+			}
+			const surface = await getChromeSurface();
+			const model = createBrowserModel(freshConfig);
+			const result = await compileAndVerifyChromeSpec({
+				source: sourceText,
+				surface,
+				model,
+				untrusted: Boolean(origin),
+				...(job.mode === 'upgrade' ? { checks: job.source.checks, previous: job.source.previousBuild } : {}),
+				onEvent: (event) => {
+					if (event.type === 'request') {
+						statusLine.textContent = `Attempt ${event.attempt}: generating ${event.purpose}…`;
+					} else if (event.type === 'verified') {
+						statusLine.textContent = event.passed
+							? `Attempt ${event.attempt}: sandbox checks passed.`
+							: `Attempt ${event.attempt}: sandbox checks failed, retrying…`;
+					}
+				},
+			});
+			if (!result.ok || !result.bundle) {
+				throw new Error(result.problems.join(' ') || 'Compilation or verification failed.');
+			}
+			statusLine.textContent = 'Re-verifying in the background script and saving…';
+			if (job.mode === 'offer') {
+				const committed = await send({ type: 'commit-site-compile', token: job.intent.token, bundle: result.bundle });
+				closeCard();
+				const msg =
+					committed.status === 'staged'
+						? `Verified and staged update for "${committed.title}". Review and click Approve update below.`
+						: `Verified and added "${committed.title}". Review its checks below and click Approve.`;
+				showToast(msg, 'ok');
+			} else if (job.mode === 'rebuild') {
+				const rebuilt = await send({
+					type: 'rebuild-site-customization',
+					id: job.source.id,
+					incognito: Boolean(job.source.incognito),
+					bundle: result.bundle,
+				});
+				openRebuildChoiceKeys.delete(itemDomKey({ id: job.source.id, ...(job.source.incognito ? { incognito: true } : {}) }));
+				closeCard();
+				const msg =
+					rebuilt.status === 'staged'
+						? `Rebuilt "${rebuilt.title}" locally and staged the update. Review the new checks and click Approve update.`
+						: `Rebuilt "${rebuilt.title}" locally with extension-authored checks.`;
+				showToast(msg, 'ok');
+			} else {
+				const upgraded = await send({
+					type: 'upgrade-customization',
+					id: job.source.id,
+					incognito: Boolean(job.source.incognito),
+					bundle: result.bundle,
+					expectedSpecHash: job.source.specHash,
+					...(job.source.buildHash ? { expectedBuildHash: job.source.buildHash } : {}),
+				});
+				closeCard();
+				const msg = upgraded.staged
+					? `Upgraded "${title}" and staged it for approval.`
+					: upgraded.grantPreserved
+						? `Upgraded "${title}" while keeping your existing approval.`
+						: `Upgraded "${title}".`;
+				showToast(msg, 'ok');
+			}
+			await draw();
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			statusLine.className = 'status error';
+			statusLine.textContent = msg;
+			showToast(msg, 'error');
+			confirmBtn.disabled = false;
+			cancelBtn.disabled = false;
+		} finally {
+			busy = false;
+		}
+	});
+
+	const row = el('div', undefined, 'row');
+	row.append(confirmBtn, cancelBtn);
+	card.append(row);
+	host.replaceChildren(card);
+	card.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+}
+
+async function loadCompileOfferFromQuery(): Promise<void> {
+	const token = new URLSearchParams(location.search).get('compileOffer');
+	if (!token) {
+		return;
+	}
+	const host = document.getElementById('compile-offer');
+	if (!host) {
+		return;
+	}
+	try {
+		const intent = await send({ type: 'get-compile-intent', token });
+		if (!intent) {
+			clearCompileOfferParam();
+			const notice = el('section', undefined, 'compile-offer-card');
+			notice.append(
+				el('p', 'That build request expired or was already used. Click Build & verify in the side panel again.', 'status error'),
+			);
+			host.replaceChildren(notice);
+			return;
+		}
+		await openCompileConfirmCard({ mode: 'offer', intent });
+	} catch (error) {
+		const notice = el('section', undefined, 'compile-offer-card');
+		notice.append(el('p', error instanceof Error ? error.message : String(error), 'status error'));
+		host.replaceChildren(notice);
+	}
+}
+
+function drawSafeMode(on: boolean, policy?: ManagedPolicy): void {
 	const root = document.getElementById('safe-mode')!;
+	const lockedByPolicy = Boolean(policy?.safeMode);
 	const text = el(
 		'p',
-		on
-			? 'Safe mode is on: no customization is shown, previewed or run. You can still approve, revoke and undo here.'
-			: 'If a customization gets in your way, safe mode stops all of them at once, until you turn it off.',
+		lockedByPolicy
+			? 'Safe mode is enforced by your organization’s policy: no customization is shown, previewed or run.'
+			: on
+				? 'Safe mode is on: no customization is shown, previewed or run. You can still approve, revoke and undo here.'
+				: 'If a customization gets in your way, safe mode stops all of them at once, until you turn it off.',
 		on ? 'status error' : 'muted',
 	);
 	text.id = 'safe-mode-status';
-	root.replaceChildren(text, button(on ? 'Turn off safe mode' : 'Turn on safe mode', 'safe-mode', () => send({ type: 'safe-mode', on: !on }), { secondary: !on, describedBy: text.id }));
+	const toggleBtn = button(on ? 'Turn off safe mode' : 'Turn on safe mode', 'safe-mode', () => send({ type: 'safe-mode', on: !on }), {
+		secondary: !on,
+		describedBy: text.id,
+	});
+	if (lockedByPolicy) {
+		toggleBtn.disabled = true;
+	}
+	const nodes: HTMLElement[] = [text, toggleBtn];
+	if (policy?.disableSiteOffers) {
+		const banner = el('p', 'Site-offered customizations are disabled by your organization’s policy.', 'policy-banner');
+		banner.setAttribute('role', 'note');
+		nodes.push(banner);
+	}
+	root.replaceChildren(...nodes);
+}
+
+function drawStorageCache(loaded: BuildCacheStats | Error): void {
+	const root = document.getElementById('storage-cache');
+	if (!root) {
+		return;
+	}
+	const section = el('section');
+	section.append(el('h2', 'Build cache'));
+	if (loaded instanceof Error) {
+		section.append(el('p', `Could not read build cache: ${loaded.message}`, 'error'));
+		root.replaceChildren(section);
+		return;
+	}
+	const kib = (loaded.bytes / 1024).toFixed(1);
+	const maxKib = Math.round(loaded.maxBytes / 1024);
+	section.append(
+		el(
+			'p',
+			`Locally compiled site-offered builds shared across origins: ${loaded.entries} of ${loaded.limit} entries (${kib} KiB of ${maxKib} KiB). Private-window builds are never cached.`,
+			'muted',
+		),
+	);
+	const clearBtn = button(
+		'Clear build cache',
+		'clear-build-cache',
+		async () => {
+			const res = await send({ type: 'clear-build-cache' });
+			showToast(res.cleared > 0 ? `Cleared ${res.cleared} cached build${res.cleared === 1 ? '' : 's'}.` : 'Build cache is already empty.', 'ok');
+		},
+		{ secondary: true },
+	);
+	clearBtn.disabled = loaded.entries === 0;
+	section.append(clearBtn);
+	root.replaceChildren(section);
+}
+
+function drawCriteriaList(criteriaList: Array<{ text: string; checks: string[] }>): HTMLUListElement {
+	const criteria = el('ul');
+	for (const criterion of criteriaList) {
+		const li = el('li', criterion.text);
+		const checks = el('ul');
+		criterion.checks.forEach((check) => checks.append(el('li', check)));
+		li.append(checks);
+		criteria.append(li);
+	}
+	return criteria;
 }
 
 function drawCustomizations(loaded: Listed[] | Error): void {
@@ -156,8 +563,13 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		return;
 	}
 	list.forEach((item, index) => {
+		const domKey = itemDomKey(item);
+		const incArg = { incognito: Boolean(item.incognito) };
 		const section = el('section');
 		section.dataset.id = item.id;
+		if (item.incognito) {
+			section.dataset.incognito = 'true';
+		}
 		const heading = el('h2', item.title);
 		heading.id = `customization-${index}`;
 		const fromLabel = item.origin
@@ -168,6 +580,24 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					? 'installed by you'
 					: item.from;
 		section.append(heading, el('p', `In ${item.slot}. From: ${fromLabel}.`));
+		if (item.incognito || (item.approved && item.grantScope === 'session')) {
+			const badges = el('div', undefined, 'row');
+			if (item.incognito) {
+				badges.append(el('span', 'Private window · session only', 'pill warn'));
+			} else if (item.grantScope === 'session') {
+				badges.append(el('span', 'Session only', 'pill warn'));
+			}
+			section.append(badges);
+		}
+		if (item.loopback) {
+			const warn = el(
+				'p',
+				'Localhost / loopback origin: another local server later started on this port shares this origin. Approvals clear on browser restart unless you opt in below.',
+				'offer-warning',
+			);
+			warn.setAttribute('role', 'note');
+			section.append(warn);
+		}
 		section.append(el('h3', 'It may'));
 		if (item.origin) {
 			section.append(
@@ -196,39 +626,342 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		} else if (item.origin && item.buildSource === 'compiled') {
 			section.append(el('p', 'This extension built this and wrote its checks from the site’s spec, then ran them in its own sandbox.', 'muted'));
 		}
-		const criteria = el('ul');
-		for (const criterion of item.criteria) {
-			const li = el('li', criterion.text);
-			const checks = el('ul');
-			criterion.checks.forEach((check) => checks.append(el('li', check)));
-			li.append(checks);
-			criteria.append(li);
+		section.append(drawCriteriaList(item.criteria));
+
+		// ADR 0019 / surface-hash upgrade banner.
+		if (item.upgrade) {
+			const banner = el('div', undefined, 'upgrade-banner');
+			banner.append(el('p', item.upgrade.summary, 'status'));
+			if (item.upgrade.changes.length > 0) {
+				const ul = el('ul');
+				item.upgrade.changes.forEach((c) => ul.append(el('li', c)));
+				banner.append(ul);
+			}
+			const upgradeRow = el('div', undefined, 'row');
+			if (item.upgrade.canAutoReverify) {
+				upgradeRow.append(
+					button(
+						'Upgrade & re-verify',
+						`${domKey}/upgrade-reverify`,
+						async () => {
+							const res = await send({
+								type: 'upgrade-customization',
+								id: item.id,
+								...incArg,
+								expectedSpecHash: item.specHash,
+								...(item.buildHash ? { expectedBuildHash: item.buildHash } : {}),
+							});
+							if (res.needsRegenerate) {
+								const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+								await openCompileConfirmCard({ mode: 'upgrade', source: src });
+							} else {
+								showToast(res.staged ? 'Upgrade verified and staged for approval.' : 'Re-verified for the updated browser surface.', 'ok');
+							}
+						},
+						{ describedBy: heading.id },
+					),
+				);
+			} else {
+				if (item.origin && item.buildSource === 'bundle') {
+					banner.append(
+						el(
+							'p',
+							'This customization’s checks were supplied by the site. Rebuilding checks and UI locally is recommended when upgrading.',
+							'muted',
+						),
+					);
+				}
+				upgradeRow.append(
+					button(
+						'Upgrade & recompile',
+						`${domKey}/upgrade-recompile`,
+						async () => {
+							const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+							await openCompileConfirmCard({ mode: 'upgrade', source: src });
+						},
+						{ describedBy: heading.id },
+					),
+				);
+			}
+			banner.append(upgradeRow);
+			section.append(banner);
 		}
-		section.append(criteria);
+
+		// F3: Bundle trust upgrade ("Rebuild checks and UI locally") & Copy spec to user customizations.
+		if (item.origin) {
+			const siteRow = el('div', undefined, 'row');
+			if (item.buildSource === 'bundle') {
+				siteRow.append(
+					button(
+						'Rebuild checks and UI locally',
+						`${domKey}/rebuild`,
+						async () => {
+							if (item.hasCachedCompiled) {
+								if (openRebuildChoiceKeys.has(domKey)) {
+									openRebuildChoiceKeys.delete(domKey);
+								} else {
+									openRebuildChoiceKeys.add(domKey);
+								}
+								return;
+							}
+							const config = await send({ type: 'authoring-config' });
+							if (!config.apiKey.trim()) {
+								throw new UiError(
+									'offer-no-model',
+									'No AI provider API key is configured (offer-no-model). Add an API key under Write a customization → AI provider to rebuild checks and UI locally.',
+								);
+							}
+							const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+							await openCompileConfirmCard({ mode: 'rebuild', source: src });
+						},
+						{ secondary: true, describedBy: heading.id },
+					),
+				);
+			}
+			siteRow.append(
+				button(
+					'Copy spec to user customizations',
+					`${domKey}/copy-to-user`,
+					async () => {
+						const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+						authoringSpecLoader?.(src.source, item.origin);
+					},
+					{ secondary: true, describedBy: heading.id },
+				),
+			);
+			siteRow.append(
+				button(
+					'Check for update',
+					`${domKey}/check-update`,
+					async () => {
+						try {
+							const res = await send({ type: 'check-site-update', id: item.id, ...incArg });
+							updateCheckFeedback.set(domKey, res);
+						} catch (error) {
+							updateCheckFeedback.set(domKey, { status: 'error', message: error instanceof Error ? error.message : String(error) });
+						}
+					},
+					{ secondary: true, describedBy: heading.id },
+				),
+			);
+			section.append(siteRow);
+
+			if (item.buildSource === 'bundle' && item.hasCachedCompiled && openRebuildChoiceKeys.has(domKey)) {
+				const choiceBox = el('div', undefined, 'rebuild-choice');
+				choiceBox.append(
+					el(
+						'p',
+						'A locally compiled build for this exact spec already exists in your build cache. Choose whether to reuse that cached local build (zero AI calls) or compile a fresh one:',
+						'muted',
+					),
+				);
+				const choiceRow = el('div', undefined, 'row');
+				choiceRow.append(
+					button(
+						'Use cached local build',
+						`${domKey}/rebuild-use-cache`,
+						async () => {
+							const res = await send({ type: 'rebuild-site-customization', id: item.id, ...incArg, useCache: true });
+							openRebuildChoiceKeys.delete(domKey);
+							showToast(
+								res.status === 'staged'
+									? `Staged cached local build for "${res.title}". Review and click Approve update.`
+									: `Replaced "${res.title}" with the cached local build.`,
+								'ok',
+							);
+						},
+						{ describedBy: heading.id },
+					),
+					button(
+						'Compile fresh',
+						`${domKey}/rebuild-compile-fresh`,
+						async () => {
+							openRebuildChoiceKeys.delete(domKey);
+							const config = await send({ type: 'authoring-config' });
+							if (!config.apiKey.trim()) {
+								throw new UiError(
+									'offer-no-model',
+									'No AI provider API key is configured (offer-no-model). Add an API key under Write a customization → AI provider to rebuild checks and UI locally.',
+								);
+							}
+							const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+							await openCompileConfirmCard({ mode: 'rebuild', source: src });
+						},
+						{ secondary: true, describedBy: heading.id },
+					),
+					button(
+						'Cancel',
+						`${domKey}/rebuild-cancel`,
+						async () => {
+							openRebuildChoiceKeys.delete(domKey);
+						},
+						{ secondary: true, describedBy: heading.id },
+					),
+				);
+				choiceBox.append(choiceRow);
+				section.append(choiceBox);
+			}
+
+			const checkState = updateCheckFeedback.get(domKey);
+			if (checkState) {
+				const note = el('p', checkState.message, checkState.status === 'error' ? 'status error' : 'muted');
+				note.setAttribute('role', checkState.status === 'error' ? 'alert' : 'status');
+				section.append(note);
+				if (checkState.status === 'update-available') {
+					const stageRow = el('div', undefined, 'row');
+					stageRow.append(
+						button(
+							checkState.offer.kind === 'bundle' ? 'Stage update' : 'Build update',
+							`${domKey}/stage-update`,
+							async () => {
+								const res = await send({ type: 'check-site-update', id: item.id, ...incArg, stage: true });
+								updateCheckFeedback.set(domKey, res);
+								if (res.status === 'needs-compile') {
+									const intent = await send({ type: 'get-compile-intent', token: res.compileToken });
+									if (intent) {
+										await openCompileConfirmCard({ mode: 'offer', intent });
+									}
+								}
+							},
+							{ describedBy: heading.id },
+						),
+					);
+					section.append(stageRow);
+				}
+			}
+		}
+
+		// F4: Staged update box alongside active running customization.
+		if (item.staged) {
+			const staged = item.staged;
+			const stagedBox = el('div', undefined, 'staged-update');
+			const stagedHead = el('div', undefined, 'row');
+			stagedHead.append(el('h3', 'Staged update waiting for review'), el('span', STAGED_REASON_LABELS[staged.reason], 'pill warn'));
+			stagedBox.append(stagedHead);
+			stagedBox.append(
+				el(
+					'p',
+					staged.buildSource === 'bundle'
+						? 'The site supplied this updated build and its checks (re-verified locally). Your current approved version stays active until you approve.'
+						: 'This extension built this update and its checks locally. Your current approved version stays active until you approve.',
+					'muted',
+				),
+			);
+			const stagedPerms = el('ul');
+			staged.permissions.forEach((p) => stagedPerms.append(el('li', p.title)));
+			stagedBox.append(el('h3', 'Updated permissions'), stagedPerms);
+			if (staged.triggers && staged.triggers.length > 0) {
+				stagedBox.append(el('h3', 'Updated triggers (runs on its own)'));
+				const stagedTriggers = el('ul', undefined, 'staged-triggers');
+				for (const trigger of staged.triggers) {
+					const li = el('li');
+					li.dataset.trigger = trigger.id;
+					const whenText = trigger.when ? `${trigger.when.charAt(0).toUpperCase()}${trigger.when.slice(1)}` : 'Never';
+					const mayText = trigger.may.length > 0 ? trigger.may.join('; ') : 'no permissions';
+					li.textContent = `${whenText}, at most ${trigger.limit} at a time (${trigger.id}). It may: ${mayText}.`;
+					stagedTriggers.append(li);
+				}
+				stagedBox.append(stagedTriggers);
+			}
+			stagedBox.append(el('h3', 'Updated verification checks'), drawCriteriaList(staged.criteria));
+
+			const stagedPersistKey = `${domKey}/staged-persist`;
+			let stagedPersistCheckbox: HTMLInputElement | undefined;
+			if (item.loopback && !item.incognito) {
+				const label = el('label', undefined, 'loopback-persist');
+				stagedPersistCheckbox = document.createElement('input');
+				stagedPersistCheckbox.type = 'checkbox';
+				stagedPersistCheckbox.checked = loopbackPersistChoices.get(stagedPersistKey) === true;
+				stagedPersistCheckbox.addEventListener('change', () => {
+					loopbackPersistChoices.set(stagedPersistKey, stagedPersistCheckbox!.checked);
+				});
+				label.append(stagedPersistCheckbox, document.createTextNode('Keep approval after browser restarts'));
+				stagedBox.append(label);
+			}
+
+			const stagedActions = el('div', undefined, 'row');
+			stagedActions.append(
+				button(
+					'Approve update',
+					`${domKey}/approve-staged`,
+					() =>
+						send({
+							type: 'approve-staged',
+							id: item.id,
+							specHash: staged.specHash,
+							buildHash: staged.buildHash ?? '',
+							...(stagedPersistCheckbox?.checked ? { persistLoopback: true } : {}),
+							...incArg,
+						}),
+					{ describedBy: heading.id },
+				),
+				button('Discard update', `${domKey}/discard-staged`, () => send({ type: 'discard-staged', id: item.id, ...incArg }), {
+					secondary: true,
+					describedBy: heading.id,
+				}),
+			);
+			stagedBox.append(stagedActions);
+			section.append(stagedBox);
+		}
+
 		if (item.preview) {
 			section.append(drawPreview(item, index));
 		}
 		const approvedText = item.origin ? `Approved: shown in the side panel for ${item.origin}.` : 'Approved: shown in the app.';
 		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : approvedText) : 'Waiting for approval.', 'status');
 		status.id = `customization-${index}-status`;
+		section.append(status);
+
+		if (item.approved && item.grantScope === 'session' && !item.incognito) {
+			section.append(el('p', 'Session-only approval (loopback origin): clears when the browser restarts.', 'muted'));
+		}
+
+		const approvePersistKey = `${domKey}/approve-persist`;
+		let approvePersistCheckbox: HTMLInputElement | undefined;
+		if (!item.approved && item.loopback && !item.incognito) {
+			const label = el('label', undefined, 'loopback-persist');
+			approvePersistCheckbox = document.createElement('input');
+			approvePersistCheckbox.type = 'checkbox';
+			approvePersistCheckbox.checked = loopbackPersistChoices.get(approvePersistKey) === true;
+			approvePersistCheckbox.addEventListener('change', () => {
+				loopbackPersistChoices.set(approvePersistKey, approvePersistCheckbox!.checked);
+			});
+			label.append(approvePersistCheckbox, document.createTextNode('Keep approval after browser restarts'));
+			section.append(label);
+		}
+
 		// Every section has the same button labels: which customization it is for, and its state, describe it.
 		section.append(
-			status,
 			button(
 				item.approved ? 'Revoke' : 'Approve',
-				`${item.id}/approval`,
+				`${domKey}/approval`,
 				() =>
 					send(
 						item.approved
-							? { type: 'revoke', id: item.id }
-							: { type: 'approve', id: item.id, specHash: item.specHash, ...(item.buildHash ? { buildHash: item.buildHash } : {}) },
+							? { type: 'revoke', id: item.id, ...incArg }
+							: {
+									type: 'approve',
+									id: item.id,
+									specHash: item.specHash,
+									...(item.buildHash ? { buildHash: item.buildHash } : {}),
+									...(approvePersistCheckbox?.checked ? { persistLoopback: true } : {}),
+									...incArg,
+								},
 					),
 				{ describedBy: `${heading.id} ${status.id}` },
 			),
 		);
+		if (item.hasPrevious) {
+			section.append(
+				button('Rollback to previous version', `${domKey}/rollback`, () => send({ type: 'rollback', id: item.id, ...incArg }), {
+					secondary: true,
+					describedBy: heading.id,
+				}),
+			);
+		}
 		if (item.from !== 'packaged') {
 			section.append(
-				button('Remove', `${item.id}/remove`, () => send({ type: 'remove', id: item.id }), { secondary: true, describedBy: heading.id }),
+				button('Remove', `${domKey}/remove`, () => send({ type: 'remove', id: item.id, ...incArg }), { secondary: true, describedBy: heading.id }),
 			);
 		}
 		root.append(section);
@@ -244,7 +977,7 @@ function drawActivity(loaded: ActivityReply | Error): void {
 	}
 	const reply = loaded;
 	const { activity, runs, paused } = reply;
-	drawSafeMode(reply.safeMode);
+	drawSafeMode(reply.safeMode, reply.policy);
 	root.replaceChildren();
 	const all = el('p', paused ? 'Nothing runs on its own: you paused every customization’s triggers. ' : 'Customizations may run on their own as approved. ', 'status');
 	all.append(button(paused ? 'Resume all' : 'Pause all', 'pause-all', () => send({ type: 'pause-all', paused: !paused }), { secondary: true }));
@@ -951,6 +1684,24 @@ function setupAuthoring(): void {
 		}
 	});
 
+	authoringSpecLoader = (source: string, fromOrigin?: string) => {
+		draftGeneration++;
+		clearQuestions();
+		specInput.value = source;
+		hasSpec = true;
+		sourceVisible = true;
+		updateVisibility();
+		void runValidation();
+		const warn = fromOrigin
+			? `Copied spec from ${fromOrigin}. Warning: user customizations compiled here apply across all tabs (not limited to ${fromOrigin}) and must be compiled and approved locally before running.`
+			: 'Copied spec into the user customization editor. Review, compile, and approve it locally before running.';
+		compileStatus.className = 'status';
+		compileStatus.textContent = warn;
+		showToast(warn, 'info');
+		section.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+		specInput.focus();
+	};
+
 	section.append(settings, describeBox, clarifyHost, compileStatus, reviewArea);
 	root.replaceChildren(section);
 	updateVisibility();
@@ -976,12 +1727,24 @@ const load = <M extends OptionsMessage>(message: M): Promise<OptionsReplies[M['t
 
 let drawSeq = 0;
 let storageTimer: ReturnType<typeof setTimeout> | undefined;
+let unloading = false;
+window.addEventListener('pagehide', () => {
+	unloading = true;
+	clearTimeout(storageTimer);
+});
 
 async function draw(fallback?: string): Promise<void> {
+	if (unloading) {
+		return;
+	}
 	clearTimeout(storageTimer);
 	const mine = ++drawSeq;
-	const [list, activity] = await Promise.all([load({ type: 'list' }), load({ type: 'activity' })]);
-	if (mine !== drawSeq) {
+	const [list, activity, cacheStats] = await Promise.all([
+		load({ type: 'list' }),
+		load({ type: 'activity' }),
+		load({ type: 'build-cache-stats' }),
+	]);
+	if (unloading || mine !== drawSeq) {
 		return;
 	}
 	// Read focus just before the controls are replaced, not before the replies were asked for: the person may have
@@ -991,6 +1754,7 @@ async function draw(fallback?: string): Promise<void> {
 	const wanted = active instanceof HTMLButtonElement && active.dataset.key ? active.dataset.key : active === null || active === document.body ? fallback : undefined;
 	drawCustomizations(list);
 	drawActivity(activity);
+	drawStorageCache(cacheStats);
 	const now = document.activeElement;
 	if (wanted && (now === null || now === document.body || !now.isConnected)) {
 		[...document.querySelectorAll<HTMLButtonElement>('button[data-key]')].find((b) => b.dataset.key === wanted)?.focus();
@@ -998,10 +1762,19 @@ async function draw(fallback?: string): Promise<void> {
 }
 
 browser.storage?.onChanged?.addListener((changes, area) => {
-	if (area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs'].some((key) => key in changes)) {
+	if (unloading) {
+		return;
+	}
+	if (
+		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache'].some((key) => key in changes)) ||
+		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity'].some((key) => key in changes)) ||
+		area === 'managed'
+	) {
 		clearTimeout(storageTimer);
 		storageTimer = setTimeout(() => {
-			void draw();
+			if (!unloading) {
+				void draw();
+			}
 		}, 150);
 	}
 });
@@ -1020,3 +1793,4 @@ registerWebMcpTools(modelContext, {
 setupInstallBundle();
 setupAuthoring();
 void draw();
+void loadCompileOfferFromQuery();

@@ -30,6 +30,50 @@ import { appModel, type Anchor } from './surface.ts';
  * extension's activity log and undo are built from.
  */
 
+export interface SiteOfferRef {
+	kind: 'spec' | 'bundle';
+	url: string;
+	integrity: string;
+	/** Same-origin HTML page URL (without fragment) where the offer link was found. */
+	pageUrl?: string;
+}
+
+export type StagedUpdateReason = 'offer-update' | 'local-rebuild' | 'format-upgrade' | 'surface-upgrade';
+
+/** A pending replacement staged alongside an approved customization until the user approves or discards it. */
+export interface StagedUpdate {
+	title: string;
+	source: string;
+	manifest: SpecManifest;
+	specHash: string;
+	build: Build;
+	verification: Verification;
+	buildSource: 'compiled' | 'bundle';
+	offer?: SiteOfferRef;
+	stagedAt: string;
+	reason: StagedUpdateReason;
+	/** Surface this staged build was verified against, for future upgrades. */
+	surfaceSnapshot?: Surface;
+}
+
+/** The last approved version archived when a staged update or upgrade replaced it, for one-step rollback. */
+export interface PreviousApproved {
+	title: string;
+	source: string;
+	manifest: SpecManifest;
+	specHash: string;
+	build: Build;
+	verification: Verification;
+	/** Approved scopes when persistent; empty on disk when `grantScope === 'session'` (live grant stays in storage.session). */
+	grant: string[];
+	triggerGrants?: Record<string, string[]>;
+	approvedAt?: string;
+	buildSource?: 'compiled' | 'bundle';
+	offer?: SiteOfferRef;
+	surfaceSnapshot?: Surface;
+	grantScope?: 'persistent' | 'session';
+}
+
 /** A customization as the extension stores it. */
 export interface Installed {
 	id: string;
@@ -51,7 +95,17 @@ export interface Installed {
 	/** For a site-offered customization: compiled locally from the spec, or a site-supplied bundle re-verified locally. */
 	buildSource?: 'compiled' | 'bundle';
 	/** For a site-offered customization: the offer link it was added from. */
-	offer?: { kind: 'spec' | 'bundle'; url: string; integrity: string };
+	offer?: SiteOfferRef;
+	/** Pending update waiting for review while the currently approved version keeps running (ADR 0021 Q10). */
+	staged?: StagedUpdate;
+	/** Previous approved version archived for one-step rollback (ADR 0021 Q10). */
+	previous?: PreviousApproved;
+	/** Surface snapshot this build was verified against, enabling staticCheck/upgradeBuild across surface updates. */
+	surfaceSnapshot?: Surface;
+	/** Whether the grant persists in storage.local (`persistent`) or lives in storage.session (`session`, default for loopback/incognito). */
+	grantScope?: 'persistent' | 'session';
+	/** True for ephemeral customizations added from a private/incognito window (kept only in storage.session). */
+	incognito?: boolean;
 }
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));

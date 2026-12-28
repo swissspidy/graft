@@ -69,7 +69,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		...(target === 'chrome' && opts.versionName ? { version_name: opts.versionName } : {}),
 		description: 'Customizations for web apps you use and for your browser, verified against their acceptance criteria.',
 		...(target === 'chrome'
-			? { minimum_chrome_version: MINIMUM_CHROME_EXTENSION }
+			? { minimum_chrome_version: MINIMUM_CHROME_EXTENSION, storage: { managed_schema: 'managed_schema.json' } }
 			: {
 					browser_specific_settings: {
 						gecko: {

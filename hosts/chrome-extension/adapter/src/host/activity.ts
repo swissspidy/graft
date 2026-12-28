@@ -24,8 +24,14 @@ export interface Activity {
 	source: ActivitySource;
 	/** The surface the call was made on, by hash; an undo runs on the same one. */
 	surface: string;
-	/** For an app, the origin the request went to; an undo goes there too. */
+	/** For an app or site-offered customization, the origin the request went to; an undo goes there too. */
 	origin?: string;
+	/** True when recorded in a private/incognito context (kept in session storage only, never disk). */
+	incognito?: boolean;
+	/** Firefox container cookie store ID, so Undo reopens closed tabs in the same container. */
+	cookieStoreId?: string;
+	/** Browser window ID where the call ran, so Undo reopens closed tabs in the same window/mode. */
+	windowId?: number;
 	capability: string;
 	kind: 'read' | 'write';
 	/** The capability's description, as the surface words it. */
@@ -56,7 +62,16 @@ let counter = 0;
 /** A log entry for a call the gateway reported. */
 export function activityFrom(
 	record: CallRecord,
-	where: { customization: string; title: string; source: ActivitySource; surface: Surface; origin?: string },
+	where: {
+		customization: string;
+		title: string;
+		source: ActivitySource;
+		surface: Surface;
+		origin?: string;
+		incognito?: boolean;
+		cookieStoreId?: string;
+		windowId?: number;
+	},
 	now: number = Date.now(),
 ): Activity {
 	const declared = where.surface.capabilities[record.capability];
@@ -70,6 +85,9 @@ export function activityFrom(
 		source: where.source,
 		surface: where.surface.hash ?? '',
 		...(where.origin ? { origin: where.origin } : {}),
+		...(where.incognito ? { incognito: true } : {}),
+		...(where.cookieStoreId ? { cookieStoreId: where.cookieStoreId } : {}),
+		...(typeof where.windowId === 'number' ? { windowId: where.windowId } : {}),
 		capability: record.capability,
 		kind: record.kind,
 		...(declared?.description ? { description: declared.description } : {}),

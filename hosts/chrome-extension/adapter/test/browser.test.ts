@@ -113,6 +113,7 @@ describe('the extension manifest with the browser surface', () => {
 		expect(manifest.side_panel).toEqual({ default_path: 'sidepanel.html' });
 		expect(manifest.background).toEqual({ service_worker: 'background.js', type: 'module' });
 		expect(manifest.minimum_chrome_version).toBe('148');
+		expect(manifest.storage).toEqual({ managed_schema: 'managed_schema.json' });
 		expect(manifest).not.toHaveProperty('browser_specific_settings');
 		expect(manifest).not.toHaveProperty('sidebar_action');
 		expect(extensionManifest([tasklet], '0.0.1').permissions).toEqual(['storage']);
@@ -140,6 +141,7 @@ describe('the extension manifest with the browser surface', () => {
 		expect(manifest).not.toHaveProperty('side_panel');
 		expect(manifest).not.toHaveProperty('minimum_chrome_version');
 		expect(manifest).not.toHaveProperty('version_name');
+		expect(manifest).not.toHaveProperty('storage');
 		expect(() => extensionManifest([tasklet], '0.0.1', { target: 'firefox', updateUrl: 'http://example.com/updates.json' })).toThrow('https://');
 
 		const appOnlyFirefox = extensionManifest([tasklet], '0.1.0', { target: 'firefox', geckoId: 'custom@example.com' });

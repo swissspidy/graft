@@ -147,6 +147,35 @@ export class FakeTabs implements Tabs {
 		}
 	}
 
+	/** Internal test helper for incognito / Firefox container isolation (not part of check fixtures). */
+	setContext(id: number, context: { incognito?: boolean; cookieStoreId?: string; windowId?: number }): void {
+		const tab = this.tabs.find((t) => t.id === id);
+		if (!tab) {
+			return;
+		}
+		if ('incognito' in context) {
+			if (context.incognito === undefined) {
+				delete tab.incognito;
+			} else {
+				tab.incognito = context.incognito;
+			}
+		}
+		if ('cookieStoreId' in context) {
+			if (context.cookieStoreId === undefined) {
+				delete tab.cookieStoreId;
+			} else {
+				tab.cookieStoreId = context.cookieStoreId;
+			}
+		}
+		if ('windowId' in context) {
+			if (context.windowId === undefined) {
+				delete tab.windowId;
+			} else {
+				tab.windowId = context.windowId;
+			}
+		}
+	}
+
 	all(): Tab[] {
 		return this.tabs.map((tab) => this.withGroup(tab));
 	}
@@ -396,11 +425,23 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 }
 
 /** Verifies builds for the browser surface in one in-memory browser. */
-export async function verifyInChrome(targets: VerifyTarget[], options: { sandbox?: ChromeSandbox; grant?: string[] } = {}): Promise<Verification[]> {
+export async function verifyInChrome(
+	targets: VerifyTarget[],
+	options: { sandbox?: ChromeSandbox; grant?: string[]; triggerGrant?: Record<string, string[]> } = {},
+): Promise<Verification[]> {
 	const sandbox = options.sandbox ?? (await startChromeSandbox());
 	const results: Verification[] = [];
 	for (const target of targets) {
-		results.push(await verifyBuild({ ...target, format: chromeA2UIFormat, sandbox, createCan, ...(options.grant ? { grant: options.grant } : {}) }));
+		results.push(
+			await verifyBuild({
+				...target,
+				format: chromeA2UIFormat,
+				sandbox,
+				createCan,
+				...(options.grant ? { grant: options.grant } : {}),
+				...(options.triggerGrant ? { triggerGrant: options.triggerGrant } : {}),
+			}),
+		);
 	}
 	return results;
 }

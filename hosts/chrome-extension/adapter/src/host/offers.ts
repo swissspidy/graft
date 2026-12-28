@@ -1,4 +1,6 @@
+import { PROTOCOL } from '@swissspidy/graft-a2ui';
 import {
+	COMPILER_VERSION,
 	hashSpec,
 	validateBuild,
 	validateSpec,
@@ -10,8 +12,8 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
-import { chromeA2UIFormat } from './a2ui.ts';
-import type { Installed } from './gateway.ts';
+import { chromeA2UIFormat, chromeA2UINotes } from './a2ui.ts';
+import type { Installed, SiteOfferRef } from './gateway.ts';
 import type { Fetch } from './http.ts';
 
 /**
@@ -44,10 +46,12 @@ export const MAX_SITE_EVENTS = 50;
 export const MAX_JSON_DEPTH = 64;
 export const MAX_LITERAL_URLS = 20;
 export const MAX_SITE_INSTALLS = 50;
+export const MAX_INCOGNITO_SITE_INSTALLS = 20;
+export const COMPILE_INTENT_TTL_MS = 15 * 60_000;
+export const MAX_COMPILE_INTENTS = 5;
 export const BUILD_CACHE_LIMIT = 20;
 export const MAX_BUILD_CACHE_BYTES = 2 * 1024 * 1024;
 export const FETCH_TIMEOUT_MS = 15_000;
-export const SITE_CACHE_VERSION = 'v1';
 
 export type OfferKind = 'spec' | 'bundle';
 
@@ -68,7 +72,8 @@ export type OfferErrorCode =
 	| 'offer-compile-failed'
 	| 'offer-not-found'
 	| 'offer-in-progress'
-	| 'offer-safe-mode';
+	| 'offer-safe-mode'
+	| 'offer-policy-disabled';
 
 export class OfferError extends Error {
 	constructor(
@@ -113,6 +118,22 @@ export interface CachedBuild {
 	cachedAt: string;
 }
 
+/** A short-lived, single-use intent stored in `storage.session` before `options.html` asks the user to confirm AI compilation (ADR 0021 Q7/Q14). */
+export interface StagedCompileIntent {
+	token: string;
+	origin: string;
+	specId: string;
+	title: string;
+	source: string;
+	specHash: string;
+	permissions: Array<{ scope: string; title: string }>;
+	criteria: Array<{ id: string; text: string }>;
+	offer: SiteOfferRef & { kind: 'spec' };
+	incognito: boolean;
+	createdAt: number;
+	expiresAt: number;
+}
+
 export type SriAlgorithm = 'sha256' | 'sha384' | 'sha512';
 
 export interface SriToken {
@@ -126,19 +147,71 @@ const SRI_ALGORITHMS: Record<SriAlgorithm, { webCrypto: 'SHA-256' | 'SHA-384' | 
 	sha512: { webCrypto: 'SHA-512', bytes: 64, strength: 3 },
 };
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const ASCII_EDGE_WS = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g;
 const ASCII_WS_SPLIT = /[\t\n\f\r ]+/;
 // Strip ASCII controls, C1 controls, and Unicode bidirectional formatting characters.
 const CONTROL_AND_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// WHATWG URL §4.3 step 2 strips leading and trailing C0 controls and space (U+0000..U+0020).
+const WHATWG_EDGE_C0_SPACE = /^[\u0000-\u0020]+|[\u0000-\u0020]+$/g;
+// Raw C0 controls and DEL (U+0000..U+001F, U+007F) are never valid in canonical URLs or trimmed offer hrefs.
+const URL_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 function trimAscii(value: string): string {
 	return value.replace(ASCII_EDGE_WS, '');
 }
 
+/** Whether a parsed WHATWG URL hostname is a loopback address (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`). */
+function isLoopbackHostname(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/\.$/, '');
+	if (host === 'localhost' || host === '[::1]') {
+		return true;
+	}
+	if (host.endsWith('.localhost') && host.length > '.localhost'.length && !host.startsWith('.') && !host.includes('..')) {
+		return true;
+	}
+	const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+	if (ipv4 && Number(ipv4[1]) <= 255 && Number(ipv4[2]) <= 255 && Number(ipv4[3]) <= 255) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Whether a bare `http:` or `https:` origin points at a local loopback host
+ * (`localhost`, `*.localhost`, `127.0.0.0/8`, or `[::1]`). Loopback origins
+ * share ports across local servers and default to session-only grants (ADR 0021 Q11).
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+	if (typeof origin !== 'string' || origin === '' || origin === 'null') {
+		return false;
+	}
+	if (!/^https?:\/\/[^/?#\\@\s\u0000-\u001f\u007f]+$/i.test(origin) || origin.endsWith(':')) {
+		return false;
+	}
+	try {
+		const parsed = new URL(origin);
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+			return false;
+		}
+		if (parsed.username !== '' || parsed.password !== '' || hasUrlCredentials(origin)) {
+			return false;
+		}
+		if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+			return false;
+		}
+		const rawHost = origin.replace(/^https?:\/\//i, '').replace(/:\d+$/, '');
+		if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(parsed.hostname) && rawHost !== parsed.hostname) {
+			return false;
+		}
+		return isLoopbackHostname(parsed.hostname);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Whether an origin is potentially trustworthy for offering customizations:
- * `https:`, or `http:` on a loopback host (`127.0.0.1`, `localhost`, `[::1]`).
+ * `https:`, or `http:` on a loopback host (`127.0.0.0/8`, `localhost`, `*.localhost`, `[::1]`).
  */
 export function isTrustworthyOrigin(origin: string): boolean {
 	if (typeof origin !== 'string' || origin === '' || origin === 'null') {
@@ -152,7 +225,7 @@ export function isTrustworthyOrigin(origin: string): boolean {
 		if (parsed.protocol === 'https:') {
 			return true;
 		}
-		return parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname);
+		return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
 	} catch {
 		return false;
 	}
@@ -160,7 +233,15 @@ export function isTrustworthyOrigin(origin: string): boolean {
 
 /** Whether `url` is an `http:` or `https:` URL with the exact same origin as `origin`. */
 export function sameOrigin(url: string, origin: string): boolean {
-	if (typeof url !== 'string' || typeof origin !== 'string' || origin === '' || origin === 'null') {
+	if (
+		typeof url !== 'string' ||
+		typeof origin !== 'string' ||
+		origin === '' ||
+		origin === 'null' ||
+		URL_CONTROL_CHARS.test(url) ||
+		url.startsWith(' ') ||
+		url.endsWith(' ')
+	) {
 		return false;
 	}
 	try {
@@ -178,9 +259,19 @@ export function hasUrlCredentials(url: string, base?: string | URL): boolean {
 		if (parsed.username !== '' || parsed.password !== '') {
 			return true;
 		}
-		const trimmed = trimAscii(url);
-		const authorityMatch = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/([^/?#]*)/.exec(trimmed);
-		return authorityMatch !== null && authorityMatch[1]!.includes('@');
+		const cleaned = url.replace(WHATWG_EDGE_C0_SPACE, '').replace(/[\t\r\n]/g, '');
+		const slashAuthority = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?[\\/]{2,}([^/?#\\]*)/.exec(cleaned);
+		if (slashAuthority !== null) {
+			return slashAuthority[1]!.includes('@');
+		}
+		const specialScheme = /^(https?:)[\\/]*([^/?#\\]*)/i.exec(cleaned);
+		if (specialScheme !== null) {
+			const baseProtocol = base !== undefined ? new URL(String(base)).protocol.toLowerCase() : undefined;
+			if (baseProtocol === undefined || specialScheme[1]!.toLowerCase() !== baseProtocol) {
+				return specialScheme[2]!.includes('@');
+			}
+		}
+		return false;
 	} catch {
 		return true;
 	}
@@ -351,13 +442,16 @@ export function cleanOfferText(raw: string | null | undefined, maxCodePoints: nu
 
 /** Resolves and validates a single offer's `href` against the browser-reported `pageUrl`. */
 export function resolveOfferUrl(href: string | null | undefined, pageUrl: string): string {
+	if (typeof pageUrl !== 'string' || URL_CONTROL_CHARS.test(pageUrl) || pageUrl.startsWith(' ') || pageUrl.endsWith(' ')) {
+		throw new OfferError('offer-insecure-origin', 'Only https:// pages (or http:// on localhost) can offer customizations.');
+	}
 	let page: URL;
 	try {
 		page = new URL(pageUrl);
 	} catch {
 		throw new OfferError('offer-insecure-origin', 'Only https:// pages (or http:// on localhost) can offer customizations.');
 	}
-	if (!isTrustworthyOrigin(page.origin)) {
+	if ((page.protocol !== 'http:' && page.protocol !== 'https:') || !isTrustworthyOrigin(page.origin)) {
 		throw new OfferError('offer-insecure-origin', 'Only https:// pages (or http:// on localhost) can offer customizations.');
 	}
 	const trimmed = typeof href === 'string' ? trimAscii(href) : '';
@@ -366,6 +460,9 @@ export function resolveOfferUrl(href: string | null | undefined, pageUrl: string
 	}
 	if (trimmed.length > MAX_OFFER_HREF) {
 		throw new OfferError('offer-invalid-url', `The offer link’s href exceeds the ${MAX_OFFER_HREF}-character limit.`);
+	}
+	if (URL_CONTROL_CHARS.test(trimmed)) {
+		throw new OfferError('offer-invalid-url', 'The offer link’s href must not contain control characters.');
 	}
 	let resolved: URL;
 	try {
@@ -424,7 +521,7 @@ export function normalizeOfferLinks(raw: readonly RawOfferLink[], pageUrl: strin
 				throw caught;
 			}
 		}
-		const key = `${entry.kind}\0${url}\0${integrity}`;
+		const key = JSON.stringify([entry.kind, url, integrity]);
 		if (seen.has(key)) {
 			continue;
 		}
@@ -828,27 +925,18 @@ export function collectBuildLiteralUrls(build: Build): Set<string> {
 	return urls;
 }
 
-/** Cache key for a locally compiled build shared across origins. */
-export function buildCacheKey(specHash: string, surfaceHash: string, version: string = SITE_CACHE_VERSION): string {
-	return `${specHash}|${surfaceHash}|${version}`;
-}
-
-/** Inserts or refreshes an entry in the bounded build cache, dropping the oldest past `limit` or `maxBytes`. */
-export function putBuildCache(
-	cache: Record<string, CachedBuild>,
-	key: string,
-	entry: CachedBuild,
-	limit: number = BUILD_CACHE_LIMIT,
-	maxBytes: number = MAX_BUILD_CACHE_BYTES,
-): Record<string, CachedBuild> {
-	const encoder = new TextEncoder();
-	const entries = Object.entries(cache).filter(([k]) => k !== key);
-	entries.push([key, entry]);
-	const kept = entries.slice(-Math.max(1, limit));
-	while (kept.length > 1 && encoder.encode(JSON.stringify(Object.fromEntries(kept))).byteLength > maxBytes) {
-		kept.shift();
+/** Deterministic synchronous 64-bit FNV-1a hex fingerprint for cache prompt versioning. */
+function fnv1aHex(text: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x9e3779b9;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		h1 ^= c;
+		h1 = Math.imul(h1, 0x01000193);
+		h2 ^= c + ((i & 0xff) << 8);
+		h2 = Math.imul(h2, 0x85ebca6b);
 	}
-	return Object.fromEntries(kept);
+	return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 /**
@@ -865,4 +953,104 @@ export function siteCompilerNotes(): string {
 		'- At runtime the extension automatically scopes all tab, tab-group and bookmark calls to the offering origin; do not try to filter by origin yourself, and never construct URLs by concatenating tab or bookmark data into a query string or path.',
 		'</untrusted_spec_rules>',
 	].join('\n');
+}
+
+/** Deterministic fingerprint of the untrusted-spec and Chrome A2UI compiler notes (ADR 0021 Q6). */
+export const SITE_CACHE_PROMPT_HASH = fnv1aHex(`${siteCompilerNotes()}\0${chromeA2UINotes}`);
+
+/** Cache version incorporating compiler version, A2UI protocol, and compiler prompt fingerprint. */
+export const SITE_CACHE_VERSION = `v2:${COMPILER_VERSION}:${PROTOCOL}:${SITE_CACHE_PROMPT_HASH}`;
+
+/** Cache key for a locally compiled build shared across origins. */
+export function buildCacheKey(specHash: string, surfaceHash: string, version: string = SITE_CACHE_VERSION): string {
+	return `${specHash}|${surfaceHash}|${version}`;
+}
+
+const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const TRIGGER_ID_RE = /^[a-z][a-z0-9-]{0,40}$/;
+
+/** Whether a key is safe to store on a plain-object map (rejects prototype-chain and `Object.prototype` keys). */
+export function isSafeRecordKey(key: string): boolean {
+	return typeof key === 'string' && key.length > 0 && !UNSAFE_RECORD_KEYS.has(key) && !(key in Object.prototype);
+}
+
+/**
+ * Whether a trigger ID matches the spec schema pattern (`^[a-z][a-z0-9-]{0,40}$`)
+ * and does not collide with `Object.prototype` properties or prototype-chain keys.
+ */
+export function isSafeTriggerId(id: string): boolean {
+	return isSafeRecordKey(id) && TRIGGER_ID_RE.test(id);
+}
+
+/** Inserts or refreshes an entry in the bounded build cache, dropping the oldest past `limit` or `maxBytes`. */
+export function putBuildCache(
+	cache: Record<string, CachedBuild>,
+	key: string,
+	entry: CachedBuild,
+	limit: number = BUILD_CACHE_LIMIT,
+	maxBytes: number = MAX_BUILD_CACHE_BYTES,
+): Record<string, CachedBuild> {
+	if (!isSafeRecordKey(key)) {
+		throw new OfferError('offer-invalid-bundle', 'Invalid build cache key.');
+	}
+	const encoder = new TextEncoder();
+	const entries = Object.entries(cache).filter(([k]) => Object.hasOwn(cache, k) && isSafeRecordKey(k) && k !== key);
+	entries.push([key, entry]);
+	const kept = entries.slice(-Math.max(1, limit));
+	while (kept.length > 1 && encoder.encode(JSON.stringify(Object.fromEntries(kept))).byteLength > maxBytes) {
+		kept.shift();
+	}
+	return Object.fromEntries(kept);
+}
+
+/** Drops expired staged compile intents and unsafe prototype keys at `now`. */
+export function pruneCompileIntents(
+	intents: Record<string, StagedCompileIntent>,
+	now: number = Date.now(),
+): Record<string, StagedCompileIntent> {
+	if (!intents || typeof intents !== 'object') {
+		return {};
+	}
+	return Object.fromEntries(
+		Object.entries(intents).filter(
+			([token, intent]) =>
+				Object.hasOwn(intents, token) &&
+				isSafeRecordKey(token) &&
+				Boolean(intent) &&
+				typeof intent.expiresAt === 'number' &&
+				intent.expiresAt > now,
+		),
+	);
+}
+
+/**
+ * Inserts a staged compile intent into the bounded session map, dropping
+ * expired entries, deduplicating identical `(origin, specHash, offer.url,
+ * offer.integrity, incognito)` intents, and retaining at most `limit` newest entries.
+ */
+export function putCompileIntent(
+	intents: Record<string, StagedCompileIntent>,
+	intent: StagedCompileIntent,
+	now: number = Date.now(),
+	limit: number = MAX_COMPILE_INTENTS,
+): Record<string, StagedCompileIntent> {
+	if (!isSafeRecordKey(intent.token)) {
+		throw new OfferError('offer-not-found', 'Invalid compile token.');
+	}
+	const active = Object.values(pruneCompileIntents(intents, now)).filter(
+		(entry) =>
+			isSafeRecordKey(entry.token) &&
+			entry.token !== intent.token &&
+			!(
+				entry.origin === intent.origin &&
+				entry.specHash === intent.specHash &&
+				entry.offer.url === intent.offer.url &&
+				entry.offer.integrity === intent.offer.integrity &&
+				entry.incognito === intent.incognito
+			),
+	);
+	active.push(intent);
+	active.sort((a, b) => a.createdAt - b.createdAt);
+	const bounded = active.slice(-Math.max(1, limit));
+	return Object.fromEntries(bounded.map((entry) => [entry.token, entry]));
 }

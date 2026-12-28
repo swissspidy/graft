@@ -309,7 +309,7 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:e2e:emdash` | Playwright in the EmDash admin: page, widget, and editor panel |
 | `pnpm test:packages` | Published npm packages packed, installed outside the workspace, imported, and typechecked |
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
-| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations |
+| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations (contextual side panel, cost-confirmed `options.html` compile, local bundle rebuild, staged updates, rollback, ADR 0019 upgrades, loopback session grants, cache clear) |
 
 CI runs all of these, plus a weekly canary against WordPress nightly. As of
 WordPress 7.2-alpha the surface is unchanged (same hash as 7.1) and every
@@ -357,7 +357,7 @@ records an earlier pre-A2UI run against the tree format.
 | [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (exploratory prototype) |
 | [0019](docs/adr/0019-ui-format-upgrades.md) | Upgrading builds through the ladder when their UI format moves on |
 | [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly builds |
-| [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, local re-verification, origin scoping, and shared build cache (exploratory prototype) |
+| [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, contextual side panel, cost-confirmed `options.html` compilation, local bundle rebuild, staged updates and rollback, ADR 0019 upgrades, incognito/container/loopback isolation, and `storage.managed` policy (exploratory prototype) |
 | [0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md) | Contextual in-place authoring entry points, forking and spec proposals, and agent-readable plain-text and JSON discovery |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) records a full code audit and
