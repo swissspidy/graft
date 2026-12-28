@@ -87,6 +87,12 @@ export async function compileFile(specFile: string, options: CompileCommandOptio
 				log(`    ${item.criterion}: ${item.reason}`);
 			}
 		}
+		if (result.checkAudit?.length) {
+			log('⚠ Check audit warnings:');
+			for (const diagnostic of result.checkAudit) {
+				log(`    [${diagnostic.code}] ${diagnostic.message}`);
+			}
+		}
 		if (result.build || result.verification) {
 			await mkdir(dirname(options.out), { recursive: true });
 		}

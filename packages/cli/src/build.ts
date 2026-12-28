@@ -1,5 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type ValidateBuildOptions } from '@swissspidy/graft-core';
+import { auditChecks, hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type ValidateBuildOptions } from '@swissspidy/graft-core';
 import { hostFormat } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 
@@ -7,6 +7,8 @@ export interface BuildCommandOptions {
 	surface: string;
 	spec?: string;
 	fixRefs?: boolean;
+	/** Also audit the build's checks for vacuity, audience gaps, and missing host-state assertions (ADR 0023). */
+	audit?: boolean;
 }
 
 export interface BuildCommandResult {
@@ -72,5 +74,24 @@ export async function checkBuildFile(file: string, options: BuildCommandOptions)
 			fixed = true;
 		}
 	}
-	return { ok: result.ok, diagnostics: result.diagnostics, fixed };
+	let diagnostics = [...result.diagnostics];
+	let ok = result.ok;
+	if (options.audit) {
+		if (!validateOptions.spec) {
+			diagnostics.push({
+				severity: 'error',
+				code: 'build-audit-requires-spec',
+				path: '/checks',
+				message: 'Pass --spec alongside --audit so check strength can be audited against the spec.',
+			});
+			ok = false;
+		} else if (Array.isArray(build.checks)) {
+			const audit = auditChecks(validateOptions.spec.spec, build.checks, { surface, build });
+			diagnostics = [...diagnostics, ...audit];
+			if (audit.some((d) => d.severity === 'error')) {
+				ok = false;
+			}
+		}
+	}
+	return { ok, diagnostics, fixed };
 }

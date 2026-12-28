@@ -7,6 +7,7 @@ import { buildHash } from '../compiler/compile.ts';
 import type { Spec } from '../spec/types.ts';
 import { canonicalJson, hashSurface } from '../surface/hash.ts';
 import type { Surface } from '../surface/types.ts';
+import { diffVerifications, type UpgradeDrift } from '../verifier/diff.ts';
 import type { Verification } from '../verifier/run.ts';
 import { applyMigrations } from './migrate.ts';
 import { reanchor } from './reanchor.ts';
@@ -45,6 +46,12 @@ export interface UpgradeOptions {
 	triggerGrant?: Record<string, string[]>;
 	/** Runs a candidate's frozen checks on the new host, simulating `grant` (and `triggerGrant` for its triggers). */
 	verify(build: Build, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
+	/**
+	 * Optional baseline verification captured from the incumbent build on `from`
+	 * with `captureSnapshots: true`. When provided alongside a snapshot-capturing
+	 * `verify`, semantic snapshot drift is attached to the upgrade result (ADR 0023).
+	 */
+	baseline?: Verification;
 	/** Compiles the spec anew for `to`, reusing the frozen checks. Without it the rung does not apply. */
 	regenerate?(args: { previous: Build; checks: Check[]; surface: Surface }): Promise<Build | undefined>;
 	/** Picks a slot when re-anchoring has several candidates. */
@@ -56,6 +63,8 @@ export interface UpgradeResult {
 	/** The build to serve on the new surface (or to approve). */
 	build?: Build;
 	verification?: Verification;
+	/** Semantic snapshot diff against `options.baseline`, when both captured snapshots (ADR 0023). */
+	drift?: UpgradeDrift;
 	changes: RefChange[];
 	/** Scopes the new build needs beyond the grant (needs_approval). */
 	extraScopes?: string[];
@@ -190,14 +199,16 @@ export async function upgradeBuild(options: UpgradeOptions): Promise<UpgradeResu
 		if (!verification.passed) {
 			continue;
 		}
+		const drift = options.baseline ? diffVerifications(options.baseline, verification) : undefined;
+		const withDrift = drift && drift.compared > 0 ? { drift } : {};
 		if (extraScopes.length > 0 || Object.keys(extraTriggerScopes).length > 0) {
-			const result: UpgradeResult = { outcome: 'needs_approval', build: candidate, verification, changes: check.changes, extraScopes, path };
+			const result: UpgradeResult = { outcome: 'needs_approval', build: candidate, verification, ...withDrift, changes: check.changes, extraScopes, path };
 			if (Object.keys(extraTriggerScopes).length > 0) {
 				result.extraTriggerScopes = extraTriggerScopes;
 			}
 			return result;
 		}
-		return { outcome, build: candidate, verification, changes: check.changes, path };
+		return { outcome, build: candidate, verification, ...withDrift, changes: check.changes, path };
 	}
 
 	const result: UpgradeResult = { outcome: 'failed', changes: check.changes, path };

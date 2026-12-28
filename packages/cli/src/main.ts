@@ -8,6 +8,7 @@ import { checkFiles, formatCheck } from './check.ts';
 import { bundleFiles } from './bundle.ts';
 import { canaryCommand } from './canary.ts';
 import { compileFile } from './compile.ts';
+import { extractFile, formatExtractResult } from './extract.ts';
 import { geminiModel } from './gemini.ts';
 import { emdashSiteInstall, emdashSitePull, emdashSiteVerify } from './site-emdash.ts';
 import { siteDiscover, sitePull, siteVerify, type Site } from './site.ts';
@@ -31,6 +32,7 @@ Commands:
     --surface <file>   Surface the build targets (required)
     --spec <file>      Also check it against the spec it implements
     --fix-refs         Recompute refs and hashes and rewrite the file
+    --audit            Audit check strength for vacuity, audience gaps and write-state coverage (requires --spec)
   check <path...>      Check, without a sandbox, that every build under the paths is
                        up to date: its spec (nearest by directory, matched by id)
                        and a surface still have the hashes it claims, and its refs
@@ -58,6 +60,13 @@ Commands:
     --previous <file>  Earlier build of the same spec version: reuse its checks, regenerate the UI
     --no-verify        Only validate candidates, do not run their checks
                        Needs ANTHROPIC_API_KEY (or GEMINI_API_KEY for gemini-* models).
+  extract <file>       Extract a validated Graft spec from legacy code (e.g. a PHP snippet or plugin)
+    --surface <file>   Target host surface (required)
+    --out <file>       Where to write the extracted spec Markdown
+    --model <id>       Model (default: ${DEFAULT_MODEL}; gemini-* uses GEMINI_API_KEY)
+    --notes <text>     Optional hints (preferred slot, audience, or behaviors to skip)
+    --attempts <n>     Maximum extraction attempts (default: 2)
+    --json             Print the extracted spec, state contracts and surface gaps as JSON
   canary               Upgrade every tenant's customizations ahead of a host change
     --corpus <dir>     One directory per tenant with <spec>.md and its <spec>.json build
     --from <file>      Surface the builds were made for (required)
@@ -124,6 +133,7 @@ export async function main(argv: string[]): Promise<number> {
 				surface: { type: 'string' },
 				spec: { type: 'string' },
 				'fix-refs': { type: 'boolean', default: false },
+				audit: { type: 'boolean', default: false },
 			},
 		});
 		if (values.help) {
@@ -135,10 +145,15 @@ export async function main(argv: string[]): Promise<number> {
 			console.error('graft build: pass one build file and --surface.');
 			return 2;
 		}
+		if (values.audit && !values.spec) {
+			console.error('graft build: --audit requires --spec.');
+			return 2;
+		}
 		const result = await checkBuildFile(file, {
 			surface: values.surface,
 			...(values.spec ? { spec: values.spec } : {}),
 			fixRefs: values['fix-refs'],
+			audit: values.audit,
 		});
 		console.log(`${result.ok ? '✔' : '✖'} ${file}${result.fixed ? '  (refs recomputed)' : ''}`);
 		for (const d of result.diagnostics) {
@@ -270,6 +285,55 @@ export async function main(argv: string[]): Promise<number> {
 			attempts,
 			...(values.previous ? { previous: values.previous } : {}),
 		});
+		return result.ok ? 0 : 1;
+	}
+	if (command === 'extract') {
+		const { values, positionals } = parseArgs({
+			args: rest,
+			allowPositionals: true,
+			options: {
+				help: { type: 'boolean', short: 'h', default: false },
+				surface: { type: 'string' },
+				out: { type: 'string' },
+				model: { type: 'string', default: DEFAULT_MODEL },
+				notes: { type: 'string' },
+				attempts: { type: 'string', default: '2' },
+				json: { type: 'boolean', default: false },
+			},
+		});
+		if (values.help) {
+			console.log(USAGE);
+			return 0;
+		}
+		const [file] = positionals;
+		if (positionals.length !== 1 || !file || !values.surface) {
+			console.error('graft extract: pass one source file and --surface.');
+			return 2;
+		}
+		let model: ModelClient;
+		try {
+			model = modelClient(values.model);
+		} catch (error) {
+			console.error(`graft extract: ${error instanceof Error ? error.message : String(error)}`);
+			return 2;
+		}
+		const attempts = Number(values.attempts);
+		if (!Number.isInteger(attempts) || attempts < 1) {
+			console.error(`graft extract: --attempts must be a whole number of at least 1, not "${values.attempts}".`);
+			return 2;
+		}
+		const result = await extractFile(file, {
+			surface: values.surface,
+			model,
+			attempts,
+			...(values.out ? { out: values.out } : {}),
+			...(values.notes ? { notes: values.notes } : {}),
+		});
+		if (values.json) {
+			console.log(JSON.stringify(result, null, 2));
+		} else {
+			console.log(formatExtractResult(result, values.out));
+		}
 		return result.ok ? 0 : 1;
 	}
 	if (command === 'canary') {

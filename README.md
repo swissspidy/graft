@@ -212,13 +212,17 @@ See the [WordPress](hosts/wordpress/README.md),
   grants, caps, and audit logs.
 - **Independent verification.** The model writes checks from the criteria
   before seeing any implementation—so it never grades its own homework.
-  Subjective criteria (*"looks clean"*) are sent back to the author. Offline
-  `graft check` verifies spec/surface hashes and verification records in CI in
-  seconds.
+  Subjective criteria (*"looks clean"*) are sent back to the author, vacuous
+  check suites are rejected before freezing, and `graft build --audit` flags
+  coverage blind spots (untested roles or write builds missing host-state
+  checks) ([ADR 0023](docs/adr/0023-check-strength-diff-oracle-and-extraction.md)).
+  Offline `graft check` verifies spec/surface hashes and verification records in
+  CI in seconds.
 - **Upgrade ladder & canary.** Every host version publishes a content-hashed
   **surface** (slots, capabilities, scopes, trigger bounds). When the surface
   or UI protocol changes, builds step up the ladder until a candidate passes
-  the frozen checks:
+  the frozen checks (with optional semantic snapshot diffing against the
+  incumbent build to surface unasserted visual or behavioral drift):
 
 | Rung | When | Outcome |
 | --- | --- | --- |
@@ -260,7 +264,7 @@ pnpm exec tsx hosts/wordpress/e2e/agency-server.ts  # Riverside Arts Centre on :
 # Specs, builds, and bundles
 pnpm graft validate --surface hosts/wordpress/plugin/surfaces/7.1.json examples/specs
 pnpm graft build examples/builds/review-queue.json \
-  --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs/review-queue.md [--fix-refs]
+  --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs/review-queue.md [--fix-refs] [--audit]
 pnpm graft check examples/specs examples/builds --surface hosts/wordpress/plugin/surfaces/7.1.json
 pnpm check:builds   # fast integrity check across every example and canary build on every host
 pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/*.json
@@ -268,9 +272,11 @@ pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.7.json --spec exampl
 pnpm graft bundle --spec examples/agency/specs/upcoming-events.md --surface examples/agency/surface.json \
   --out upcoming-events.bundle.json examples/agency/builds/upcoming-events.json
 
-# Compile a spec into a verified A2UI build (ANTHROPIC_API_KEY, or GEMINI_API_KEY with --model gemini-*)
+# Compile a spec into a verified A2UI build, or extract a spec from legacy code (ANTHROPIC_API_KEY, or GEMINI_API_KEY with --model gemini-*)
 pnpm graft compile examples/specs/review-queue.md \
   --surface hosts/wordpress/plugin/surfaces/7.1.json --out review-queue.build.json
+pnpm graft extract legacy-widget.php \
+  --surface hosts/wordpress/plugin/surfaces/7.1.json --out extracted-spec.md
 
 # Surfaces and upgrade canary
 pnpm graft canary --corpus fixtures/canary/tenants \
@@ -312,7 +318,7 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations |
 
 CI runs all of these, plus a weekly canary against WordPress nightly. As of
-WordPress 7.2-alpha the surface is unchanged (same hash as 7.1) and every
+WordPress 7.3-alpha the surface is unchanged (same hash as 7.1) and every
 customization re-passes its checks.
 
 ## Design and status
@@ -359,6 +365,7 @@ records an earlier pre-A2UI run against the tree format.
 | [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly builds |
 | [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, local re-verification, origin scoping, and shared build cache (exploratory prototype) |
 | [0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md) | Contextual in-place authoring entry points, forking and spec proposals, and agent-readable plain-text and JSON discovery |
+| [0023](docs/adr/0023-check-strength-diff-oracle-and-extraction.md) | Check-strength auditing, differential snapshot comparison on upgrades, and legacy code spec extraction (`graft extract`) |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) records a full code audit and
 compares Graft with [Extensible Web Apps](https://extensibleweb.app/).

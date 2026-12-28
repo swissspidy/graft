@@ -6,7 +6,7 @@ import type { Surface } from '../surface/types.ts';
 import type { Verification } from '../verifier/run.ts';
 
 /** Which compiler or authoring step is asking the model. */
-export type ModelPurpose = 'checks' | 'ui' | 'draft';
+export type ModelPurpose = 'checks' | 'ui' | 'draft' | 'extract';
 
 /** One structured-output request to a model. */
 export interface ModelRequest {
@@ -95,5 +95,7 @@ export interface CompileResult {
 	build?: Build;
 	checks?: Check[];
 	verification?: Verification;
+	/** Non-blocking check-strength warnings found by `auditChecks` (ADR 0023). */
+	checkAudit?: Diagnostic[];
 	attempts: CompileAttempt[];
 }

@@ -8,6 +8,7 @@ import { validateBuild } from '../build/validate.ts';
 import { buildHash } from '../build/hash.ts';
 import { hashSurface, sha256 } from '../surface/hash.ts';
 import { expectationProblem } from '../verifier/run.ts';
+import { auditChecks } from '../verifier/strength.ts';
 import { assembleChecks, assembleUnverifiable } from './assemble.ts';
 import { checksPrompt, checksSystem, describeTriggers, TRIGGER_VOCABULARY } from './prompt.ts';
 import { checksOutputSchema } from './schemas.ts';
@@ -68,6 +69,7 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 			const problems = [...assembled.problems];
 			if (assembled.value) {
 				problems.push(...checkProblems(assembled.value, spec.criteria.map((c) => c.id), host.implicitUsers));
+				problems.push(...auditChecks(spec, assembled.value, { surface }).filter((d) => d.severity === 'error').map((d) => d.message));
 			}
 			attempts.push({ phase: 'checks', problems, diagnostics: [] });
 			if (problems.length === 0) {
@@ -151,7 +153,8 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 
 		if (!options.verify) {
 			attempts.push({ phase: 'ui', problems: [], diagnostics: validation.diagnostics });
-			return { ok: true, build: candidate, checks, attempts };
+			const checkAudit = auditChecks(spec, checks, { surface, build: candidate });
+			return { ok: true, build: candidate, checks, ...(checkAudit.length > 0 ? { checkAudit } : {}), attempts };
 		}
 		const verification = await options.verify(candidate);
 		options.onEvent?.({ type: 'verified', attempt, passed: verification.passed });
@@ -161,13 +164,15 @@ export async function compileSpec(options: CompileOptions): Promise<CompileResul
 		];
 		attempts.push({ phase: 'ui', problems, diagnostics: validation.diagnostics, verification });
 		if (verification.passed) {
-			return { ok: true, build: candidate, checks, verification, attempts };
+			const checkAudit = auditChecks(spec, checks, { surface, build: candidate });
+			return { ok: true, build: candidate, checks, verification, ...(checkAudit.length > 0 ? { checkAudit } : {}), attempts };
 		}
 		options.onEvent?.({ type: 'rejected', purpose: 'ui', attempt, problems });
 		feedback = problems;
 	}
 
-	const result: CompileResult = { ok: false, checks, attempts };
+	const checkAudit = auditChecks(spec, checks, { surface, ...(candidate ? { build: candidate } : {}) });
+	const result: CompileResult = { ok: false, checks, ...(checkAudit.length > 0 ? { checkAudit } : {}), attempts };
 	if (candidate) {
 		result.build = candidate;
 	}
