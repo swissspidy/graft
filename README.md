@@ -360,6 +360,7 @@ records an earlier pre-A2UI run against the tree format.
 | [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, contextual side panel, cost-confirmed `options.html` compilation, local bundle rebuild, staged updates and rollback, ADR 0019 upgrades, incognito/container/loopback isolation, and `storage.managed` policy (exploratory prototype) |
 | [0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md) | Contextual in-place authoring entry points, forking and spec proposals, and agent-readable plain-text and JSON discovery |
 | [0023](docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md) | Core `Capability.guards` and runtime ceilings, six privacy-quantized browser capability families behind `optional_permissions`, declarative event `store`/`steps`, and bounded user-LLM capabilities (`ai.classify`, `ai.extract`, `ai.summarize`) |
+| [0024](docs/adr/0024-site-declared-app-surfaces.md) | Site-declared app surfaces (`<link rel="graft-surface">`), Contract 3 boundary validation, optional host permissions and dynamic content scripts, zero-network `ContractSandbox`, mandatory locked areas, and SPA route remounting |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) records a full code audit and
 compares Graft with [Extensible Web Apps](https://extensibleweb.app/).

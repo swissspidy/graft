@@ -11,11 +11,12 @@ import {
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
-import { chromeHostGuide } from '../host/guide.ts';
+import { browserA2UIFormat, chromeA2UIFormat } from '../host/a2ui.ts';
+import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
+import { chromeHostGuide, contractHostGuide } from '../host/guide.ts';
 import { checkSiteBuildBounds, hasUrlCredentials, isTrustworthyOrigin, siteCompilerNotes } from '../host/offers.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type { AuthoringConfig, AuthoringProvider } from './messages.ts';
-import { chromeA2UIFormat } from '../host/a2ui.ts';
 
 /**
  * In-extension authoring for `host: chrome`:
@@ -584,6 +585,86 @@ export async function compileAndVerifyChromeSpec(options: {
 				checkSiteBuildBounds(build);
 			}
 			const [verification] = await verifyInChrome([{ build, spec, surface }]);
+			lastVerification = verification!;
+			return verification!;
+		},
+	});
+
+	if (result.unverifiable?.length) {
+		return {
+			ok: false,
+			unverifiable: result.unverifiable,
+			problems: result.unverifiable.map((u) => `"${u.criterion}": ${u.reason}`),
+		};
+	}
+	if (!result.ok || !result.build || !lastVerification?.passed) {
+		return {
+			ok: false,
+			problems: problems.length > 0 ? problems : ['Compilation or verification failed.'],
+		};
+	}
+
+	const bundle = await createBundle(source, spec, [{ build: result.build, verification: lastVerification }]);
+	return { ok: true, bundle, verification: lastVerification, problems: [] };
+}
+
+/** Compiles a `host: browser` spec for a site-declared app surface and verifies it offline in ContractSandbox. */
+export async function compileAndVerifyBrowserSpec(options: {
+	source: string;
+	surface: Surface;
+	model: ModelClient;
+	untrusted?: boolean;
+	checks?: Check[];
+	previous?: Build;
+	onEvent?: (event: CompileEvent) => void;
+}): Promise<CompileInBrowserResult> {
+	const { source, surface, model, untrusted, checks, previous, onEvent } = options;
+	const validation = validateSpec(source, { surface });
+	if (!validation.ok || !validation.spec) {
+		return {
+			ok: false,
+			problems: validation.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+	const spec = validation.spec;
+	const specHash = await hashSpec(source);
+	const problems: string[] = [];
+	let lastVerification: Verification | undefined;
+	const baseGuide = contractHostGuide(surface);
+	const notes = untrusted ? siteCompilerNotes() : undefined;
+	const host = notes ? { ...baseGuide, notes: `${baseGuide.notes}\n\n${notes}` } : baseGuide;
+	const compileModel: ModelClient = notes
+		? {
+				generate: (request) =>
+					model.generate(request.purpose === 'checks' ? { ...request, system: `${request.system}\n\n${notes}` } : request),
+			}
+		: model;
+
+	const result = await compileSpec({
+		spec,
+		specHash,
+		surface,
+		format: browserA2UIFormat,
+		model: compileModel,
+		host,
+		...(checks ? { checks } : {}),
+		...(previous ? { previous } : {}),
+		onEvent: (event) => {
+			if (event.type === 'rejected') {
+				problems.splice(0, problems.length, ...event.problems);
+			}
+			onEvent?.(event);
+		},
+		verify: async (build) => {
+			if (untrusted) {
+				const slot = build.mount?.slot;
+				const declaredSlot = typeof slot === 'string' && Object.hasOwn(surface.slots, slot) ? surface.slots[slot] : undefined;
+				if (!declaredSlot || declaredSlot.kind !== 'extension') {
+					throw new Error('App-surface builds must mount in a declared extension slot.');
+				}
+				checkSiteBuildBounds(build);
+			}
+			const [verification] = await verifyInContractSandbox([{ build, spec, surface }]);
 			lastVerification = verification!;
 			return verification!;
 		},

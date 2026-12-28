@@ -25,8 +25,9 @@ import {
 } from '@swissspidy/graft-core';
 import { CHROME, browserModel } from '../browser/surface.ts';
 import { originScopedTabs, putStorageEntry, tabJson, tabsPerform, validateChromeInput, validateStorageKey } from '../browser/tabs.ts';
-import { chromeA2UIFormat, extensionA2UIFormat } from '../host/a2ui.ts';
+import { browserA2UIFormat, chromeA2UIFormat, extensionA2UIFormat } from '../host/a2ui.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
+import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { describersFor } from '../host/describe.ts';
 import {
 	act,
@@ -51,6 +52,9 @@ import {
 } from '../host/gateway.ts';
 import { CallError } from '../host/http.ts';
 import {
+	appCustomizationId,
+	appFrom,
+	appOriginOf,
 	BUILD_CACHE_LIMIT,
 	buildCacheKey,
 	checkSiteBuildBounds,
@@ -59,17 +63,20 @@ import {
 	COMPILE_INTENT_TTL_MS,
 	decodeOfferText,
 	fetchOfferBytes,
+	isAppFrom,
 	isLoopbackOrigin,
 	isSafeRecordKey,
 	isSafeTriggerId,
 	isSiteFrom,
 	isTrustworthyOrigin,
+	isUntrustedFrom,
 	MAX_BUILD_CACHE_BYTES,
 	MAX_BUNDLE_BYTES,
 	MAX_INCOGNITO_SITE_INSTALLS,
 	MAX_SITE_INSTALLS,
 	MAX_SITE_SPEC_TITLE,
 	MAX_SPEC_BYTES,
+	MAX_SURFACE_BYTES,
 	normalizeOfferLinks,
 	OfferError,
 	pruneCompileIntents,
@@ -79,27 +86,40 @@ import {
 	siteCustomizationId,
 	siteFrom,
 	siteOriginOf,
+	untrustedOriginOf,
 	validateSiteSpec,
 	verifyIntegrity,
 	verifySiteBundle,
 	type CachedBuild,
-	type OfferKind,
 	type RawOfferLink,
 	type StagedCompileIntent,
 } from '../host/offers.ts';
-import { originMatches } from '../host/pages.ts';
+import { exactOriginMatches, originMatches } from '../host/pages.ts';
 import { afterRun, describeTrigger, dueTriggers, eventTriggers, nextRun, pauseOrResume, runInstalledTrigger, SAFE_MODE_REASON, stateFor, stopReason, stoppable, triggerKey, unrunnable, type TriggerState } from '../host/runner.ts';
+import {
+	mapOfferErrorToSurfaceError,
+	MAX_INCOGNITO_SITE_SURFACES,
+	MAX_SITE_SURFACES,
+	originPermissionPattern,
+	siteContentScriptId,
+	siteContentScriptMatches,
+	SiteSurfaceError,
+	validateSiteSurface,
+	type StoredSiteSurface,
+} from '../host/site-surfaces.ts';
 import { HOST, appModel } from '../host/surface.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type {
 	ActivityReply,
 	AuthoringConfig,
 	BuildCacheStats,
+	CheckSiteSurfaceUpdateReply,
 	CheckSiteUpdateReply,
 	ContentMessage,
 	CustomizationSourceReply,
 	DriftEvent,
 	Listed,
+	ListedSiteSurface,
 	ListedStaged,
 	ListedStagedTrigger,
 	ListedUpgrade,
@@ -112,6 +132,7 @@ import type {
 	PanelMountsReply,
 	PanelOfferAddReply,
 	PanelOffersReply,
+	PanelSurfaceEnableReply,
 	Reply,
 	RunRecord,
 	SiteOfferInfo,
@@ -138,7 +159,7 @@ const PACKAGED = 'packaged';
 const USER = 'user';
 const ALARM = 'graft-triggers';
 const RUNS_LIMIT = 100;
-const SURFACE_HISTORY_LIMIT = 10;
+const SURFACE_HISTORY_LIMIT = 24;
 const POLICY_SITE_OFFERS_REASON = 'Site-offered customizations are disabled by your organization’s policy.';
 const POLICY_SAFE_MODE_REASON = 'Safe mode is enforced by your organization’s policy.';
 
@@ -497,18 +518,21 @@ async function store(customizations: Record<string, Installed>): Promise<void> {
 	await update<Record<string, Installed>>('customizations', {}, () => persisted);
 }
 
-/**
- * Installs the packaged bundles that validate for a shipped surface. A
- * customization keeps its grants while its spec version is the same;
- * a new spec version waits for approval again.
- */
-async function installPackaged(): Promise<void> {
-	const { surfaces, bundles } = await loadPackaged();
-	// Record shipped surfaces in a bounded history so older builds without `surfaceSnapshot` can still run staticCheck/upgradeBuild.
+async function localSiteSurfaces(): Promise<Record<string, StoredSiteSurface>> {
+	const raw = await read<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+	return Object.fromEntries(Object.entries(raw).filter(([origin]) => Object.hasOwn(raw, origin) && isSafeRecordKey(origin)));
+}
+
+async function incognitoSiteSurfaces(): Promise<Record<string, StoredSiteSurface>> {
+	const raw = await readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {});
+	return Object.fromEntries(Object.entries(raw).filter(([origin]) => Object.hasOwn(raw, origin) && isSafeRecordKey(origin)));
+}
+
+async function recordSurfaceHistory(surfaces: Surface[]): Promise<void> {
 	await update<Record<string, Surface>>('surfaceHistory', {}, (current) => {
 		const entries = Object.entries(current);
 		for (const surface of surfaces) {
-			if (!surface.hash) {
+			if (!surface.hash || !isSafeRecordKey(surface.hash)) {
 				continue;
 			}
 			const existingIndex = entries.findIndex(([hash]) => hash === surface.hash);
@@ -519,6 +543,154 @@ async function installPackaged(): Promise<void> {
 		}
 		return Object.fromEntries(entries.slice(-SURFACE_HISTORY_LIMIT));
 	});
+}
+
+/**
+ * Reconciles MV3 dynamic content scripts (`graft-site-*`) with currently enabled
+ * site-declared surfaces whose host permission is granted. Idempotent and safe
+ * to invoke on startup, enable, disable, remove, and `permissions.onRemoved`.
+ */
+async function syncDynamicContentScripts(): Promise<void> {
+	if (
+		typeof browser.scripting?.getRegisteredContentScripts !== 'function' ||
+		typeof browser.scripting?.registerContentScripts !== 'function' ||
+		typeof browser.scripting?.unregisterContentScripts !== 'function'
+	) {
+		return;
+	}
+	const [policy, localMap, incMap] = await Promise.all([readManagedPolicy(), localSiteSurfaces(), incognitoSiteSurfaces()]);
+	const desired = new Map<string, chrome.scripting.RegisteredContentScript>();
+	if (!policy.disableSiteOffers) {
+		for (const entry of [...Object.values(localMap), ...Object.values(incMap)]) {
+			if (!entry?.enabled || !isTrustworthyOrigin(entry.origin)) {
+				continue;
+			}
+			if (!(await hasOriginPermission(entry.origin))) {
+				continue;
+			}
+			let matches: string[];
+			try {
+				matches = siteContentScriptMatches(entry.origin, entry.basePath);
+			} catch {
+				continue;
+			}
+			const id = siteContentScriptId(entry.origin);
+			const prev = desired.get(id);
+			const mergedMatches = prev ? [...new Set([...(prev.matches ?? []), ...matches])] : matches;
+			desired.set(id, {
+				id,
+				matches: mergedMatches,
+				js: ['content.js'],
+				runAt: 'document_idle',
+				allFrames: false,
+				persistAcrossSessions: prev ? Boolean(prev.persistAcrossSessions || !entry.incognito) : !entry.incognito,
+			});
+		}
+	}
+	let existing: chrome.scripting.RegisteredContentScript[] = [];
+	try {
+		existing = (await browser.scripting.getRegisteredContentScripts()) ?? [];
+	} catch {
+		return;
+	}
+	const managed = existing.filter((s) => typeof s.id === 'string' && s.id.startsWith('graft-site-'));
+	const toUnregister: string[] = [];
+	const alreadyCurrent = new Set<string>();
+	for (const script of managed) {
+		const target = desired.get(script.id);
+		const sameMatches =
+			target &&
+			Array.isArray(script.matches) &&
+			script.matches.length === target.matches?.length &&
+			script.matches.every((m, idx) => m === target.matches![idx]) &&
+			Boolean(script.persistAcrossSessions) === Boolean(target.persistAcrossSessions);
+		if (!target || !sameMatches) {
+			toUnregister.push(script.id);
+		} else {
+			alreadyCurrent.add(script.id);
+		}
+	}
+	if (toUnregister.length > 0) {
+		try {
+			await browser.scripting.unregisterContentScripts({ ids: toUnregister });
+		} catch {
+			// Ignore race with browser uninstalling scripts.
+		}
+	}
+	const toRegister = [...desired.values()].filter((s) => !alreadyCurrent.has(s.id));
+	for (const script of toRegister) {
+		try {
+			await browser.scripting.registerContentScripts([script]);
+		} catch {
+			// Ignore individual registration failure if permission was concurrently revoked.
+		}
+	}
+}
+
+async function notifyOriginTabsMountsChanged(origin?: string): Promise<void> {
+	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
+		return;
+	}
+	try {
+		const tabs = await browser.tabs.query({});
+		for (const tab of tabs) {
+			if (typeof tab.id !== 'number' || !isWebUrl(tab.url)) {
+				continue;
+			}
+			if (origin !== undefined && parseWebOrigin(tab.url) !== origin) {
+				continue;
+			}
+			void Promise.resolve(browser.tabs.sendMessage(tab.id, { type: 'graft-mounts-changed' })).catch(() => {});
+		}
+	} catch {
+		// Ignore query errors in restricted environments.
+	}
+}
+
+async function injectAndNotifyOriginTabs(origin: string, basePath?: string): Promise<void> {
+	if (typeof browser.tabs?.query !== 'function') {
+		return;
+	}
+	try {
+		const tabs = await browser.tabs.query({});
+		for (const tab of tabs) {
+			if (typeof tab.id !== 'number' || !tab.url || !exactOriginMatches(origin, tab.url, basePath)) {
+				continue;
+			}
+			let delivered = false;
+			if (typeof browser.tabs.sendMessage === 'function') {
+				try {
+					await browser.tabs.sendMessage(tab.id, { type: 'graft-mounts-changed' });
+					delivered = true;
+				} catch {
+					delivered = false;
+				}
+			}
+			if (!delivered && typeof browser.scripting?.executeScript === 'function') {
+				try {
+					await browser.scripting.executeScript({
+						target: { tabId: tab.id, frameIds: [0] },
+						files: ['content.js'],
+					});
+				} catch {
+					// Ignore tabs that cannot be scripted.
+				}
+			}
+		}
+	} catch {
+		// Ignore query errors.
+	}
+}
+
+/**
+ * Installs the packaged bundles that validate for a shipped surface. A
+ * customization keeps its grants while its spec version is the same;
+ * a new spec version waits for approval again.
+ */
+async function installPackaged(): Promise<void> {
+	const { surfaces, bundles } = await loadPackaged();
+	// Record shipped surfaces in a bounded history so older builds without `surfaceSnapshot` can still run staticCheck/upgradeBuild.
+	await recordSurfaceHistory(surfaces);
 	const candidates: Array<{ installed: Installed; surface: Surface }> = [];
 	for (const bundle of bundles) {
 		for (const surface of surfaces) {
@@ -538,7 +710,7 @@ async function installPackaged(): Promise<void> {
 		for (const { installed, surface } of candidates) {
 			shipped.add(installed.id);
 			const previous = Object.hasOwn(next, installed.id) ? next[installed.id] : undefined;
-			if (previous?.from === USER || isSiteFrom(previous?.from)) {
+			if (previous?.from === USER || isUntrustedFrom(previous?.from)) {
 				continue;
 			}
 			const keep = previous && previous.specHash === installed.specHash && previous.grant;
@@ -568,6 +740,7 @@ async function installPackaged(): Promise<void> {
 		// Apart from readiness: a scheduling failure must not stop the views and the options page from working.
 		void scheduleTriggers();
 	}
+	void syncDynamicContentScripts().catch(() => {});
 }
 
 /** The alarm that starts due triggers; retried on the next start of the service worker if setting it failed. */
@@ -588,20 +761,107 @@ browser.runtime.onInstalled.addListener(() => {
 	ready = installPackaged();
 });
 
+browser.permissions?.onRemoved?.addListener?.(() => {
+	void syncDynamicContentScripts().catch(() => {});
+	void notifyOriginTabsMountsChanged().catch(() => {});
+});
+
 const appSurfaces = async () => (await loadPackaged()).surfaces.filter((surface) => surface.host === HOST);
 const browserSurface = async () => (await loadPackaged()).surfaces.find((surface) => surface.host === CHROME);
 
-async function surfaceFor(url: string): Promise<Surface | undefined> {
-	return (await appSurfaces()).find((surface) => appModel(surface).app.origins.some((origin) => originMatches(origin, url)));
+/**
+ * Resolves the active `host: browser` surface for `url`. Checks exact-origin
+ * enabled site-declared surfaces FIRST (including port and optional `basePath`)
+ * so Tasklet's port-wildcard `http://127.0.0.1/*` never shadows local sites.
+ */
+async function surfaceFor(url: string, incognito = false): Promise<{ surface: Surface; exactOrigin?: string } | undefined> {
+	const urlOrigin = parseWebOrigin(url);
+	if (urlOrigin) {
+		const siteMap = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+		const storedSite = Object.hasOwn(siteMap, urlOrigin) ? siteMap[urlOrigin] : undefined;
+		if (storedSite?.enabled) {
+			if (!(await hasOriginPermission(storedSite.origin))) {
+				return undefined;
+			}
+			if (!exactOriginMatches(storedSite.origin, url, storedSite.basePath)) {
+				return undefined;
+			}
+			return { surface: storedSite.surface, exactOrigin: storedSite.origin };
+		}
+	}
+	const packaged = (await appSurfaces()).find((surface) => appModel(surface).app.origins.some((origin) => originMatches(origin, url)));
+	return packaged ? { surface: packaged } : undefined;
+}
+
+/** Looks up any known surface (packaged, site-declared, or history) by exact content hash. */
+async function findSurfaceByHash(hash: string, origin?: string, incognito?: boolean): Promise<Surface | undefined> {
+	if (!hash) {
+		return undefined;
+	}
+	const packaged = (await loadPackaged()).surfaces.find((s) => s.hash === hash);
+	if (packaged) {
+		return packaged;
+	}
+	const siteMaps = incognito
+		? [await incognitoSiteSurfaces(), await localSiteSurfaces()]
+		: [await localSiteSurfaces(), await incognitoSiteSurfaces()];
+	for (const map of siteMaps) {
+		if (origin && Object.hasOwn(map, origin)) {
+			const entry = map[origin]!;
+			if (entry.surface.hash === hash) {
+				return entry.surface;
+			}
+			if (entry.pendingUpdate?.surface.hash === hash) {
+				return entry.pendingUpdate.surface;
+			}
+		}
+		for (const entry of Object.values(map)) {
+			if (entry.surface.hash === hash) {
+				return entry.surface;
+			}
+			if (entry.pendingUpdate?.surface.hash === hash) {
+				return entry.pendingUpdate.surface;
+			}
+		}
+	}
+	const history = await read<Record<string, Surface>>('surfaceHistory', {});
+	if (isSafeRecordKey(hash) && Object.hasOwn(history, hash)) {
+		return history[hash];
+	}
+	return undefined;
 }
 
 /** Exact-hash surface lookup for fail-closed serving, preview, triggers, and rollback. */
 async function surfaceOf(installed: Installed): Promise<Surface | undefined> {
+	if (isAppFrom(installed.from)) {
+		const origin = appOriginOf(installed);
+		if (!origin) {
+			return undefined;
+		}
+		const siteMap = installed.incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+		const entry = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+		if (entry?.surface.hash === installed.build.surface.hash) {
+			return entry.surface;
+		}
+		if (entry?.pendingUpdate?.surface.hash === installed.build.surface.hash) {
+			return entry.pendingUpdate.surface;
+		}
+		return undefined;
+	}
 	return (await loadPackaged()).surfaces.find((surface) => surface.hash === installed.build.surface.hash);
 }
 
 /** Target current surface for an installed customization's host (used for upgrade detection and upgradeBuild). */
 async function targetSurfaceFor(installed: Installed): Promise<Surface | undefined> {
+	if (isAppFrom(installed.from)) {
+		const origin = appOriginOf(installed);
+		if (!origin) {
+			return undefined;
+		}
+		const siteMap = installed.incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+		const entry = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+		return entry?.pendingUpdate?.surface ?? entry?.surface;
+	}
 	const exact = await surfaceOf(installed);
 	if (exact) {
 		return exact;
@@ -680,14 +940,14 @@ async function activePreviews(now: number = Date.now(), incognito = false): Prom
 			if (!installed || p.until <= now || installed.specHash !== p.specHash || installed.grant) {
 				return false;
 			}
-			if (
-				(p.buildHash !== undefined || isSiteFrom(installed.from) || installed.origin !== undefined) &&
-				installed.verification.build !== p.buildHash
-			) {
-				return false;
-			}
-			return true;
-		}),
+		if (
+			(p.buildHash !== undefined || isUntrustedFrom(installed.from) || installed.origin !== undefined) &&
+			installed.verification.build !== p.buildHash
+		) {
+			return false;
+		}
+		return true;
+	}),
 	);
 }
 
@@ -710,33 +970,46 @@ async function clearPreviewInLock(tx: StateLockContext, id: string, incognito: b
 }
 
 const titleOf = (m: Mount) => {
-	// For site-offered customizations, always use the capped spec title rather than build.mount.title (ADR 0021).
+	// For site-offered and site-declared customizations, always use the capped spec title rather than build.mount.title.
 	const base =
-		isSiteFrom(m.installed.from) || m.installed.origin !== undefined
+		isUntrustedFrom(m.installed.from) || m.installed.origin !== undefined
 			? (cleanOfferText(m.installed.title, MAX_SITE_SPEC_TITLE) ?? m.installed.id)
 			: ((m.installed.build.mount.title as string | undefined) ?? m.installed.title);
 	return `${base}${m.preview ? ' (preview)' : ''}`;
 };
 
-async function pageFor(url: string): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
-	const surface = await surfaceFor(url);
-	if (!surface) {
+async function pageFor(url: string, incognito = false): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
+	const matched = await surfaceFor(url, incognito);
+	if (!matched) {
 		return undefined;
 	}
-	if (await safeMode()) {
+	const { surface, exactOrigin } = matched;
+	const policy = await readManagedPolicy();
+	if (policy.safeMode || (await read('safeMode', false))) {
 		return { surface, mounts: [] };
 	}
-	return { surface, mounts: await mountsFor(Object.values(await localStored()), surface, url, new Set((await activePreviews()).keys())) };
+	if (exactOrigin !== undefined && policy.disableSiteOffers) {
+		return { surface, mounts: [] };
+	}
+	const pool = incognito ? await incognitoStored() : await localStored();
+	const previews = await activePreviews(Date.now(), incognito);
+	return {
+		surface,
+		mounts: await mountsFor(Object.values(pool), surface, url, new Set(previews.keys()), exactOrigin ? { exactOrigin } : {}),
+	};
 }
 
 /** An app page's context for one customization: calls to the page's origin, recorded as the person's. */
-function appPage(surface: Surface, url: string, installed: Installed): PageContext {
+function appPage(surface: Surface, url: string, installed: Installed, incognito = false, userActivated = false): PageContext {
 	return {
 		surface,
 		url,
 		fetch: (input, init) => fetch(input, init),
+		guards: guardTracker,
+		guardKeyPrefix: incognito ? `incognito:${installed.id}` : `normal:${installed.id}`,
+		userActivated,
 		onDrift: (capability, details) => void recordDrift({ kind: 'capability', symbol: capability, url, details }),
-		onCall: recorder(installed, surface, { kind: 'view' }, parseWebOrigin(url)),
+		onCall: recorder(installed, surface, { kind: 'view' }, parseWebOrigin(url), { incognito }),
 	};
 }
 
@@ -910,6 +1183,10 @@ async function panelMounts(incognito = false): Promise<{ surface: Surface; mount
 
 	const candidates: Array<{ installed: Installed; previews: Map<string, Preview> }> = [];
 	for (const installed of localList) {
+		// Site-declared app customizations (`app:`) mount in the page, never in the browser side panel.
+		if (isAppFrom(installed.from)) {
+			continue;
+		}
 		const isSite = isSiteFrom(installed.from) || installed.origin !== undefined;
 		if (isSite && (incognito || policy.disableSiteOffers)) {
 			continue;
@@ -918,6 +1195,9 @@ async function panelMounts(incognito = false): Promise<{ surface: Surface; mount
 	}
 	if (incognito && !policy.disableSiteOffers) {
 		for (const installed of incognitoList) {
+			if (isAppFrom(installed.from)) {
+				continue;
+			}
 			candidates.push({ installed, previews: incognitoPreviews });
 		}
 	}
@@ -940,12 +1220,12 @@ const CONTENT_MESSAGES = new Set(['mounts', 'render', 'act', 'anchor']);
 
 const stateOf = (state: unknown) => (typeof state === 'object' && state !== null && !Array.isArray(state) ? (state as Record<string, unknown>) : {});
 
-async function fromContent(message: ContentMessage, url: string): Promise<unknown> {
+async function fromContent(message: ContentMessage, url: string, senderIncognito = false): Promise<unknown> {
 	const type = (message as { type?: unknown }).type;
 	if (typeof type !== 'string' || !CONTENT_MESSAGES.has(type)) {
 		throw new Error('Unknown message.');
 	}
-	const found = await pageFor(url);
+	const found = await pageFor(url, senderIncognito);
 	if (!found) {
 		return type === 'mounts' ? [] : Promise.reject(new Error('This page is not part of an app the extension knows.'));
 	}
@@ -975,7 +1255,8 @@ async function fromContent(message: ContentMessage, url: string): Promise<unknow
 	if (!mount) {
 		throw new Error('That customization is not on this page.');
 	}
-	const page = appPage(surface, url, mount.installed);
+	const userActivated = type === 'act' && (message as { userActivated?: unknown }).userActivated === true;
+	const page = appPage(surface, url, mount.installed, senderIncognito, userActivated);
 	const state = stateOf(rawState);
 	if (type === 'render') {
 		const rendered = await renderMount(page, mount, state);
@@ -1043,6 +1324,9 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 	}
 	if (type === 'panel-offer-add') {
 		return addOffer(message as Extract<PageMessage, { type: 'panel-offer-add' }>, sender);
+	}
+	if (type === 'panel-surface-enable') {
+		return enableSiteSurfaceFromPanel(message as Extract<PageMessage, { type: 'panel-surface-enable' }>, sender);
 	}
 	if (type !== 'panel-mounts' && type !== 'panel-render' && type !== 'panel-act') {
 		throw new Error('Unknown message.');
@@ -1148,17 +1432,20 @@ function collectOfferLinks(): CollectedOffers {
 			}
 			const relAttr = node.getAttribute('rel') || '';
 			const tokens = relAttr.split(/[\t\n\f\r ]+/);
+			let isSurface = false;
 			let isBundle = false;
 			let isSpec = false;
 			for (let t = 0; t < tokens.length; t++) {
 				const token = tokens[t]!.toLowerCase();
-				if (token === 'graft-bundle') {
+				if (token === 'graft-surface') {
+					isSurface = true;
+				} else if (token === 'graft-bundle') {
 					isBundle = true;
 				} else if (token === 'graft-spec') {
 					isSpec = true;
 				}
 			}
-			if (!isBundle && !isSpec) {
+			if (!isSurface && !isBundle && !isSpec) {
 				continue;
 			}
 			const rawHref = node.getAttribute('href');
@@ -1167,6 +1454,9 @@ function collectOfferLinks(): CollectedOffers {
 			const href = rawHref === null ? null : rawHref.slice(0, 4096);
 			const integrity = rawIntegrity === null ? null : rawIntegrity.slice(0, 2048);
 			const title = rawTitle === null ? null : rawTitle.slice(0, 512);
+			if (isSurface && out.length < 50) {
+				out.push({ kind: 'surface', href, integrity, title });
+			}
 			if (isBundle && out.length < 50) {
 				out.push({ kind: 'bundle', href, integrity, title });
 			}
@@ -1558,7 +1848,21 @@ async function scanOffers(requestedTabId: number | undefined, sender: chrome.run
 	if (!tab || typeof tab.id !== 'number' || !origin) {
 		return { offers: [] };
 	}
+	const readResult = await readOfferLinks(tab.id, origin);
 	if (!isTrustworthyOrigin(origin)) {
+		// Inspect `<head>` links even on insecure origins so `<link rel="graft-surface">` renders an explicit
+		// `surface-insecure-origin` refusal card with no enable button; linkless pages keep `offer-insecure-origin`.
+		if (readResult.status === 'ok') {
+			const normalized = normalizeOfferLinks(readResult.links, readResult.href);
+			if (normalized.length > 0) {
+				return {
+					tabId: tab.id,
+					origin,
+					offers: normalized,
+					error: { code: 'offer-insecure-origin', message: 'Only https:// pages (or http:// on localhost) can offer customizations.' },
+				};
+			}
+		}
 		return {
 			tabId: tab.id,
 			origin,
@@ -1566,7 +1870,6 @@ async function scanOffers(requestedTabId: number | undefined, sender: chrome.run
 			error: { code: 'offer-insecure-origin', message: 'Only https:// pages (or http:// on localhost) can offer customizations.' },
 		};
 	}
-	const readResult = await readOfferLinks(tab.id, origin);
 	if (readResult.status === 'no-permission') {
 		return { tabId: tab.id, origin, offers: [], needsPermission: true };
 	}
@@ -1578,12 +1881,26 @@ async function scanOffers(requestedTabId: number | undefined, sender: chrome.run
 		return { tabId: tab.id, origin, offers: [] };
 	}
 	const activeIncognito = Boolean(tab.incognito || sender.tab?.incognito);
-	const pool = activeIncognito ? await incognitoStored() : await localStored();
-	const customizations = Object.values(pool).filter((item) => siteOriginOf(item) === origin);
-	const config = await read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING);
+	const [pool, siteSurfaceMap, config] = await Promise.all([
+		activeIncognito ? incognitoStored() : localStored(),
+		activeIncognito ? incognitoSiteSurfaces() : localSiteSurfaces(),
+		read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING),
+	]);
+	const customizations = Object.values(pool).filter((item) => untrustedOriginOf(item) === origin);
+	const storedSiteSurface = Object.hasOwn(siteSurfaceMap, origin) ? siteSurfaceMap[origin] : undefined;
+	const siteSurfacePermitted = storedSiteSurface?.enabled ? await hasOriginPermission(origin) : false;
 	const offers: SiteOfferInfo[] = normalized.map((offer) => {
 		if (offer.error) {
 			return offer;
+		}
+		if (offer.kind === 'surface') {
+			if (!storedSiteSurface) {
+				return { ...offer, surfaceStatus: 'not-added' };
+			}
+			if (storedSiteSurface.url === offer.url && storedSiteSurface.integrity === offer.integrity) {
+				return { ...offer, surfaceStatus: storedSiteSurface.enabled && siteSurfacePermitted ? 'enabled' : 'disabled' };
+			}
+			return { ...offer, surfaceStatus: 'update-available' };
 		}
 		const exactActive = customizations.find(
 			(item) => item.offer?.kind === offer.kind && item.offer.url === offer.url && item.offer.integrity === offer.integrity,
@@ -1621,9 +1938,52 @@ async function scanOffers(requestedTabId: number | undefined, sender: chrome.run
 	return { tabId: tab.id, origin, offers, hasModel: config.apiKey.trim().length > 0 };
 }
 
-async function verifyChromeBuild(build: Build, spec: Spec, surface: Surface): Promise<Verification> {
-	const [verification] = await verifyInChrome([{ build, spec, surface }]);
+async function verifyBuildForSurface(
+	build: Build,
+	spec: Spec,
+	surface: Surface,
+	options: { grant?: string[]; triggerGrant?: Record<string, string[]> } = {},
+): Promise<Verification> {
+	if (surface.host === HOST) {
+		const [verification] = await verifyInContractSandbox([{ build, spec, surface }], options.grant ? { grant: options.grant } : {});
+		return verification!;
+	}
+	const [verification] = await verifyInChrome([{ build, spec, surface }], options);
 	return verification!;
+}
+
+function detectOfferedHost(kind: 'spec' | 'bundle', text: string): 'chrome' | 'browser' {
+	let source: string | undefined;
+	if (kind === 'spec') {
+		source = text;
+	} else {
+		try {
+			const parsed = JSON.parse(text) as { spec?: { source?: unknown } };
+			if (typeof parsed?.spec?.source === 'string') {
+				source = parsed.spec.source;
+			}
+		} catch {
+			return CHROME;
+		}
+	}
+	if (!source) {
+		return CHROME;
+	}
+	const host = validateSpec(source).spec?.manifest?.host;
+	return host === HOST ? HOST : CHROME;
+}
+
+function isValidSlotForSiteSurface(build: Build, spec: Spec, surface: Surface): boolean {
+	if (surface.host === CHROME) {
+		return build.mount?.slot === 'side-panel';
+	}
+	const slot = build.mount?.slot;
+	return (
+		typeof slot === 'string' &&
+		slot === spec.manifest.mount.slot &&
+		Object.hasOwn(surface.slots, slot) &&
+		surface.slots[slot]!.kind === 'extension'
+	);
 }
 
 /** Validates and locally re-verifies a site-offered bundle submitted from options.html; never trusts IPC verification records. */
@@ -1635,7 +1995,7 @@ async function verifySubmittedSiteBundle(
 	expectedSpecId?: string,
 ): Promise<{ spec: Spec; specHash: string; build: Build; verification: Verification }> {
 	if (!surface.hash) {
-		throw new OfferError('offer-invalid-bundle', 'The browser surface has no hash.');
+		throw new OfferError('offer-invalid-bundle', 'The surface has no hash.');
 	}
 	if (typeof rawBundle !== 'object' || rawBundle === null || Array.isArray(rawBundle)) {
 		throw new OfferError('offer-invalid-bundle', 'Not a customization bundle.');
@@ -1661,24 +2021,25 @@ async function verifySubmittedSiteBundle(
 		(entry) => typeof entry === 'object' && entry !== null && typeof entry.build === 'object' && entry.build !== null && entry.build.surface?.hash === surface.hash,
 	);
 	if (!matching) {
-		throw new OfferError('offer-invalid-bundle', 'The compiled bundle has no build for this version of the browser surface.');
+		throw new OfferError('offer-invalid-bundle', 'The compiled bundle has no build for this version of the surface.');
 	}
 	const build = matching.build;
 	checkSiteBuildBounds(build);
-	if (build.spec?.hash !== expectedSpecHash || build.spec?.id !== spec.manifest.id || build.mount?.slot !== 'side-panel') {
-		throw new OfferError('offer-invalid-bundle', 'The compiled build does not match its spec or the side-panel slot.');
+	if (build.spec?.hash !== expectedSpecHash || build.spec?.id !== spec.manifest.id || !isValidSlotForSiteSurface(build, spec, surface)) {
+		throw new OfferError('offer-invalid-bundle', 'The compiled build does not match its spec or slot.');
 	}
-	if (chromeA2UIFormat.outdated?.(build)) {
+	const format = extensionA2UIFormat(surface.host);
+	if (format.outdated?.(build)) {
 		throw new OfferError('offer-invalid-bundle', 'The compiled build uses an outdated UI format.');
 	}
-	const validation = await validateBuild(build, surface, { format: chromeA2UIFormat, spec: { spec, hash: expectedSpecHash } });
+	const validation = await validateBuild(build, surface, { format, spec: { spec, hash: expectedSpecHash } });
 	const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 	if (errors.length > 0) {
 		const detail = errors.map((d) => `${d.path ?? ''} ${d.message}`.trim()).slice(0, 3).join(' ');
 		throw new OfferError('offer-invalid-bundle', `The compiled build is not valid: ${detail}`);
 	}
 	// Discard any IPC verification record and re-run checks locally inside the background script.
-	const verification = await verifyChromeBuild(build, spec, surface);
+	const verification = await verifyBuildForSurface(build, spec, surface);
 	const problem = await verificationProblem(verification, build);
 	if (!verification.passed || problem) {
 		throw new OfferError('offer-verification-failed', `Local verification failed in the sandbox${problem ? ` (${problem})` : ''}.`);
@@ -1705,21 +2066,22 @@ async function lookupCachedBuild(spec: Spec, specHash: string, surface: Surface)
 	try {
 		const entry = cache[key];
 		const build = entry?.build;
-		if (!build || build.surface?.hash !== surface.hash || build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || build.mount?.slot !== 'side-panel') {
+		const format = extensionA2UIFormat(surface.host);
+		if (!build || build.surface?.hash !== surface.hash || build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || !isValidSlotForSiteSurface(build, spec, surface)) {
 			await evict();
 			return undefined;
 		}
-		if (chromeA2UIFormat.outdated?.(build)) {
+		if (format.outdated?.(build)) {
 			await evict();
 			return undefined;
 		}
 		checkSiteBuildBounds(build);
-		const validation = await validateBuild(build, surface, { format: chromeA2UIFormat, spec: { spec, hash: specHash } });
+		const validation = await validateBuild(build, surface, { format, spec: { spec, hash: specHash } });
 		if (validation.diagnostics.some((d) => d.severity === 'error')) {
 			await evict();
 			return undefined;
 		}
-		const verification = await verifyChromeBuild(build, spec, surface);
+		const verification = await verifyBuildForSurface(build, spec, surface);
 		if (!verification.passed || (await verificationProblem(verification, build))) {
 			await evict();
 			return undefined;
@@ -1770,7 +2132,8 @@ async function installSiteCustomizationInLock(
 	tx: StateLockContext,
 	input: InstallSiteInput,
 ): Promise<{ id: string; status: PanelOfferAddReply['status'] }> {
-	const id = siteCustomizationId(input.origin, input.spec.manifest.id);
+	const isApp = input.surface.host === HOST;
+	const id = isApp ? appCustomizationId(input.origin, input.spec.manifest.id) : siteCustomizationId(input.origin, input.spec.manifest.id);
 	const title = cleanOfferText(input.spec.title, MAX_SITE_SPEC_TITLE) ?? input.spec.manifest.id;
 	const fresh: Installed = {
 		id,
@@ -1781,7 +2144,7 @@ async function installSiteCustomizationInLock(
 		build: input.build,
 		verification: input.verification,
 		grant: null,
-		from: siteFrom(input.origin),
+		from: isApp ? appFrom(input.origin) : siteFrom(input.origin),
 		origin: input.origin,
 		buildSource: input.buildSource,
 		offer: input.offer,
@@ -1851,7 +2214,7 @@ async function installSiteCustomizationInLock(
 	}
 
 	if (!existing) {
-		const siteCount = Object.values(latest).filter((item) => isSiteFrom(item.from) || item.origin !== undefined).length;
+		const siteCount = Object.values(latest).filter((item) => isUntrustedFrom(item.from) || item.origin !== undefined).length;
 		if (siteCount >= cap) {
 			throw new OfferError(
 				'offer-too-large',
@@ -1912,6 +2275,7 @@ async function stageCompileIntent(input: {
 	}
 	const now = input.now ?? Date.now();
 	const token = crypto.randomUUID();
+	const host: 'chrome' | 'browser' = input.surface.host === HOST ? HOST : CHROME;
 	const intent: StagedCompileIntent = {
 		token,
 		origin: input.origin,
@@ -1919,6 +2283,8 @@ async function stageCompileIntent(input: {
 		title: cleanOfferText(input.spec.title, MAX_SITE_SPEC_TITLE) ?? input.spec.manifest.id,
 		source: input.source,
 		specHash: input.specHash,
+		host,
+		...(input.surface.hash ? { surfaceHash: input.surface.hash } : {}),
 		permissions: input.spec.manifest.permissions.map((scope) => ({ scope, title: input.surface.scopes[scope]?.title ?? scope })),
 		criteria: input.spec.criteria.map((c) => ({ id: c.id, text: c.text })),
 		offer: input.offer,
@@ -1943,7 +2309,7 @@ async function stageCompileIntent(input: {
 		await tx.writeSession('compileIntents', putCompileIntent(current, intent, now));
 	});
 	return {
-		id: siteCustomizationId(input.origin, input.spec.manifest.id),
+		id: host === HOST ? appCustomizationId(input.origin, input.spec.manifest.id) : siteCustomizationId(input.origin, input.spec.manifest.id),
 		title: intent.title,
 		origin: input.origin,
 		specHash: input.specHash,
@@ -1956,6 +2322,204 @@ async function stageCompileIntent(input: {
 
 const addingOffers = new Set<string>();
 
+/** Fetches, SRI-checks, and validates a `<link rel="graft-surface">` BEFORE persisting or registering anything. */
+async function enableSiteSurfaceFromPanel(
+	message: Extract<PageMessage, { type: 'panel-surface-enable' }>,
+	sender: chrome.runtime.MessageSender,
+): Promise<PanelSurfaceEnableReply> {
+	const policy = await readManagedPolicy();
+	if (policy.disableSiteOffers) {
+		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+	}
+	if (policy.safeMode || (await read('safeMode', false))) {
+		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
+	}
+	const { tabId, url, integrity } = message;
+	if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0 || typeof url !== 'string' || typeof integrity !== 'string') {
+		throw new OfferError('offer-not-found', 'Invalid surface request.');
+	}
+	let tab: chrome.tabs.Tab | undefined;
+	try {
+		tab = await browser.tabs.get(tabId);
+	} catch {
+		tab = undefined;
+	}
+	const senderIncognito = Boolean(sender.tab?.incognito);
+	if (!tab || (senderIncognito && !tab.incognito)) {
+		throw new OfferError('offer-not-found', 'That page is no longer open.');
+	}
+	const origin = parseWebOrigin(tab.url);
+	if (!origin) {
+		throw new OfferError('offer-not-found', 'That page is no longer open.');
+	}
+	if (!isTrustworthyOrigin(origin)) {
+		throw new SiteSurfaceError('surface-insecure-origin', 'Only https:// pages (or http:// on localhost) can declare app surfaces.');
+	}
+	const incognito = Boolean(tab.incognito || senderIncognito);
+	const readResult = await readOfferLinks(tabId, origin, tab.url);
+	if (readResult.status === 'no-permission') {
+		throw new OfferError('offer-fetch-failed', 'Click the Graft toolbar button on that tab to allow reading its app surface.');
+	}
+	if (readResult.status === 'mismatch') {
+		throw new OfferError('offer-not-found', 'This app surface link is no longer declared on the page. Check the page again.');
+	}
+	const matched = normalizeOfferLinks(readResult.links, readResult.href).find(
+		(offer) => offer.kind === 'surface' && offer.url === url && offer.integrity === integrity,
+	);
+	if (!matched) {
+		throw new OfferError('offer-not-found', 'This app surface link is no longer declared on the page. Check the page again.');
+	}
+	if (matched.error) {
+		throw mapOfferErrorToSurfaceError(new OfferError(matched.error.code, matched.error.message));
+	}
+
+	const lock = `${origin}\0surface\0${matched.url}\0${incognito ? '1' : '0'}`;
+	if (addingOffers.has(lock)) {
+		throw new OfferError('offer-in-progress', 'This app surface is already being checked.');
+	}
+	addingOffers.add(lock);
+	try {
+		let bytes: Uint8Array;
+		try {
+			bytes = await loadOfferBytes(tabId, matched.url, origin, readResult.href, MAX_SURFACE_BYTES, readResult.documentId);
+			await verifyIntegrity(bytes, matched.integrity);
+		} catch (error) {
+			throw mapOfferErrorToSurfaceError(error);
+		}
+		const pageUrl = stripFragment(readResult.href);
+		const validated = await validateSiteSurface(bytes, origin, {
+			...(pageUrl ? { pageUrl } : {}),
+			surfaceUrl: matched.url,
+		});
+		// Ensure origin can be represented as an MV3 host permission pattern before saving.
+		originPermissionPattern(origin);
+
+		const permitted = await hasOriginPermission(origin);
+		const nowIso = new Date().toISOString();
+
+		const outcome = await withStateLock<{
+			status: PanelSurfaceEnableReply['status'];
+			finalEnabled: boolean;
+			existingSurfaceForMigration?: Surface;
+		}>(async (tx) => {
+			const localSafe = await tx.readLocal('safeMode', false);
+			const livePolicy = await readManagedPolicy();
+			if (livePolicy.disableSiteOffers) {
+				throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+			}
+			if (livePolicy.safeMode || localSafe) {
+				throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
+			}
+			const current = incognito
+				? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+				: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+			const cap = incognito ? MAX_INCOGNITO_SITE_SURFACES : MAX_SITE_SURFACES;
+			const existing = Object.hasOwn(current, origin) ? current[origin] : undefined;
+			if (!existing && Object.keys(current).length >= cap) {
+				throw new SiteSurfaceError('surface-too-large', `You already have ${cap} site-declared app surfaces stored. Remove one on the options page first.`);
+			}
+			const writeMap = (next: Record<string, StoredSiteSurface>) =>
+				incognito ? tx.writeSession('incognitoSiteSurfaces', next) : tx.writeLocal('siteSurfaces', next);
+
+			const installedPool = incognito
+				? await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {})
+				: await tx.readLocal<Record<string, Installed>>('customizations', {});
+			const hasInstalledOnOldHash =
+				existing !== undefined &&
+				existing.surface.hash !== validated.hash &&
+				Object.values(installedPool).some((item) => appOriginOf(item) === origin && item.build.surface.hash === existing.surface.hash);
+
+			if (existing && existing.surface.hash === validated.hash) {
+				const finalEnabled = permitted;
+				const status: PanelSurfaceEnableReply['status'] = !permitted
+					? 'pending-permission'
+					: existing.enabled
+						? 'already-enabled'
+						: 'enabled';
+				const updated: StoredSiteSurface = {
+					...existing,
+					title: validated.title,
+					url: matched.url,
+					integrity: matched.integrity,
+					...(pageUrl ? { pageUrl } : {}),
+					...(validated.basePath ? { basePath: validated.basePath } : {}),
+					enabled: finalEnabled,
+					updatedAt: nowIso,
+				};
+				delete updated.pendingUpdate;
+				await writeMap({ ...current, [origin]: updated });
+				return { status, finalEnabled };
+			} else if (existing && hasInstalledOnOldHash) {
+				// Keep the currently active surface intact while customizations migrate to the updated surface.
+				await writeMap({
+					...current,
+					[origin]: {
+						...existing,
+						pendingUpdate: {
+							surface: validated.surface,
+							url: matched.url,
+							integrity: matched.integrity,
+							title: validated.title,
+							detectedAt: nowIso,
+						},
+						updatedAt: nowIso,
+					},
+				});
+				return {
+					status: 'update-staged',
+					finalEnabled: existing.enabled && permitted,
+					existingSurfaceForMigration: existing.surface,
+				};
+			} else {
+				const finalEnabled = permitted;
+				const status: PanelSurfaceEnableReply['status'] = permitted ? 'enabled' : 'pending-permission';
+				const entry: StoredSiteSurface = {
+					origin,
+					title: validated.title,
+					url: matched.url,
+					integrity: matched.integrity,
+					...(pageUrl ? { pageUrl } : {}),
+					...(validated.basePath ? { basePath: validated.basePath } : {}),
+					surface: validated.surface,
+					...(existing?.surface.hash ? { previousHash: existing.surface.hash } : {}),
+					enabled: finalEnabled,
+					addedAt: existing?.addedAt ?? nowIso,
+					updatedAt: nowIso,
+					...(incognito ? { incognito: true } : {}),
+				};
+				await writeMap({ ...current, [origin]: entry });
+				return { status, finalEnabled };
+			}
+		});
+
+		const { status, finalEnabled, existingSurfaceForMigration } = outcome;
+		await recordSurfaceHistory(
+			existingSurfaceForMigration ? [existingSurfaceForMigration, validated.surface] : [validated.surface],
+		);
+		if (status === 'update-staged' && existingSurfaceForMigration) {
+			const pool = incognito ? await incognitoStored() : await localStored();
+			const matchingApps = Object.values(pool).filter((item) => appOriginOf(item) === origin);
+			for (const item of matchingApps) {
+				await stageAppSurfaceMigration(item, existingSurfaceForMigration, validated.surface, incognito);
+			}
+		} else if (finalEnabled && permitted) {
+			await syncDynamicContentScripts();
+			await injectAndNotifyOriginTabs(origin, validated.basePath);
+		}
+		return {
+			origin,
+			title: validated.title,
+			hash: validated.hash,
+			hostVersion: validated.surface.hostVersion,
+			enabled: finalEnabled,
+			needsHostPermission: !permitted,
+			status,
+		};
+	} finally {
+		addingOffers.delete(lock);
+	}
+}
+
 async function addOffer(message: Extract<PageMessage, { type: 'panel-offer-add' }>, sender: chrome.runtime.MessageSender): Promise<PanelOfferAddReply> {
 	const policy = await readManagedPolicy();
 	if (policy.disableSiteOffers) {
@@ -1964,8 +2528,8 @@ async function addOffer(message: Extract<PageMessage, { type: 'panel-offer-add' 
 	if (policy.safeMode || (await read('safeMode', false))) {
 		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
 	}
-	const surface = await browserSurface();
-	if (!surface) {
+	const chromeSurf = await browserSurface();
+	if (!chromeSurf) {
 		throw new OfferError('offer-invalid-spec', 'This extension has no browser surface.');
 	}
 	const { tabId, kind, url, integrity } = message;
@@ -2020,10 +2584,30 @@ async function addOffer(message: Extract<PageMessage, { type: 'panel-offer-add' 
 		const pageUrl = stripFragment(readResult.href);
 		const offer: SiteOfferRef = { kind, url: matched.url, integrity: matched.integrity, ...(pageUrl ? { pageUrl } : {}) };
 
+		const offeredHost = detectOfferedHost(kind, text);
+		let surface: Surface = chromeSurf;
+		if (offeredHost === HOST) {
+			const siteMap = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+			const storedSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+			if (!storedSite) {
+				throw new OfferError('offer-invalid-spec', 'Enable this site’s app surface first before adding app customizations.');
+			}
+			if (
+				storedSite.basePath &&
+				(!exactOriginMatches(origin, readResult.href, storedSite.basePath) || !exactOriginMatches(origin, matched.url, storedSite.basePath))
+			) {
+				throw new OfferError(
+					'offer-invalid-spec',
+					`This offer is outside the app surface’s declared basePath "${storedSite.basePath}".`,
+				);
+			}
+			surface = storedSite.surface;
+		}
+
 		if (kind === 'bundle') {
 			// Site-supplied bundles are re-verified locally and NEVER written to the shared build cache,
 			// so one origin cannot supply weak checks or a deceptive build for another origin's spec.
-			const verified = await verifySiteBundle(text, surface, (build, spec) => verifyChromeBuild(build, spec, surface));
+			const verified = await verifySiteBundle(text, surface, (build, spec) => verifyBuildForSurface(build, spec, surface));
 			const { id, status } = await installSiteCustomization({
 				origin,
 				source: verified.source,
@@ -2245,7 +2829,10 @@ browser.tabs?.onCreated?.addListener((tab) => {
 	}
 });
 
-browser.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+browser.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+	if (changeInfo.url !== undefined && typeof tabId === 'number' && isWebUrl(changeInfo.url)) {
+		void Promise.resolve(browser.tabs?.sendMessage?.(tabId, { type: 'graft-route-change', url: changeInfo.url })).catch(() => {});
+	}
 	if (typeof tab.id === 'number' && (changeInfo.status === 'complete' || changeInfo.title !== undefined || changeInfo.url !== undefined || changeInfo.pinned !== undefined)) {
 		void fireEvent('tabs.on_updated', tab);
 	}
@@ -2281,7 +2868,7 @@ async function undoOnce(id: string): Promise<Activity> {
 			isIncognitoEntry = true;
 		}
 	}
-	const surface = entry ? (await loadPackaged()).surfaces.find((s) => s.hash === entry.surface) : undefined;
+	const surface = entry ? await findSurfaceByHash(entry.surface, entry.origin, entry.incognito) : undefined;
 	const refused = undoRefusal(entry, surface);
 	if (refused) {
 		throw new Error(refused);
@@ -2289,8 +2876,17 @@ async function undoOnce(id: string): Promise<Activity> {
 	const reverse = entry!.undo!;
 	const declared = surface!.capabilities[reverse.capability];
 	const refusal = compileSchema(declared!.input as object)(reverse.input) ? undefined : new CallError('graft_invalid_input', `Invalid input for "${reverse.capability}".`);
-	if (surface!.host === HOST && (!entry!.origin || !appModel(surface!).app.origins.some((origin) => originMatches(origin, `${entry!.origin}/`)))) {
-		throw new Error('The app this was done in is not one the extension knows any more.');
+	let hostBasePath: string | undefined;
+	if (surface!.host === HOST) {
+		const model = appModel(surface!);
+		hostBasePath = model.app.basePath;
+		if (isAppFrom(entry!.customization)) {
+			if (!entry!.origin || !model.app.origins.includes(`${entry!.origin}/*`) || !(await hasOriginPermission(entry!.origin))) {
+				throw new Error('The app this was done in is no longer enabled or permitted.');
+			}
+		} else if (!entry!.origin || !model.app.origins.some((origin) => originMatches(origin, `${entry!.origin}/`))) {
+			throw new Error('The app this was done in is not one the extension knows any more.');
+		}
 	}
 	if (surface!.host === CHROME && isSiteFrom(entry!.customization) && !entry!.origin) {
 		throw new Error('This site-offered change has no recorded origin and cannot be undone.');
@@ -2341,7 +2937,7 @@ async function undoOnce(id: string): Promise<Activity> {
 							})
 						: undoTabsApi,
 				)
-			: httpPerform(entry!.origin!, (input, init) => fetch(input, init));
+			: httpPerform(entry!.origin!, (input, init) => fetch(input, init), hostBasePath);
 	const installed = { id: entry!.customization, title: entry!.title, ...(entry!.incognito ? { incognito: true } : {}) } as Installed;
 	const updateLog = (fn: (current: Activity[]) => Activity[]) =>
 		isIncognitoEntry ? updateSession<Activity[]>('incognitoActivity', [], fn) : update<Activity[]>('activity', [], fn);
@@ -2420,13 +3016,14 @@ function detectUpgrade(installed: Installed, targetSurface: Surface | undefined,
 		};
 	}
 	const canAutoReverify = check.start === 'reverify' || (check.start === 'migrate' && Boolean(targetSurface.migrations?.length));
+	const surfaceLabel = targetSurface.host === HOST ? 'app surface' : 'browser surface';
 	return {
 		reason: 'surface-changed',
 		canAutoReverify,
 		changes,
 		summary: canAutoReverify
-			? 'The browser surface updated compatibly. Re-verify locally (no AI call needed) to continue running.'
-			: 'The browser surface changed in a way this build depends on. Recompile to upgrade.',
+			? `The ${surfaceLabel} updated compatibly. Re-verify locally (no AI call needed) to continue running.`
+			: `The ${surfaceLabel} changed in a way this build depends on. Recompile to upgrade.`,
 	};
 }
 
@@ -2466,9 +3063,23 @@ async function optionalPermissionsForScopes(
 }
 
 async function listed(now: number = Date.now()): Promise<Listed[]> {
-	const [localMap, incognitoMap, states, policy, localSafe, localPreviewing, incognitoPreviewing, buildCache, surfaceHistory] = await Promise.all([
+	const [
+		localMap,
+		incognitoMap,
+		localSites,
+		incognitoSites,
+		states,
+		policy,
+		localSafe,
+		localPreviewing,
+		incognitoPreviewing,
+		buildCache,
+		surfaceHistory,
+	] = await Promise.all([
 		localStored(),
 		incognitoStored(),
+		localSiteSurfaces(),
+		incognitoSiteSurfaces(),
 		triggerStates(),
 		readManagedPolicy(),
 		read('safeMode', false),
@@ -2484,14 +3095,22 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 	];
 	const result: Listed[] = [];
 	for (const { installed, previewing } of entries) {
-		const origin = siteOriginOf(installed);
-		const isSite = Boolean(origin) || isSiteFrom(installed.from);
-		const policyBlocked = isSite && policy.disableSiteOffers ? POLICY_SITE_OFFERS_REASON : undefined;
+		const isApp = isAppFrom(installed.from);
+		const origin = untrustedOriginOf(installed);
+		const isUntrusted = Boolean(origin) || isUntrustedFrom(installed.from);
+		const policyBlocked = isUntrusted && policy.disableSiteOffers ? POLICY_SITE_OFFERS_REASON : undefined;
 		const exactSurface = await surfaceOf(installed);
 		const targetSurface = exactSurface ?? (await targetSurfaceFor(installed));
+		const siteSurfaceEntry =
+			isApp && origin
+				? installed.incognito
+					? (Object.hasOwn(incognitoSites, origin) ? incognitoSites[origin] : undefined)
+					: (Object.hasOwn(localSites, origin) ? localSites[origin] : undefined)
+				: undefined;
+		const surfaceDisabledReason = isApp && siteSurfaceEntry && !siteSurfaceEntry.enabled ? 'The app surface for this site is disabled. Enable it above.' : undefined;
 		const unserved = exactSurface ? await unservable(installed, exactSurface) : 'The extension does not know this version of the app.';
-		const blocked = policyBlocked ?? (safe && installed.grant ? (unserved ?? SAFE_MODE_REASON) : unserved);
-		const canPreview = !policyBlocked && !installed.grant && exactSurface !== undefined && (await unverified(installed, exactSurface)) === undefined;
+		const blocked = policyBlocked ?? surfaceDisabledReason ?? (safe && installed.grant ? (unserved ?? SAFE_MODE_REASON) : unserved);
+		const canPreview = !policyBlocked && !surfaceDisabledReason && !installed.grant && exactSurface !== undefined && (await unverified(installed, exactSurface)) === undefined;
 		const triggers = [];
 		for (const id of Object.keys(installed.build.triggers ?? {})) {
 			const described = describeTrigger(installed, exactSurface ?? targetSurface, id);
@@ -2517,11 +3136,12 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			const cacheKey = buildCacheKey(installed.specHash, targetSurface.hash);
 			if (Object.hasOwn(buildCache, cacheKey)) {
 				const cachedBuild = buildCache[cacheKey]?.build;
+				const format = extensionA2UIFormat(targetSurface.host);
 				if (
 					cachedBuild &&
 					cachedBuild.surface?.hash === targetSurface.hash &&
 					cachedBuild.spec?.hash === installed.specHash &&
-					!chromeA2UIFormat.outdated?.(cachedBuild)
+					!format.outdated?.(cachedBuild)
 				) {
 					hasCachedCompiled = true;
 				}
@@ -2530,7 +3150,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 
 		let stagedInfo: ListedStaged | undefined;
 		if (installed.staged) {
-			const stagedSurface = targetSurface ?? installed.staged.surfaceSnapshot ?? exactSurface;
+			const stagedSurface = installed.staged.surfaceSnapshot ?? targetSurface ?? exactSurface;
 			const stagedTriggerIds = [
 				...new Set([
 					...Object.keys(installed.staged.build.triggers ?? {}),
@@ -2591,6 +3211,14 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			]),
 		];
 		const activeOpt = await optionalPermissionsForScopes(exactSurface ?? targetSurface, activeAllScopes);
+		const namespace: Listed['namespace'] = isApp
+			? 'app'
+			: isSiteFrom(installed.from)
+				? 'site'
+				: installed.from === PACKAGED
+					? 'packaged'
+					: 'user';
+		const host: Listed['host'] = installed.manifest.host === HOST ? HOST : CHROME;
 
 		result.push({
 			id: installed.id,
@@ -2598,6 +3226,8 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			...(installed.verification.build ? { buildHash: installed.verification.build } : {}),
 			title: installed.title,
 			from: installed.from,
+			namespace,
+			host,
 			...(origin ? { origin } : {}),
 			...(installed.buildSource ? { buildSource: installed.buildSource } : {}),
 			...(hasCachedCompiled ? { hasCachedCompiled: true } : {}),
@@ -2637,8 +3267,7 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 }
 
 async function activity(): Promise<ActivityReply> {
-	const [{ surfaces }, localLog, incognitoLog, runs, paused, localSafe, policy] = await Promise.all([
-		loadPackaged(),
+	const [localLog, incognitoLog, runs, paused, localSafe, policy] = await Promise.all([
 		read<Activity[]>('activity', []),
 		readSession<Activity[]>('incognitoActivity', []),
 		read<RunRecord[]>('runs', []),
@@ -2647,17 +3276,22 @@ async function activity(): Promise<ActivityReply> {
 		readManagedPolicy(),
 	]);
 	const merged = [...localLog, ...incognitoLog].sort((a, b) => a.at.localeCompare(b.at));
-	return {
-		// What the page needs to show, not the raw inputs: those stay in the service worker, for Undo.
-		activity: [...merged].reverse().map((full) => {
+	const reversed = [...merged].reverse();
+	const items = await Promise.all(
+		reversed.map(async (full) => {
 			const { input: _input, undo, ...entry } = full;
+			const surface = await findSurfaceByHash(full.surface, full.origin, full.incognito);
 			return {
 				...entry,
 				...(undo ? { undo: { capability: undo.capability, ...(undo.done ? { done: undo.done } : {}), ...(undo.error ? { error: undo.error } : {}) } } : {}),
 				text: describeActivity(full),
-				canUndo: undoRefusal(full, surfaces.find((s) => s.hash === full.surface)) === undefined,
+				canUndo: undoRefusal(full, surface) === undefined,
 			};
 		}),
+	);
+	return {
+		// What the page needs to show, not the raw inputs: those stay in the service worker, for Undo.
+		activity: items,
 		runs: [...runs].reverse(),
 		paused,
 		safeMode: localSafe || policy.safeMode,
@@ -2709,8 +3343,8 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 	for (const surface of surfaces) {
 		const { installed, problems } = await fromBundle(bundle, surface, USER);
 		if (installed) {
-			if (isSiteFrom(installed.id)) {
-				throw new Error(`"${installed.id}" uses the reserved site-offered ID prefix.`);
+			if (isUntrustedFrom(installed.id)) {
+				throw new Error(`"${installed.id}" uses a reserved site-offered ID prefix.`);
 			}
 			if (!isSafeRecordKey(installed.id)) {
 				throw new Error(`Invalid customization id "${installed.id}".`);
@@ -2728,7 +3362,7 @@ async function installUserBundle(raw: unknown): Promise<{ id: string; title: str
 					refusal = `"${fresh.id}" is shipped with the extension and cannot be replaced by a user bundle.`;
 					return latest;
 				}
-				if (existing && isSiteFrom(existing.from)) {
+				if (existing && isUntrustedFrom(existing.from)) {
 					refusal = `"${fresh.id}" is a site-offered customization and cannot be replaced by a user bundle.`;
 					return latest;
 				}
@@ -2800,7 +3434,7 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 		if (!installed) {
 			throw new Error('No such customization.');
 		}
-		if (installed.from !== USER && !isSiteFrom(installed.from)) {
+		if (installed.from !== USER && !isUntrustedFrom(installed.from)) {
 			throw new Error('Customizations shipped with the extension cannot be removed; revoke them instead.');
 		}
 		const { [id]: _removed, ...rest } = latest;
@@ -2831,6 +3465,10 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 			await tx.writeLocal('triggers', filtered);
 		}
 	});
+	const appOrigin = appOriginOf(target.installed);
+	if (appOrigin) {
+		void notifyOriginTabsMountsChanged(appOrigin).catch(() => {});
+	}
 }
 
 type OptionsHandlers = {
@@ -2849,9 +3487,9 @@ async function approveOrRevoke(
 	const persistLoopback = action === 'approve' && (message as { persistLoopback?: unknown }).persistLoopback === true;
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
 	const id = installed.id;
-	const origin = siteOriginOf(installed);
-	const isSite = Boolean(origin) || isSiteFrom(installed.from);
-	if (action === 'approve' && isSite && (await readManagedPolicy()).disableSiteOffers) {
+	const origin = untrustedOriginOf(installed);
+	const isUntrusted = Boolean(origin) || isUntrustedFrom(installed.from);
+	if (action === 'approve' && isUntrusted && (await readManagedPolicy()).disableSiteOffers) {
 		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 	}
 
@@ -2891,7 +3529,7 @@ async function approveOrRevoke(
 		}
 
 		const sessionGrants = incognito ? {} : await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
-		const currentIsSite = isSiteFrom(current.from) || current.origin !== undefined || isSiteFrom(id);
+		const currentIsSite = isUntrustedFrom(current.from) || current.origin !== undefined || isUntrustedFrom(id);
 		if (currentIsSite && (await readManagedPolicy()).disableSiteOffers) {
 			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 		}
@@ -2948,6 +3586,19 @@ async function approveOrRevoke(
 		}
 		await clearPreviewInLock(tx, id, incognito);
 	});
+	const appOrigin = appOriginOf(installed);
+	if (appOrigin) {
+		if (action === 'approve') {
+			const siteMap = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+			const entry = Object.hasOwn(siteMap, appOrigin) ? siteMap[appOrigin] : undefined;
+			if (entry?.enabled) {
+				await syncDynamicContentScripts();
+				await injectAndNotifyOriginTabs(appOrigin, entry.basePath);
+			}
+		} else {
+			void notifyOriginTabsMountsChanged(appOrigin).catch(() => {});
+		}
+	}
 	return null;
 }
 
@@ -2973,9 +3624,19 @@ async function commitSiteCompile(message: Extract<OptionsMessage, { type: 'commi
 	if (!intent) {
 		throw new OfferError('offer-not-found', 'This build request expired or was already used. Click Build & verify in the side panel again.');
 	}
-	const surface = await browserSurface();
+	let surface: Surface | undefined;
+	if (intent.host === HOST) {
+		const siteMap = intent.incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+		const entry = Object.hasOwn(siteMap, intent.origin) ? siteMap[intent.origin] : undefined;
+		surface = entry?.surface;
+		if (surface && intent.surfaceHash && surface.hash !== intent.surfaceHash) {
+			surface = undefined;
+		}
+	} else {
+		surface = await browserSurface();
+	}
 	if (!surface) {
-		throw new OfferError('offer-invalid-spec', 'This extension has no browser surface.');
+		throw new OfferError('offer-invalid-spec', 'The target surface is no longer available.');
 	}
 	const verified = await verifySubmittedSiteBundle(bundle, intent.source, intent.specHash, surface, intent.specId);
 	// Re-check policy and safe mode after async verification.
@@ -3063,13 +3724,13 @@ async function rebuildSiteCustomization(
 		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
 	}
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
-	const origin = siteOriginOf(installed);
+	const origin = untrustedOriginOf(installed);
 	if (!origin) {
 		throw new Error('Only site-offered customizations can be rebuilt from their offered spec.');
 	}
-	const surface = await browserSurface();
+	const surface = await targetSurfaceFor(installed);
 	if (!surface) {
-		throw new OfferError('offer-invalid-spec', 'This extension has no browser surface.');
+		throw new OfferError('offer-invalid-spec', 'The target surface for this customization is no longer available.');
 	}
 	const { spec, specHash } = await validateSiteSpec(installed.source, surface);
 	if (specHash !== installed.specHash) {
@@ -3184,9 +3845,9 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 	const persistLoopback = message.persistLoopback === true;
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
 	const id = installed.id;
-	const origin = siteOriginOf(installed);
-	const isSite = Boolean(origin) || isSiteFrom(installed.from);
-	if (isSite && (await readManagedPolicy()).disableSiteOffers) {
+	const origin = untrustedOriginOf(installed);
+	const isUntrusted = Boolean(origin) || isUntrustedFrom(installed.from);
+	if (isUntrusted && (await readManagedPolicy()).disableSiteOffers) {
 		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 	}
 	if (!installed.staged) {
@@ -3218,7 +3879,14 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 		grant: [...installed.staged.manifest.permissions],
 		...(Object.keys(candidateTriggerGrants).length > 0 ? { triggerGrants: candidateTriggerGrants } : {}),
 	};
-	const surface = await surfaceOf(candidate);
+	let surface = await surfaceOf(candidate);
+	if (!surface && isAppFrom(installed.from) && origin && installed.staged.surfaceSnapshot?.hash === candidate.build.surface.hash) {
+		// Validate the staged surface snapshot against Contract 3 before atomically promoting it.
+		const revalidated = await validateSiteSurface(installed.staged.surfaceSnapshot, origin);
+		if (revalidated.hash === candidate.build.surface.hash) {
+			surface = revalidated.surface;
+		}
+	}
 	if (!surface) {
 		throw new Error('Cannot approve update: the extension does not know the surface this build targets.');
 	}
@@ -3241,6 +3909,8 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 	const newGrantScope: 'persistent' | 'session' =
 		incognito ? 'session' : isLoopback ? (persistLoopback ? 'persistent' : 'session') : 'persistent';
 	const approvedAt = new Date(now).toISOString();
+	let promotedSiteBasePath: string | undefined;
+	let promotedSiteEnabled = false;
 
 	await withStateLock(async (tx) => {
 		const latest = incognito
@@ -3254,7 +3924,7 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 		if (!rawCurrent?.staged || rawCurrent.staged.specHash !== specHash || rawCurrent.staged.verification.build !== buildHash) {
 			throw new Error('The staged update changed while the page was open. Reload and review it before approving.');
 		}
-		const currentIsSite = isSiteFrom(rawCurrent.from) || rawCurrent.origin !== undefined || isSiteFrom(id);
+		const currentIsSite = isUntrustedFrom(rawCurrent.from) || rawCurrent.origin !== undefined || isUntrustedFrom(id);
 		if (currentIsSite && (await readManagedPolicy()).disableSiteOffers) {
 			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 		}
@@ -3336,6 +4006,40 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 		};
 		await writePool({ ...latest, [id]: promoted });
 
+		// Atomically promote the origin's active site surface when approving a surface-upgrade for an `app:` entry.
+		if (isAppFrom(rawCurrent.from) && origin) {
+			const siteMap = incognito
+				? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+				: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+			const existingSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+			if (existingSite && existingSite.surface.hash !== surface.hash) {
+				const pending = existingSite.pendingUpdate?.surface.hash === surface.hash ? existingSite.pendingUpdate : undefined;
+				const nextBasePath = appModel(surface).app.basePath;
+				promotedSiteBasePath = nextBasePath;
+				promotedSiteEnabled = existingSite.enabled;
+				const updatedSite: StoredSiteSurface = {
+					...existingSite,
+					surface,
+					previousHash: existingSite.surface.hash,
+					...(pending ? { url: pending.url, integrity: pending.integrity, title: pending.title } : {}),
+					...(nextBasePath !== undefined ? { basePath: nextBasePath } : {}),
+					updatedAt: approvedAt,
+				};
+				if (nextBasePath === undefined) {
+					delete updatedSite.basePath;
+				}
+				delete updatedSite.pendingUpdate;
+				if (incognito) {
+					await tx.writeSession('incognitoSiteSurfaces', { ...siteMap, [origin]: updatedSite });
+				} else {
+					await tx.writeLocal('siteSurfaces', { ...siteMap, [origin]: updatedSite });
+				}
+			} else if (existingSite) {
+				promotedSiteBasePath = existingSite.basePath;
+				promotedSiteEnabled = existingSite.enabled;
+			}
+		}
+
 		if (!incognito) {
 			if (activeSessionGrant || previousSessionGrant) {
 				await tx.writeSession('sessionGrants', {
@@ -3351,6 +4055,13 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 		}
 		await clearPreviewInLock(tx, id, incognito);
 	});
+	if (isAppFrom(installed.from) && origin) {
+		await recordSurfaceHistory([surface]);
+		await syncDynamicContentScripts();
+		if (promotedSiteEnabled && (await hasOriginPermission(origin))) {
+			await injectAndNotifyOriginTabs(origin, promotedSiteBasePath);
+		}
+	}
 	return null;
 }
 
@@ -3412,8 +4123,8 @@ async function rollbackInstalled(message: Extract<OptionsMessage, { type: 'rollb
 	const rawIncognito = message.incognito;
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
 	const id = installed.id;
-	const origin = siteOriginOf(installed);
-	if ((origin || isSiteFrom(installed.from)) && (await readManagedPolicy()).disableSiteOffers) {
+	const origin = untrustedOriginOf(installed);
+	if ((origin || isUntrustedFrom(installed.from)) && (await readManagedPolicy()).disableSiteOffers) {
 		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 	}
 	if (!installed.previous) {
@@ -3436,7 +4147,13 @@ async function rollbackInstalled(message: Extract<OptionsMessage, { type: 'rollb
 	}
 
 	const candidateRestored = buildRestoredInstalled(installed, prev, initialSessionPrev, incognito);
-	const surface = await surfaceOf(candidateRestored);
+	let surface = await surfaceOf(candidateRestored);
+	if (!surface && isAppFrom(installed.from) && origin && prev.surfaceSnapshot?.hash === prev.build.surface.hash) {
+		const revalidated = await validateSiteSurface(prev.surfaceSnapshot, origin);
+		if (revalidated.hash === prev.build.surface.hash) {
+			surface = revalidated.surface;
+		}
+	}
 	if (!surface) {
 		throw new Error('Cannot roll back: the previous version was built for an older version of the browser or app.');
 	}
@@ -3465,7 +4182,7 @@ async function rollbackInstalled(message: Extract<OptionsMessage, { type: 'rollb
 		) {
 			throw new Error('There is no previous version to roll back to.');
 		}
-		const currentIsSite = isSiteFrom(current.from) || current.origin !== undefined || isSiteFrom(id);
+		const currentIsSite = isUntrustedFrom(current.from) || current.origin !== undefined || isUntrustedFrom(id);
 		if (currentIsSite && (await readManagedPolicy()).disableSiteOffers) {
 			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 		}
@@ -3488,6 +4205,31 @@ async function rollbackInstalled(message: Extract<OptionsMessage, { type: 'rollb
 		const restored = buildRestoredInstalled(current, current.previous, liveSessionPrev, incognito);
 		const storedRestored = incognito ? restored : stripSessionGrantForDisk(restored);
 		await writePool({ ...latest, [id]: storedRestored });
+		if (isAppFrom(current.from) && origin) {
+			const siteMap = incognito
+				? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+				: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+			const existingSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+			if (existingSite && existingSite.surface.hash !== surface.hash) {
+				const prevBasePath = appModel(surface).app.basePath;
+				const restoredSite: StoredSiteSurface = {
+					...existingSite,
+					surface,
+					integrity: '',
+					...(prevBasePath !== undefined ? { basePath: prevBasePath } : {}),
+					updatedAt: new Date().toISOString(),
+				};
+				if (prevBasePath === undefined) {
+					delete restoredSite.basePath;
+				}
+				delete restoredSite.pendingUpdate;
+				if (incognito) {
+					await tx.writeSession('incognitoSiteSurfaces', { ...siteMap, [origin]: restoredSite });
+				} else {
+					await tx.writeLocal('siteSurfaces', { ...siteMap, [origin]: restoredSite });
+				}
+			}
+		}
 		if (!incognito) {
 			if (liveSessionPrev) {
 				await tx.writeSession('sessionGrants', { ...sessionGrants, [id]: { active: liveSessionPrev } });
@@ -3497,7 +4239,206 @@ async function rollbackInstalled(message: Extract<OptionsMessage, { type: 'rollb
 		}
 		await clearPreviewInLock(tx, id, incognito);
 	});
+	if (isAppFrom(installed.from) && origin) {
+		await syncDynamicContentScripts();
+		void notifyOriginTabsMountsChanged(origin).catch(() => {});
+	}
 	return null;
+}
+
+/** Extracts `<link rel="graft-surface">` tags from a fetched same-origin HTML page (strictly credential-free, SRI-checked). */
+function parseSurfaceLinksFromHtml(html: string): RawOfferLink[] {
+	const out: RawOfferLink[] = [];
+	const headMatch = /<head\b[^>]*>([\s\S]*?)<\/head>/i.exec(html);
+	const slice = headMatch ? headMatch[1]! : html.slice(0, 64 * 1024);
+	const linkRe = /<link\b([^>]{1,4096})>/gi;
+	let match: RegExpExecArray | null;
+	while ((match = linkRe.exec(slice)) !== null && out.length < 10) {
+		const attrs = match[1]!;
+		const readAttr = (name: string): string | null => {
+			const m = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i').exec(attrs);
+			return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null;
+		};
+		const rel = readAttr('rel') ?? '';
+		const tokens = rel.toLowerCase().split(/[\t\n\f\r ]+/);
+		if (!tokens.includes('graft-surface')) {
+			continue;
+		}
+		out.push({
+			kind: 'surface',
+			href: readAttr('href'),
+			integrity: readAttr('integrity'),
+			title: readAttr('title'),
+		});
+	}
+	return out;
+}
+
+/** Discovers and validates an updated `<link rel="graft-surface">` for an origin via open tabs or permitted credential-free fetch. */
+async function discoverUpdatedSiteSurface(
+	entry: StoredSiteSurface,
+	incognito: boolean,
+): Promise<{ validated: Awaited<ReturnType<typeof validateSiteSurface>>; url: string; integrity: string } | 'up-to-date' | 'needs-visit'> {
+	const origin = entry.origin;
+	let sawMatchingOpenTab = false;
+	if (typeof browser.tabs?.query === 'function') {
+		const allTabs = await browser.tabs.query({});
+		const matchingTabs = allTabs
+			.filter(
+				(t) =>
+					typeof t.id === 'number' &&
+					typeof t.url === 'string' &&
+					(entry.basePath ? exactOriginMatches(origin, t.url, entry.basePath) : parseWebOrigin(t.url) === origin) &&
+					Boolean(t.incognito) === incognito,
+			)
+			.sort((a, b) => {
+				const aExact = stripFragment(a.url!) === entry.pageUrl ? 1 : 0;
+				const bExact = stripFragment(b.url!) === entry.pageUrl ? 1 : 0;
+				return aExact !== bExact ? bExact - aExact : ((b as { lastAccessed?: number }).lastAccessed ?? 0) - ((a as { lastAccessed?: number }).lastAccessed ?? 0);
+			});
+
+		for (const tab of matchingTabs) {
+			const readResult = await readOfferLinks(tab.id!, origin);
+			if (readResult.status !== 'ok') {
+				continue;
+			}
+			if (entry.basePath && !exactOriginMatches(origin, readResult.href, entry.basePath)) {
+				continue;
+			}
+			const normalized = normalizeOfferLinks(readResult.links, readResult.href).filter(
+				(o) => o.kind === 'surface' && !o.error && (!entry.basePath || exactOriginMatches(origin, o.url, entry.basePath)),
+			);
+			const link = normalized.find((o) => o.url === entry.url) ?? normalized[0];
+			if (!link) {
+				continue;
+			}
+			if (link.url !== entry.url || link.integrity !== entry.integrity) {
+				let bytes: Uint8Array;
+				try {
+					bytes = await loadOfferBytes(tab.id!, link.url, origin, readResult.href, MAX_SURFACE_BYTES, readResult.documentId);
+					await verifyIntegrity(bytes, link.integrity);
+				} catch (error) {
+					throw mapOfferErrorToSurfaceError(error);
+				}
+				const pageUrl = stripFragment(readResult.href);
+				const validated = await validateSiteSurface(bytes, origin, { ...(pageUrl ? { pageUrl } : {}), surfaceUrl: link.url });
+				return validated.hash === entry.surface.hash ? 'up-to-date' : { validated, url: link.url, integrity: link.integrity };
+			}
+			sawMatchingOpenTab = true;
+		}
+	}
+
+	// If host permission is held, also re-check the declaring page HTML (strictly credential-free & SRI-verified)
+	// so server-side v1 -> v2 updates are discovered even before the user reloads an already-open tab.
+	if (await hasOriginPermission(origin)) {
+		const pageUrl = entry.pageUrl ?? `${origin}${entry.basePath ?? '/'}`;
+		if (!entry.basePath || exactOriginMatches(origin, pageUrl, entry.basePath)) {
+			try {
+				const pageBytes = await fetchOfferBytes(pageUrl, MAX_SURFACE_BYTES, (input, init) => fetch(input, init));
+				const html = decodeOfferText(pageBytes);
+				const normalized = normalizeOfferLinks(parseSurfaceLinksFromHtml(html), pageUrl).filter(
+					(o) => o.kind === 'surface' && !o.error && (!entry.basePath || exactOriginMatches(origin, o.url, entry.basePath)),
+				);
+				const link = normalized.find((o) => o.url === entry.url) ?? normalized[0];
+				if (link) {
+					if (link.url === entry.url && link.integrity === entry.integrity) {
+						return 'up-to-date';
+					}
+					let bytes: Uint8Array;
+					try {
+						bytes = await fetchOfferBytes(link.url, MAX_SURFACE_BYTES, (input, init) => fetch(input, init));
+						await verifyIntegrity(bytes, link.integrity);
+					} catch (error) {
+						throw mapOfferErrorToSurfaceError(error);
+					}
+					const validated = await validateSiteSurface(bytes, origin, { pageUrl, surfaceUrl: link.url });
+					return validated.hash === entry.surface.hash ? 'up-to-date' : { validated, url: link.url, integrity: link.integrity };
+				}
+			} catch (error) {
+				if (error instanceof SiteSurfaceError) {
+					throw error;
+				}
+			}
+		}
+		return 'up-to-date';
+	}
+
+	return sawMatchingOpenTab ? 'up-to-date' : 'needs-visit';
+}
+
+/** Stages a zero-network v1 -> v2 migration of an `app:` customization onto `newSurface` using `ContractSandbox`. */
+async function stageAppSurfaceMigration(
+	installed: Installed,
+	fromSurface: Surface,
+	newSurface: Surface,
+	incognito: boolean,
+): Promise<{ staged: boolean; outcome: UpgradeCustomizationReply['outcome'] }> {
+	let specValidation = validateSpec(installed.source, { surface: newSurface });
+	if (!specValidation.ok) {
+		specValidation = validateSpec(installed.source, { surface: fromSurface });
+	}
+	if (!specValidation.ok || !specValidation.spec || specValidation.spec.manifest.host !== HOST) {
+		return { staged: false, outcome: 'failed' };
+	}
+	const spec = specValidation.spec;
+	const effectiveGrant = installed.grant ?? [...spec.manifest.permissions];
+	const upgradeResult = await upgradeBuild({
+		build: installed.build,
+		spec,
+		specHash: installed.specHash,
+		grant: effectiveGrant,
+		from: fromSurface,
+		to: newSurface,
+		format: browserA2UIFormat,
+		verify: async (candidate, grant) => {
+			checkSiteBuildBounds(candidate);
+			const [verification] = await verifyInContractSandbox([{ build: candidate, spec, surface: newSurface }], { grant });
+			return verification!;
+		},
+	});
+	if (upgradeResult.outcome === 'failed' || !upgradeResult.build || !upgradeResult.verification) {
+		return { staged: false, outcome: 'failed' };
+	}
+	const problem = await verificationProblem(upgradeResult.verification, upgradeResult.build);
+	if (!upgradeResult.verification.passed || problem) {
+		return { staged: false, outcome: 'failed' };
+	}
+	const baseManifest = installed.grant !== null ? installed.manifest : spec.manifest;
+	let upgradedManifest: SpecManifest = baseManifest;
+	if (upgradeResult.outcome === 'needs_approval' && (upgradeResult.extraScopes?.length ?? 0) > 0) {
+		upgradedManifest = {
+			...baseManifest,
+			permissions: [...new Set([...baseManifest.permissions, ...upgradeResult.extraScopes!])].filter((s) => Object.hasOwn(newSurface.scopes, s)),
+		};
+	}
+	const staged: StagedUpdate = {
+		title: installed.title,
+		source: installed.source,
+		manifest: upgradedManifest,
+		specHash: installed.specHash,
+		build: upgradeResult.build,
+		verification: upgradeResult.verification,
+		buildSource: installed.buildSource ?? 'bundle',
+		...(installed.offer ? { offer: installed.offer } : {}),
+		stagedAt: new Date().toISOString(),
+		reason: 'surface-upgrade',
+		surfaceSnapshot: newSurface,
+	};
+	await withStateLock(async (tx) => {
+		const latest = incognito
+			? await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {})
+			: await tx.readLocal<Record<string, Installed>>('customizations', {});
+		const current = Object.hasOwn(latest, installed.id) ? latest[installed.id] : undefined;
+		if (!current || current.specHash !== installed.specHash) {
+			return;
+		}
+		if (incognito) {
+			await tx.writeSession('incognitoCustomizations', { ...latest, [installed.id]: { ...current, staged } });
+		} else {
+			await tx.writeLocal('customizations', { ...latest, [installed.id]: { ...current, staged } });
+		}
+	});
+	return { staged: true, outcome: upgradeResult.outcome };
 }
 
 async function checkSiteUpdate(message: Extract<OptionsMessage, { type: 'check-site-update' }>): Promise<CheckSiteUpdateReply> {
@@ -3512,20 +4453,80 @@ async function checkSiteUpdate(message: Extract<OptionsMessage, { type: 'check-s
 		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
 	}
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
-	const origin = siteOriginOf(installed);
+	const origin = untrustedOriginOf(installed);
 	if (!origin || !installed.offer) {
 		throw new Error('Only site-offered customizations with a recorded offer link can be checked for updates.');
 	}
-	const surface = await browserSurface();
+	const isApp = isAppFrom(installed.from);
+	let surface: Surface | undefined;
+	let appBasePath: string | undefined;
+	if (isApp) {
+		const siteMap = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+		const storedSite = Object.hasOwn(siteMap, origin) ? siteMap[origin] : undefined;
+		if (!storedSite) {
+			throw new OfferError('offer-invalid-spec', 'The site-declared app surface for this origin is no longer stored.');
+		}
+		appBasePath = storedSite.basePath;
+		const discovered = await discoverUpdatedSiteSurface(storedSite, incognito);
+		if (discovered !== 'up-to-date' && discovered !== 'needs-visit') {
+			const newSurface = discovered.validated.surface;
+			const nowIso = new Date().toISOString();
+			await recordSurfaceHistory([storedSite.surface, newSurface]);
+			await withStateLock(async (tx) => {
+				const currentSites = incognito
+					? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+					: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+				const currentEntry = Object.hasOwn(currentSites, origin) ? currentSites[origin] : undefined;
+				if (!currentEntry) {
+					return;
+				}
+				const nextEntry: StoredSiteSurface = {
+					...currentEntry,
+					pendingUpdate: {
+						surface: newSurface,
+						url: discovered.url,
+						integrity: discovered.integrity,
+						title: discovered.validated.title,
+						detectedAt: nowIso,
+					},
+					updatedAt: nowIso,
+				};
+				if (incognito) {
+					await tx.writeSession('incognitoSiteSurfaces', { ...currentSites, [origin]: nextEntry });
+				} else {
+					await tx.writeLocal('siteSurfaces', { ...currentSites, [origin]: nextEntry });
+				}
+			});
+			const migrated = await stageAppSurfaceMigration(installed, storedSite.surface, newSurface, incognito);
+			if (migrated.staged) {
+				return {
+					status: 'staged',
+					message: `App surface updated to ${newSurface.hostVersion} and migrated locally. Review and click Approve update.`,
+					id: installed.id,
+					title: installed.title,
+					cached: false,
+				};
+			}
+		}
+		surface = storedSite.surface;
+	} else {
+		surface = await browserSurface();
+	}
 	if (!surface) {
-		throw new OfferError('offer-invalid-spec', 'This extension has no browser surface.');
+		throw new OfferError('offer-invalid-spec', 'This extension has no matching surface.');
 	}
 
 	// Tier 1: inspect open tabs on `origin` matching the same incognito mode (zero <all_urls>).
 	if (typeof browser.tabs?.query === 'function') {
 		const allTabs = await browser.tabs.query({});
 		const matchingTabs = allTabs
-			.filter((t) => typeof t.id === 'number' && parseWebOrigin(t.url) === origin && Boolean(t.incognito) === incognito)
+			.filter(
+				(t) =>
+					typeof t.id === 'number' &&
+					typeof t.url === 'string' &&
+					(appBasePath ? exactOriginMatches(origin, t.url, appBasePath) : parseWebOrigin(t.url) === origin) &&
+					Boolean(t.incognito) === incognito,
+			)
 			.sort((a, b) => {
 				const aExact = stripFragment(a.url!) === installed.offer!.pageUrl ? 1 : 0;
 				const bExact = stripFragment(b.url!) === installed.offer!.pageUrl ? 1 : 0;
@@ -3540,11 +4541,16 @@ async function checkSiteUpdate(message: Extract<OptionsMessage, { type: 'check-s
 			if (readResult.status !== 'ok') {
 				continue;
 			}
-			const normalized = normalizeOfferLinks(readResult.links, readResult.href).filter((o) => !o.error);
+			if (appBasePath && !exactOriginMatches(origin, readResult.href, appBasePath)) {
+				continue;
+			}
+			const normalized = normalizeOfferLinks(readResult.links, readResult.href).filter(
+				(o) => !o.error && (!appBasePath || exactOriginMatches(origin, o.url, appBasePath)),
+			);
 			const link =
 				normalized.find((o) => o.kind === installed.offer!.kind && o.url === installed.offer!.url) ??
 				normalized.find((o) => o.kind === installed.offer!.kind);
-			if (!link) {
+			if (!link || (link.kind !== 'spec' && link.kind !== 'bundle')) {
 				continue;
 			}
 			if (link.url === installed.offer.url && link.integrity === installed.offer.integrity) {
@@ -3573,7 +4579,7 @@ async function checkSiteUpdate(message: Extract<OptionsMessage, { type: 'check-s
 			const newOffer: SiteOfferRef = { kind: link.kind, url: link.url, integrity: link.integrity, ...(pageUrl ? { pageUrl } : {}) };
 
 			if (link.kind === 'bundle') {
-				const verified = await verifySiteBundle(text, surface, (build, spec) => verifyChromeBuild(build, spec, surface));
+				const verified = await verifySiteBundle(text, surface, (build, spec) => verifyBuildForSurface(build, spec, surface));
 				if (verified.spec.manifest.id !== installed.manifest.id) {
 					throw new OfferError('offer-invalid-bundle', 'The offered update has a different customization ID.');
 				}
@@ -3698,8 +4704,9 @@ function expandRenames(initial: Iterable<string>, migrations: Migration[] | unde
  */
 function allowedViewerScopes(spec: Spec, previousBuild: Build, fromSurface: Surface, targetSurface: Surface): Set<string> {
 	const allowed = expandRenames(spec.manifest.permissions, targetSurface.migrations, 'scope');
-	const prevCaps = chromeA2UIFormat.handles(previousBuild)
-		? extractRefs(previousBuild, fromSurface, chromeA2UIFormat).capabilities
+	const fromFormat = extensionA2UIFormat(fromSurface.host);
+	const prevCaps = fromFormat.handles(previousBuild)
+		? extractRefs(previousBuild, fromSurface, fromFormat).capabilities
 		: (previousBuild.refs?.capabilities ?? []);
 	const allowedCaps = expandRenames(prevCaps, targetSurface.migrations, 'capability');
 	for (const cap of allowedCaps) {
@@ -3757,9 +4764,9 @@ async function upgradeCustomization(
 		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
 	}
 	const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
-	const origin = siteOriginOf(installed);
-	const isSite = Boolean(origin) || isSiteFrom(installed.from);
-	if (isSite && policy.disableSiteOffers) {
+	const origin = untrustedOriginOf(installed);
+	const isUntrusted = Boolean(origin) || isUntrustedFrom(installed.from);
+	if (isUntrusted && policy.disableSiteOffers) {
 		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 	}
 	if (installed.from === PACKAGED) {
@@ -3777,9 +4784,13 @@ async function upgradeCustomization(
 	}
 
 	const targetSurface = await targetSurfaceFor(installed);
-	if (!targetSurface || targetSurface.host !== CHROME) {
-		throw new Error('In-browser upgrades are only available for browser (host: chrome) customizations.');
+	if (!targetSurface || (targetSurface.host !== CHROME && targetSurface.host !== HOST)) {
+		throw new Error('In-browser upgrades are only available for browser (host: chrome) or site-declared app (host: browser) customizations.');
 	}
+	if (targetSurface.host === HOST && !isAppFrom(installed.from)) {
+		throw new Error('In-browser upgrades are only available for browser (host: chrome) or site-declared app (host: browser) customizations.');
+	}
+	const format = extensionA2UIFormat(targetSurface.host);
 	const surfaceHistory = await read<Record<string, Surface>>('surfaceHistory', {});
 	const fromSurface =
 		installed.surfaceSnapshot ??
@@ -3797,9 +4808,22 @@ async function upgradeCustomization(
 		specValidation.spec.manifest.host !== targetSurface.host ||
 		(await hashSpec(installed.source)) !== installed.specHash
 	) {
-		throw new Error('The stored spec no longer validates against this browser surface.');
+		throw new Error('The stored spec no longer validates against this surface.');
 	}
 	const spec = specValidation.spec;
+
+	const validateUntrustedSlot = (candidate: Build): void => {
+		if (targetSurface.host === CHROME) {
+			if (candidate.mount?.slot !== 'side-panel') {
+				throw new OfferError('offer-invalid-bundle', 'Site-offered builds must mount in the side-panel slot.');
+			}
+		} else {
+			const slot = candidate.mount?.slot;
+			if (typeof slot !== 'string' || !Object.hasOwn(targetSurface.slots, slot) || targetSurface.slots[slot]!.kind !== 'extension') {
+				throw new OfferError('offer-invalid-bundle', 'Site-declared app builds must mount in a declared extension slot.');
+			}
+		}
+	};
 
 	let submittedBuild: Build | undefined;
 	if (rawBundle !== undefined) {
@@ -3821,7 +4845,7 @@ async function upgradeCustomization(
 			(entry) => typeof entry === 'object' && entry !== null && typeof entry.build === 'object' && entry.build !== null && entry.build.surface?.hash === targetSurface.hash,
 		);
 		if (!matching) {
-			throw new OfferError('offer-invalid-bundle', 'The upgraded bundle has no build for the current browser surface.');
+			throw new OfferError('offer-invalid-bundle', 'The upgraded bundle has no build for the current surface.');
 		}
 		submittedBuild = matching.build;
 		if (
@@ -3837,7 +4861,7 @@ async function upgradeCustomization(
 		) {
 			throw new OfferError('offer-invalid-bundle', 'The upgraded build is not a valid build.');
 		}
-		if (!chromeA2UIFormat.handles(submittedBuild)) {
+		if (!format.handles(submittedBuild)) {
 			throw new OfferError('offer-invalid-bundle', 'The upgraded build uses an unsupported UI format.');
 		}
 		if (
@@ -3846,16 +4870,14 @@ async function upgradeCustomization(
 		) {
 			throw new OfferError('offer-invalid-bundle', 'The upgraded build has invalid triggers.');
 		}
-		if (isSite) {
-			if (submittedBuild.mount.slot !== 'side-panel') {
-				throw new OfferError('offer-invalid-bundle', 'Site-offered builds must mount in the side-panel slot.');
-			}
+		if (isUntrusted) {
+			validateUntrustedSlot(submittedBuild);
 			if (submittedBuild.triggers && Object.keys(submittedBuild.triggers).length > 0) {
 				throw new OfferError('offer-invalid-bundle', 'Site-offered customizations cannot run triggers.');
 			}
 			checkSiteBuildBounds(submittedBuild);
 		}
-		if (chromeA2UIFormat.outdated?.(submittedBuild)) {
+		if (format.outdated?.(submittedBuild)) {
 			throw new OfferError('offer-invalid-bundle', 'The upgraded build still uses an outdated UI format.');
 		}
 		// ADR 0019: frozen checks MUST stay byte-for-byte identical when upgrading an existing build.
@@ -3864,7 +4886,7 @@ async function upgradeCustomization(
 		}
 		// Unconditionally block viewer or trigger scope smuggling on both unchanged and changed surfaces.
 		const allowedViewer = allowedViewerScopes(spec, installed.build, fromSurface, targetSurface);
-		const submittedViewerScopes = extractRefs(submittedBuild, targetSurface, chromeA2UIFormat).scopes;
+		const submittedViewerScopes = extractRefs(submittedBuild, targetSurface, format).scopes;
 		if (submittedViewerScopes.some((scope) => !allowedViewer.has(scope))) {
 			throw new OfferError('offer-invalid-bundle', 'Upgraded build requests permissions not in the spec.');
 		}
@@ -3894,7 +4916,6 @@ async function upgradeCustomization(
 
 	const wasApproved = installed.grant !== null;
 	const effectiveGrant = installed.grant ?? [...spec.manifest.permissions];
-	const format = chromeA2UIFormat;
 	const upgradeResult = await upgradeBuild({
 		build: installed.build,
 		spec,
@@ -3905,20 +4926,17 @@ async function upgradeCustomization(
 		to: targetSurface,
 		format,
 		verify: async (candidate, grant, triggerGrant) => {
-			if (isSite) {
-				if (candidate.mount?.slot !== 'side-panel') {
-					throw new OfferError('offer-invalid-bundle', 'Site-offered builds must mount in the side-panel slot.');
-				}
+			if (isUntrusted) {
+				validateUntrustedSlot(candidate);
 				if (candidate.triggers && Object.keys(candidate.triggers).length > 0) {
 					throw new OfferError('offer-invalid-bundle', 'Site-offered customizations cannot run triggers.');
 				}
 				checkSiteBuildBounds(candidate);
 			}
-			const [verification] = await verifyInChrome([{ build: candidate, spec, surface: targetSurface }], {
+			return verifyBuildForSurface(candidate, spec, targetSurface, {
 				grant,
 				...(triggerGrant ? { triggerGrant } : {}),
 			});
-			return verification!;
 		},
 		...(submittedBuild ? { regenerate: async () => submittedBuild } : {}),
 	});
@@ -3944,7 +4962,7 @@ async function upgradeCustomization(
 
 	// Re-check policy & safe mode before committing.
 	const policyAfter = await readManagedPolicy();
-	if (isSite && policyAfter.disableSiteOffers) {
+	if (isUntrusted && policyAfter.disableSiteOffers) {
 		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 	}
 	if (policyAfter.safeMode || (await read('safeMode', false))) {
@@ -3998,7 +5016,7 @@ async function upgradeCustomization(
 		const localSafeMode = await tx.readLocal('safeMode', false);
 		const livePolicy = await readManagedPolicy();
 		const rawCurrent = Object.hasOwn(latest, installed.id) ? latest[installed.id] : undefined;
-		const currentIsSite = isSite || Boolean(rawCurrent && (isSiteFrom(rawCurrent.from) || rawCurrent.origin !== undefined));
+		const currentIsSite = isUntrusted || Boolean(rawCurrent && (isUntrustedFrom(rawCurrent.from) || rawCurrent.origin !== undefined));
 		if (currentIsSite && livePolicy.disableSiteOffers) {
 			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 		}
@@ -4069,7 +5087,7 @@ async function upgradeCustomization(
 			}
 		}
 
-		if (isSite && !incognito && installed.buildSource === 'compiled' && upgradeResult.outcome === 'regenerated') {
+		if (isUntrusted && !incognito && installed.buildSource === 'compiled' && upgradeResult.outcome === 'regenerated') {
 			const key = buildCacheKey(installed.specHash, targetSurface.hash ?? '');
 			const currentCache = await tx.readLocal<Record<string, CachedBuild>>('buildCache', {});
 			const cachePolicy = await readManagedPolicy();
@@ -4081,6 +5099,10 @@ async function upgradeCustomization(
 			}
 		}
 	});
+
+	if (isAppFrom(installed.from) && origin && !shouldStage) {
+		void notifyOriginTabsMountsChanged(origin).catch(() => {});
+	}
 
 	return {
 		outcome: upgradeResult.outcome,
@@ -4095,9 +5117,299 @@ async function upgradeCustomization(
 	};
 }
 
+async function formatListedSiteSurface(entry: StoredSiteSurface): Promise<ListedSiteSurface> {
+	return {
+		origin: entry.origin,
+		title: entry.title,
+		url: entry.url,
+		integrity: entry.integrity,
+		hash: entry.surface.hash ?? '',
+		hostVersion: entry.surface.hostVersion,
+		...(entry.basePath ? { basePath: entry.basePath } : {}),
+		enabled: entry.enabled,
+		hasHostPermission: await hasOriginPermission(entry.origin),
+		loopback: isLoopbackOrigin(entry.origin),
+		...(entry.incognito ? { incognito: true } : {}),
+		slots: Object.entries(entry.surface.slots).map(([id, slot]) => ({ id, title: slot.title })),
+		capabilitiesCount: Object.keys(entry.surface.capabilities).length,
+		scopesCount: Object.keys(entry.surface.scopes).length,
+		addedAt: entry.addedAt,
+		updatedAt: entry.updatedAt,
+		...(entry.pendingUpdate
+			? {
+					pendingUpdate: {
+						hash: entry.pendingUpdate.surface.hash ?? '',
+						hostVersion: entry.pendingUpdate.surface.hostVersion,
+						title: entry.pendingUpdate.title,
+						url: entry.pendingUpdate.url,
+						integrity: entry.pendingUpdate.integrity,
+						detectedAt: entry.pendingUpdate.detectedAt,
+					},
+				}
+			: {}),
+	};
+}
+
+async function listSiteSurfaces(): Promise<ListedSiteSurface[]> {
+	const [localMap, incMap] = await Promise.all([localSiteSurfaces(), incognitoSiteSurfaces()]);
+	const all = [...Object.values(localMap), ...Object.values(incMap)];
+	return Promise.all(all.map(formatListedSiteSurface));
+}
+
+async function setSiteSurfaceEnabled(
+	origin: string,
+	enabled: boolean,
+	options: { expectedHash?: string; incognito?: boolean } = {},
+): Promise<ListedSiteSurface> {
+	if (typeof origin !== 'string' || !isSafeRecordKey(origin) || !isTrustworthyOrigin(origin)) {
+		throw new SiteSurfaceError('surface-invalid', 'Invalid site origin.');
+	}
+	if (enabled) {
+		const policy = await readManagedPolicy();
+		if (policy.disableSiteOffers) {
+			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+		}
+		if (!(await hasOriginPermission(origin))) {
+			throw new Error(`Host permission for ${origin} was not granted.`);
+		}
+	}
+	const incognito = options.incognito === true;
+	let updatedEntry: StoredSiteSurface | undefined;
+	await withStateLock(async (tx) => {
+		const map = incognito
+			? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+			: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+		const existing = Object.hasOwn(map, origin) ? map[origin] : undefined;
+		if (!existing) {
+			throw new Error(`No stored app surface for ${origin}.`);
+		}
+		if (options.expectedHash !== undefined && existing.surface.hash !== options.expectedHash) {
+			throw new Error('This app surface changed while the page was open. Reload and review it before enabling.');
+		}
+		updatedEntry = { ...existing, enabled, updatedAt: new Date().toISOString() };
+		if (incognito) {
+			await tx.writeSession('incognitoSiteSurfaces', { ...map, [origin]: updatedEntry });
+		} else {
+			await tx.writeLocal('siteSurfaces', { ...map, [origin]: updatedEntry });
+		}
+	});
+	await syncDynamicContentScripts();
+	if (enabled) {
+		await injectAndNotifyOriginTabs(origin, updatedEntry!.basePath);
+	} else {
+		await notifyOriginTabsMountsChanged(origin);
+	}
+	return formatListedSiteSurface(updatedEntry!);
+}
+
+async function removeSiteSurface(origin: string, incognito = false): Promise<null> {
+	if (typeof origin !== 'string' || !isSafeRecordKey(origin)) {
+		throw new SiteSurfaceError('surface-invalid', 'Invalid site origin.');
+	}
+	await withStateLock(async (tx) => {
+		const map = incognito
+			? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+			: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+		if (!Object.hasOwn(map, origin)) {
+			return;
+		}
+		const { [origin]: _removed, ...rest } = map;
+		if (incognito) {
+			await tx.writeSession('incognitoSiteSurfaces', rest);
+		} else {
+			await tx.writeLocal('siteSurfaces', rest);
+		}
+	});
+	await syncDynamicContentScripts();
+	await notifyOriginTabsMountsChanged(origin);
+	// Best-effort revoke optional host permission only if not statically required or shared by another enabled surface.
+	if (typeof browser.permissions?.remove === 'function') {
+		try {
+			const pattern = originPermissionPattern(origin);
+			const manifest = typeof browser.runtime?.getManifest === 'function' ? browser.runtime.getManifest() : undefined;
+			const staticHosts = new Set<string>(Array.isArray(manifest?.host_permissions) ? manifest.host_permissions : []);
+			const [localMap, incMap] = await Promise.all([localSiteSurfaces(), incognitoSiteSurfaces()]);
+			const stillUsed = [...Object.values(localMap), ...Object.values(incMap)].some((s) => {
+				try {
+					return s.enabled && originPermissionPattern(s.origin) === pattern;
+				} catch {
+					return false;
+				}
+			});
+			if (!staticHosts.has(pattern) && !stillUsed) {
+				await browser.permissions.remove({ origins: [pattern] });
+			}
+		} catch {
+			// Never fail removal if the browser refuses revoking a static or already-removed permission.
+		}
+	}
+	return null;
+}
+
+async function checkSiteSurfaceUpdate(origin: string, incognito = false): Promise<CheckSiteSurfaceUpdateReply> {
+	const policy = await readManagedPolicy();
+	if (policy.disableSiteOffers) {
+		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+	}
+	if (policy.safeMode || (await read('safeMode', false))) {
+		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
+	}
+	if (typeof origin !== 'string' || !isSafeRecordKey(origin)) {
+		throw new SiteSurfaceError('surface-invalid', 'Invalid site origin.');
+	}
+	const map = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+	const entry = Object.hasOwn(map, origin) ? map[origin] : undefined;
+	if (!entry) {
+		throw new Error(`No stored app surface for ${origin}.`);
+	}
+	const discovered = await discoverUpdatedSiteSurface(entry, incognito);
+	if (discovered === 'up-to-date') {
+		return { status: 'up-to-date', message: `App surface for ${origin} is up to date.` };
+	}
+	if (discovered === 'needs-visit') {
+		return { status: 'needs-visit', message: `Open ${origin} in a tab and click the Graft toolbar button to check for surface updates.` };
+	}
+	const newSurface = discovered.validated.surface;
+	const nowIso = new Date().toISOString();
+	await recordSurfaceHistory([entry.surface, newSurface]);
+	await withStateLock(async (tx) => {
+		const current = incognito
+			? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+			: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+		const existing = Object.hasOwn(current, origin) ? current[origin] : undefined;
+		if (!existing) {
+			return;
+		}
+		const nextEntry: StoredSiteSurface = {
+			...existing,
+			pendingUpdate: {
+				surface: newSurface,
+				url: discovered.url,
+				integrity: discovered.integrity,
+				title: discovered.validated.title,
+				detectedAt: nowIso,
+			},
+			updatedAt: nowIso,
+		};
+		if (incognito) {
+			await tx.writeSession('incognitoSiteSurfaces', { ...current, [origin]: nextEntry });
+		} else {
+			await tx.writeLocal('siteSurfaces', { ...current, [origin]: nextEntry });
+		}
+	});
+	const pool = incognito ? await incognitoStored() : await localStored();
+	const matchingApps = Object.values(pool).filter((item) => appOriginOf(item) === origin);
+	const stagedIds: string[] = [];
+	const upgradedIds: string[] = [];
+	for (const item of matchingApps) {
+		const res = await stageAppSurfaceMigration(item, entry.surface, newSurface, incognito);
+		if (res.staged) {
+			stagedIds.push(item.id);
+			upgradedIds.push(item.id);
+		}
+	}
+	return {
+		status: 'updated',
+		message:
+			stagedIds.length > 0
+				? `Detected surface ${newSurface.hostVersion} and staged ${stagedIds.length} migrated customization(s) below. Click Approve update to promote.`
+				: `Detected updated surface ${newSurface.hostVersion}. Click Apply update to activate it.`,
+		hash: discovered.validated.hash,
+		hostVersion: newSurface.hostVersion,
+		upgradedIds,
+		stagedIds,
+	};
+}
+
+async function applySiteSurfaceUpdate(origin: string, expectedHash?: string, incognito = false): Promise<ListedSiteSurface> {
+	const policy = await readManagedPolicy();
+	if (policy.disableSiteOffers) {
+		throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+	}
+	if (policy.safeMode || (await read('safeMode', false))) {
+		throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
+	}
+	if (typeof origin !== 'string' || !isSafeRecordKey(origin)) {
+		throw new SiteSurfaceError('surface-invalid', 'Invalid site origin.');
+	}
+	let updatedEntry: StoredSiteSurface | undefined;
+	await withStateLock(async (tx) => {
+		const livePolicy = await readManagedPolicy();
+		const localSafe = await tx.readLocal('safeMode', false);
+		if (livePolicy.disableSiteOffers) {
+			throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
+		}
+		if (livePolicy.safeMode || localSafe) {
+			throw new OfferError('offer-safe-mode', SAFE_MODE_REASON);
+		}
+		const map = incognito
+			? await tx.readSession<Record<string, StoredSiteSurface>>('incognitoSiteSurfaces', {})
+			: await tx.readLocal<Record<string, StoredSiteSurface>>('siteSurfaces', {});
+		const existing = Object.hasOwn(map, origin) ? map[origin] : undefined;
+		if (!existing?.pendingUpdate) {
+			throw new Error(`There is no pending surface update for ${origin}.`);
+		}
+		if (expectedHash !== undefined && existing.pendingUpdate.surface.hash !== expectedHash) {
+			throw new Error('The pending surface update changed while the page was open. Reload and try again.');
+		}
+		const pending = existing.pendingUpdate;
+		const nextBasePath = appModel(pending.surface).app.basePath;
+		updatedEntry = {
+			...existing,
+			title: pending.title,
+			url: pending.url,
+			integrity: pending.integrity,
+			surface: pending.surface,
+			previousHash: existing.surface.hash,
+			...(nextBasePath !== undefined ? { basePath: nextBasePath } : {}),
+			updatedAt: new Date().toISOString(),
+		};
+		if (nextBasePath === undefined) {
+			delete updatedEntry.basePath;
+		}
+		delete updatedEntry.pendingUpdate;
+		if (incognito) {
+			await tx.writeSession('incognitoSiteSurfaces', { ...map, [origin]: updatedEntry });
+		} else {
+			await tx.writeLocal('siteSurfaces', { ...map, [origin]: updatedEntry });
+		}
+	});
+	await recordSurfaceHistory([updatedEntry!.surface]);
+	await syncDynamicContentScripts();
+	if (updatedEntry!.enabled && (await hasOriginPermission(origin))) {
+		await injectAndNotifyOriginTabs(origin, updatedEntry!.basePath);
+	}
+	return formatListedSiteSurface(updatedEntry!);
+}
+
 const optionsHandlers: OptionsHandlers = {
 	list: () => listed(),
-	surfaces: async () => (await loadPackaged()).surfaces,
+	surfaces: async () => {
+		const [{ surfaces }, localSites, incSites] = await Promise.all([loadPackaged(), localSiteSurfaces(), incognitoSiteSurfaces()]);
+		const seen = new Set<string>();
+		const out: Surface[] = [];
+		const siteCandidates: Surface[] = [];
+		for (const entry of [...Object.values(localSites), ...Object.values(incSites)]) {
+			siteCandidates.push(entry.surface);
+			if (entry.pendingUpdate?.surface) {
+				siteCandidates.push(entry.pendingUpdate.surface);
+			}
+		}
+		for (const s of [...surfaces, ...siteCandidates]) {
+			const key = s.hash ?? JSON.stringify(s);
+			if (!seen.has(key)) {
+				seen.add(key);
+				out.push(s);
+			}
+		}
+		return out;
+	},
+	'site-surfaces': () => listSiteSurfaces(),
+	'enable-site-surface': (message) => setSiteSurfaceEnabled(message.origin, true, { expectedHash: message.expectedHash, incognito: message.incognito }),
+	'disable-site-surface': (message) => setSiteSurfaceEnabled(message.origin, false, { incognito: message.incognito }),
+	'remove-site-surface': (message) => removeSiteSurface(message.origin, Boolean(message.incognito)),
+	'check-site-surface-update': (message) => checkSiteSurfaceUpdate(message.origin, Boolean(message.incognito)),
+	'apply-site-surface-update': (message) => applySiteSurfaceUpdate(message.origin, message.expectedHash, Boolean(message.incognito)),
 	'install-bundle': (message) => installUserBundle(message.bundle),
 	remove: async (message) => {
 		await removeUserCustomization(message.id, message.incognito);
@@ -4146,6 +5458,7 @@ const optionsHandlers: OptionsHandlers = {
 			}
 			await localStorageBackend.set({ safeMode: on });
 		});
+		void notifyOriginTabsMountsChanged().catch(() => {});
 		return null;
 	},
 	'pause-all': async (message) => {
@@ -4193,11 +5506,11 @@ const optionsHandlers: OptionsHandlers = {
 		const rawIncognito = message.incognito;
 		const on = message.on === true;
 		const { installed, incognito } = await requireInstalled(rawId, rawIncognito);
-		const origin = siteOriginOf(installed);
-		const isSite = Boolean(origin) || isSiteFrom(installed.from);
+		const origin = untrustedOriginOf(installed);
+		const isUntrusted = Boolean(origin) || isUntrustedFrom(installed.from);
 		if (on) {
 			const policy = await readManagedPolicy();
-			if (isSite && policy.disableSiteOffers) {
+			if (isUntrusted && policy.disableSiteOffers) {
 				throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 			}
 			const surface = await surfaceOf(installed);
@@ -4213,7 +5526,7 @@ const optionsHandlers: OptionsHandlers = {
 			}
 			// Re-check managed policy after async unverified() before acquiring withStateLock.
 			const policyAfter = await readManagedPolicy();
-			if (isSite && policyAfter.disableSiteOffers) {
+			if (isUntrusted && policyAfter.disableSiteOffers) {
 				throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 			}
 			if (policyAfter.safeMode) {
@@ -4236,7 +5549,7 @@ const optionsHandlers: OptionsHandlers = {
 			const localSafeMode = await tx.readLocal('safeMode', false);
 			const livePolicy = await readManagedPolicy();
 			const rawCurrent = Object.hasOwn(latest, installed.id) ? latest[installed.id] : undefined;
-			const currentIsSite = isSite || Boolean(rawCurrent && (isSiteFrom(rawCurrent.from) || rawCurrent.origin !== undefined));
+			const currentIsSite = isUntrusted || Boolean(rawCurrent && (isUntrustedFrom(rawCurrent.from) || rawCurrent.origin !== undefined));
 			if (currentIsSite && livePolicy.disableSiteOffers) {
 				throw new OfferError('offer-policy-disabled', POLICY_SITE_OFFERS_REASON);
 			}
@@ -4268,6 +5581,18 @@ const optionsHandlers: OptionsHandlers = {
 				await tx.writeLocal('previews', { ...rest, [installed.id]: entry });
 			}
 		});
+		const appOrigin = appOriginOf(installed);
+		if (appOrigin) {
+			if (on) {
+				const siteMap = incognito ? await incognitoSiteSurfaces() : await localSiteSurfaces();
+				const entry = Object.hasOwn(siteMap, appOrigin) ? siteMap[appOrigin] : undefined;
+				if (entry?.enabled) {
+					await injectAndNotifyOriginTabs(appOrigin, entry.basePath);
+				}
+			} else {
+				void notifyOriginTabsMountsChanged(appOrigin).catch(() => {});
+			}
+		}
 		return null;
 	},
 	approve: (message, now) => approveOrRevoke('approve', message, now),
@@ -4322,7 +5647,7 @@ const optionsHandlers: OptionsHandlers = {
 	'get-customization-source': async (message): Promise<CustomizationSourceReply> => {
 		const { installed } = await requireInstalled(message.id, message.incognito);
 		const surface = await targetSurfaceFor(installed);
-		const origin = siteOriginOf(installed);
+		const origin = untrustedOriginOf(installed);
 		const parsed = validateSpec(installed.source).spec;
 		return {
 			id: installed.id,
@@ -4331,6 +5656,8 @@ const optionsHandlers: OptionsHandlers = {
 			specHash: installed.specHash,
 			...(installed.verification.build ? { buildHash: installed.verification.build } : {}),
 			...(origin ? { origin } : {}),
+			host: installed.manifest.host === HOST ? HOST : CHROME,
+			...(surface?.hash ? { surfaceHash: surface.hash } : {}),
 			...(installed.buildSource ? { buildSource: installed.buildSource } : {}),
 			...(installed.incognito ? { incognito: true } : {}),
 			permissions: installed.manifest.permissions.map((scope) => ({ scope, title: surface?.scopes[scope]?.title ?? scope })),
@@ -4445,7 +5772,18 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 		if (!rawSenderTab || senderFrameId !== 0 || !senderUrl) {
 			throw new Error('Refused.');
 		}
-		return { ok: true, value: await fromContent(message as ContentMessage, senderUrl) };
+		const safeContentTab = snapshotSenderTab(rawSenderTab);
+		if (!safeContentTab) {
+			throw new Error('Refused.');
+		}
+		// In Chromium MV3, `sender.tab.url` tracks same-document `history.pushState` navigations on the
+		// top-level frame while `sender.url` may remain on the initial committed document URL.
+		const senderOrigin = parseWebOrigin(senderUrl);
+		const effectiveUrl =
+			senderOrigin && typeof safeContentTab.url === 'string' && sameOrigin(safeContentTab.url, senderOrigin)
+				? safeContentTab.url
+				: senderUrl;
+		return { ok: true, value: await fromContent(message as ContentMessage, effectiveUrl, Boolean(safeContentTab.incognito)) };
 	} catch (error) {
 		return {
 			ok: false,
@@ -4522,6 +5860,9 @@ if (typeof browser.sidePanel?.open === 'function') {
 	stored,
 	store,
 	incognitoStored,
+	localSiteSurfaces,
+	incognitoSiteSurfaces,
+	syncDynamicContentScripts,
 	installPackaged,
 	installUserBundle,
 	collectOfferLinks,

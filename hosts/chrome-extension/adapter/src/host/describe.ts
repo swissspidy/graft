@@ -144,6 +144,67 @@ function describeTaskletFixtures(fixtures: Record<string, unknown>): string | un
 	return parts.length > 0 ? list(parts) : undefined;
 }
 
+function describeContractFixtures(fixtures: Record<string, unknown>): string | undefined {
+	const parts: string[] = [];
+	if (Array.isArray(fixtures.users)) {
+		for (const user of (fixtures.users as unknown[]).filter(isRecord)) {
+			const role = typeof user.role === 'string' && user.role !== '' ? user.role : 'user';
+			const alias = typeof user.as === 'string' ? user.as : String(user.as ?? '');
+			parts.push(`${article(role)} ${role} "${alias}"`);
+		}
+	}
+	if (isRecord(fixtures.responses)) {
+		const caps = Object.keys(fixtures.responses);
+		if (caps.length > 0) {
+			parts.push(`fixture responses for ${list(caps.map((c) => `"${c}"`))}`);
+		}
+	}
+	for (const [key, value] of Object.entries(fixtures)) {
+		if (['users', 'tasks', 'slots', 'slot', 'instances', 'responses', 'errors', 'mutations'].includes(key)) {
+			continue;
+		}
+		if (Array.isArray(value)) {
+			const items = value.filter(isRecord);
+			if (items.length === 0) {
+				parts.push(`no ${key}`);
+			} else {
+				parts.push(`${items.length} ${key}`);
+			}
+		}
+	}
+	return parts.length > 0 ? list(parts) : undefined;
+}
+
+function describeContractAssertion(kind: string, expected: unknown): string | undefined {
+	if (kind === 'called') {
+		if (typeof expected === 'string') {
+			return `"${expected}" was called`;
+		}
+		if (isRecord(expected) && typeof expected.capability === 'string') {
+			return `"${expected.capability}" was called`;
+		}
+	}
+	if (kind === 'not_called' || kind === 'notCalled') {
+		if (typeof expected === 'string') {
+			return `"${expected}" was not called`;
+		}
+		if (isRecord(expected) && typeof expected.capability === 'string') {
+			return `"${expected.capability}" was not called`;
+		}
+	}
+	if (kind === 'mutations' && Array.isArray(expected)) {
+		const names = expected.map((entry) => (typeof entry === 'string' ? `"${entry}"` : isRecord(entry) && typeof entry.capability === 'string' ? `"${entry.capability}"` : 'a write'));
+		return names.length === 0 ? 'no writes were made' : `writes ${list(names)} were made`;
+	}
+	if (kind === 'calls' && typeof expected === 'number') {
+		return `${expected} ${expected === 1 ? 'call was' : 'calls were'} made`;
+	}
+	if (isRecord(expected) && typeof expected.title === 'string' && typeof expected.status === 'string') {
+		return `the ${kind} "${expected.title}" is ${expected.status}`;
+	}
+	return undefined;
+}
+
 export const chromeDescribers: CheckDescribers = {
 	fixtures(fixtures) {
 		return isRecord(fixtures) ? describeChromeFixtures(fixtures) : undefined;
@@ -168,19 +229,22 @@ export const describers: CheckDescribers = {
 		) {
 			return describeChromeFixtures(fixtures);
 		}
-		return describeTaskletFixtures(fixtures);
+		if (Array.isArray(fixtures.tasks)) {
+			return describeTaskletFixtures(fixtures);
+		}
+		return describeContractFixtures(fixtures) ?? describeTaskletFixtures(fixtures);
 	},
 	assertion(kind, expected) {
 		const chrome = describeChromeAssertion(kind, expected);
 		if (chrome !== undefined) {
 			return chrome;
 		}
-		if (kind !== 'task' || !isRecord(expected)) {
-			return undefined;
+		if (kind === 'task' && isRecord(expected)) {
+			const title = typeof expected.title === 'string' ? expected.title : String(expected.title ?? '');
+			const status = typeof expected.status === 'string' ? expected.status : String(expected.status ?? '');
+			return `the task "${title}" is ${status}`;
 		}
-		const title = typeof expected.title === 'string' ? expected.title : String(expected.title ?? '');
-		const status = typeof expected.status === 'string' ? expected.status : String(expected.status ?? '');
-		return `the task "${title}" is ${status}`;
+		return describeContractAssertion(kind, expected);
 	},
 };
 

@@ -1,16 +1,20 @@
 import { draftSpec, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
 import { isLoopbackOrigin, type StagedCompileIntent } from '../host/offers.ts';
+import { originPermissionPattern } from '../host/site-surfaces.ts';
+import { HOST } from '../host/surface.ts';
 import { mountClarifyingQuestions, type ClarifyingQuestionsHandle } from './clarify.ts';
-import { compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, listProviderModels, STARTER_SPEC } from './authoring.ts';
+import { compileAndVerifyBrowserSpec, compileAndVerifyChromeSpec, createBrowserModel, DEFAULT_MODELS, listProviderModels, STARTER_SPEC } from './authoring.ts';
 import type {
 	ActivityReply,
 	AuthoringConfig,
 	AuthoringProvider,
 	BuildCacheStats,
+	CheckSiteSurfaceUpdateReply,
 	CheckSiteUpdateReply,
 	CustomizationSourceReply,
 	Listed,
+	ListedSiteSurface,
 	ListedTrigger,
 	ManagedPolicy,
 	OptionsMessage,
@@ -175,6 +179,7 @@ const STAGED_REASON_LABELS: Record<NonNullable<Listed['staged']>['reason'], stri
 
 const openRebuildChoiceKeys = new Set<string>();
 const updateCheckFeedback = new Map<string, CheckSiteUpdateReply | { status: 'error'; message: string }>();
+const siteSurfaceFeedback = new Map<string, CheckSiteSurfaceUpdateReply | { status: 'error'; message: string }>();
 const loopbackPersistChoices = new Map<string, boolean>();
 let authoringSpecLoader: ((source: string, fromOrigin?: string) => void) | undefined;
 
@@ -193,6 +198,29 @@ function requestOptionalPermissionsInGesture(permissions: string[] | undefined):
 			.catch(() => ({ granted: false, denied: permissions }));
 	} catch {
 		return Promise.resolve({ granted: false, denied: permissions });
+	}
+}
+
+/**
+ * Requests MV3 optional host permission for an origin synchronously inside a
+ * click handler (before any `await`) so Chrome and Firefox preserve user activation.
+ */
+function requestHostPermissionInGesture(origin: string): Promise<boolean> {
+	if (typeof browser.permissions?.request !== 'function') {
+		return Promise.resolve(false);
+	}
+	let pattern: string;
+	try {
+		pattern = originPermissionPattern(origin);
+	} catch {
+		return Promise.resolve(false);
+	}
+	try {
+		return Promise.resolve(browser.permissions.request({ origins: [pattern] }))
+			.then((granted) => Boolean(granted))
+			.catch(() => false);
+	} catch {
+		return Promise.resolve(false);
 	}
 }
 
@@ -231,6 +259,7 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 	const incognito = job.mode === 'offer' ? job.intent.incognito : Boolean(job.source.incognito);
 	const permissions = job.mode === 'offer' ? job.intent.permissions : job.source.permissions;
 	const criteria = job.mode === 'offer' ? job.intent.criteria : job.source.criteria;
+	const targetHost = job.mode === 'offer' ? (job.intent.host ?? CHROME) : (job.source.host ?? CHROME);
 
 	const card = el('section', undefined, 'compile-offer-card');
 	card.dataset.mode = job.mode;
@@ -252,7 +281,7 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 		const badgeRow = el('div', undefined, 'row');
 		const badge = el('span', `From ${origin}`, 'origin-badge');
 		badge.dir = 'ltr';
-		badgeRow.append(badge, el('span', 'Side panel · limited to this site', 'pill'));
+		badgeRow.append(badge, el('span', targetHost === HOST ? 'App surface · scoped to this site' : 'Side panel · limited to this site', 'pill'));
 		if (incognito) {
 			badgeRow.append(el('span', 'Private window · session only', 'pill warn'));
 		}
@@ -382,24 +411,42 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 			if (!freshConfig.apiKey.trim()) {
 				throw new Error('Configure an AI provider API key under AI provider settings before building.');
 			}
-			const surface = await getChromeSurface();
+			const targetSurfaceHash = job.mode === 'offer' ? job.intent.surfaceHash : job.source.surfaceHash;
 			const model = createBrowserModel(freshConfig);
-			const result = await compileAndVerifyChromeSpec({
-				source: sourceText,
-				surface,
-				model,
-				untrusted: Boolean(origin),
-				...(job.mode === 'upgrade' ? { checks: job.source.checks, previous: job.source.previousBuild } : {}),
-				onEvent: (event) => {
-					if (event.type === 'request') {
-						statusLine.textContent = `Attempt ${event.attempt}: generating ${event.purpose}…`;
-					} else if (event.type === 'verified') {
-						statusLine.textContent = event.passed
-							? `Attempt ${event.attempt}: sandbox checks passed.`
-							: `Attempt ${event.attempt}: sandbox checks failed, retrying…`;
-					}
-				},
-			});
+			const onEvent = (event: { type: string; attempt?: number; purpose?: string; passed?: boolean }) => {
+				if (event.type === 'request') {
+					statusLine.textContent = `Attempt ${event.attempt}: generating ${event.purpose}…`;
+				} else if (event.type === 'verified') {
+					statusLine.textContent = event.passed
+						? `Attempt ${event.attempt}: sandbox checks passed.`
+						: `Attempt ${event.attempt}: sandbox checks failed, retrying…`;
+				}
+			};
+			const result =
+				targetHost === HOST
+					? await (async () => {
+							const allSurfaces = await send({ type: 'surfaces' });
+							const appSurf = allSurfaces.find((s) => s.host === HOST && (!targetSurfaceHash || s.hash === targetSurfaceHash));
+							if (!appSurf) {
+								throw new Error('The site-declared app surface is no longer available.');
+							}
+							return compileAndVerifyBrowserSpec({
+								source: sourceText,
+								surface: appSurf,
+								model,
+								untrusted: Boolean(origin),
+								...(job.mode === 'upgrade' ? { checks: job.source.checks, previous: job.source.previousBuild } : {}),
+								onEvent,
+							});
+						})()
+					: await compileAndVerifyChromeSpec({
+							source: sourceText,
+							surface: await getChromeSurface(),
+							model,
+							untrusted: Boolean(origin),
+							...(job.mode === 'upgrade' ? { checks: job.source.checks, previous: job.source.previousBuild } : {}),
+							onEvent,
+						});
 			if (!result.ok || !result.bundle) {
 				throw new Error(result.problems.join(' ') || 'Compilation or verification failed.');
 			}
@@ -567,6 +614,156 @@ function drawCriteriaList(criteriaList: Array<{ text: string; checks: string[] }
 	return criteria;
 }
 
+function drawSiteSurfaces(loaded: ListedSiteSurface[] | Error): void {
+	const root = document.getElementById('site-surfaces');
+	if (!root) {
+		return;
+	}
+	if (loaded instanceof Error) {
+		root.replaceChildren(el('p', `Could not load site-declared app surfaces: ${loaded.message}`, 'error'));
+		root.firstElementChild!.setAttribute('role', 'alert');
+		return;
+	}
+	if (loaded.length === 0) {
+		root.replaceChildren();
+		return;
+	}
+	const section = el('section', undefined, 'site-surfaces-section');
+	section.append(
+		el('h2', 'Site-declared app surfaces'),
+		el('p', 'Web apps that declared their own DOM anchors, API bindings, and roles. Enabling an app surface requests host permission for that site only.', 'muted'),
+	);
+	loaded.forEach((item, index) => {
+		const card = el('article', undefined, 'site-surface-card');
+		const domKey = `site-surface:${item.origin}${item.incognito ? ':incognito' : ''}`;
+		card.dataset.siteSurface = item.origin;
+		if (item.incognito) {
+			card.dataset.incognito = 'true';
+		}
+		const heading = el('h3', item.title);
+		heading.id = `site-surface-${index}`;
+		const badges = el('div', undefined, 'row');
+		const originBadge = el('span', item.origin, 'origin-badge');
+		originBadge.dir = 'ltr';
+		badges.append(originBadge, el('span', `v${item.hostVersion}`, 'pill'));
+		if (item.basePath) {
+			badges.append(el('span', `basePath ${item.basePath}`, 'pill'));
+		}
+		if (item.enabled && item.hasHostPermission) {
+			badges.append(el('span', 'Enabled', 'pill ok'));
+		} else if (!item.hasHostPermission) {
+			badges.append(el('span', 'Host permission required', 'pill warn'));
+		} else {
+			badges.append(el('span', 'Disabled', 'pill warn'));
+		}
+		if (item.incognito) {
+			badges.append(el('span', 'Private window · session only', 'pill warn'));
+		}
+		card.append(heading, badges);
+		const slotNames = item.slots.map((s) => `${s.title} (${s.id})`).join(', ');
+		card.append(
+			el(
+				'p',
+				`Slots: ${slotNames || 'none'}. ${item.capabilitiesCount} capabilities, ${item.scopesCount} scopes.`,
+				'muted',
+			),
+		);
+		if (item.loopback) {
+			const warn = el(
+				'p',
+				'Localhost / loopback origin: another local server later started on this port shares this origin.',
+				'offer-warning',
+			);
+			warn.setAttribute('role', 'note');
+			card.append(warn);
+		}
+		if (item.pendingUpdate) {
+			const pendingBox = el('div', undefined, 'staged-update');
+			pendingBox.append(
+				el('p', `Updated surface available: ${item.pendingUpdate.title} (v${item.pendingUpdate.hostVersion}).`, 'status'),
+				button(
+					'Apply update',
+					`${domKey}/apply-update`,
+					() =>
+						send({
+							type: 'apply-site-surface-update',
+							origin: item.origin,
+							expectedHash: item.pendingUpdate!.hash,
+							incognito: Boolean(item.incognito),
+						}),
+					{ describedBy: heading.id },
+				),
+			);
+			card.append(pendingBox);
+		}
+		const row = el('div', undefined, 'row');
+		if (!item.enabled || !item.hasHostPermission) {
+			row.append(
+				button(
+					'Enable surface',
+					`${domKey}/enable`,
+					() => {
+						// Synchronous request inside click handler preserves browser user activation.
+						const permReq = item.hasHostPermission ? Promise.resolve(true) : requestHostPermissionInGesture(item.origin);
+						return permReq.then(async (granted) => {
+							if (!granted) {
+								throw new Error(`Host permission for ${item.origin} was denied.`);
+							}
+							await send({
+								type: 'enable-site-surface',
+								origin: item.origin,
+								expectedHash: item.hash,
+								incognito: Boolean(item.incognito),
+							});
+							showToast(`Enabled app surface "${item.title}" for ${item.origin}.`, 'ok');
+						});
+					},
+					{ describedBy: heading.id },
+				),
+			);
+		} else {
+			row.append(
+				button(
+					'Disable',
+					`${domKey}/disable`,
+					() => send({ type: 'disable-site-surface', origin: item.origin, incognito: Boolean(item.incognito) }),
+					{ secondary: true, describedBy: heading.id },
+				),
+			);
+		}
+		row.append(
+			button(
+				'Check for update',
+				`${domKey}/check-update`,
+				async () => {
+					try {
+						const res = await send({ type: 'check-site-surface-update', origin: item.origin, incognito: Boolean(item.incognito) });
+						siteSurfaceFeedback.set(domKey, res);
+					} catch (error) {
+						siteSurfaceFeedback.set(domKey, { status: 'error', message: error instanceof Error ? error.message : String(error) });
+					}
+				},
+				{ secondary: true, describedBy: heading.id },
+			),
+			button(
+				'Remove',
+				`${domKey}/remove`,
+				() => send({ type: 'remove-site-surface', origin: item.origin, incognito: Boolean(item.incognito) }),
+				{ secondary: true, describedBy: heading.id },
+			),
+		);
+		card.append(row);
+		const fb = siteSurfaceFeedback.get(domKey);
+		if (fb) {
+			const note = el('p', fb.message, fb.status === 'error' ? 'status error' : 'muted');
+			note.setAttribute('role', fb.status === 'error' ? 'alert' : 'status');
+			card.append(note);
+		}
+		section.append(card);
+	});
+	root.replaceChildren(section);
+}
+
 function drawCustomizations(loaded: Listed[] | Error): void {
 	const root = document.getElementById('customizations')!;
 	if (loaded instanceof Error) {
@@ -621,7 +818,9 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			section.append(
 				el(
 					'p',
-					`Limited to ${item.origin}: it cannot see or change tabs, tab groups or bookmarks on other sites, and the site cannot read what is shown in the side panel.`,
+					item.namespace === 'app'
+						? `Scoped to ${item.origin}: calls go only to this app’s declared API with your session, and it cannot mount inside locked areas.`
+						: `Limited to ${item.origin}: it cannot see or change tabs, tab groups or bookmarks on other sites, and the site cannot read what is shown in the side panel.`,
 					'muted',
 				),
 			);
@@ -736,17 +935,19 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					),
 				);
 			}
-			siteRow.append(
-				button(
-					'Copy spec to user customizations',
-					`${domKey}/copy-to-user`,
-					async () => {
-						const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
-						authoringSpecLoader?.(src.source, item.origin);
-					},
-					{ secondary: true, describedBy: heading.id },
-				),
-			);
+			if (item.namespace !== 'app') {
+				siteRow.append(
+					button(
+						'Copy spec to user customizations',
+						`${domKey}/copy-to-user`,
+						async () => {
+							const src = await send({ type: 'get-customization-source', id: item.id, ...incArg });
+							authoringSpecLoader?.(src.source, item.origin);
+						},
+						{ secondary: true, describedBy: heading.id },
+					),
+				);
+			}
 			siteRow.append(
 				button(
 					'Check for update',
@@ -932,7 +1133,12 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		if (item.preview) {
 			section.append(drawPreview(item, index));
 		}
-		const approvedText = item.origin ? `Approved: shown in the side panel for ${item.origin}.` : 'Approved: shown in the app.';
+		const approvedText =
+			item.namespace === 'app' && item.origin
+				? `Approved: shown in ${item.origin} (${item.slot}).`
+				: item.origin
+					? `Approved: shown in the side panel for ${item.origin}.`
+					: 'Approved: shown in the app.';
 		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : approvedText) : 'Waiting for approval.', 'status');
 		status.id = `customization-${index}-status`;
 		section.append(status);
@@ -1049,7 +1255,8 @@ function drawActivity(loaded: ActivityReply | Error): void {
 		li.dataset.entry = entry.id;
 		const who = entry.source.kind === 'trigger' ? `on its own (${entry.source.trigger})` : entry.source.kind === 'undo' ? 'undone by you' : 'by you';
 		const outcome = entry.outcome === 'ok' ? '' : entry.outcome === 'refused' ? ` Refused: ${entry.error ?? entry.code}` : ` Failed: ${entry.error ?? entry.code}`;
-		const siteNote = entry.customization.startsWith('site:') && entry.origin ? ` On ${entry.origin}.` : '';
+		const siteNote =
+			(entry.customization.startsWith('site:') || entry.customization.startsWith('app:')) && entry.origin ? ` On ${entry.origin}.` : '';
 		const text = el('span', `${time(entry.at)}, ${entry.title}, ${who}: ${entry.text}.${siteNote}${outcome}`);
 		text.id = `entry-${entry.id}`;
 		li.append(text);
@@ -1819,10 +2026,12 @@ async function draw(fallback?: string): Promise<void> {
 	}
 	clearTimeout(storageTimer);
 	const mine = ++drawSeq;
-	const [list, activity, cacheStats] = await Promise.all([
+	const hasSiteSurfacesHost = document.getElementById('site-surfaces') !== null;
+	const [list, activity, cacheStats, siteSurfaces] = await Promise.all([
 		load({ type: 'list' }),
 		load({ type: 'activity' }),
 		load({ type: 'build-cache-stats' }),
+		hasSiteSurfacesHost ? load({ type: 'site-surfaces' }) : Promise.resolve<ListedSiteSurface[]>([]),
 	]);
 	if (unloading || mine !== drawSeq) {
 		return;
@@ -1832,6 +2041,7 @@ async function draw(fallback?: string): Promise<void> {
 	// the page itself.
 	const active = document.activeElement;
 	const wanted = active instanceof HTMLButtonElement && active.dataset.key ? active.dataset.key : active === null || active === document.body ? fallback : undefined;
+	drawSiteSurfaces(siteSurfaces);
 	drawCustomizations(list);
 	drawActivity(activity);
 	drawStorageCache(cacheStats);
@@ -1846,8 +2056,8 @@ browser.storage?.onChanged?.addListener((changes, area) => {
 		return;
 	}
 	if (
-		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache'].some((key) => key in changes)) ||
-		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity'].some((key) => key in changes)) ||
+		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache', 'siteSurfaces'].some((key) => key in changes)) ||
+		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {
 		clearTimeout(storageTimer);

@@ -260,3 +260,158 @@ describe('Options page Load models button lifecycle', () => {
 		expect(ui.configStatus.textContent).toBe('Loaded 1 models.');
 	});
 });
+
+describe('Site-declared app surfaces UI and content script SPA lifecycle', () => {
+	it('requests optional host permission synchronously inside the Enable surface click handler before any await', async () => {
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main>
+				<p id="message" class="error" role="alert"></p>
+				<div id="safe-mode"></div>
+				<div id="compile-offer"></div>
+				<div id="site-surfaces"></div>
+				<div id="customizations"></div>
+				<div id="install-bundle"></div>
+				<div id="authoring"></div>
+				<div id="storage-cache"></div>
+				<div id="activity"></div>
+			</main>
+		`;
+
+		const callOrder: string[] = [];
+		let enabled = false;
+		const sendMessage = vi.fn(async (msg: { type: string }) => {
+			if (msg.type === 'enable-site-surface') {
+				callOrder.push('send:enable-site-surface');
+				enabled = true;
+				return { ok: true, value: { origin: 'https://issues.example', enabled: true } };
+			}
+			if (msg.type === 'site-surfaces') {
+				return {
+					ok: true,
+					value: [
+						{
+							origin: 'https://issues.example',
+							title: 'IssueDesk',
+							url: 'https://issues.example/graft/surface.json',
+							integrity: 'sha384-abc',
+							hash: `sha256:${'1'.repeat(64)}`,
+							hostVersion: '1.0',
+							enabled,
+							hasHostPermission: enabled,
+							loopback: false,
+							slots: [{ id: 'board.sidebar', title: 'Board sidebar' }],
+							capabilitiesCount: 3,
+							scopesCount: 2,
+							addedAt: new Date().toISOString(),
+							updatedAt: new Date().toISOString(),
+						},
+					],
+				};
+			}
+			if (msg.type === 'list') return { ok: true, value: [] };
+			if (msg.type === 'activity') return { ok: true, value: { activity: [], runs: [], paused: false, safeMode: false, policy: { disableSiteOffers: false, safeMode: false } } };
+			if (msg.type === 'build-cache-stats') return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+			if (msg.type === 'authoring-config') return { ok: true, value: { provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' } };
+			return { ok: true, value: null };
+		});
+
+		const requestPerm = vi.fn((req: { origins?: string[] }) => {
+			callOrder.push(`permissions.request:${req.origins?.join(',')}`);
+			return Promise.resolve(true);
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			permissions: { request: requestPerm },
+			storage: { onChanged: { addListener: vi.fn() } },
+		});
+
+		await import('../src/extension/options.ts');
+
+		await vi.waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>('#site-surfaces button');
+			expect(btn?.textContent).toBe('Enable surface');
+		});
+
+		const enableBtn = document.querySelector<HTMLButtonElement>('#site-surfaces button')!;
+		enableBtn.click();
+		// Synchronous check immediately after `.click()` BEFORE microtasks flush!
+		expect(callOrder[0]).toBe('permissions.request:https://issues.example/*');
+
+		await vi.waitFor(() => {
+			expect(callOrder).toEqual(['permissions.request:https://issues.example/*', 'send:enable-site-surface']);
+		});
+	});
+
+	it('guards content.ts against duplicate injection and tears down / remounts views on SPA route changes', async () => {
+		vi.resetModules();
+		delete (globalThis as Record<string, unknown>).__graftContentActive;
+		delete (globalThis as Record<string, unknown>).__graftContentRefresh;
+
+		history.replaceState(null, '', '/about');
+		document.body.innerHTML = '<main><h1>About</h1></main>';
+
+		let onMessageListener: ((msg: unknown) => void) | undefined;
+		const sendMessage = vi.fn(async (msg: { type: string; id?: string }) => {
+			if (msg.type === 'mounts') {
+				if (location.pathname === '/boards/core') {
+					return {
+						ok: true,
+						value: [
+							{
+								id: 'app:http://localhost#triage',
+								title: 'Triage',
+								slot: 'board.sidebar',
+								anchor: { pages: ['/boards/:board'], selectors: ['[data-testid="board-sidebar"]'], insert: 'append' },
+							},
+						],
+					};
+				}
+				return { ok: true, value: [] };
+			}
+			if (msg.type === 'render') {
+				return { ok: true, value: { view: [{ kind: 'text', text: 'Core issue' }], state: {} } };
+			}
+			return { ok: true, value: null };
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				onMessage: {
+					addListener: vi.fn((fn: (msg: unknown) => void) => {
+						onMessageListener = fn;
+					}),
+				},
+			},
+		});
+
+		// 1. Initial load on unslotted `/about` keeps script active (does NOT exit early).
+		await import('../src/extension/content.ts');
+		await vi.waitFor(() => {
+			expect(sendMessage).toHaveBeenCalledWith({ type: 'mounts' });
+		});
+		expect(document.querySelectorAll('graft-customization')).toHaveLength(0);
+
+		// 2. Client-side pushState to `/boards/core` + DOM mutation mounts exactly ONE view.
+		history.pushState(null, '', '/boards/core');
+		document.body.innerHTML = '<main><aside data-testid="board-sidebar"></aside></main>';
+		await vi.waitFor(() => {
+			expect(document.querySelectorAll('graft-customization')).toHaveLength(1);
+		});
+
+		// 3. Re-invoking refresh (duplicate injection path) does NOT duplicate the mounted view.
+		(globalThis as unknown as { __graftContentRefresh?: () => void }).__graftContentRefresh?.();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(document.querySelectorAll('graft-customization')).toHaveLength(1);
+
+		// 4. Route change message back to `/about` tears down the shadow host cleanly.
+		history.pushState(null, '', '/about');
+		document.body.innerHTML = '<main><h1>About</h1></main>';
+		onMessageListener?.({ type: 'graft-route-change', url: location.href });
+		await vi.waitFor(() => {
+			expect(document.querySelectorAll('graft-customization')).toHaveLength(0);
+		});
+	});
+});

@@ -12,9 +12,10 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
-import { chromeA2UIFormat, chromeA2UINotes } from './a2ui.ts';
+import { chromeA2UINotes, extensionA2UIFormat } from './a2ui.ts';
 import type { Installed, SiteOfferRef } from './gateway.ts';
 import type { Fetch } from './http.ts';
+import { HOST } from './surface.ts';
 
 /**
  * Site-offered customizations (ADR 0021): a web page offers a `host: chrome`
@@ -27,12 +28,14 @@ import type { Fetch } from './http.ts';
  */
 
 export const SITE_PREFIX = 'site:';
+export const APP_PREFIX = 'app:';
 export const MAX_OFFERS_PER_PAGE = 10;
 export const MAX_OFFER_SCAN = 50;
 export const MAX_OFFER_HREF = 2_048;
 export const MAX_OFFER_INTEGRITY = 1_024;
 export const MAX_SRI_TOKENS = 8;
 export const MAX_SPEC_BYTES = 64 * 1024;
+export const MAX_SURFACE_BYTES = 256 * 1024;
 export const MAX_BUNDLE_BYTES = 512 * 1024;
 export const MAX_OFFER_TITLE = 100;
 export const MAX_SITE_SPEC_TITLE = 100;
@@ -53,7 +56,7 @@ export const BUILD_CACHE_LIMIT = 20;
 export const MAX_BUILD_CACHE_BYTES = 2 * 1024 * 1024;
 export const FETCH_TIMEOUT_MS = 15_000;
 
-export type OfferKind = 'spec' | 'bundle';
+export type OfferKind = 'spec' | 'bundle' | 'surface';
 
 export type OfferErrorCode =
 	| 'offer-insecure-origin'
@@ -75,9 +78,25 @@ export type OfferErrorCode =
 	| 'offer-safe-mode'
 	| 'offer-policy-disabled';
 
+export type SurfaceErrorCode =
+	| 'surface-insecure-origin'
+	| 'surface-cross-origin'
+	| 'surface-missing-integrity'
+	| 'surface-integrity-mismatch'
+	| 'surface-too-large'
+	| 'surface-hash-mismatch'
+	| 'surface-invalid'
+	| 'surface-unsafe-read-method'
+	| 'surface-cross-origin-binding'
+	| 'surface-forbidden-header'
+	| 'surface-invalid-undo'
+	| 'surface-invalid-slot';
+
+export type OfferOrSurfaceErrorCode = OfferErrorCode | SurfaceErrorCode;
+
 export class OfferError extends Error {
 	constructor(
-		readonly code: OfferErrorCode,
+		readonly code: OfferOrSurfaceErrorCode,
 		message: string,
 	) {
 		super(message);
@@ -86,7 +105,7 @@ export class OfferError extends Error {
 }
 
 export interface OfferProblem {
-	code: OfferErrorCode;
+	code: OfferOrSurfaceErrorCode;
 	message: string;
 }
 
@@ -126,6 +145,10 @@ export interface StagedCompileIntent {
 	title: string;
 	source: string;
 	specHash: string;
+	/** Target host (`'chrome'` by default, or `'browser'` for site-declared app surfaces). */
+	host?: 'chrome' | 'browser';
+	/** Expected surface hash when compiling for a site-declared app surface. */
+	surfaceHash?: string;
 	permissions: Array<{ scope: string; title: string }>;
 	criteria: Array<{ id: string; text: string }>;
 	offer: SiteOfferRef & { kind: 'spec' };
@@ -313,6 +336,46 @@ export function siteCustomizationId(origin: string, specId: string): string {
 	return `${SITE_PREFIX}${origin}#${specId}`;
 }
 
+/** The `Installed.from` marker for a customization targeting a site-declared app surface (`host: browser`, ADR 0024). */
+export function appFrom(origin: string): string {
+	return `${APP_PREFIX}${origin}`;
+}
+
+/** Whether an `Installed.from` value names a site-declared app surface customization. */
+export function isAppFrom(from: string | undefined): boolean {
+	return typeof from === 'string' && from.startsWith(APP_PREFIX);
+}
+
+/**
+ * The declaring origin of a site-declared app customization (`app:<origin>`),
+ * or `undefined` otherwise. Fails closed (`undefined`) if `origin` and `from` disagree.
+ */
+export function appOriginOf(installed: Pick<Installed, 'from' | 'origin'>): string | undefined {
+	if (!isAppFrom(installed.from)) {
+		return undefined;
+	}
+	const fromOrigin = installed.from.slice(APP_PREFIX.length);
+	if (typeof installed.origin === 'string' && installed.origin.length > 0 && installed.origin !== fromOrigin) {
+		return undefined;
+	}
+	return fromOrigin;
+}
+
+/** Origin-namespaced storage ID for a site-declared app customization (`app:<origin>#<specId>`). */
+export function appCustomizationId(origin: string, specId: string): string {
+	return `${APP_PREFIX}${origin}#${specId}`;
+}
+
+/** Whether an `Installed.from` value belongs to any untrusted site namespace (`site:` or `app:`). */
+export function isUntrustedFrom(from: string | undefined): boolean {
+	return isSiteFrom(from) || isAppFrom(from);
+}
+
+/** The origin of either a `site:` or `app:` customization, failing closed on mismatch. */
+export function untrustedOriginOf(installed: Pick<Installed, 'from' | 'origin'>): string | undefined {
+	return isAppFrom(installed.from) ? appOriginOf(installed) : siteOriginOf(installed);
+}
+
 function decodeBase64(value: string): Uint8Array | undefined {
 	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) {
 		return undefined;
@@ -492,6 +555,22 @@ export function resolveOfferUrl(href: string | null | undefined, pageUrl: string
  * with `error` so the side panel can explain why they were refused without
  * fetching them.
  */
+function mapSurfaceDiscoveryCode(code: OfferOrSurfaceErrorCode): SurfaceErrorCode {
+	switch (code) {
+		case 'offer-insecure-origin':
+		case 'surface-insecure-origin':
+			return 'surface-insecure-origin';
+		case 'offer-cross-origin':
+		case 'surface-cross-origin':
+			return 'surface-cross-origin';
+		case 'offer-missing-integrity':
+		case 'surface-missing-integrity':
+			return 'surface-missing-integrity';
+		default:
+			return 'surface-invalid';
+	}
+}
+
 export function normalizeOfferLinks(raw: readonly RawOfferLink[], pageUrl: string): NormalizedOffer[] {
 	const out: NormalizedOffer[] = [];
 	const seen = new Set<string>();
@@ -500,7 +579,7 @@ export function normalizeOfferLinks(raw: readonly RawOfferLink[], pageUrl: strin
 		if (!entry || typeof entry !== 'object') {
 			continue;
 		}
-		if (entry.kind !== 'spec' && entry.kind !== 'bundle') {
+		if (entry.kind !== 'spec' && entry.kind !== 'bundle' && entry.kind !== 'surface') {
 			continue;
 		}
 		if (++inspected > MAX_OFFER_SCAN || out.length >= MAX_OFFERS_PER_PAGE) {
@@ -516,7 +595,8 @@ export function normalizeOfferLinks(raw: readonly RawOfferLink[], pageUrl: strin
 			parseIntegrity(rawIntegrity);
 		} catch (caught) {
 			if (caught instanceof OfferError) {
-				error = { code: caught.code, message: caught.message };
+				const code = entry.kind === 'surface' ? mapSurfaceDiscoveryCode(caught.code) : caught.code;
+				error = { code, message: caught.message };
 			} else {
 				throw caught;
 			}
@@ -640,30 +720,41 @@ export function decodeOfferText(bytes: Uint8Array): string {
 }
 
 /**
- * Validates a site-offered spec against the browser surface (`host: chrome`,
- * `side-panel` slot only, no triggers in Step 1, bounded title).
+ * Validates a site-offered spec against either the browser surface (`host: chrome`,
+ * `side-panel` slot only, no triggers, no audience) or a validated site-declared app
+ * surface (`host: browser`, declared `extension` slot only, no triggers, audience allowed).
  */
 export async function validateSiteSpec(source: string, surface: Surface): Promise<{ spec: Spec; specHash: string }> {
-	if (surface.host !== CHROME) {
-		throw new OfferError('offer-invalid-spec', 'Site-offered customizations must target the browser surface (host: chrome).');
+	if (surface.host !== CHROME && surface.host !== HOST) {
+		throw new OfferError('offer-invalid-spec', 'Site-offered customizations must target the browser surface (host: chrome) or a site-declared app surface (host: browser).');
 	}
 	const result = validateSpec(source, { surface });
 	const errors = result.diagnostics.filter((d) => d.severity === 'error');
 	if (!result.ok || !result.spec || errors.length > 0) {
 		const detail = errors.map((d) => d.message).slice(0, 3).join(' ');
-		throw new OfferError('offer-invalid-spec', detail ? `The offered spec is not valid for this browser: ${detail}` : 'The offered spec is not valid for this browser.');
+		throw new OfferError('offer-invalid-spec', detail ? `The offered spec is not valid for this surface: ${detail}` : 'The offered spec is not valid for this surface.');
 	}
-	if (result.spec.manifest.host !== CHROME) {
-		throw new OfferError('offer-invalid-spec', 'Site-offered customizations must declare host: chrome.');
-	}
-	if (result.spec.manifest.mount.slot !== 'side-panel') {
-		throw new OfferError('offer-invalid-spec', 'Site-offered customizations may only mount in the side-panel slot.');
+	if (surface.host === CHROME) {
+		if (result.spec.manifest.host !== CHROME) {
+			throw new OfferError('offer-invalid-spec', 'Site-offered customizations must declare host: chrome.');
+		}
+		if (result.spec.manifest.mount.slot !== 'side-panel') {
+			throw new OfferError('offer-invalid-spec', 'Site-offered customizations may only mount in the side-panel slot.');
+		}
+		if (result.spec.manifest.audience && result.spec.manifest.audience.length > 0) {
+			throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare an audience.');
+		}
+	} else {
+		if (result.spec.manifest.host !== HOST) {
+			throw new OfferError('offer-invalid-spec', 'App-surface customizations must declare host: browser.');
+		}
+		const slot = Object.hasOwn(surface.slots, result.spec.manifest.mount.slot) ? surface.slots[result.spec.manifest.mount.slot] : undefined;
+		if (!slot || slot.kind !== 'extension') {
+			throw new OfferError('offer-invalid-spec', 'App-surface customizations may only mount in a declared extension slot.');
+		}
 	}
 	if (result.spec.manifest.triggers && Object.keys(result.spec.manifest.triggers).length > 0) {
 		throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare triggers.');
-	}
-	if (result.spec.manifest.audience && result.spec.manifest.audience.length > 0) {
-		throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare an audience.');
 	}
 	const title = cleanOfferText(result.spec.title, MAX_SITE_SPEC_TITLE);
 	if (!title || [...result.spec.title.trim()].length > MAX_SITE_SPEC_TITLE) {
@@ -673,12 +764,12 @@ export async function validateSiteSpec(source: string, surface: Surface): Promis
 }
 
 /** Iterative JSON depth guard so deeply nested untrusted payloads never overflow the call stack. */
-function checkJsonDepth(root: unknown, maxDepth: number = MAX_JSON_DEPTH): void {
+export function checkJsonDepth(root: unknown, maxDepth: number = MAX_JSON_DEPTH, code: OfferOrSurfaceErrorCode = 'offer-invalid-bundle'): void {
 	const stack: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
 	while (stack.length > 0) {
 		const { value, depth } = stack.pop()!;
 		if (depth > maxDepth) {
-			throw new OfferError('offer-invalid-bundle', `The offered bundle nests objects deeper than ${maxDepth} levels.`);
+			throw new OfferError(code, `The payload nests objects deeper than ${maxDepth} levels.`);
 		}
 		if (Array.isArray(value)) {
 			for (let i = 0; i < value.length; i++) {
@@ -822,16 +913,25 @@ export async function verifySiteBundle(
 	const build = matching.build;
 	// Bound untrusted build structure BEFORE running full schema/A2UI validation.
 	checkSiteBuildBounds(build);
-	if (build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || build.mount?.slot !== 'side-panel') {
-		throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or the side-panel slot.');
+	if (surface.host === CHROME) {
+		if (build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || build.mount?.slot !== 'side-panel') {
+			throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or the side-panel slot.');
+		}
+	} else {
+		const targetSlot = build.mount?.slot;
+		const declaredSlot = typeof targetSlot === 'string' && Object.hasOwn(surface.slots, targetSlot) ? surface.slots[targetSlot] : undefined;
+		if (build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || targetSlot !== spec.manifest.mount.slot || declaredSlot?.kind !== 'extension') {
+			throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or a declared extension slot.');
+		}
 	}
-	const outdated = chromeA2UIFormat.outdated?.(build);
+	const format = extensionA2UIFormat(surface.host);
+	const outdated = format.outdated?.(build);
 	if (outdated) {
 		throw new OfferError('offer-invalid-bundle', 'The bundle’s build uses an outdated UI format and must be compiled again.');
 	}
 	let validation: Awaited<ReturnType<typeof validateBuild>>;
 	try {
-		validation = await validateBuild(build, surface, { format: chromeA2UIFormat, spec: { spec, hash: specHash } });
+		validation = await validateBuild(build, surface, { format, spec: { spec, hash: specHash } });
 	} catch {
 		throw new OfferError('offer-invalid-bundle', 'The bundle’s build could not be validated.');
 	}
@@ -943,8 +1043,8 @@ export function collectBuildLiteralUrls(build: Build): Set<string> {
 	return urls;
 }
 
-/** Deterministic synchronous 64-bit FNV-1a hex fingerprint for cache prompt versioning. */
-function fnv1aHex(text: string): string {
+/** Deterministic synchronous 64-bit FNV-1a hex fingerprint for cache prompt versioning and dynamic script IDs. */
+export function fnv1aHex(text: string): string {
 	let h1 = 0x811c9dc5;
 	let h2 = 0x9e3779b9;
 	for (let i = 0; i < text.length; i++) {

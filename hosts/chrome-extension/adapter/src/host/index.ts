@@ -1,6 +1,6 @@
 export { appModel, appSurface, HOST, httpBinding, pageProps, type Anchor, type AppDescription, type AppModel, type HttpBinding, type Landmark } from './surface.ts';
-export { matchPage, originMatches, pageMatchPattern, slotProps } from './pages.ts';
-export { buildRequest, CallError, checkOutput, perform, project, viewerRole, type Fetch } from './http.ts';
+export { exactOriginMatches, matchPage, originMatches, pageMatchPattern, pathWithinBasePath, slotProps } from './pages.ts';
+export { buildRequest, CallError, checkEmptyOutput, checkOutput, perform, project, viewerRole, type Fetch } from './http.ts';
 export { createCan, usableScopes } from './can.ts';
 export { a2uiNotes, browserA2UI, browserA2UIFormat, chromeA2UI, chromeA2UIFormat, chromeA2UINotes, extensionA2UIFormat, nextState, renderA2UI, rowKey, type Rendered, type RenderedAction, type Tone, type ViewButton, type ViewNode } from './a2ui.ts';
 export {
@@ -42,8 +42,13 @@ export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstall
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
 export { listTabs, originScopedTabs, tabJson, tabsPerform, validateChromeInput, type OriginScopeOptions, type ReadingListAddResult, type Tab, type Tabs } from '../browser/tabs.ts';
 export {
+	APP_PREFIX,
+	appCustomizationId,
+	appFrom,
+	appOriginOf,
 	BUILD_CACHE_LIMIT,
 	buildCacheKey,
+	checkJsonDepth,
 	checkSiteBuildBounds,
 	cleanOfferText,
 	collectBuildLiteralUrls,
@@ -51,12 +56,15 @@ export {
 	computeIntegrity,
 	decodeOfferText,
 	fetchOfferBytes,
+	fnv1aHex,
 	hasUrlCredentials,
+	isAppFrom,
 	isLoopbackOrigin,
 	isSafeRecordKey,
 	isSafeTriggerId,
 	isSiteFrom,
 	isTrustworthyOrigin,
+	isUntrustedFrom,
 	MAX_BUILD_CACHE_BYTES,
 	MAX_BUNDLE_BYTES,
 	MAX_COMPILE_INTENTS,
@@ -78,6 +86,7 @@ export {
 	MAX_SITE_SPEC_TITLE,
 	MAX_SPEC_BYTES,
 	MAX_SRI_TOKENS,
+	MAX_SURFACE_BYTES,
 	normalizeOfferLinks,
 	OfferError,
 	parseIntegrity,
@@ -94,6 +103,7 @@ export {
 	siteCustomizationId,
 	siteFrom,
 	siteOriginOf,
+	untrustedOriginOf,
 	validateSiteSpec,
 	verifyIntegrity,
 	verifySiteBundle,
@@ -101,12 +111,42 @@ export {
 	type NormalizedOffer,
 	type OfferErrorCode,
 	type OfferKind,
+	type OfferOrSurfaceErrorCode,
 	type OfferProblem,
 	type RawOfferLink,
 	type SriAlgorithm,
 	type SriToken,
 	type StagedCompileIntent,
+	type SurfaceErrorCode,
 } from './offers.ts';
-export { isLandmark, nameOf, proposeSelector, resolveAnchor, roleOf, type Resolved } from './anchor.ts';
+export {
+	mapOfferErrorToSurfaceError,
+	MAX_ANCHOR_PAGES,
+	MAX_ANCHOR_SELECTORS,
+	MAX_BINDING_HEADERS,
+	MAX_INCOGNITO_SITE_SURFACES,
+	MAX_LOCKED_AREAS,
+	MAX_SITE_SURFACES,
+	MAX_SURFACE_AUDIENCES,
+	MAX_SURFACE_CAPABILITIES,
+	MAX_SURFACE_SCOPES,
+	MAX_SURFACE_SLOTS,
+	originPermissionPattern,
+	siteContentScriptId,
+	siteContentScriptMatches,
+	SiteSurfaceError,
+	validateSiteSurface,
+	type PendingSiteSurfaceUpdate,
+	type StoredSiteSurface,
+	type ValidatedSiteSurface,
+} from './site-surfaces.ts';
+export {
+	createContractSandbox,
+	verifyInContractSandbox,
+	type ContractCallEntry,
+	type ContractSandbox,
+	type ContractVerifyTarget,
+} from './contract-sandbox.ts';
+export { DEFAULT_LOCKED_AREAS, isLandmark, lockedArea, mergeLockedAreas, nameOf, proposeSelector, resolveAnchor, roleOf, type Resolved } from './anchor.ts';
 export { chromeDescribers, describers, describersFor } from './describe.ts';
-export { chromeHostGuide, hostGuide } from './guide.ts';
+export { chromeHostGuide, contractHostGuide, hostGuide } from './guide.ts';

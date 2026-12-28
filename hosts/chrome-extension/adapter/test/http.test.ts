@@ -24,6 +24,12 @@ describe('HTTP bindings', () => {
 		for (const project of ['.', '..']) {
 			expect(() => buildRequest(list.binding, { project }, 'https://app.example.com')).toThrow(/not a valid path segment/);
 		}
+		// Percent-encoded traversal in binding.path itself is refused before URL normalization.
+		for (const badPath of ['/api/%2e%2e/admin', '/api/%2E%2E/admin', '/app1/public/%2e%2e/secret', '/api/%2fadmin', '/api/%5cadmin']) {
+			expect(() => buildRequest({ method: 'GET', path: badPath }, {}, 'https://app.example.com', badPath.startsWith('/app1/') ? '/app1' : undefined)).toThrow(
+				expect.objectContaining({ code: 'graft_invalid_binding' }),
+			);
+		}
 		expect(buildRequest(list.binding, { project: '...' }, 'https://app.example.com').url).toBe('https://app.example.com/api/projects/.../tasks');
 	});
 

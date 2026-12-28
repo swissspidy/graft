@@ -1,0 +1,832 @@
+import {
+	compileSchema,
+	FixtureError,
+	matchesRecord,
+	SandboxCallError,
+	verifyBuild,
+	type Build,
+	type Capability,
+	type JsonSchema,
+	type Sandbox,
+	type Spec,
+	type Surface,
+	type Verification,
+} from '@swissspidy/graft-core';
+import { browserA2UIFormat } from './a2ui.ts';
+import { createCan, usableScopes } from './can.ts';
+import { stripUndefined } from './gateway.ts';
+import { buildRequest, CallError, checkEmptyOutput, checkOutput } from './http.ts';
+import { isSafeRecordKey } from './offers.ts';
+import { appModel, httpBinding } from './surface.ts';
+
+/**
+ * Browser-safe, zero-network verification sandbox for site-declared `host: browser`
+ * surfaces (ADR 0024). Runs directly inside the MV3 background script, options
+ * page, and unit tests without spinning up a copy of the target web app or making
+ * any network calls.
+ *
+ * Supports both explicit contract fixtures (`slots`, `responses`, `errors`) and
+ * domain collection fixtures (e.g. `issues: [...]`, `boards: [...]`), enforces
+ * role-to-scope permissions, dry-runs HTTP binding path construction, projects
+ * and validates outputs against declared schemas, and honors `surface.migrations`
+ * rename aliases so frozen checks survive v1 -> v2 upgrades unchanged.
+ */
+
+export interface ContractCallEntry {
+	user: string;
+	role?: string;
+	capability: string;
+	kind: 'read' | 'write';
+	input: unknown;
+	output: unknown;
+}
+
+interface ResponseErrorSpec {
+	code: string;
+	message?: string;
+	role?: string;
+	when?: Record<string, unknown>;
+}
+
+interface ResponseRule {
+	when?: Record<string, unknown>;
+	role?: string;
+	afterCall?: string;
+	output?: unknown;
+	error?: { code: string; message?: string };
+	updates?: Record<string, unknown>;
+	after?: Record<string, unknown>;
+}
+
+interface ResponseEnvelope {
+	output?: unknown;
+	error?: { code: string; message?: string };
+	updates?: Record<string, unknown>;
+	after?: Record<string, unknown>;
+	sequence?: unknown[];
+	rules?: ResponseRule[];
+}
+
+export interface ContractVerifyTarget {
+	build: Build;
+	spec: Spec;
+	surface: Surface;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const cloneJson = <T>(value: T): T => (value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T));
+
+const usableScopesForRoles = (current: Surface, roles: string[], scopeNames: string[]): Record<string, boolean> => {
+	if (roles.length === 0) {
+		return usableScopes(current, undefined, scopeNames, scopeNames);
+	}
+	const combined: Record<string, boolean> = Object.fromEntries(scopeNames.map((scope) => [scope, false]));
+	for (const role of roles) {
+		const forRole = usableScopes(current, role, scopeNames, scopeNames);
+		for (const scope of scopeNames) {
+			if (forRole[scope] === true) {
+				combined[scope] = true;
+			}
+		}
+	}
+	return combined;
+};
+
+const RESERVED_FIXTURE_KEYS = new Set(['users', 'slots', 'slot', 'instances', 'responses', 'errors', 'mutations']);
+
+function isResponseEnvelope(value: unknown): value is ResponseEnvelope {
+	if (!isRecord(value)) {
+		return false;
+	}
+	return (
+		Object.hasOwn(value, 'output') ||
+		Object.hasOwn(value, 'error') ||
+		Object.hasOwn(value, 'updates') ||
+		Object.hasOwn(value, 'after') ||
+		Array.isArray(value.sequence) ||
+		Array.isArray(value.rules)
+	);
+}
+
+/** Collects `name` plus any historical names renamed to `name` via `surface.migrations`. */
+function aliasesFor(surface: Surface, kind: 'slot' | 'capability', name: string): string[] {
+	const result = [name];
+	const migrations = surface.migrations ?? [];
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const m of migrations) {
+			if (m.op === 'rename' && m.kind === kind && result.includes(m.to) && !result.includes(m.from)) {
+				result.push(m.from);
+				changed = true;
+			}
+		}
+	}
+	return result;
+}
+
+/** Resolves a possibly-old capability name forward through `surface.migrations` to its current name. */
+function canonicalName(surface: Surface, kind: 'slot' | 'capability', name: string): string {
+	let current = name;
+	const seen = new Set<string>();
+	for (const m of surface.migrations ?? []) {
+		if (m.op === 'rename' && m.kind === kind && m.from === current && !seen.has(m.to)) {
+			seen.add(current);
+			current = m.to;
+		}
+	}
+	return current;
+}
+
+function normalizeRecordForSchema(item: Record<string, unknown>, schema: unknown): Record<string, unknown> {
+	if (!isRecord(schema) || !isRecord(schema.properties)) {
+		return item;
+	}
+	const out: Record<string, unknown> = { ...item };
+	for (const [key, propSchema] of Object.entries(schema.properties)) {
+		if (!Object.hasOwn(out, key) || out[key] === null || out[key] === undefined) {
+			continue;
+		}
+		const val = out[key];
+		// When a fixture specifies a shorthand string alias (e.g. `assignee: "alice"`) and the output schema expects `{ id, name }`.
+		if (typeof val === 'string' && isRecord(propSchema)) {
+			const expectsObj =
+				propSchema.type === 'object' ||
+				(Array.isArray(propSchema.anyOf) && propSchema.anyOf.some((b) => isRecord(b) && b.type === 'object')) ||
+				(Array.isArray(propSchema.oneOf) && propSchema.oneOf.some((b) => isRecord(b) && b.type === 'object'));
+			if (expectsObj) {
+				out[key] = { id: val, name: val };
+			}
+		}
+	}
+	return out;
+}
+
+function inferWriteStatus(capabilityName: string, outputSchema: unknown): string | undefined {
+	const suffix = capabilityName.split(/[./_-]/).pop()?.toLowerCase() ?? '';
+	let enumValues: string[] | undefined;
+	if (isRecord(outputSchema) && isRecord(outputSchema.properties) && isRecord(outputSchema.properties.status)) {
+		const rawEnum = outputSchema.properties.status.enum;
+		if (Array.isArray(rawEnum)) {
+			enumValues = rawEnum.filter((v): v is string => typeof v === 'string');
+		}
+	}
+	if (['close', 'resolve', 'complete', 'done', 'finish', 'archive'].includes(suffix)) {
+		if (enumValues?.includes('closed')) return 'closed';
+		if (enumValues?.includes('done')) return 'done';
+		if (enumValues?.includes('resolved')) return 'resolved';
+		if (enumValues?.includes('archived')) return 'archived';
+		return suffix === 'done' || suffix === 'complete' ? 'done' : 'closed';
+	}
+	if (['reopen', 'open', 'unarchive'].includes(suffix)) {
+		if (enumValues?.includes('open')) return 'open';
+		return 'open';
+	}
+	return undefined;
+}
+
+export interface ContractSandbox extends Sandbox {
+	/** Recorded capability calls from the current check run (for inspection and tests). */
+	journal(): ContractCallEntry[];
+}
+
+/** Creates a browser-safe, zero-network `ContractSandbox` for a `host: browser` surface. */
+export function createContractSandbox(initialSurface?: Surface): ContractSandbox {
+	let surface: Surface | undefined = initialSurface;
+	let users = new Map<string, string[]>();
+	let seededSlots = new Map<string, Array<Record<string, unknown>>>();
+	let defaultSlotInstances: Array<Record<string, unknown>> | undefined;
+	let responses = new Map<string, unknown>();
+	let sequenceIndex = new Map<string, number>();
+	let errors = new Map<string, ResponseErrorSpec[]>();
+	let collections = new Map<string, Array<Record<string, unknown>>>();
+	let calls: ContractCallEntry[] = [];
+
+	const requireSurface = (): Surface => {
+		if (!surface) {
+			throw new Error('ContractSandbox has not been prepared with a surface.');
+		}
+		return surface;
+	};
+
+	const resetState = (): void => {
+		users = new Map();
+		seededSlots = new Map();
+		defaultSlotInstances = undefined;
+		responses = new Map();
+		sequenceIndex = new Map();
+		errors = new Map();
+		collections = new Map();
+		calls = [];
+	};
+
+	const findKeyByAliases = <T>(map: Map<string, T>, kind: 'slot' | 'capability', name: string): { key: string; value: T } | undefined => {
+		const current = requireSurface();
+		for (const candidate of aliasesFor(current, kind, name)) {
+			if (map.has(candidate)) {
+				return { key: candidate, value: map.get(candidate)! };
+			}
+		}
+		return undefined;
+	};
+
+	const capMatches = (actual: string, expected: string): boolean => {
+		const current = requireSurface();
+		return actual === expected || canonicalName(current, 'capability', actual) === canonicalName(current, 'capability', expected);
+	};
+
+	const applyUpdates = (updates: Record<string, unknown> | undefined): void => {
+		if (!updates) {
+			return;
+		}
+		const current = requireSurface();
+		for (const [key, value] of Object.entries(updates)) {
+			if (!isSafeRecordKey(key)) {
+				continue;
+			}
+			const canonical = canonicalName(current, 'capability', key);
+			responses.set(canonical, cloneJson(value));
+			responses.set(key, cloneJson(value));
+			sequenceIndex.delete(canonical);
+			sequenceIndex.delete(key);
+		}
+	};
+
+	const readFromCollections = (declared: Capability, user: string, inputObj: Record<string, unknown>): unknown => {
+		const schema = declared.output;
+		if (isRecord(schema) && isRecord(schema.properties)) {
+			for (const [prop, propSchema] of Object.entries(schema.properties)) {
+				if (isRecord(propSchema) && propSchema.type === 'array') {
+					const items = collections.get(prop) ?? (collections.size === 1 ? [...collections.values()][0] : undefined);
+					if (!items) {
+						return { [prop]: [] };
+					}
+					const filtered = items.filter((item) => {
+						for (const [field, wanted] of Object.entries(inputObj)) {
+							if (wanted === undefined || wanted === null) {
+								continue;
+							}
+							if (field === 'assignee' && wanted === 'me') {
+								const assignee = Object.hasOwn(item, 'assignee') ? item.assignee : undefined;
+								const assigneeId = typeof assignee === 'string' ? assignee : isRecord(assignee) ? assignee.id : undefined;
+								if (assigneeId !== user) {
+									return false;
+								}
+								continue;
+							}
+							if (Object.hasOwn(item, field)) {
+								const actual = item[field];
+								const actualId = isRecord(actual) ? actual.id : actual;
+								if (actualId !== wanted) {
+									return false;
+								}
+							}
+						}
+						return true;
+					});
+					const normalized = filtered.map((item) => normalizeRecordForSchema(item, propSchema.items));
+					return { [prop]: normalized };
+				}
+			}
+		}
+		if (typeof inputObj.id === 'string') {
+			for (const items of collections.values()) {
+				const found = items.find((item) => item.id === inputObj.id);
+				if (found) {
+					return normalizeRecordForSchema(found, schema);
+				}
+			}
+		}
+		return undefined;
+	};
+
+	const writeToCollections = (capabilityName: string, declared: Capability, inputObj: Record<string, unknown>): unknown => {
+		const targetId = typeof inputObj.id === 'string' ? inputObj.id : undefined;
+		const suffix = capabilityName.split(/[./_-]/).pop()?.toLowerCase() ?? '';
+		if (targetId !== undefined) {
+			for (const [colName, items] of collections.entries()) {
+				const idx = items.findIndex((item) => item.id === targetId);
+				if (idx === -1) {
+					continue;
+				}
+				const existing = items[idx]!;
+				if (suffix === 'delete' || suffix === 'remove') {
+					items.splice(idx, 1);
+					collections.set(colName, items);
+					return normalizeRecordForSchema(existing, declared.output);
+				}
+				const updated: Record<string, unknown> = { ...existing };
+				for (const [k, v] of Object.entries(inputObj)) {
+					if (k !== 'id' && isSafeRecordKey(k) && v !== undefined) {
+						updated[k] = cloneJson(v);
+					}
+				}
+				if (!Object.hasOwn(inputObj, 'status')) {
+					const inferred = inferWriteStatus(capabilityName, declared.output);
+					if (inferred !== undefined) {
+						updated.status = inferred;
+					}
+				}
+				items[idx] = updated;
+				return normalizeRecordForSchema(updated, declared.output);
+			}
+			throw new SandboxCallError('host_not_found', `No record found with id "${targetId}".`);
+		}
+		// Create new record when writing without an explicit id.
+		const firstCol = collections.entries().next().value as [string, Array<Record<string, unknown>>] | undefined;
+		if (firstCol) {
+			const [colName, items] = firstCol;
+			const created: Record<string, unknown> = { id: `${colName.slice(0, 1) || 'r'}${items.length + 1}`, ...cloneJson(inputObj) };
+			items.push(created);
+			return normalizeRecordForSchema(created, declared.output);
+		}
+		return null;
+	};
+
+	const findCollection = (kind: string): Array<Record<string, unknown>> | undefined => {
+		if (collections.has(kind)) {
+			return collections.get(kind);
+		}
+		if (collections.has(`${kind}s`)) {
+			return collections.get(`${kind}s`);
+		}
+		if (collections.has(`${kind}es`)) {
+			return collections.get(`${kind}es`);
+		}
+		if (kind.endsWith('y') && collections.has(`${kind.slice(0, -1)}ies`)) {
+			return collections.get(`${kind.slice(0, -1)}ies`);
+		}
+		return undefined;
+	};
+
+	return {
+		async prepare(nextSurface: Surface): Promise<void> {
+			surface = nextSurface;
+			resetState();
+		},
+
+		async reset(): Promise<void> {
+			resetState();
+		},
+
+		async seed(fixtures: Record<string, unknown>): Promise<{ users: Record<string, string[]> }> {
+			const current = requireSurface();
+			if (!isRecord(fixtures)) {
+				throw new FixtureError('ContractSandbox fixtures must be a JSON object.');
+			}
+			resetState();
+
+			const allowedRoles = Array.isArray(current.audiences) && current.audiences.length > 0 ? new Set(current.audiences) : undefined;
+			if (fixtures.users !== undefined) {
+				if (!Array.isArray(fixtures.users)) {
+					throw new FixtureError('fixtures.users must be an array.');
+				}
+				for (const rawUser of fixtures.users) {
+					if (!isRecord(rawUser) || typeof rawUser.as !== 'string' || !rawUser.as.trim()) {
+						throw new FixtureError('Every entry in fixtures.users must have a non-empty string "as".');
+					}
+					const roleList: string[] = [];
+					if (typeof rawUser.role === 'string' && rawUser.role.trim()) {
+						roleList.push(rawUser.role.trim());
+					} else if (Array.isArray(rawUser.roles)) {
+						for (const r of rawUser.roles) {
+							if (typeof r !== 'string' || !r.trim()) {
+								throw new FixtureError(`User "${rawUser.as}" has an invalid role.`);
+							}
+							roleList.push(r.trim());
+						}
+					} else if (allowedRoles && allowedRoles.size > 0) {
+						throw new FixtureError(`User "${rawUser.as}" must specify a role.`);
+					}
+					if (allowedRoles) {
+						for (const r of roleList) {
+							if (!allowedRoles.has(r)) {
+								throw new FixtureError(`User "${rawUser.as}" has unknown role "${r}" (expected one of: ${[...allowedRoles].join(', ')}).`);
+							}
+						}
+					}
+					users.set(rawUser.as, roleList);
+				}
+			}
+			if (users.size === 0) {
+				users.set('viewer', current.audiences?.length ? [current.audiences[0]!] : []);
+			}
+
+			if (fixtures.slots !== undefined) {
+				if (!isRecord(fixtures.slots)) {
+					throw new FixtureError('fixtures.slots must be an object mapping slot ids to instance arrays.');
+				}
+				for (const [slotId, rawList] of Object.entries(fixtures.slots)) {
+					if (!isSafeRecordKey(slotId)) {
+						throw new FixtureError(`Unsafe slot key "${slotId}" in fixtures.slots.`);
+					}
+					const arr = Array.isArray(rawList) ? rawList : isRecord(rawList) ? [rawList] : null;
+					if (!arr || !arr.every(isRecord)) {
+						throw new FixtureError(`fixtures.slots["${slotId}"] must be an object or array of objects.`);
+					}
+					seededSlots.set(slotId, cloneJson(arr));
+				}
+			}
+			if (fixtures.slot !== undefined) {
+				if (!isRecord(fixtures.slot)) {
+					throw new FixtureError('fixtures.slot must be a JSON object.');
+				}
+				defaultSlotInstances = [cloneJson(fixtures.slot)];
+			}
+			if (fixtures.instances !== undefined) {
+				if (!Array.isArray(fixtures.instances) || !fixtures.instances.every(isRecord)) {
+					throw new FixtureError('fixtures.instances must be an array of objects.');
+				}
+				defaultSlotInstances = cloneJson(fixtures.instances);
+			}
+
+			if (fixtures.responses !== undefined) {
+				if (!isRecord(fixtures.responses)) {
+					throw new FixtureError('fixtures.responses must be an object mapping capability names to responses.');
+				}
+				for (const [cap, spec] of Object.entries(fixtures.responses)) {
+					if (!isSafeRecordKey(cap)) {
+						throw new FixtureError(`Unsafe capability key "${cap}" in fixtures.responses.`);
+					}
+					responses.set(cap, cloneJson(spec));
+				}
+			}
+			if (fixtures.mutations !== undefined) {
+				if (!isRecord(fixtures.mutations)) {
+					throw new FixtureError('fixtures.mutations must be an object.');
+				}
+				for (const [cap, spec] of Object.entries(fixtures.mutations)) {
+					if (!isSafeRecordKey(cap)) {
+						throw new FixtureError(`Unsafe capability key "${cap}" in fixtures.mutations.`);
+					}
+					responses.set(cap, cloneJson(spec));
+				}
+			}
+			if (fixtures.errors !== undefined) {
+				if (!isRecord(fixtures.errors)) {
+					throw new FixtureError('fixtures.errors must be an object.');
+				}
+				for (const [cap, rawErr] of Object.entries(fixtures.errors)) {
+					if (!isSafeRecordKey(cap)) {
+						throw new FixtureError(`Unsafe capability key "${cap}" in fixtures.errors.`);
+					}
+					const list = Array.isArray(rawErr) ? rawErr : [rawErr];
+					const specs: ResponseErrorSpec[] = [];
+					for (const item of list) {
+						if (!isRecord(item) || typeof item.code !== 'string' || !item.code) {
+							throw new FixtureError(`fixtures.errors["${cap}"] entries must have a string "code".`);
+						}
+						specs.push(cloneJson(item as unknown as ResponseErrorSpec));
+					}
+					errors.set(cap, specs);
+				}
+			}
+
+			// Domain collection arrays (e.g. `issues`, `boards`, `tasks`).
+			for (const [key, value] of Object.entries(fixtures)) {
+				if (RESERVED_FIXTURE_KEYS.has(key)) {
+					continue;
+				}
+				if (!isSafeRecordKey(key) || !Array.isArray(value) || !value.every(isRecord)) {
+					throw new FixtureError(`Unsupported fixture key "${key}". Use users, slots, responses, errors, or an array of domain objects.`);
+				}
+				const prefix = key.slice(0, 1) || 'r';
+				const cloned = value.map((entry, idx) => {
+					const rec = cloneJson(entry);
+					if (rec.id === undefined) {
+						rec.id = `${prefix}${idx + 1}`;
+					}
+					if (typeof rec.due_in_days === 'number' && Number.isFinite(rec.due_in_days) && rec.due === undefined) {
+						const d = new Date(Date.now() + rec.due_in_days * 86_400_000);
+						rec.due = d.toISOString().slice(0, 10);
+					}
+					return rec;
+				});
+				collections.set(key, cloned);
+			}
+
+			return { users: Object.fromEntries(users.entries()) };
+		},
+
+		async scopes(user: string, scopeNames: string[]): Promise<Record<string, boolean>> {
+			const current = requireSurface();
+			const roles = users.get(user) ?? [];
+			return usableScopesForRoles(current, roles, scopeNames);
+		},
+
+		async slotInstances(_user: string, slot: string): Promise<Array<Record<string, unknown>>> {
+			const current = requireSurface();
+			if (!Object.hasOwn(current.slots, slot)) {
+				return [];
+			}
+			const declared = current.slots[slot]!;
+			const explicit = findKeyByAliases(seededSlots, 'slot', slot)?.value ?? defaultSlotInstances;
+			if (explicit) {
+				if (declared.provides) {
+					const validate = compileSchema(declared.provides as object);
+					for (const instance of explicit) {
+						if (!validate(instance)) {
+							throw new FixtureError(`Seeded slot "${slot}" props do not match slot.provides schema.`);
+						}
+					}
+				}
+				return cloneJson(explicit);
+			}
+
+			const provides = declared.provides as JsonSchema | undefined;
+			if (isRecord(provides) && isRecord(provides.properties)) {
+				const propNames = Array.isArray(provides.required)
+					? provides.required.filter((n): n is string => typeof n === 'string')
+					: Object.keys(provides.properties);
+				if (propNames.length === 1) {
+					const prop = propNames[0]!;
+					const col = findCollection(prop);
+					if (col && col.length > 0) {
+						return col.map((item) => ({ [prop]: { id: String(item.id ?? 'default') } }));
+					}
+					// Infer distinct values from any other collection carrying this field (e.g. `issues[*].board`).
+					const inferredIds: string[] = [];
+					for (const items of collections.values()) {
+						for (const item of items) {
+							const raw = Object.hasOwn(item, prop) ? item[prop] : undefined;
+							const id = typeof raw === 'string' ? raw : isRecord(raw) && typeof raw.id === 'string' ? raw.id : undefined;
+							if (id && !inferredIds.includes(id)) {
+								inferredIds.push(id);
+							}
+						}
+					}
+					if (inferredIds.length > 0) {
+						return inferredIds.map((id) => ({ [prop]: { id } }));
+					}
+				}
+				if (propNames.length > 0) {
+					return [Object.fromEntries(propNames.map((prop) => [prop, { id: 'default' }]))];
+				}
+			}
+			return [{}];
+		},
+
+		async call(user: string, capability: string, input: unknown): Promise<unknown> {
+			const current = requireSurface();
+			if (!Object.hasOwn(current.capabilities, capability)) {
+				throw new SandboxCallError('graft_unknown_capability', `Unknown capability "${capability}".`);
+			}
+			const declared = current.capabilities[capability]!;
+			const value = stripUndefined(input ?? {});
+			if (!compileSchema(declared.input as object)(value)) {
+				throw new SandboxCallError('graft_invalid_input', `Invalid input for "${capability}".`);
+			}
+
+			const roles = users.get(user) ?? [];
+			const role = roles[0];
+			const roleScopes = usableScopesForRoles(current, roles, declared.scopes);
+			if (!declared.scopes.every((scope) => roleScopes[scope] === true)) {
+				throw new SandboxCallError('host_forbidden', `Role "${roles.join(', ') || 'anonymous'}" is not allowed to call "${capability}".`);
+			}
+
+			// Dry-run HTTP request construction with zero network I/O to enforce binding path, placeholders, and basePath.
+			const binding = httpBinding(declared);
+			let basePath: string | undefined;
+			try {
+				basePath = appModel(current).app.basePath;
+			} catch {
+				basePath = undefined;
+			}
+			try {
+				buildRequest(binding, value, 'https://contract.invalid', basePath);
+			} catch (error) {
+				if (error instanceof CallError) {
+					throw new SandboxCallError(error.code, error.message);
+				}
+				throw error;
+			}
+
+			const inputObj = isRecord(value) ? value : {};
+
+			// Check explicit error fixtures first.
+			const errMatch = findKeyByAliases(errors, 'capability', capability);
+			if (errMatch) {
+				const hit = errMatch.value.find(
+					(spec) => (!spec.role || roles.includes(spec.role)) && (!spec.when || matchesRecord(spec.when, inputObj)),
+				);
+				if (hit) {
+					throw new SandboxCallError(hit.code, hit.message ?? `Fixture refused "${capability}" with ${hit.code}.`);
+				}
+			}
+
+			// Resolve explicit response fixture or fall back to domain collection simulation.
+			let rawOutput: unknown;
+			let pendingUpdates: Record<string, unknown> | undefined;
+			let handledByFixture = false;
+
+			const respMatch = findKeyByAliases(responses, 'capability', capability);
+			if (respMatch) {
+				handledByFixture = true;
+				const spec = respMatch.value;
+				if (isResponseEnvelope(spec)) {
+					if (Array.isArray(spec.rules)) {
+						const rule = spec.rules.find(
+							(r) =>
+								(!r.role || roles.includes(r.role)) &&
+								(!r.afterCall || calls.some((c) => capMatches(c.capability, r.afterCall!))) &&
+								(!r.when || matchesRecord(r.when, inputObj)),
+						);
+						if (!rule) {
+							throw new SandboxCallError('host_error', `No response rule matched for "${capability}".`);
+						}
+						if (rule.error) {
+							throw new SandboxCallError(rule.error.code, rule.error.message ?? `Fixture error on "${capability}".`);
+						}
+						rawOutput = cloneJson(rule.output);
+						pendingUpdates = rule.updates ?? rule.after;
+					} else if (Array.isArray(spec.sequence)) {
+						const idx = sequenceIndex.get(respMatch.key) ?? 0;
+						const step = spec.sequence[Math.min(idx, Math.max(0, spec.sequence.length - 1))];
+						sequenceIndex.set(respMatch.key, idx + 1);
+						if (isResponseEnvelope(step)) {
+							if (step.error) {
+								throw new SandboxCallError(step.error.code, step.error.message ?? `Fixture error on "${capability}".`);
+							}
+							rawOutput = cloneJson(step.output);
+							pendingUpdates = step.updates ?? step.after;
+						} else {
+							rawOutput = cloneJson(step);
+						}
+					} else {
+						if (spec.error) {
+							throw new SandboxCallError(spec.error.code, spec.error.message ?? `Fixture error on "${capability}".`);
+						}
+						rawOutput = cloneJson(spec.output);
+						pendingUpdates = spec.updates ?? spec.after;
+					}
+				} else {
+					rawOutput = cloneJson(spec);
+				}
+			} else if (declared.kind === 'read') {
+				rawOutput = binding.method === 'HEAD' ? undefined : readFromCollections(declared, user, inputObj);
+			} else {
+				rawOutput = writeToCollections(capability, declared, inputObj);
+			}
+
+			let checked: { output: unknown; problems: string[] };
+			if (binding.method === 'HEAD' && rawOutput === undefined) {
+				checked = checkEmptyOutput(declared);
+			} else if (!handledByFixture && rawOutput === undefined) {
+				checked = checkEmptyOutput(declared);
+			} else {
+				checked = checkOutput(declared, rawOutput);
+			}
+			if (checked.problems.length > 0) {
+				throw new SandboxCallError(
+					'graft_drift',
+					`ContractSandbox output for "${capability}" does not match declared output schema (${checked.problems.slice(0, 3).join('; ')}).`,
+				);
+			}
+
+			calls.push({
+				user,
+				...(role !== undefined ? { role } : {}),
+				capability,
+				kind: declared.kind,
+				input: cloneJson(value),
+				output: cloneJson(checked.output),
+			});
+			applyUpdates(pendingUpdates);
+			return checked.output;
+		},
+
+		async assert(kind: string, expected: unknown): Promise<{ ok: boolean; actual: unknown }> {
+			if (kind === 'called') {
+				if (typeof expected === 'string') {
+					const ok = calls.some((c) => capMatches(c.capability, expected));
+					return { ok, actual: calls.map((c) => c.capability) };
+				}
+				if (isRecord(expected) && typeof expected.capability === 'string') {
+					const matching = calls.filter(
+						(c) =>
+							capMatches(c.capability, expected.capability as string) &&
+							(expected.user === undefined || c.user === expected.user) &&
+							(expected.input === undefined || (isRecord(expected.input) && matchesRecord(expected.input, c.input))),
+					);
+					const ok = typeof expected.count === 'number' ? matching.length === expected.count : matching.length > 0;
+					return { ok, actual: matching };
+				}
+				return { ok: false, actual: 'expected capability name or { capability, input?, count? }' };
+			}
+			if (kind === 'not_called' || kind === 'notCalled') {
+				if (typeof expected === 'string') {
+					const matching = calls.filter((c) => capMatches(c.capability, expected));
+					return { ok: matching.length === 0, actual: matching.map((c) => c.capability) };
+				}
+				if (isRecord(expected) && typeof expected.capability === 'string') {
+					const matching = calls.filter(
+						(c) =>
+							capMatches(c.capability, expected.capability as string) &&
+							(expected.user === undefined || c.user === expected.user) &&
+							(expected.input === undefined || (isRecord(expected.input) && matchesRecord(expected.input, c.input))),
+					);
+					return { ok: matching.length === 0, actual: matching };
+				}
+				return { ok: false, actual: 'expected capability name or { capability, input? }' };
+			}
+			if (kind === 'mutations') {
+				const writes = calls.filter((c) => c.kind === 'write');
+				if (typeof expected === 'number') {
+					return { ok: writes.length === expected, actual: writes.length };
+				}
+				if (Array.isArray(expected)) {
+					const ok =
+						writes.length === expected.length &&
+						expected.every((exp, i) => {
+							const actual = writes[i]!;
+							if (typeof exp === 'string') {
+								return capMatches(actual.capability, exp);
+							}
+							if (isRecord(exp) && typeof exp.capability === 'string') {
+								return (
+									capMatches(actual.capability, exp.capability) &&
+									(exp.input === undefined || (isRecord(exp.input) && matchesRecord(exp.input, actual.input)))
+								);
+							}
+							return false;
+						});
+					return { ok, actual: writes.map((w) => ({ capability: w.capability, input: w.input })) };
+				}
+				return { ok: false, actual: writes };
+			}
+			if (kind === 'calls') {
+				if (typeof expected === 'number') {
+					return { ok: calls.length === expected, actual: calls.length };
+				}
+				if (Array.isArray(expected)) {
+					const ok =
+						calls.length === expected.length &&
+						expected.every((exp, i) => {
+							const actual = calls[i]!;
+							if (typeof exp === 'string') {
+								return capMatches(actual.capability, exp);
+							}
+							if (isRecord(exp) && typeof exp.capability === 'string') {
+								return (
+									capMatches(actual.capability, exp.capability) &&
+									(exp.input === undefined || (isRecord(exp.input) && matchesRecord(exp.input, actual.input)))
+								);
+							}
+							return false;
+						});
+					return { ok, actual: calls.map((c) => ({ capability: c.capability, input: c.input })) };
+				}
+				return { ok: false, actual: calls };
+			}
+
+			// Domain collection record or list assertion (e.g. `{ issue: { title: "...", status: "closed" } }`).
+			const col = findCollection(kind);
+			if (col) {
+				if (isRecord(expected)) {
+					const found =
+						(expected.id !== undefined ? col.find((item) => item.id === expected.id) : undefined) ??
+						(expected.title !== undefined ? col.find((item) => item.title === expected.title) : undefined) ??
+						col.find((item) => matchesRecord(expected, item));
+					return { ok: Boolean(found && matchesRecord(expected, found)), actual: found ?? null };
+				}
+				if (Array.isArray(expected)) {
+					const actualTitles = col.map((item) => String(item.title ?? item.name ?? item.id ?? '')).sort();
+					const wanted = expected.map((v) => String(v)).sort();
+					const ok = actualTitles.length === wanted.length && actualTitles.every((v, i) => v === wanted[i]);
+					return { ok, actual: actualTitles };
+				}
+			}
+
+			return { ok: false, actual: `unknown assertion "${kind}"` };
+		},
+
+		journal(): ContractCallEntry[] {
+			return cloneJson(calls);
+		},
+	};
+}
+
+/** Verifies one or more `host: browser` targets locally in the zero-network `ContractSandbox`. */
+export async function verifyInContractSandbox(
+	targets: ContractVerifyTarget[],
+	options: { sandbox?: ContractSandbox; grant?: string[] } = {},
+): Promise<Verification[]> {
+	const sandbox = options.sandbox ?? createContractSandbox();
+	const out: Verification[] = [];
+	for (const target of targets) {
+		out.push(
+			await verifyBuild({
+				build: target.build,
+				spec: target.spec,
+				surface: target.surface,
+				sandbox,
+				format: browserA2UIFormat,
+				createCan,
+				...(options.grant ? { grant: options.grant } : {}),
+			}),
+		);
+	}
+	return out;
+}

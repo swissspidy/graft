@@ -19,11 +19,12 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
+import { mergeLockedAreas } from './anchor.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
-import { isSiteFrom, isTrustworthyOrigin, siteOriginOf } from './offers.ts';
-import { originMatches, slotProps } from './pages.ts';
-import { appModel, type Anchor } from './surface.ts';
+import { appOriginOf, isAppFrom, isSiteFrom, isTrustworthyOrigin, siteOriginOf } from './offers.ts';
+import { exactOriginMatches, originMatches, pathWithinBasePath, slotProps } from './pages.ts';
+import { appModel, HOST, type Anchor } from './surface.ts';
 import type { UndoCall } from './undo.ts';
 
 /**
@@ -191,7 +192,29 @@ export async function unservable(installed: Installed, surface: Surface): Promis
  */
 export async function unverified(installed: Installed, surface: Surface): Promise<string | undefined> {
 	const { build, verification } = installed;
-	if (isSiteFrom(installed.from) || installed.origin !== undefined) {
+	if (isAppFrom(installed.from)) {
+		const origin = appOriginOf(installed);
+		if (!origin || !isTrustworthyOrigin(origin)) {
+			return 'It was offered by an origin that is not trustworthy.';
+		}
+		if (surface.host !== HOST) {
+			return 'Site-declared app customizations may only run on a browser app surface.';
+		}
+		const model = appModel(surface);
+		if (!model.app.origins.includes(`${origin}/*`)) {
+			return 'This customization does not match the declaring origin of the app surface.';
+		}
+		const slot = Object.hasOwn(surface.slots, build.mount.slot) ? surface.slots[build.mount.slot] : undefined;
+		if (!slot || slot.kind !== 'extension' || !Object.hasOwn(model.anchors, build.mount.slot)) {
+			return 'Site-declared app customizations may only mount in a declared extension slot.';
+		}
+		if (
+			(installed.manifest.triggers && Object.keys(installed.manifest.triggers).length > 0) ||
+			(build.triggers && Object.keys(build.triggers).length > 0)
+		) {
+			return 'Site-declared app customizations cannot run triggers.';
+		}
+	} else if (isSiteFrom(installed.from) || installed.origin !== undefined) {
 		const origin = siteOriginOf(installed);
 		if (!origin || !isTrustworthyOrigin(origin)) {
 			return 'It was offered by an origin that is not trustworthy.';
@@ -257,19 +280,52 @@ export interface Mount {
  * The servable customizations whose slots are on this page, and the
  * previews asked for (by id) of those that are not approved but verified.
  */
-export async function mountsFor(list: Installed[], surface: Surface, url: string, previews: ReadonlySet<string> = new Set()): Promise<Mount[]> {
+export async function mountsFor(
+	list: Installed[],
+	surface: Surface,
+	url: string,
+	previews: ReadonlySet<string> = new Set(),
+	options: { exactOrigin?: string } = {},
+): Promise<Mount[]> {
 	const model = appModel(surface);
-	if (!model.app.origins.some((origin) => originMatches(origin, url))) {
+	const basePath = model.app.basePath;
+	let parsedUrl: URL;
+	try {
+		parsedUrl = new URL(url);
+	} catch {
 		return [];
+	}
+	if (options.exactOrigin !== undefined) {
+		if (!exactOriginMatches(options.exactOrigin, url, basePath)) {
+			return [];
+		}
+	} else {
+		if (!model.app.origins.some((origin) => originMatches(origin, url))) {
+			return [];
+		}
+		if (basePath !== undefined && !pathWithinBasePath(parsedUrl.pathname, basePath)) {
+			return [];
+		}
 	}
 	const mounts: Mount[] = [];
 	for (const installed of list) {
+		if (isAppFrom(installed.from)) {
+			const installedOrigin = appOriginOf(installed);
+			if (!installedOrigin || installedOrigin !== parsedUrl.origin) {
+				continue;
+			}
+			if (options.exactOrigin !== undefined && installedOrigin !== options.exactOrigin) {
+				continue;
+			}
+		}
 		const slot = installed.build.mount.slot;
-		const anchor = model.anchors[slot];
-		const props = anchor ? slotProps(anchor, url) : undefined;
-		if (!anchor || !props) {
+		const rawAnchor = Object.hasOwn(model.anchors, slot) ? model.anchors[slot] : undefined;
+		const props = rawAnchor ? slotProps(rawAnchor, url, basePath) : undefined;
+		if (!rawAnchor || !props) {
 			continue;
 		}
+		// Defense in depth: always attach mandatory locked areas to runtime MountInfo without mutating the hashed surface.
+		const anchor: Anchor = { ...rawAnchor, locked: mergeLockedAreas(rawAnchor.locked) };
 		if ((await unservable(installed, surface)) === undefined) {
 			mounts.push({ installed, slot, anchor, props });
 		} else if (!installed.grant && previews.has(installed.id) && (await unverified(installed, surface)) === undefined) {
@@ -301,8 +357,8 @@ export type Perform = ((
 };
 
 /** Capability calls as requests to the app on `origin`, with the session `fetch` carries. */
-export function httpPerform(origin: string, fetch: Fetch): Perform {
-	return (_name, capability, input) => perform(capability, input, origin, fetch);
+export function httpPerform(origin: string, fetch: Fetch, basePath?: string): Perform {
+	return (_name, capability, input, signal) => perform(capability, input, origin, fetch, basePath, signal);
 }
 
 /** A call the gateway refused or made, as it reports it. */
@@ -431,12 +487,27 @@ export interface GatewayOptions {
  * 8. stateful guards (`graft_concurrency_limit` / `graft_cooldown` / `graft_rate_limited`)
  * 9. runtime ceilings (`graft_timeout` / `graft_output_too_large`) with guaranteed concurrency release
  */
+/** Recursively omits `undefined`-valued own object properties so JSON Schema validation matches JSON semantics. */
+export function stripUndefined(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => (item === undefined ? null : stripUndefined(item)));
+	}
+	if (typeof value === 'object' && value !== null) {
+		return Object.fromEntries(
+			Object.entries(value)
+				.filter(([, inner]) => inner !== undefined)
+				.map(([key, inner]) => [key, stripUndefined(inner)]),
+		);
+	}
+	return value;
+}
+
 export function gatewayCall(installed: Installed, surface: Surface, run: Perform, hooks: GatewayHooks = {}, options: GatewayOptions = {}): Call {
 	const used = new Set(extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities);
 	const grant = installed.grant ?? [];
 	return async (capability, input) => {
 		const declared = surface.capabilities[capability];
-		const value = input ?? {};
+		const value = stripUndefined(input ?? {});
 		let refusal: CallError | undefined;
 		if (!declared || !used.has(capability)) {
 			refusal = new CallError('graft_capability_not_in_build', `This customization does not use "${capability}".`);
@@ -566,6 +637,10 @@ export interface PageContext extends GatewayHooks {
 	/** The page's URL, as the browser reports the sender's (never as the page claims). */
 	url: string;
 	fetch: Fetch;
+	/** Guard tracker enforcing cooldown, rateLimit, and maxConcurrency across calls. */
+	guards?: GuardTracker;
+	guardKeyPrefix?: string;
+	userActivated?: boolean;
 }
 
 /** The context of an app's page: calls to the page's origin, and the viewer's role from the app. */
@@ -573,12 +648,16 @@ export function pageContext(page: PageContext | Context): Context {
 	if ('perform' in page) {
 		return page;
 	}
+	const basePath = appModel(page.surface).app.basePath;
 	return {
 		surface: page.surface,
-		perform: httpPerform(new URL(page.url).origin, page.fetch),
+		perform: httpPerform(new URL(page.url).origin, page.fetch, basePath),
 		role: () => pageRole(page),
 		...(page.onDrift ? { onDrift: page.onDrift } : {}),
 		...(page.onCall ? { onCall: page.onCall } : {}),
+		...(page.guards ? { guards: page.guards } : {}),
+		...(page.guardKeyPrefix ? { guardKeyPrefix: page.guardKeyPrefix } : {}),
+		...(page.userActivated !== undefined ? { userActivated: page.userActivated } : {}),
 	};
 }
 
@@ -590,7 +669,8 @@ export interface MountRender extends Rendered {
 /** The viewer's app role on a page (read once per render). */
 export async function pageRole(page: PageContext): Promise<string | undefined> {
 	try {
-		return await viewerRole(appModel(page.surface).viewer, new URL(page.url).origin, page.fetch);
+		const model = appModel(page.surface);
+		return await viewerRole(model.viewer, new URL(page.url).origin, page.fetch, model.app.basePath);
 	} catch {
 		return undefined;
 	}

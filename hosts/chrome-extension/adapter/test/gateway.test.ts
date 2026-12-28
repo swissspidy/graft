@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { CustomizationBundle, Surface } from '@swissspidy/graft-core';
 import { startTasklet, type TaskletServer } from '../../fixtures/tasklet/server.ts';
 import { activityFrom } from '../src/host/activity.ts';
-import { act, fromBundle, gatewayCall, guarded, httpPerform, mountsFor, previewGrant, renderMount, unservable, type CallRecord, type Installed, type PageContext } from '../src/host/gateway.ts';
+import { act, fromBundle, gatewayCall, guarded, httpPerform, mountsFor, previewGrant, renderMount, stripUndefined, unservable, type CallRecord, type Installed, type PageContext } from '../src/host/gateway.ts';
 import type { Fetch } from '../src/host/http.ts';
 import type { ViewNode } from '../src/host/a2ui.ts';
 
@@ -184,5 +184,17 @@ describe('the gateway', () => {
 		} finally {
 			app.setVersion(1);
 		}
+	});
+
+	it('strips undefined property values from evaluated inputs before JSON Schema validation', async () => {
+		expect(stripUndefined({ board: undefined, status: 'open', nested: { a: undefined, b: 1 }, list: [1, undefined, { x: undefined, y: 'ok' }] })).toEqual({
+			status: 'open',
+			nested: { b: 1 },
+			list: [1, null, { y: 'ok' }],
+		});
+		const installed = await approved();
+		const call = gatewayCall(installed, surface, httpPerform(app.url, await session('ada')));
+		const result = (await call('tasks.list', { project: 'launch', status: undefined })) as { tasks: unknown[] };
+		expect(Array.isArray(result.tasks)).toBe(true);
 	});
 });

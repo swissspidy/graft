@@ -2,7 +2,7 @@ import type { Build, Check, Surface, TriggerRun, UpgradeOutcome, UpgradeStep } f
 import type { ViewNode } from '../host/a2ui.ts';
 import type { Activity } from '../host/activity.ts';
 import type { StagedUpdateReason } from '../host/gateway.ts';
-import type { OfferErrorCode, OfferKind, OfferProblem, StagedCompileIntent } from '../host/offers.ts';
+import type { OfferKind, OfferOrSurfaceErrorCode, OfferProblem, StagedCompileIntent } from '../host/offers.ts';
 import type { Anchor } from '../host/surface.ts';
 
 /**
@@ -16,7 +16,7 @@ import type { Anchor } from '../host/surface.ts';
 export type ContentMessage =
 	| { type: 'mounts' }
 	| { type: 'render'; id: string; state?: Record<string, unknown> }
-	| { type: 'act'; id: string; key: string; state?: Record<string, unknown> }
+	| { type: 'act'; id: string; key: string; state?: Record<string, unknown>; userActivated?: boolean }
 	| { type: 'anchor'; slot: string; status: 'moved' | 'broken'; reason: string };
 
 export type PanelMessage =
@@ -24,7 +24,8 @@ export type PanelMessage =
 	| { type: 'panel-render'; id: string; tabId?: number; state?: Record<string, unknown> }
 	| { type: 'panel-act'; id: string; key: string; tabId?: number; state?: Record<string, unknown>; userActivated?: boolean }
 	| { type: 'panel-offers'; tabId?: number }
-	| { type: 'panel-offer-add'; tabId: number; kind: OfferKind; url: string; integrity: string };
+	| { type: 'panel-offer-add'; tabId: number; kind: 'spec' | 'bundle'; url: string; integrity: string }
+	| { type: 'panel-surface-enable'; tabId: number; url: string; integrity: string };
 
 export type AuthoringProvider = 'gemini' | 'anthropic' | 'openai';
 
@@ -55,6 +56,8 @@ export interface CustomizationSourceReply {
 	specHash: string;
 	buildHash?: string;
 	origin?: string;
+	host?: 'chrome' | 'browser';
+	surfaceHash?: string;
 	buildSource?: 'compiled' | 'bundle';
 	incognito?: boolean;
 	permissions: Array<{ scope: string; title: string }>;
@@ -62,6 +65,48 @@ export interface CustomizationSourceReply {
 	checks: Check[];
 	previousBuild: Build;
 }
+
+export interface ListedSiteSurface {
+	origin: string;
+	title: string;
+	url: string;
+	integrity: string;
+	hash: string;
+	hostVersion: string;
+	basePath?: string;
+	enabled: boolean;
+	hasHostPermission: boolean;
+	loopback: boolean;
+	incognito?: boolean;
+	slots: Array<{ id: string; title: string }>;
+	capabilitiesCount: number;
+	scopesCount: number;
+	addedAt: string;
+	updatedAt: string;
+	pendingUpdate?: {
+		hash: string;
+		hostVersion: string;
+		title: string;
+		url: string;
+		integrity: string;
+		detectedAt: string;
+	};
+}
+
+export interface PanelSurfaceEnableReply {
+	origin: string;
+	title: string;
+	hash: string;
+	hostVersion: string;
+	enabled: boolean;
+	needsHostPermission: boolean;
+	status: 'enabled' | 'pending-permission' | 'already-enabled' | 'update-staged';
+}
+
+export type CheckSiteSurfaceUpdateReply =
+	| { status: 'up-to-date'; message: string }
+	| { status: 'updated'; message: string; hash: string; hostVersion: string; upgradedIds: string[]; stagedIds: string[] }
+	| { status: 'needs-visit'; message: string };
 
 export type CheckSiteUpdateReply =
 	| { status: 'up-to-date'; message: string }
@@ -85,6 +130,12 @@ export interface UpgradeCustomizationReply {
 export type OptionsMessage =
 	| { type: 'list' }
 	| { type: 'surfaces' }
+	| { type: 'site-surfaces' }
+	| { type: 'enable-site-surface'; origin: string; expectedHash?: string; incognito?: boolean }
+	| { type: 'disable-site-surface'; origin: string; incognito?: boolean }
+	| { type: 'remove-site-surface'; origin: string; incognito?: boolean }
+	| { type: 'check-site-surface-update'; origin: string; incognito?: boolean }
+	| { type: 'apply-site-surface-update'; origin: string; expectedHash?: string; incognito?: boolean }
 	| { type: 'install-bundle'; bundle: unknown }
 	| { type: 'remove'; id: string; incognito?: boolean }
 	| { type: 'authoring-config' }
@@ -143,7 +194,7 @@ export interface PanelMountsReply {
 	mounts: PanelInfo[];
 }
 
-/** A `<link rel="graft-spec|graft-bundle">` discovered on the active page (ADR 0021). */
+/** A `<link rel="graft-surface|graft-spec|graft-bundle">` discovered on the active page (ADRs 0021 & 0024). */
 export interface SiteOfferInfo {
 	kind: OfferKind;
 	url: string;
@@ -152,6 +203,8 @@ export interface SiteOfferInfo {
 	error?: OfferProblem;
 	/** Whether this offer (or an earlier/staged version of it) is already added for this origin. */
 	installed?: { id: string; status: 'pending' | 'approved' | 'update-available' | 'staged'; hasStaged?: boolean };
+	/** For `kind === 'surface'`: current enablement state of the origin's declared app surface. */
+	surfaceStatus?: 'not-added' | 'disabled' | 'enabled' | 'update-available';
 }
 
 export interface PanelOffersReply {
@@ -249,7 +302,11 @@ export interface Listed {
 	title: string;
 	/** Where it came from. */
 	from: string;
-	/** For a site-offered customization (ADR 0021): the offering origin it is scoped to. */
+	/** Namespace distinguishing site-offered (`site`), site-declared app (`app`), user, and packaged entries. */
+	namespace?: 'site' | 'app' | 'user' | 'packaged';
+	/** Target host of this customization (`chrome` or `browser`). */
+	host?: 'chrome' | 'browser';
+	/** For a site-offered or site-declared customization: the offering/declaring origin it is scoped to. */
 	origin?: string;
 	/** For a site-offered customization: compiled locally from the spec, or a site-supplied bundle. */
 	buildSource?: 'compiled' | 'bundle';
@@ -319,6 +376,12 @@ export interface DriftEvent {
 export interface OptionsReplies {
 	list: Listed[];
 	surfaces: Surface[];
+	'site-surfaces': ListedSiteSurface[];
+	'enable-site-surface': ListedSiteSurface;
+	'disable-site-surface': ListedSiteSurface;
+	'remove-site-surface': null;
+	'check-site-surface-update': CheckSiteSurfaceUpdateReply;
+	'apply-site-surface-update': ListedSiteSurface;
 	'install-bundle': { id: string; title: string };
 	remove: null;
 	'authoring-config': AuthoringConfig;
@@ -345,4 +408,4 @@ export interface OptionsReplies {
 	'clear-build-cache': { cleared: number };
 }
 
-export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferErrorCode };
+export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferOrSurfaceErrorCode };
