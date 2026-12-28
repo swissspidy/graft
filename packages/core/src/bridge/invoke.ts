@@ -336,13 +336,13 @@ function projectToSchemasInternal(
 	);
 	if (branchOwnerIndex !== -1) {
 		const ownerSchema = objects[branchOwnerIndex]!;
-		if (activeOwners?.has(ownerSchema)) {
+		const combinatorKey = Array.isArray(ownerSchema.anyOf) && ownerSchema.anyOf.length > 0 ? 'anyOf' : 'oneOf';
+		const branches = ownerSchema[combinatorKey] as JsonSchema[];
+		if (activeOwners?.has(ownerSchema) || activeOwners?.has(branches)) {
 			state.schemaCycle = true;
 			state.invalid = true;
 			return isArray ? [] : {};
 		}
-		const combinatorKey = Array.isArray(ownerSchema.anyOf) && ownerSchema.anyOf.length > 0 ? 'anyOf' : 'oneOf';
-		const branches = ownerSchema[combinatorKey] as JsonSchema[];
 		const { [combinatorKey]: _removed, ...siblingSchema } = ownerSchema;
 		const remainingSchemas: JsonSchema[] = [];
 		for (let i = 0; i < objects.length; i++) {
@@ -357,10 +357,9 @@ function projectToSchemasInternal(
 
 		const nextActiveOwners = new Set(activeOwners);
 		nextActiveOwners.add(ownerSchema);
+		nextActiveOwners.add(branches);
 
-		let ownerFallback: { candidate: unknown; invalid: boolean } | undefined;
-		let branchFallback: { candidate: unknown; invalid: boolean } | undefined;
-		let invalidFallback: { candidate: unknown; invalid: boolean } | undefined;
+		let ownerFallback: { candidate: unknown; score: number } | undefined;
 		for (const branch of branches) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
@@ -383,35 +382,30 @@ function projectToSchemasInternal(
 				state.invalid = true;
 				return isArray ? [] : {};
 			}
-			if (!safeValidateSchema(branch, candidate)) {
+			if (branchState.invalid || !safeValidateSchema(branch, candidate)) {
 				continue;
 			}
-			const matchesOwner = safeValidateSchema(ownerSchema, candidate);
-			const matchesAll = matchesOwner && schemas.every((s) => s === ownerSchema || safeValidateSchema(s, candidate));
-			if (!branchState.invalid) {
-				if (matchesAll) {
-					return candidate;
+			if (!safeValidateSchema(ownerSchema, candidate)) {
+				continue;
+			}
+			let matchedCount = 0;
+			for (const s of schemas) {
+				if (s === ownerSchema || safeValidateSchema(s, candidate)) {
+					matchedCount++;
 				}
-				if (matchesOwner) {
-					if (!ownerFallback) {
-						ownerFallback = { candidate, invalid: false };
-					}
-				} else if (!branchFallback) {
-					branchFallback = { candidate, invalid: false };
-				}
-			} else if (!invalidFallback) {
-				invalidFallback = { candidate, invalid: true };
+			}
+			if (matchedCount === schemas.length) {
+				return candidate;
+			}
+			if (schemas.length > 1 && (!ownerFallback || matchedCount > ownerFallback.score)) {
+				ownerFallback = { candidate, score: matchedCount };
 			}
 		}
-		const chosen = ownerFallback ?? branchFallback ?? invalidFallback;
-		if (chosen) {
-			if (chosen.invalid) {
-				state.invalid = true;
-			}
-			return chosen.candidate;
+		if (ownerFallback) {
+			return ownerFallback.candidate;
 		}
-		// No anyOf/oneOf branch matched after projection: fail closed so empty
-		// remainingSchemas can never fall through to an unredacted pass-through.
+		// No anyOf/oneOf branch satisfied the owning combinator schema: fail closed so
+		// invalid oneOf/anyOf combinations can never leak undeclared properties.
 		state.invalid = true;
 		return isArray ? [] : {};
 	}
@@ -437,14 +431,26 @@ function projectToSchemasInternal(
 					continue;
 				}
 				const element = value[i];
+				let itemForbidden = false;
 				const elemSchemas: JsonSchema[] = [];
 				for (const s of objects) {
 					const prefixItems = Array.isArray(s.prefixItems) ? (s.prefixItems as JsonSchema[]) : undefined;
 					if (prefixItems && i < prefixItems.length) {
 						elemSchemas.push(prefixItems[i]!);
-					} else if (s.items !== undefined && s.items !== false) {
+					} else if (s.items === false) {
+						itemForbidden = true;
+					} else if (s.items !== undefined) {
 						elemSchemas.push(s.items as JsonSchema);
 					}
+				}
+				if (
+					itemForbidden ||
+					(elemSchemas.length === 0 &&
+						objects.some((s) => s.unevaluatedItems === false) &&
+						!objects.some((s) => Object.hasOwn(s, 'contains')))
+				) {
+					state.invalid = true;
+					return [];
 				}
 				if (elemSchemas.length > 0) {
 					out.push(projectToSchemasInternal(elemSchemas, element, depth + 1, state));

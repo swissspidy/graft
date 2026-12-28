@@ -82,10 +82,16 @@ export function createCan(usable: Record<string, boolean>, objectChecks: Record<
 
 const DAY = 24 * 60 * 60 * 1000;
 
-function compare(op: string, a: unknown, b: unknown): boolean {
+function compare(op: string, a: unknown, b: unknown, budget: EvalBudget): boolean {
 	const comparable = (typeof a === 'number' && typeof b === 'number') || (typeof a === 'string' && typeof b === 'string');
 	if (!comparable) {
 		return false;
+	}
+	if (typeof a === 'string' && typeof b === 'string') {
+		const minLen = Math.min(a.length, b.length);
+		if (minLen > 64) {
+			chargeEvalSteps(budget, Math.floor(minLen / 64));
+		}
 	}
 	const [x, y] = [a as number | string, b as number | string];
 	switch (op) {
@@ -217,6 +223,9 @@ function equalJsonValues(a: unknown, b: unknown, budget: EvalBudget, depth = 0):
 	chargeEvalSteps(budget);
 	const na = normalizeJsonValue(a);
 	const nb = normalizeJsonValue(b);
+	if (typeof na === 'string' && typeof nb === 'string' && na.length === nb.length && na.length > 64) {
+		chargeEvalSteps(budget, Math.floor(na.length / 64));
+	}
 	if (na === nb) {
 		return true;
 	}
@@ -313,6 +322,13 @@ function chargeEvalSteps(budget: EvalBudget, count = 1): void {
 	}
 }
 
+function readPath(root: unknown, path: string, budget: EvalBudget): unknown {
+	if (path.length > 64) {
+		chargeEvalSteps(budget, Math.ceil(path.length / 64));
+	}
+	return getPath(root, path);
+}
+
 /**
  * Resolves a value (a data source's input or bridge expression) against a
  * context: bindings become their values, `$can` and the logic operators become
@@ -331,25 +347,41 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		return value;
 	}
 	if (Array.isArray(value)) {
+		if (value.length > budget.limit - budget.steps) {
+			chargeEvalSteps(budget, value.length);
+		}
 		return value.map((item) => evaluateInternal(item, ctx, budget));
 	}
+	const objKeys = Object.keys(value);
+	if (!objKeys.some((key) => key.startsWith('$'))) {
+		if (objKeys.length - UNSAFE_KEYS.size > budget.limit - budget.steps) {
+			chargeEvalSteps(budget, objKeys.length);
+		}
+		const result: Record<string, unknown> = {};
+		for (const key of objKeys) {
+			if (!UNSAFE_KEYS.has(key)) {
+				result[key] = evaluateInternal((value as Record<string, Value>)[key], ctx, budget);
+			}
+		}
+		return result;
+	}
 	if (isDataRef(value)) {
-		return getPath(ctx.data, value.$data);
+		return readPath(ctx.data, value.$data, budget);
 	}
 	if (isSlotRef(value)) {
-		return getPath(ctx.slot, value.$slot);
+		return readPath(ctx.slot, value.$slot, budget);
 	}
 	if (isTargetRef(value)) {
-		return getPath(ctx.target, value.$target);
+		return readPath(ctx.target, value.$target, budget);
 	}
 	if (isInputRef(value)) {
-		return getPath(ctx.input, value.$input);
+		return readPath(ctx.input, value.$input, budget);
 	}
 	if (isCallRef(value)) {
-		return getPath(ctx.calls, value.$call);
+		return readPath(ctx.calls, value.$call, budget);
 	}
 	if (isItemRef(value)) {
-		return getPath(ctx.item, value.$item);
+		return readPath(ctx.item, value.$item, budget);
 	}
 	if (isCan(value)) {
 		return ctx.can(value.$can, value.on === undefined ? undefined : evaluateInternal(value.on, ctx, budget));
@@ -361,7 +393,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	const op = compareOp(value);
 	if (op) {
 		const [a, b] = (value as unknown as Record<string, Value[]>)[op]!.map((item) => evaluateInternal(item, ctx, budget));
-		return compare(op, a, b);
+		return compare(op, a, b, budget);
 	}
 	if (isIf(value)) {
 		const [condition, then, otherwise] = value.$if;
@@ -369,6 +401,9 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isDaysSince(value)) {
 		const date = evaluateInternal(value.$daysSince, ctx, budget);
+		if (typeof date === 'string' && date.length > 64) {
+			chargeEvalSteps(budget, Math.floor(date.length / 64));
+		}
 		const time = typeof date === 'string' ? Date.parse(date) : Number.NaN;
 		return Number.isNaN(time) ? null : Math.floor(((ctx.now ?? Date.now()) - time) / DAY);
 	}
@@ -383,24 +418,55 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isPick(value)) {
 		const [targetExpr, keys] = value.$pick;
+		if (keys.length > budget.limit - budget.steps) {
+			chargeEvalSteps(budget, keys.length);
+		}
 		const target = evaluateInternal(targetExpr, ctx, budget);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$pick');
 			chargeEvalSteps(budget, target.length);
-			return target.map((entry) => (isPlainRecord(entry) ? pickRecord(entry, keys, budget) : null));
+			let pickedRecord = false;
+			const out = target.map((entry) => {
+				if (isPlainRecord(entry)) {
+					pickedRecord = true;
+					return pickRecord(entry, keys, budget);
+				}
+				return null;
+			});
+			if (!pickedRecord) {
+				chargeEvalSteps(budget, keys.length);
+			}
+			return out;
 		}
-		return isPlainRecord(target) ? pickRecord(target, keys, budget) : null;
+		if (isPlainRecord(target)) {
+			return pickRecord(target, keys, budget);
+		}
+		chargeEvalSteps(budget, keys.length);
+		return null;
 	}
 	if (isOmit(value)) {
 		const [targetExpr, keys] = value.$omit;
+		chargeEvalSteps(budget, keys.length);
 		const target = evaluateInternal(targetExpr, ctx, budget);
-		const drop = new Set(keys);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$omit');
 			chargeEvalSteps(budget, target.length);
-			return target.map((entry) => (isPlainRecord(entry) ? omitRecord(entry, drop, budget) : null));
+			if (target.length === 0) {
+				return [];
+			}
+			let drop: Set<string> | undefined;
+			return target.map((entry) => {
+				if (!isPlainRecord(entry)) {
+					return null;
+				}
+				drop ??= new Set(keys);
+				return omitRecord(entry, drop, budget);
+			});
 		}
-		return isPlainRecord(target) ? omitRecord(target, drop, budget) : null;
+		if (!isPlainRecord(target)) {
+			return null;
+		}
+		return omitRecord(target, new Set(keys), budget);
 	}
 	if (isFilter(value)) {
 		const [listExpr, predExpr] = value.$filter;
@@ -442,6 +508,10 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isBucket(value)) {
 		const [expr, thresholds, labels] = value.$bucket;
+		chargeEvalSteps(
+			budget,
+			labels.length === thresholds.length + 1 ? thresholds.length : Math.max(thresholds.length, labels.length),
+		);
 		if (thresholds.length === 0 || labels.length !== thresholds.length + 1) {
 			return null;
 		}
@@ -477,8 +547,20 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 			return null;
 		}
 		const limit = Math.floor(max);
-		const chars = Array.from(text);
-		return chars.length <= limit ? text : chars.slice(0, limit).join('');
+		if (text.length <= limit) {
+			return text;
+		}
+		let count = 0;
+		let utf16End = 0;
+		while (utf16End < text.length && count < limit) {
+			const cp = text.codePointAt(utf16End)!;
+			utf16End += cp > 0xffff ? 2 : 1;
+			count++;
+			if ((count & 63) === 0) {
+				chargeEvalSteps(budget);
+			}
+		}
+		return utf16End < text.length ? text.slice(0, utf16End) : text;
 	}
 	if (isCoalesce(value)) {
 		for (const candidate of value.$coalesce) {
@@ -489,15 +571,6 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		}
 		return null;
 	}
-	const unknownOp = Object.keys(value).find((key) => key.startsWith('$'));
-	if (unknownOp !== undefined) {
-		throw new Error(`Unknown or malformed expression operator "${unknownOp}".`);
-	}
-	const result: Record<string, unknown> = {};
-	for (const [key, item] of Object.entries(value)) {
-		if (!UNSAFE_KEYS.has(key)) {
-			result[key] = evaluateInternal(item as Value, ctx, budget);
-		}
-	}
-	return result;
+	const unknownOp = objKeys.find((key) => key.startsWith('$'))!;
+	throw new Error(`Unknown or malformed expression operator "${unknownOp}".`);
 }

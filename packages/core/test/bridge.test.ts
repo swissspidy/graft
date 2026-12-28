@@ -40,6 +40,7 @@ import {
 	type Sandbox,
 	type Surface,
 	type UiFormat,
+	type Value,
 } from '../src/index.ts';
 import * as runtimeExports from '../src/runtime.ts';
 
@@ -2386,4 +2387,261 @@ permissions:
 			),
 		).toEqual({ y: 'hello', w: 'world' });
 	});
+
+	it('bounds and budget-charges $truncate, $omit, $pick, $bucket, long path lookups, and long-string comparisons while passing 500-item pipelines', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+
+		// 1. $truncate Unicode code-point edge cases (surrogate pairs, exact emoji length, max 0, lone surrogate)
+		expect(evaluate({ $truncate: ['Gamma 🚀🌍✨', 8] }, baseCtx)).toBe('Gamma 🚀🌍');
+		expect(evaluate({ $truncate: ['🚀🌍✨', 3] }, baseCtx)).toBe('🚀🌍✨');
+		expect(evaluate({ $truncate: ['🚀🌍✨', 2] }, baseCtx)).toBe('🚀🌍');
+		expect(evaluate({ $truncate: ['hello', 0] }, baseCtx)).toBe('');
+		expect(evaluate({ $truncate: ['\uD800abc', 2] }, baseCtx)).toBe('\uD800a');
+
+		// 2. $truncate with 200 KB string and max = 5 inside 48x48 nested $map completes rapidly (< 100ms)
+		const arr48 = Array.from({ length: 48 }, (_, i) => i);
+		const text200k = 'a'.repeat(200_000);
+		const truncSmallExpr: Value = {
+			$eq: [
+				{
+					$map: [
+						{ $input: 'a' },
+						{ $map: [{ $input: 'a' }, { $truncate: [{ $input: 's' }, 5] }] },
+					],
+				},
+				null,
+			],
+		};
+		const tTruncSmall = performance.now();
+		expect(evaluate(truncSmallExpr, { ...baseCtx, input: { a: arr48, s: text200k } })).toBe(false);
+		expect(performance.now() - tTruncSmall).toBeLessThan(100);
+
+		build.ui.methods.truncSmall = {
+			input: {
+				type: 'object',
+				properties: { a: { type: 'array', items: { type: 'integer' } }, s: { type: 'string' } },
+				required: ['a', 's'],
+				additionalProperties: false,
+			},
+			output: { type: 'boolean' },
+			calls: [],
+			return: truncSmallExpr,
+		};
+		const tInvokeTruncSmall = performance.now();
+		expect(
+			await bridgeFormat.invoke!(build, 'truncSmall', { a: arr48, s: text200k }, { call: async () => null, surface, userActivated: false }),
+		).toBe(false);
+		expect(performance.now() - tInvokeTruncSmall).toBeLessThan(100);
+
+		// 3. Large-max $truncate inside loop trips EvalBudget (RangeError) in < 50ms
+		const truncLargeExpr: Value = {
+			$map: [
+				[0, 1, 2, 3, 4, 5],
+				{ $truncate: [{ $input: 's' }, 199_999] },
+			],
+		};
+		const tTruncLarge = performance.now();
+		expect(() => evaluate(truncLargeExpr, { ...baseCtx, input: { s: text200k } })).toThrow(RangeError);
+		expect(performance.now() - tTruncLarge).toBeLessThan(50);
+
+		// 4. 15k-key $omit on null (and empty {}) trips EvalBudget in < 50ms
+		const arr45 = Array.from({ length: 45 }, (_, i) => i);
+		const keys15k = Array.from({ length: 15_000 }, (_, i) => `k${i}`);
+		const omitNullExpr: Value = {
+			$eq: [
+				{ $map: [arr45, { $map: [arr45, { $omit: [null, keys15k] }] }] },
+				null,
+			],
+		};
+		const tOmitNull = performance.now();
+		expect(() => evaluate(omitNullExpr, baseCtx)).toThrow(RangeError);
+		expect(performance.now() - tOmitNull).toBeLessThan(50);
+
+		build.ui.methods.omitDos = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: { type: 'boolean' },
+			calls: [],
+			return: omitNullExpr,
+		};
+		const tInvokeOmit = performance.now();
+		await expect(
+			bridgeFormat.invoke!(build, 'omitDos', {}, { call: async () => null, surface, userActivated: false }),
+		).rejects.toThrow(RangeError);
+		expect(performance.now() - tInvokeOmit).toBeLessThan(50);
+
+		// 5. 15k-key $pick on null, [], and [null] all trip EvalBudget in < 50ms
+		const tPickNull = performance.now();
+		expect(() => evaluate({ $pick: [null, keys15k] }, baseCtx)).toThrow(RangeError);
+		expect(() => evaluate({ $pick: [[], keys15k] }, baseCtx)).toThrow(RangeError);
+		expect(() => evaluate({ $pick: [[null], keys15k] }, baseCtx)).toThrow(RangeError);
+		expect(performance.now() - tPickNull).toBeLessThan(50);
+
+		// 6. 25k-threshold $bucket (and mismatched 25k-label $bucket) trips EvalBudget in < 50ms
+		const thresholds25k = Array.from({ length: 25_000 }, (_, i) => i + 1);
+		const labels25k = Array.from({ length: 25_001 }, (_, i) => `b${i}`);
+		const tBucket = performance.now();
+		expect(() =>
+			evaluate({ $map: [arr45, { $map: [arr45, { $bucket: [25_000, thresholds25k, labels25k] }] }] }, baseCtx),
+		).toThrow(RangeError);
+		expect(() => evaluate({ $bucket: [1, [1], labels25k] }, baseCtx)).toThrow(RangeError);
+		expect(performance.now() - tBucket).toBeLessThan(50);
+
+		// 7. 20 KB dotted path lookup and long-string $eq/$gt/$daysSince inside nested $map trip EvalBudget in < 50ms
+		const longPath = 'a.'.repeat(10_000) + 'z';
+		const tPath = performance.now();
+		expect(() => evaluate({ $map: [arr45, { $map: [arr45, { $input: longPath }] }] }, baseCtx)).toThrow(RangeError);
+		expect(performance.now() - tPath).toBeLessThan(50);
+
+		const s200kA = 'x'.repeat(200_000);
+		const s200kB = 'x'.repeat(200_000);
+		const tStrOps = performance.now();
+		expect(() =>
+			evaluate({ $map: [arr45, { $eq: [{ $input: 'a' }, { $input: 'b' }] }] }, { ...baseCtx, input: { a: s200kA, b: s200kB } }),
+		).toThrow(RangeError);
+		expect(() =>
+			evaluate({ $map: [arr45, { $gt: [{ $input: 'a' }, { $input: 'b' }] }] }, { ...baseCtx, input: { a: s200kA, b: s200kB } }),
+		).toThrow(RangeError);
+		expect(() =>
+			evaluate({ $map: [arr45, { $daysSince: { $input: 'a' } }] }, { ...baseCtx, input: { a: s200kA } }),
+		).toThrow(RangeError);
+		expect(performance.now() - tStrOps).toBeLessThan(50);
+
+		// 8. Legitimate 500-item $filter + $map + $pick + $truncate pipeline still passes cleanly
+		const items500 = Array.from({ length: MAX_EVAL_ARRAY_LENGTH }, (_, i) => ({
+			id: i,
+			active: i % 2 === 0,
+			title: `Legitimate tab title number ${i} with enough characters to trigger truncation past eighty code points cleanly`,
+			url: `https://private.example/${i}`,
+		}));
+		const picked500 = evaluate(
+			{
+				$map: [
+					{
+						$pick: [
+							{ $filter: [{ $call: 'items' }, { $eq: [{ $item: 'active' }, true] }] },
+							['id', 'title'],
+						],
+					},
+					{ id: { $item: 'id' }, title: { $truncate: [{ $item: 'title' }, 80] } },
+				],
+			},
+			{ ...baseCtx, calls: { items: items500 } },
+		) as Array<{ id: number; title: string }>;
+		expect(picked500).toHaveLength(250);
+		expect(picked500[0]!.title).toHaveLength(80);
+		expect(Object.hasOwn(picked500[0]!, 'url')).toBe(false);
+
+		const all500Mapped = evaluate(
+			{
+				$map: [
+					{ $pick: [{ $call: 'items' }, ['id', 'title']] },
+					{ $truncate: [{ $item: 'title' }, 80] },
+				],
+			},
+			{ ...baseCtx, calls: { items: items500 } },
+		) as string[];
+		expect(all500Mapped).toHaveLength(500);
+		expect(all500Mapped[0]).toHaveLength(80);
+	});
+
+	it('fails closed in direct projectToSchema on 2-match oneOf, prefixItems + items:false overflow, and cyclic allOf+anyOf schemas', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+
+		// 1. Invalid 2-match oneOf (N1.2b) fails closed with {} and zero secret/cookie leakage in both projectToSchema and invokeBridge
+		const overlappingOneOf = {
+			oneOf: [
+				{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'], additionalProperties: true },
+				{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'] },
+			],
+		};
+		const secretPayload = { a: 'hi', secret: 'TOP_SECRET', cookie: 'sess=1' };
+		expect(projectToSchema(overlappingOneOf, secretPayload)).toEqual({});
+
+		const overlappingOneOfDistinct = {
+			oneOf: [
+				{ type: 'object', properties: { a: { type: 'string' }, x: { type: 'string' } }, required: ['a'], additionalProperties: true },
+				{ type: 'object', properties: { a: { type: 'string' }, y: { type: 'string' } }, required: ['a'] },
+			],
+		};
+		expect(projectToSchema(overlappingOneOfDistinct, { a: 'hi', x: '1', secret: 'TOP_SECRET' })).toEqual({});
+
+		build.ui.methods.badOneOf = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: overlappingOneOf,
+			calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+			return: { $call: 'res' },
+		};
+		await expect(
+			bridgeFormat.invoke!(build, 'badOneOf', {}, { call: async () => secretPayload, surface, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 2. prefixItems + items: false (N1.6) projects valid tuple length and fails closed on extra elements
+		const strictTupleSchema = {
+			type: 'array',
+			prefixItems: [{ type: 'object', properties: { a: { type: 'string' } } }],
+			items: false,
+		};
+		expect(projectToSchema(strictTupleSchema, [{ a: 'ok', secret: '1' }])).toEqual([{ a: 'ok' }]);
+		expect(projectToSchema(strictTupleSchema, [{ a: 'ok', secret: '1' }, { secret: '2' }])).toEqual([]);
+
+		const strictTupleUnevalSchema = {
+			type: 'array',
+			prefixItems: [{ type: 'object', properties: { a: { type: 'string' } } }],
+			unevaluatedItems: false,
+		};
+		expect(projectToSchema(strictTupleUnevalSchema, [{ a: 'ok', secret: '1' }])).toEqual([{ a: 'ok' }]);
+		expect(projectToSchema(strictTupleUnevalSchema, [{ a: 'ok', secret: '1' }, { secret: '2' }])).toEqual([]);
+
+		build.ui.methods.strictTuple = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: strictTupleSchema,
+			calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+			return: { $call: 'res' },
+		};
+		expect(
+			await bridgeFormat.invoke!(build, 'strictTuple', {}, { call: async () => [{ a: 'ok', secret: '1' }], surface, userActivated: true }),
+		).toEqual([{ a: 'ok' }]);
+		await expect(
+			bridgeFormat.invoke!(
+				build,
+				'strictTuple',
+				{},
+				{ call: async () => [{ a: 'ok', secret: '1' }, { secret: '2' }], surface, userActivated: true },
+			),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 3. Cyclic in-memory allOf + anyOf on the same object (N1.5c) fails closed with {} in < 50ms
+		const cyclicAllOfAnyOf: Record<string, unknown> = {
+			allOf: [{ type: 'object', properties: { a: { type: 'string' } } }],
+		};
+		cyclicAllOfAnyOf.anyOf = [cyclicAllOfAnyOf];
+		const tCycle = performance.now();
+		expect(projectToSchema(cyclicAllOfAnyOf, { a: 'ok', secret: 'drop' })).toEqual({});
+		expect(performance.now() - tCycle).toBeLessThan(50);
+
+		// 4. Multi-anyOf + allOf + unevaluatedProperties: false projects matching inputs and fails closed when unsatisfied
+		const multiAnyOfUnevalSchema = {
+			allOf: [
+				{
+					anyOf: [
+						{ type: 'object', properties: { x: { type: 'string' } } },
+						{ type: 'object', properties: { y: { type: 'string' } } },
+					],
+				},
+				{
+					anyOf: [
+						{ type: 'object', properties: { z: { type: 'string' } } },
+						{ type: 'object', properties: { w: { type: 'string' } } },
+					],
+				},
+				{ type: 'object', required: ['y', 'w'] },
+			],
+			unevaluatedProperties: false,
+		};
+		expect(projectToSchema(multiAnyOfUnevalSchema, { y: 'hello', w: 'world', secret: 'leak' })).toEqual({ y: 'hello', w: 'world' });
+		expect(projectToSchema(multiAnyOfUnevalSchema, { x: 'only-x', secret: 'leak' })).toEqual({});
+	});
 });
+
