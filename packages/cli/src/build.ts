@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { auditChecks, hashSpec, validateBuild, validateSpec, type Build, type Diagnostic, type ValidateBuildOptions } from '@swissspidy/graft-core';
-import { hostFormat } from './hosts.ts';
+import { formatForBuild } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 
 export interface BuildCommandOptions {
@@ -45,7 +45,7 @@ export async function checkBuildFile(file: string, options: BuildCommandOptions)
 			diagnostics: [{ severity: 'error', code: 'build-json', path: '/', message: `Not valid JSON: ${error instanceof Error ? error.message : String(error)}` }],
 		};
 	}
-	const format = await hostFormat(surface.host);
+	const format = await formatForBuild(surface.host, build);
 
 	let validateOptions: ValidateBuildOptions = { format };
 	if (options.spec) {

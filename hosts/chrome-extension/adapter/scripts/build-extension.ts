@@ -68,6 +68,7 @@ const common = {
 const results = await Promise.all([
 	build({ ...common, entryPoints: [`${root}src/extension/background.ts`], outfile: `${out}/background.js`, format: 'esm' }),
 	build({ ...common, entryPoints: [`${root}src/extension/content.ts`], outfile: `${out}/content.js`, format: 'iife' }),
+	build({ ...common, entryPoints: [`${root}src/extension/bridge-main.ts`], outfile: `${out}/bridge-main.js`, format: 'iife' }),
 	build({ ...common, entryPoints: [`${root}src/extension/options.ts`], outfile: `${out}/options.js`, format: 'iife' }),
 	build({ ...common, entryPoints: [`${root}src/extension/sidepanel.ts`], outfile: `${out}/sidepanel.js`, format: 'iife' }),
 ]);
@@ -95,7 +96,7 @@ await mkdir(`${root}dist`, { recursive: true });
 await writeFile(`${root}dist/.gitignore`, '*\n');
 
 // Manifest V3 refuses generated code: make sure none slipped into a bundle through a dependency.
-for (const file of ['background.js', 'content.js', 'options.js', 'sidepanel.js']) {
+for (const file of ['background.js', 'content.js', 'bridge-main.js', 'options.js', 'sidepanel.js']) {
 	const code = await readFile(`${out}/${file}`, 'utf8');
 	if (/\bnew Function\s*\(|\beval\s*\(/.test(code)) {
 		throw new Error(`${file} contains generated code (eval or new Function), which Manifest V3 refuses.`);

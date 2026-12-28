@@ -2,8 +2,40 @@
  * The browser-safe subset of the core used by renderers: expression
  * evaluation, without JSON Schema validation.
  */
-export { createCan, evaluate, isAction, resolveStepInput, type Action, type ActionStep, type EvalContext } from './build/evaluate.ts';
-export { getPath, isBinding, isCan, walkValue } from './build/expressions.ts';
+export { createCan, evaluate, isAction, MAX_EVAL_ARRAY_LENGTH, resolveStepInput, type Action, type ActionStep, type EvalContext } from './build/evaluate.ts';
+export {
+	getPath,
+	hasUnsafePath,
+	isBinding,
+	isBucket,
+	isCallRef,
+	isCan,
+	isClamp,
+	isCoalesce,
+	isCount,
+	isFilter,
+	isInputRef,
+	isItemRef,
+	isMap,
+	isOmit,
+	isPick,
+	isTruncate,
+	UNSAFE_KEYS,
+	walkValue,
+} from './build/expressions.ts';
+export { type BridgeRuntime, type BuildFormat, type UiFormat } from './build/format.ts';
+export {
+	BRIDGE_CATALOG_ID,
+	BRIDGE_PROTOCOL,
+	BridgeInvokeError,
+	isBridgeBuild,
+	MAX_BRIDGE_CALLS_PER_METHOD,
+	type BridgeBuild,
+	type BridgeBuildUi,
+	type BridgeCallStep,
+	type BridgeMethod,
+	type BridgeMethodGuards,
+} from './bridge/types.ts';
 export { removeRow, rowKey } from './build/rows.ts';
 export type { Build, DataSource, EventBinding, EventStep, Value } from './build/types.ts';
 export type { Capability, CapabilityGuards, CapabilityRateLimit } from './surface/types.ts';

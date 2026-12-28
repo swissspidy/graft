@@ -7,11 +7,11 @@ import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';
 import type { Spec } from '../spec/types.ts';
 import { hashSurface } from '../surface/hash.ts';
 import type { JsonSchema, Surface } from '../surface/types.ts';
-import { isDynamic, isCan, isDataRef, isSlotRef, isTargetRef, walkValue } from './expressions.ts';
+import { isCallRef, isCan, isDataRef, isDynamic, isInputRef, isItemRef, isSlotRef, isTargetRef, walkValue } from './expressions.ts';
 import { canonicalJson } from '../surface/hash.ts';
 import { intervalSeconds, triggerScopes } from './triggers.ts';
 import { extractRefs } from './refs.ts';
-import type { UiFormat } from './format.ts';
+import type { BuildFormat } from './format.ts';
 import type { Build, Refs, Value } from './types.ts';
 
 const validateShape = lazyValidator<Build>(buildSchema);
@@ -26,8 +26,8 @@ export interface BuildValidation {
 }
 
 export interface ValidateBuildOptions {
-	/** The UI format expected for this build (e.g. the host's A2UI format). */
-	format: UiFormat;
+	/** The format expected for this build (e.g. a host's A2UI format or `bridgeFormat`). */
+	format: BuildFormat;
 	/**
 	 * The spec version the build claims to implement. When given, the spec
 	 * id, criteria coverage and requested scopes are checked too.
@@ -106,6 +106,9 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 			}
 			if (isTargetRef(item)) {
 				error('build-target-outside-trigger', path, `"$target" only reads a trigger's target, in its "where" and "input".`);
+			}
+			if (isInputRef(item) || isCallRef(item) || isItemRef(item)) {
+				error('build-bridge-expr-outside-bridge', path, '"$input", "$call", and "$item" are only valid inside bridge methods or loop expressions.');
 			}
 		});
 
@@ -196,7 +199,7 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
  * swapped for null, and errors located at a binding (or inside one) are
  * dropped: their values are only known at runtime.
  */
-function checkAgainstSchema(
+export function checkAgainstSchema(
 	schema: JsonSchema,
 	value: unknown,
 	base: string,
@@ -369,8 +372,8 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 		const targetProps = schemaProperties(itemSchema);
 		for (const key of ['where', 'input'] as const) {
 			walkValue(trigger[key], `${path}/${key}`, (item, at) => {
-				if (isDataRef(item) || isSlotRef(item) || isCan(item)) {
-					error('build-trigger-expression', at, 'A trigger has no viewer, slot or data sources: read its target with "$target".');
+				if (isDataRef(item) || isSlotRef(item) || isCan(item) || isInputRef(item) || isCallRef(item)) {
+					error('build-trigger-expression', at, 'A trigger has no viewer, slot, bridge input or data sources: read its target with "$target".');
 				}
 				if (isTargetRef(item) && targetProps && !targetProps.includes(item.$target.split('.')[0] ?? '')) {
 					error('build-trigger-unknown-target-prop', at, `The target has no "${item.$target.split('.')[0]}". It has: ${targetProps.join(', ')}.`);

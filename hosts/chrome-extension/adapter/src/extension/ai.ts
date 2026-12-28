@@ -150,7 +150,7 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 	return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
 }
 
-function redactApiKey(message: string, apiKey?: string): string {
+export function redactApiKey(message: string, apiKey?: string): string {
 	const key = apiKey?.trim();
 	if (!key) {
 		return message;

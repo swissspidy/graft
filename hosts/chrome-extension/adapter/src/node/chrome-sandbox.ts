@@ -32,7 +32,7 @@ import { isSafeRecordKey, sameOrigin } from '../host/offers.ts';
 import { runInstalledTrigger, type TriggerState } from '../host/runner.ts';
 import type { Installed } from '../host/gateway.ts';
 import type { VerifyTarget } from './sandbox.ts';
-import { chromeA2UIFormat } from '../host/a2ui.ts';
+import { extensionFormatForBuild } from '../host/a2ui.ts';
 
 /**
  * The verification sandbox of the browser surface: an in-memory browser
@@ -912,7 +912,7 @@ export async function verifyInChrome(
 		results.push(
 			await verifyBuild({
 				...target,
-				format: chromeA2UIFormat,
+				format: extensionFormatForBuild(target.surface.host, target.build),
 				sandbox,
 				createCan,
 				...(options.grant ? { grant: options.grant } : {}),

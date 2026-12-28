@@ -1,5 +1,6 @@
 import { PROTOCOL } from '@swissspidy/graft-a2ui';
 import {
+	BRIDGE_PROTOCOL,
 	COMPILER_VERSION,
 	hashSpec,
 	validateBuild,
@@ -12,10 +13,13 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
-import { chromeA2UINotes, extensionA2UIFormat } from './a2ui.ts';
+import { chromeA2UINotes, chromeBridgeNotes, extensionFormatForSpec } from './a2ui.ts';
+import { BRIDGE_NAMESPACE_RE, hasForbiddenProtoKey, isSafeRecordKey } from './bridge-keys.ts';
 import type { Installed, SiteOfferRef } from './gateway.ts';
 import type { Fetch } from './http.ts';
 import { HOST } from './surface.ts';
+
+export { BRIDGE_NAMESPACE_RE, hasForbiddenProtoKey, isSafeRecordKey };
 
 /**
  * Site-offered customizations (ADR 0021): a web page offers a `host: chrome`
@@ -46,6 +50,8 @@ export const MAX_SITE_FIXTURE_ITEMS = 200;
 export const MAX_SITE_COMPONENTS = 200;
 export const MAX_SITE_DATA_SOURCES = 20;
 export const MAX_SITE_EVENTS = 50;
+export const MAX_SITE_BRIDGE_METHODS = 20;
+export const MAX_SITE_BRIDGE_CALLS = 5;
 export const MAX_JSON_DEPTH = 64;
 export const MAX_LITERAL_URLS = 20;
 export const MAX_SITE_INSTALLS = 50;
@@ -147,6 +153,8 @@ export interface StagedCompileIntent {
 	specHash: string;
 	/** Target host (`'chrome'` by default, or `'browser'` for site-declared app surfaces). */
 	host?: 'chrome' | 'browser';
+	/** Mount slot for this spec (e.g. `'side-panel'` or `'page-bridge'`). */
+	slot?: string;
 	/** Expected surface hash when compiling for a site-declared app surface. */
 	surfaceHash?: string;
 	permissions: Array<{ scope: string; title: string }>;
@@ -924,8 +932,15 @@ export async function validateSiteSpec(
 		if (resolvedSpec.manifest.host !== CHROME) {
 			throw new OfferError('offer-invalid-spec', 'Site-offered customizations must declare host: chrome.');
 		}
-		if (resolvedSpec.manifest.mount.slot !== 'side-panel') {
-			throw new OfferError('offer-invalid-spec', 'Site-offered customizations may only mount in the side-panel slot.');
+		const slot = resolvedSpec.manifest.mount.slot;
+		if (slot !== 'side-panel' && slot !== 'page-bridge') {
+			throw new OfferError('offer-invalid-spec', 'Site-offered customizations may only mount in the side-panel or page-bridge slot.');
+		}
+		if (slot === 'page-bridge') {
+			const ns = (resolvedSpec.manifest.mount as { namespace?: unknown }).namespace;
+			if (typeof ns !== 'string' || !BRIDGE_NAMESPACE_RE.test(ns) || !isSafeRecordKey(ns)) {
+				throw new OfferError('offer-invalid-spec', 'Page-bridge specs must declare a safe mount.namespace identifier.');
+			}
 		}
 		if (resolvedSpec.manifest.audience && resolvedSpec.manifest.audience.length > 0) {
 			throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare an audience.');
@@ -1004,14 +1019,46 @@ export function checkSiteBuildBounds(build: unknown): void {
 	const ui = record.ui;
 	if (typeof ui === 'object' && ui !== null && !Array.isArray(ui)) {
 		const uiRec = ui as Record<string, unknown>;
-		if (Array.isArray(uiRec.components) && uiRec.components.length > MAX_SITE_COMPONENTS) {
-			throw new OfferError('offer-invalid-bundle', `The offered build has more than ${MAX_SITE_COMPONENTS} UI components.`);
-		}
-		if (uiRec.initial !== undefined && (typeof uiRec.initial !== 'object' || uiRec.initial === null || Array.isArray(uiRec.initial))) {
-			throw new OfferError('offer-invalid-bundle', 'The offered build’s ui.initial must be an object.');
-		}
-		if (uiRec.computed !== undefined && (typeof uiRec.computed !== 'object' || uiRec.computed === null || Array.isArray(uiRec.computed))) {
-			throw new OfferError('offer-invalid-bundle', 'The offered build’s ui.computed must be an object.');
+		if (uiRec.protocol === BRIDGE_PROTOCOL) {
+			const methods = uiRec.methods;
+			if (typeof methods !== 'object' || methods === null || Array.isArray(methods)) {
+				throw new OfferError('offer-invalid-bundle', 'The offered bridge build must declare a methods object.');
+			}
+			const methodEntries = Object.getOwnPropertyNames(methods);
+			if (methodEntries.length < 1 || methodEntries.length > MAX_SITE_BRIDGE_METHODS) {
+				throw new OfferError('offer-invalid-bundle', `The offered bridge build must declare between 1 and ${MAX_SITE_BRIDGE_METHODS} methods.`);
+			}
+			for (const name of methodEntries) {
+				if (!isSafeRecordKey(name)) {
+					throw new OfferError('offer-invalid-bundle', `Bridge method name "${name}" is not allowed.`);
+				}
+				const method = (methods as Record<string, unknown>)[name];
+				if (typeof method !== 'object' || method === null || Array.isArray(method)) {
+					throw new OfferError('offer-invalid-bundle', `Bridge method "${name}" must be an object.`);
+				}
+				const mRec = method as Record<string, unknown>;
+				if (!Array.isArray(mRec.calls) || mRec.calls.length > MAX_SITE_BRIDGE_CALLS) {
+					throw new OfferError('offer-invalid-bundle', `Bridge method "${name}" must declare at most ${MAX_SITE_BRIDGE_CALLS} calls.`);
+				}
+				const inputErr = checkSchemaComplexity(mRec.input, `Bridge method "${name}" input schema`);
+				if (inputErr) {
+					throw new OfferError('offer-invalid-bundle', inputErr);
+				}
+				const outputErr = checkSchemaComplexity(mRec.output, `Bridge method "${name}" output schema`);
+				if (outputErr) {
+					throw new OfferError('offer-invalid-bundle', outputErr);
+				}
+			}
+		} else {
+			if (Array.isArray(uiRec.components) && uiRec.components.length > MAX_SITE_COMPONENTS) {
+				throw new OfferError('offer-invalid-bundle', `The offered build has more than ${MAX_SITE_COMPONENTS} UI components.`);
+			}
+			if (uiRec.initial !== undefined && (typeof uiRec.initial !== 'object' || uiRec.initial === null || Array.isArray(uiRec.initial))) {
+				throw new OfferError('offer-invalid-bundle', 'The offered build’s ui.initial must be an object.');
+			}
+			if (uiRec.computed !== undefined && (typeof uiRec.computed !== 'object' || uiRec.computed === null || Array.isArray(uiRec.computed))) {
+				throw new OfferError('offer-invalid-bundle', 'The offered build’s ui.computed must be an object.');
+			}
 		}
 	}
 	const checks = record.checks;
@@ -1100,8 +1147,21 @@ export async function verifySiteBundle(
 	// Bound untrusted build structure BEFORE running full schema/A2UI validation.
 	checkSiteBuildBounds(build);
 	if (surface.host === CHROME) {
-		if (build.spec?.hash !== specHash || build.spec?.id !== spec.manifest.id || build.mount?.slot !== 'side-panel') {
-			throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or the side-panel slot.');
+		const targetSlot = build.mount?.slot;
+		if (
+			build.spec?.hash !== specHash ||
+			build.spec?.id !== spec.manifest.id ||
+			targetSlot !== spec.manifest.mount.slot ||
+			(targetSlot !== 'side-panel' && targetSlot !== 'page-bridge')
+		) {
+			throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or an allowed browser slot.');
+		}
+		if (targetSlot === 'page-bridge') {
+			const specNs = (spec.manifest.mount as { namespace?: unknown }).namespace;
+			const buildNs = (build.mount as { namespace?: unknown }).namespace;
+			if (typeof buildNs !== 'string' || buildNs !== specNs || !BRIDGE_NAMESPACE_RE.test(buildNs) || !isSafeRecordKey(buildNs)) {
+				throw new OfferError('offer-invalid-bundle', 'The bundle’s page-bridge namespace does not match its spec.');
+			}
 		}
 	} else {
 		const targetSlot = build.mount?.slot;
@@ -1110,7 +1170,10 @@ export async function verifySiteBundle(
 			throw new OfferError('offer-invalid-bundle', 'The bundle’s build does not match its spec or a declared extension slot.');
 		}
 	}
-	const format = extensionA2UIFormat(surface.host);
+	const format = extensionFormatForSpec(surface.host, spec.manifest.mount.slot);
+	if (!format.handles(build)) {
+		throw new OfferError('offer-invalid-bundle', `The bundle’s build does not match the expected format (${format.name}) for slot "${spec.manifest.mount.slot}".`);
+	}
 	const outdated = format.outdated?.(build);
 	if (outdated) {
 		throw new OfferError('offer-invalid-bundle', 'The bundle’s build uses an outdated UI format and must be compiled again.');
@@ -1191,7 +1254,10 @@ export function collectBuildLiteralUrls(build: Build): Set<string> {
 	};
 	const record = build as unknown as {
 		events?: Record<string, { input?: unknown; steps?: Array<{ input?: unknown }> }>;
-		ui?: { components?: Array<{ action?: { event?: { context?: unknown }; context?: unknown }; rowActions?: Array<{ action?: { event?: { context?: unknown }; context?: unknown } }> }> };
+		ui?: {
+			components?: Array<{ action?: { event?: { context?: unknown }; context?: unknown }; rowActions?: Array<{ action?: { event?: { context?: unknown }; context?: unknown } }> }>;
+			methods?: Record<string, { calls?: Array<{ input?: unknown }> }>;
+		};
 	};
 	if (record.events && typeof record.events === 'object') {
 		for (const binding of Object.values(record.events)) {
@@ -1222,6 +1288,18 @@ export function collectBuildLiteralUrls(build: Build): Set<string> {
 					if (ra && typeof ra === 'object') {
 						collect(ra.event?.context ?? ra.context);
 					}
+				}
+			}
+		}
+	}
+	if (record.ui?.methods && typeof record.ui.methods === 'object' && !Array.isArray(record.ui.methods)) {
+		for (const method of Object.values(record.ui.methods)) {
+			if (!method || typeof method !== 'object' || !Array.isArray(method.calls)) {
+				continue;
+			}
+			for (const step of method.calls) {
+				if (step && typeof step === 'object') {
+					collect(step.input);
 				}
 			}
 		}
@@ -1260,23 +1338,119 @@ export function siteCompilerNotes(): string {
 	].join('\n');
 }
 
-/** Deterministic fingerprint of the untrusted-spec and Chrome A2UI compiler notes (ADR 0021 Q6). */
-export const SITE_CACHE_PROMPT_HASH = fnv1aHex(`${siteCompilerNotes()}\0${chromeA2UINotes}`);
+/** Deterministic fingerprint of the untrusted-spec, Chrome A2UI, and Chrome bridge compiler notes (ADR 0021 Q6 / ADR 0026). */
+export const SITE_CACHE_PROMPT_HASH = fnv1aHex(`${siteCompilerNotes()}\0${chromeA2UINotes}\0${chromeBridgeNotes}`);
 
-/** Cache version incorporating compiler version, A2UI protocol, and compiler prompt fingerprint. */
-export const SITE_CACHE_VERSION = `v2:${COMPILER_VERSION}:${PROTOCOL}:${SITE_CACHE_PROMPT_HASH}`;
+/** Cache version incorporating compiler version, A2UI & bridge protocols, and compiler prompt fingerprint. */
+export const SITE_CACHE_VERSION = `v3:${COMPILER_VERSION}:${PROTOCOL}:${BRIDGE_PROTOCOL}:${SITE_CACHE_PROMPT_HASH}`;
 
 /** Cache key for a locally compiled build shared across origins. */
 export function buildCacheKey(specHash: string, surfaceHash: string, version: string = SITE_CACHE_VERSION): string {
 	return `${specHash}|${surfaceHash}|${version}`;
 }
 
-const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const TRIGGER_ID_RE = /^[a-z][a-z0-9-]{0,40}$/;
 
-/** Whether a key is safe to store on a plain-object map (rejects prototype-chain and `Object.prototype` keys). */
-export function isSafeRecordKey(key: string): boolean {
-	return typeof key === 'string' && key.length > 0 && !UNSAFE_RECORD_KEYS.has(key) && !(key in Object.prototype);
+const MAX_UNTRUSTED_SCHEMA_DEPTH = 12;
+const MAX_UNTRUSTED_SCHEMA_NODES = 200;
+const MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH = 4;
+const MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES = 10;
+const DISALLOWED_UNTRUSTED_SCHEMA_REFS = ['$ref', '$dynamicRef', '$recursiveRef'] as const;
+const UNTRUSTED_COMBINATORS = ['anyOf', 'oneOf', 'allOf'] as const;
+const UNTRUSTED_SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const;
+const UNTRUSTED_SINGLE_SUBSCHEMAS = ['additionalProperties', 'items', 'propertyNames', 'contains', 'not', 'if', 'then', 'else'] as const;
+
+/** Bounded complexity check for untrusted JSON Schemas (returns an error message string, or undefined when valid). */
+export function checkSchemaComplexity(schema: unknown, context: string): string | undefined {
+	let nodes = 0;
+	const walk = (node: unknown, depth: number, combinatorDepth: number): string | undefined => {
+		if (typeof node === 'boolean') {
+			if (depth > MAX_UNTRUSTED_SCHEMA_DEPTH) {
+				return `${context} exceeds the maximum schema nesting depth (${MAX_UNTRUSTED_SCHEMA_DEPTH}).`;
+			}
+			nodes += 1;
+			if (nodes > MAX_UNTRUSTED_SCHEMA_NODES) {
+				return `${context} exceeds the ${MAX_UNTRUSTED_SCHEMA_NODES}-node schema complexity limit.`;
+			}
+			return undefined;
+		}
+		if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+			return undefined;
+		}
+		const rec = node as Record<string, unknown>;
+		for (const refKey of DISALLOWED_UNTRUSTED_SCHEMA_REFS) {
+			if (Object.hasOwn(rec, refKey)) {
+				return `${context} must not use "${refKey}" references.`;
+			}
+		}
+		nodes += 1;
+		if (nodes > MAX_UNTRUSTED_SCHEMA_NODES) {
+			return `${context} exceeds the ${MAX_UNTRUSTED_SCHEMA_NODES}-node schema complexity limit.`;
+		}
+		if (depth > MAX_UNTRUSTED_SCHEMA_DEPTH) {
+			return `${context} exceeds the maximum schema nesting depth (${MAX_UNTRUSTED_SCHEMA_DEPTH}).`;
+		}
+		for (const key of UNTRUSTED_COMBINATORS) {
+			const branches = rec[key];
+			if (Array.isArray(branches)) {
+				if (branches.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
+					return `${context} "${key}" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-branch limit.`;
+				}
+				if (combinatorDepth + 1 > MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH) {
+					return `${context} exceeds the maximum schema combinator nesting depth (${MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH}).`;
+				}
+				for (const branch of branches) {
+					const err = walk(branch, depth + 1, combinatorDepth + 1);
+					if (err) {
+						return err;
+					}
+				}
+			}
+		}
+		for (const key of UNTRUSTED_SCHEMA_MAPS) {
+			const map = rec[key];
+			if (typeof map === 'object' && map !== null && !Array.isArray(map)) {
+				for (const sub of Object.values(map)) {
+					const err = walk(sub, depth + 1, combinatorDepth);
+					if (err) {
+						return err;
+					}
+				}
+			}
+		}
+		for (const key of UNTRUSTED_SINGLE_SUBSCHEMAS) {
+			const sub = rec[key];
+			if ((typeof sub === 'object' && sub !== null && !Array.isArray(sub)) || typeof sub === 'boolean') {
+				const err = walk(sub, depth + 1, combinatorDepth);
+				if (err) {
+					return err;
+				}
+			} else if (Array.isArray(sub)) {
+				if (sub.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
+					return `${context} "${key}" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-item limit.`;
+				}
+				for (const item of sub) {
+					const err = walk(item, depth + 1, combinatorDepth);
+					if (err) {
+						return err;
+					}
+				}
+			}
+		}
+		if (Array.isArray(rec.prefixItems)) {
+			if (rec.prefixItems.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
+				return `${context} "prefixItems" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-item limit.`;
+			}
+			for (const item of rec.prefixItems) {
+				const err = walk(item, depth + 1, combinatorDepth);
+				if (err) {
+					return err;
+				}
+			}
+		}
+		return undefined;
+	};
+	return walk(schema, 0, 0);
 }
 
 /**

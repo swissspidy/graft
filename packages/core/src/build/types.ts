@@ -43,11 +43,73 @@ export interface TargetRef {
 	$target: string;
 }
 
-export type Binding = DataRef | SlotRef | TargetRef;
+/** `{ $input: "text" }`: a path into a bridge method's validated input. */
+export interface InputRef {
+	$input: string;
+}
+/** `{ $call: "tabs.tabs" }`: a path into an earlier bridge call step's output. */
+export interface CallRef {
+	$call: string;
+}
+/** `{ $item: "title" }`: a path into the current element inside `$filter` or `$map`. */
+export interface ItemRef {
+	$item: string;
+}
+
+/** `{ $pick: [value, keys] }`: keep only listed own keys from an object or array of objects. */
+export interface PickExpr {
+	$pick: [Value, string[]];
+}
+/** `{ $omit: [value, keys] }`: drop listed keys from an object or array of objects. */
+export interface OmitExpr {
+	$omit: [Value, string[]];
+}
+/** `{ $filter: [list, predicate] }`: keep elements (of up to 500 items) where predicate evaluates to `true`. */
+export interface FilterExpr {
+	$filter: [Value, Value];
+}
+/** `{ $map: [list, template] }`: map elements (of up to 500 items) through template. */
+export interface MapExpr {
+	$map: [Value, Value];
+}
+/** `{ $count: list }`: length of an array (of up to 500 items), or 0 for non-arrays. */
+export interface CountExpr {
+	$count: Value;
+}
+/** `{ $bucket: [number, thresholds, labels] }`: map a finite number into half-open ascending buckets. */
+export interface BucketExpr {
+	$bucket: [Value, number[], string[]];
+}
+/** `{ $clamp: [number, min, max] }`: clamp a finite number into `[min, max]`. */
+export interface ClampExpr {
+	$clamp: [Value, number, number];
+}
+/** `{ $truncate: [string, max] }`: truncate a string to at most `max` Unicode code points. */
+export interface TruncateExpr {
+	$truncate: [Value, number];
+}
+/** `{ $coalesce: [a, b, ...] }`: first non-null/non-undefined value in the list, else `null`. */
+export interface CoalesceExpr {
+	$coalesce: Value[];
+}
+
+export type Binding = DataRef | SlotRef | TargetRef | InputRef | CallRef | ItemRef;
 export type Logic = EqExpr | AndExpr | OrExpr | NotExpr | CompareExpr;
 /** Expressions whose value is computed from other values. */
-export type Computed = IfExpr | DaysSinceExpr | CompareExpr;
-/** What a data source's input may compute from: the slot's props, the viewer's permissions, the clock. */
+export type Computed =
+	| IfExpr
+	| DaysSinceExpr
+	| CompareExpr
+	| PickExpr
+	| OmitExpr
+	| FilterExpr
+	| MapExpr
+	| CountExpr
+	| BucketExpr
+	| ClampExpr
+	| TruncateExpr
+	| CoalesceExpr;
+/** What a data source or bridge expression may compute from. */
 export type Expression = Binding | CanExpr | Logic | Computed;
 
 export type Value = null | string | number | boolean | Value[] | Expression | { [key: string]: Value };
@@ -71,7 +133,9 @@ export type CheckStep =
 	| { fill: string; value: string | boolean; row?: Record<string, unknown> }
 	| { drop: Record<string, unknown>; on: string }
 	/** Runs a trigger at the check's clock; `target` picks an event trigger's subject. */
-	| { trigger: string; target?: Record<string, unknown> };
+	| { trigger: string; target?: Record<string, unknown> }
+	/** Invokes a callable method on a non-UI build (such as `graft-bridge/1.0`). */
+	| { invoke: string; input?: unknown; userActivation?: boolean };
 
 export interface Check {
 	criterion: string;

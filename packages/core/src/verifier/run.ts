@@ -1,13 +1,15 @@
+import { BridgeInvokeError, isBridgeBuild } from '../bridge/types.ts';
 import { evaluate, isAction, resolveStepInput, type EvalContext } from '../build/evaluate.ts';
-import { removeRow } from '../build/rows.ts';
+import type { BuildFormat } from '../build/format.ts';
 import { buildHash } from '../build/hash.ts';
+import { removeRow } from '../build/rows.ts';
+import { triggerLimit, type TriggerRun } from '../build/triggers.ts';
 import type { Build, Check, CheckStep } from '../build/types.ts';
+import { createGuardTracker, enforceCeilings, GuardError } from '../gateway/guards.ts';
 import type { Spec } from '../spec/types.ts';
 import { canonicalJson, hashSurface } from '../surface/hash.ts';
 import type { Surface } from '../surface/types.ts';
-import { triggerLimit, type TriggerRun } from '../build/triggers.ts';
 import { FixtureError, SandboxCallError, type Sandbox } from './sandbox.ts';
-import type { UiFormat } from '../build/format.ts';
 import { allActions, type Snapshot, type SnapshotAction, type SnapshotInput } from './snapshot.ts';
 
 type VerifySnapshot = (build: Build, ctx: EvalContext, entered: Record<string, Record<string, unknown>>) => Snapshot;
@@ -37,8 +39,8 @@ interface VerifyOptionsBase {
 export type VerifyOptions = VerifyOptionsBase &
 	(
 		| {
-				/** The UI format used to read the build's UI into a snapshot. */
-				format: UiFormat;
+				/** The format used to snapshot or invoke the build. */
+				format: BuildFormat;
 				/**
 				 * Reads the build's UI into a snapshot instead of asking `format`.
 				 * `entered` is what the viewer typed so far: input group, then
@@ -47,7 +49,7 @@ export type VerifyOptions = VerifyOptionsBase &
 				snapshot?: VerifySnapshot;
 		  }
 		| {
-				format?: UiFormat;
+				format?: BuildFormat;
 				snapshot: VerifySnapshot;
 		  }
 	);
@@ -153,6 +155,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	const can = options.createCan(await sandbox.scopes(viewer, permissions));
 	// The check's clock: now, or later than the fixtures by `clock.advanceDays`.
 	const now = Date.now() + (check.clock?.advanceDays ?? 0) * 24 * 60 * 60 * 1000;
+	const guards = createGuardTracker({ now: () => now });
 	const call = async (capability: string, input: unknown, userActivated = false): Promise<unknown> => {
 		// The gateway's checks, as the host runtime applies them.
 		const declared = Object.hasOwn(options.surface.capabilities, capability) ? options.surface.capabilities[capability] : undefined;
@@ -162,10 +165,21 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		if (!declared.scopes.every((scope) => permissions.includes(scope))) {
 			throw new SandboxCallError('graft_not_granted', `"${capability}" needs scopes the spec does not request.`);
 		}
-		if (declared.guards?.userActivation === true && !userActivated) {
-			throw new SandboxCallError('graft_user_activation_required', `"${capability}" requires a user gesture and cannot be loaded passively.`);
+		const guardKey = `cap:${capability}`;
+		const refusal = guards.checkGuards(guardKey, declared.guards, { now, userActivated });
+		if (refusal) {
+			throw new GuardError(refusal.code, refusal.message, refusal.retryAfterMs);
 		}
-		return sandbox.call(viewer, capability, input);
+		try {
+			return await enforceCeilings(() => sandbox.call(viewer, capability, input), {
+				timeoutMs: declared.guards?.timeoutMs,
+				maxOutputBytes: declared.guards?.maxOutputBytes,
+			});
+		} finally {
+			if (declared.guards?.maxConcurrency !== undefined) {
+				guards.releaseConcurrency(guardKey);
+			}
+		}
 	};
 
 	const loadData = async (slot: Record<string, unknown>, names = Object.keys(build.data), data: Record<string, unknown> = {}) => {
@@ -195,7 +209,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		}
 		// Actions outside tables apply to the slot instance (e.g. the row's post).
 		const subject = slotRecord(instance.slot);
-		snapshot.actions = snapshot.actions.map((action) => (action.row === undefined ? { ...action, row: subject } : action));
+		snapshot.actions = (snapshot.actions ?? []).map((action) => (action.row === undefined ? { ...action, row: subject } : action));
 		if (snapshot.inputs) {
 			snapshot.inputs = snapshot.inputs.map((input) => ({ ...input, row: subject }));
 		}
@@ -219,9 +233,47 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	const direct: Array<{ id: string; row: unknown; refused?: string }> = [];
 	// What each trigger run did, latest last, for "run" expectations.
 	const runs: TriggerRun[] = [];
+	// What each bridge method invocation returned or was refused with.
+	const invocations: InvokeRecord[] = [];
 
 	for (const [i, written] of (check.steps ?? []).entries()) {
 		let step: CheckStep = written;
+		if ('invoke' in step) {
+			if (!options.format?.invoke) {
+				failures.push(`Step ${i + 1}: this build format does not support invoking "${step.invoke}".`);
+				return result();
+			}
+			const userActivated = step.userActivation === true;
+			if (!applies) {
+				invocations.push({
+					step: i + 1,
+					method: step.invoke,
+					refused: { code: 'graft_not_allowed', message: `Viewer "${viewer}" is not in the spec's audience.` },
+				});
+				continue;
+			}
+			try {
+				const returned = await options.format.invoke(build, step.invoke, step.input, {
+					call: (cap, inp, meta) => call(cap, inp, meta?.userActivated === true),
+					surface: options.surface,
+					guards,
+					guardKeyPrefix: 'check',
+					userActivated,
+					now,
+					can,
+					slot: view[0]?.slot ?? {},
+					data: view[0]?.data ?? {},
+				});
+				invocations.push({ step: i + 1, method: step.invoke, returned });
+			} catch (error) {
+				invocations.push({
+					step: i + 1,
+					method: step.invoke,
+					refused: { code: errorCode(error), message: describeError(error) },
+				});
+			}
+			continue;
+		}
 		if ('trigger' in step) {
 			const trigger = build.triggers && Object.hasOwn(build.triggers, step.trigger) ? build.triggers[step.trigger] : undefined;
 			if (!trigger) {
@@ -352,6 +404,25 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		view = reload ? await render() : view.map((item) => (item === instance ? snap({ slot: item.slot, data, entered: nextEntered }) : item));
 	}
 
+	const assertedRefusedMethods = new Set(
+		check.expect
+			.filter((e) => Object.hasOwn(e, 'invokeRefused') && typeof e.invokeRefused === 'string')
+			.map((e) => e.invokeRefused as string),
+	);
+	const expectsInvokeReturn = check.expect.some(
+		(e) => Object.hasOwn(e, 'returned') || Object.hasOwn(e, 'returnedMatches') || Object.hasOwn(e, 'returnedExcludesKeys'),
+	);
+	const latestInvocation = invocations.at(-1);
+	for (const inv of invocations) {
+		if (!inv.refused || assertedRefusedMethods.has(inv.method)) {
+			continue;
+		}
+		if (expectsInvokeReturn && inv === latestInvocation) {
+			continue;
+		}
+		failures.push(`Step ${inv.step}: invoking "${inv.method}" was refused: ${inv.refused.message}.`);
+	}
+
 	const merged: Snapshot = {
 		texts: view.flatMap((i) => i.snapshot.texts),
 		tables: view.flatMap((i) => i.snapshot.tables),
@@ -365,12 +436,102 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 				? expectRun(expectation.run, runs)
 				: Object.hasOwn(expectation, 'refused')
 					? refusedFailure(expectation, direct)
-					: await evaluateExpectation(expectation, merged, sandbox));
+					: Object.hasOwn(expectation, 'invokeRefused')
+						? invokeRefusedFailure(expectation, invocations)
+						: Object.hasOwn(expectation, 'returned') ||
+							  Object.hasOwn(expectation, 'returnedMatches') ||
+							  Object.hasOwn(expectation, 'returnedExcludesKeys')
+							? invokeReturnFailure(expectation, invocations)
+							: await evaluateExpectation(expectation, merged, sandbox));
 		if (failure) {
 			failures.push(failure);
 		}
 	}
-	return result(options.captureSnapshots ? view.map((item) => item.snapshot) : undefined);
+	return result(options.captureSnapshots ? (isBridgeBuild(build) ? [] : view.map((item) => item.snapshot)) : undefined);
+}
+
+interface InvokeRecord {
+	step: number;
+	method: string;
+	returned?: unknown;
+	refused?: { code?: string; message: string };
+}
+
+function invokeRefusedFailure(expectation: Record<string, unknown>, invocations: InvokeRecord[]): string | undefined {
+	const method = String(expectation.invokeRefused);
+	const expectedCode = typeof expectation.code === 'string' ? expectation.code : undefined;
+	const calls = invocations.filter((inv) => inv.method === method);
+	if (calls.length === 0) {
+		return `Expected invoking "${method}" to be refused, but the check makes no {"invoke": "${method}"} step.`;
+	}
+	const refused = calls.filter((inv) => inv.refused !== undefined);
+	if (refused.length === 0) {
+		return `Expected invoking "${method}" to be refused, but it succeeded.`;
+	}
+	if (expectedCode !== undefined && !refused.some((inv) => inv.refused?.code === expectedCode)) {
+		const codes = refused.map((inv) => inv.refused?.code ?? '(no code)');
+		return `Expected invoking "${method}" to be refused with code "${expectedCode}", found ${list(codes)}.`;
+	}
+	return undefined;
+}
+
+function invokeReturnFailure(expectation: Record<string, unknown>, invocations: InvokeRecord[]): string | undefined {
+	const latest = invocations.at(-1);
+	if (!latest) {
+		return 'Expected an invoked bridge method return value, but the check has no "invoke" step.';
+	}
+	if (latest.refused) {
+		return `Expected invoking "${latest.method}" to return a value, but it was refused: ${latest.refused.message}.`;
+	}
+	if (Object.hasOwn(expectation, 'returned')) {
+		if (canonicalJson(latest.returned ?? null) !== canonicalJson(expectation.returned ?? null)) {
+			return `Expected "${latest.method}" to return ${canonicalJson(expectation.returned ?? null)}, found ${canonicalJson(latest.returned ?? null)}.`;
+		}
+		return undefined;
+	}
+	if (Object.hasOwn(expectation, 'returnedMatches')) {
+		const matcher = expectation.returnedMatches as Record<string, unknown>;
+		if (!matchesRecord(matcher, latest.returned)) {
+			return `Expected "${latest.method}" to return matching ${canonicalJson(matcher)}, found ${canonicalJson(latest.returned ?? null)}.`;
+		}
+		return undefined;
+	}
+	if (Object.hasOwn(expectation, 'returnedExcludesKeys')) {
+		const forbidden = new Set(expectation.returnedExcludesKeys as string[]);
+		const hits = findForbiddenKeys(latest.returned, forbidden);
+		if (hits.length > 0) {
+			return `Expected "${latest.method}" return value to exclude keys ${list([...forbidden])}, but found ${list(hits)}.`;
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+function findForbiddenKeys(value: unknown, forbidden: ReadonlySet<string>): string[] {
+	const hits: string[] = [];
+	const visited = new Set<object>();
+	const walk = (node: unknown, path: string): void => {
+		if (node === null || node === undefined || typeof node !== 'object') {
+			return;
+		}
+		if (visited.has(node)) {
+			return;
+		}
+		visited.add(node);
+		if (Array.isArray(node)) {
+			node.forEach((item, index) => walk(item, `${path}[${index}]`));
+			return;
+		}
+		for (const key of Object.getOwnPropertyNames(node)) {
+			const nextPath = path ? `${path}.${key}` : key;
+			if (forbidden.has(key)) {
+				hits.push(nextPath);
+			}
+			walk((node as Record<string, unknown>)[key], nextPath);
+		}
+	};
+	walk(value, '');
+	return hits;
 }
 
 /**
@@ -527,7 +688,20 @@ async function evaluateExpectation(expectation: Record<string, unknown>, snapsho
 	return ok ? undefined : `Expected ${kind} ${canonicalJson(expectation[kind])}, found ${canonicalJson(actual ?? null)}.`;
 }
 
-const VIEW_KINDS = ['rows', 'columns', 'text', 'cell', 'input', 'action', 'run', 'refused'];
+const VIEW_KINDS = [
+	'rows',
+	'columns',
+	'text',
+	'cell',
+	'input',
+	'action',
+	'run',
+	'refused',
+	'returned',
+	'returnedMatches',
+	'returnedExcludesKeys',
+	'invokeRefused',
+];
 const VIEW_KEYS: Record<string, readonly string[]> = {
 	rows: ['rows', 'in'],
 	columns: ['columns'],
@@ -537,6 +711,10 @@ const VIEW_KEYS: Record<string, readonly string[]> = {
 	action: ['action', 'available', 'row'],
 	refused: ['refused', 'row'],
 	run: ['run'],
+	returned: ['returned'],
+	returnedMatches: ['returnedMatches'],
+	returnedExcludesKeys: ['returnedExcludesKeys'],
+	invokeRefused: ['invokeRefused', 'code'],
 };
 const CELL_KEYS = ['row', 'column', 'text', 'tone'];
 const RUN_KEYS = ['trigger', 'calls', 'failed', 'skipped', 'matched', 'status'];
@@ -669,6 +847,22 @@ export function expectationProblem(expectation: Record<string, unknown>): string
 			return '"run" must specify at least one of "calls", "failed", "skipped", "matched" or "status".';
 		}
 	}
+	if (Object.hasOwn(expectation, 'returnedMatches') && !isPlainObject(expectation.returnedMatches)) {
+		return `"returnedMatches" must be an object, not ${canonicalJson(expectation.returnedMatches ?? null)}.`;
+	}
+	if (Object.hasOwn(expectation, 'returnedExcludesKeys')) {
+		if (!strings(expectation.returnedExcludesKeys) || expectation.returnedExcludesKeys.length === 0) {
+			return `"returnedExcludesKeys" must be a non-empty list of key names, not ${canonicalJson(expectation.returnedExcludesKeys ?? null)}.`;
+		}
+	}
+	if (Object.hasOwn(expectation, 'invokeRefused')) {
+		if (!isNonEmptyString(expectation.invokeRefused)) {
+			return `"invokeRefused" must be a non-empty string, not ${canonicalJson(expectation.invokeRefused ?? null)}.`;
+		}
+		if (expectation.code !== undefined && !isNonEmptyString(expectation.code)) {
+			return `"code" on an "invokeRefused" expectation must be a non-empty string, not ${canonicalJson(expectation.code)}.`;
+		}
+	}
 	return undefined;
 }
 
@@ -716,8 +910,18 @@ function describeMatcher(matcher: Record<string, unknown>): string {
 		.join(', ');
 }
 
+function errorCode(error: unknown): string | undefined {
+	if (error instanceof SandboxCallError || error instanceof GuardError || error instanceof BridgeInvokeError) {
+		return error.code;
+	}
+	if (typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string') {
+		return (error as { code: string }).code;
+	}
+	return undefined;
+}
+
 function describeError(error: unknown): string {
-	if (error instanceof SandboxCallError) {
+	if (error instanceof SandboxCallError || error instanceof GuardError || error instanceof BridgeInvokeError) {
 		return `${error.message} (${error.code})`;
 	}
 	return error instanceof Error ? error.message : String(error);

@@ -73,7 +73,7 @@ export async function compileFile(specFile: string, options: CompileCommandOptio
 			surface,
 			model: options.model,
 			host: host.guide,
-			format: host.format,
+			format: host.formatForSpec?.(spec) ?? host.format,
 			maxAttempts: options.attempts ?? 3,
 			...(previous ? { previous, checks: previous.checks } : {}),
 			...(sandbox

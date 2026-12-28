@@ -1,13 +1,17 @@
-import type { Build, CanaryOptions, CanaryReport, CorpusEntry, HostGuide, Sandbox, Spec, Surface, UiFormat, Verification } from '@swissspidy/graft-core';
+import { createBridgeFormat, type Build, type BuildFormat, type CanaryOptions, type CanaryReport, type CorpusEntry, type HostGuide, type Sandbox, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+
+const chromeBridgeFormat = createBridgeFormat({ host: 'chrome' });
 
 /**
- * The host adapters the CLI can drive: a compiler guide, UI format,
+ * The host adapters the CLI can drive: a compiler guide, build formats,
  * verification sandbox and the verifier wired to the host's semantics.
  * Loaded lazily so one host's tooling is only loaded when a surface needs it.
  */
 export interface HostTools {
 	guide: HostGuide;
-	format: UiFormat;
+	format: BuildFormat;
+	formats?: BuildFormat[];
+	formatForSpec?(spec: Spec): BuildFormat;
 	startSandbox(): Promise<Sandbox & { close(): Promise<void> }>;
 	verify(targets: Array<{ build: Build; spec: Spec; surface: Surface }>, sandbox?: Sandbox & { close(): Promise<void> }): Promise<Verification[]>;
 	/** Synthetic host changes the canary can apply. */
@@ -52,10 +56,10 @@ export interface HostToolOptions {
 }
 
 /**
- * Loads a host's UI format (A2UI) so validation, ref computation, and
+ * Loads a host's default UI format (A2UI) so validation, ref computation, and
  * inspection know how to read builds targeting that host.
  */
-export async function hostFormat(host: string): Promise<UiFormat> {
+export async function hostFormat(host: string): Promise<BuildFormat> {
 	if (host === 'wordpress') {
 		return (await import('@graft/wordpress-adapter')).wordpressA2UIFormat;
 	}
@@ -70,6 +74,30 @@ export async function hostFormat(host: string): Promise<UiFormat> {
 		return (await import('@graft/chrome-extension/host')).chromeA2UIFormat;
 	}
 	throw new Error(`No UI format for host "${host}".`);
+}
+
+/** Loads all build formats supported by a host (default format first). */
+export async function hostFormats(host: string): Promise<BuildFormat[]> {
+	const primary = await hostFormat(host);
+	if (host === 'chrome') {
+		return [primary, chromeBridgeFormat];
+	}
+	return [primary];
+}
+
+/** Picks the format that handles `build` for `host`, falling back to the host's default format. */
+export async function formatForBuild(host: string, build: unknown): Promise<BuildFormat> {
+	const formats = await hostFormats(host);
+	return formats.find((candidate) => candidate.handles(build)) ?? formats[0]!;
+}
+
+/** Picks the format to compile `spec` with on `host`. */
+export async function formatForSpec(host: string, spec: Spec): Promise<BuildFormat> {
+	const formats = await hostFormats(host);
+	if (host === 'chrome' && spec.manifest.mount.slot === 'page-bridge') {
+		return chromeBridgeFormat;
+	}
+	return formats[0]!;
 }
 
 export async function hostTools(surface: Surface, options: HostToolOptions = {}): Promise<HostTools> {
@@ -127,6 +155,8 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		return {
 			guide: browser.chromeHostGuide,
 			format: browser.chromeA2UIFormat,
+			formats: [browser.chromeA2UIFormat, chromeBridgeFormat],
+			formatForSpec: (spec) => (spec.manifest.mount.slot === 'page-bridge' ? chromeBridgeFormat : browser.chromeA2UIFormat),
 			startSandbox: () => browser.startChromeSandbox(),
 			verify: (targets, sandbox) => browser.verifyInChrome(targets, sandbox ? { sandbox: sandbox as never } : {}),
 			scenarios: [],

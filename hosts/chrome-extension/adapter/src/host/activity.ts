@@ -12,8 +12,12 @@ import { undoCall, validateUndoCall, type UndoCall } from './undo.ts';
  * the options page already says what each customization may read.
  */
 
-/** Who made a call: the person, through a customization's view; a trigger; or the person undoing an earlier call. */
-export type ActivitySource = { kind: 'view' } | { kind: 'trigger'; trigger: string } | { kind: 'undo'; of: string };
+/** Who made a call: the person through a view, a page via an approved bridge method, a trigger, or an undo. */
+export type ActivitySource =
+	| { kind: 'view' }
+	| { kind: 'bridge'; namespace: string; method: string }
+	| { kind: 'trigger'; trigger: string }
+	| { kind: 'undo'; of: string };
 
 export interface Activity {
 	id: string;

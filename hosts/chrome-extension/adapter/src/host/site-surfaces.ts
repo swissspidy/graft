@@ -200,6 +200,26 @@ export function privateSiteContentScriptId(origin: string): string {
 	return `graft-site-private-${fnv1aHex(origin)}`;
 }
 
+/** Deterministic MV3 dynamic MAIN-world bridge script ID for a portless origin pattern. */
+export function bridgeMainScriptId(pattern: string): string {
+	return `graft-bridge-main-${fnv1aHex(pattern)}`;
+}
+
+/** Deterministic MV3 dynamic ISOLATED-world bridge content script ID for a portless origin pattern. */
+export function bridgeIsoScriptId(pattern: string): string {
+	return `graft-bridge-iso-${fnv1aHex(pattern)}`;
+}
+
+/** Deterministic MV3 dynamic MAIN-world bridge script ID for private/incognito sessions. */
+export function privateBridgeMainScriptId(pattern: string): string {
+	return `graft-bridge-main-private-${fnv1aHex(pattern)}`;
+}
+
+/** Deterministic MV3 dynamic ISOLATED-world bridge content script ID for private/incognito sessions. */
+export function privateBridgeIsoScriptId(pattern: string): string {
+	return `graft-bridge-iso-private-${fnv1aHex(pattern)}`;
+}
+
 /**
  * Portless MV3 content script match patterns for a site-declared surface,
  * narrowed to `basePath` when the app declares one.
@@ -333,7 +353,7 @@ const SINGLE_SUBSCHEMA_KEYS = [
 	'else',
 ] as const;
 
-function validateSchemaComplexity(schema: unknown, context: string): void {
+export function validateSchemaComplexity(schema: unknown, context: string): void {
 	let nodes = 0;
 	const walk = (node: unknown, depth: number, combinatorDepth: number): void => {
 		if (typeof node === 'boolean') {

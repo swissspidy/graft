@@ -39,6 +39,12 @@ export function describeCheck(check: Check, describers: CheckDescribers = {}): s
 	const later = check.clock?.advanceDays ? ` ${check.clock.advanceDays} day${check.clock.advanceDays === 1 ? '' : 's'} later` : '';
 	parts.push(`${parts.length ? 'when' : 'When'} ${check.view_as ? `"${check.view_as}"` : 'the viewer'} opens it${later}`);
 	for (const step of check.steps ?? []) {
+		if ('invoke' in step) {
+			const gesture = step.userActivation ? ' with user activation' : '';
+			const arg = step.input !== undefined ? ` with ${JSON.stringify(step.input)}` : '';
+			parts.push(`and invokes "${step.invoke}"${arg}${gesture}`);
+			continue;
+		}
 		if ('trigger' in step) {
 			parts.push(`and "${step.trigger}" runs on its own${row(step.target)}`);
 			continue;
@@ -89,6 +95,18 @@ export function describeCheck(check: Check, describers: CheckDescribers = {}): s
 		}
 		if ('action' in e) {
 			return `"${String(e.action)}"${row(e.row)} is ${e.available === false ? 'not available' : 'available'}`;
+		}
+		if ('returned' in e) {
+			return `it returns ${JSON.stringify(e.returned)}`;
+		}
+		if ('returnedMatches' in e) {
+			return `it returns an object matching ${JSON.stringify(e.returnedMatches)}`;
+		}
+		if ('returnedExcludesKeys' in e) {
+			return `the returned value excludes keys ${list((e.returnedExcludesKeys as string[]).map(quote))}`;
+		}
+		if ('invokeRefused' in e) {
+			return `invoking "${String(e.invokeRefused)}" is refused${typeof e.code === 'string' ? ` with "${e.code}"` : ''}`;
 		}
 		const [kind] = Object.keys(e);
 		return (kind && describers.assertion?.(kind, e[kind])) ?? `${kind} matches ${JSON.stringify(e[kind!])}`;

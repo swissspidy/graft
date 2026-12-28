@@ -18,11 +18,11 @@ import {
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
-import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
+import { chromeBridgeFormat, extensionFormatForBuild, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
 import { mergeLockedAreas } from './anchor.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
-import { appOriginOf, isAppFrom, isSiteFrom, isTrustworthyOrigin, isUntrustedFrom, siteOriginOf } from './offers.ts';
+import { appOriginOf, BRIDGE_NAMESPACE_RE, isAppFrom, isSafeRecordKey, isSiteFrom, isTrustworthyOrigin, isUntrustedFrom, siteOriginOf } from './offers.ts';
 import { exactOriginMatches, originMatches, pathWithinBasePath, slotProps } from './pages.ts';
 import { appModel, HOST, type Anchor } from './surface.ts';
 import type { UndoCall } from './undo.ts';
@@ -164,7 +164,12 @@ export async function fromBundle(bundle: CustomizationBundle, surface: Surface, 
 		if (build.surface.hash !== surface.hash) {
 			continue;
 		}
-		const validation = await validateBuild(build, surface, { format: extensionA2UIFormat(surface.host), spec: { spec, hash: specHash } });
+		const format = extensionFormatForBuild(surface.host, build);
+		if ((build.mount.slot === 'page-bridge') !== chromeBridgeFormat.handles(build)) {
+			problems.push('A page-bridge build must use graft-bridge/1.0, and graft-bridge/1.0 builds may only mount in page-bridge.');
+			continue;
+		}
+		const validation = await validateBuild(build, surface, { format, spec: { spec, hash: specHash } });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error');
 		if (errors.length > 0) {
 			problems.push(...errors.map((d) => `${d.path ?? ''} ${d.message}`.trim()));
@@ -192,7 +197,7 @@ export async function unservable(installed: Installed, surface: Surface): Promis
 	if (unchecked) {
 		return unchecked;
 	}
-	const missing = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).scopes.filter((scope) => !installed.grant!.includes(scope));
+	const missing = extractRefs(installed.build, surface, extensionFormatForBuild(surface.host, installed.build)).scopes.filter((scope) => !installed.grant!.includes(scope));
 	if (missing.length > 0) {
 		return `It needs permissions that were not approved: ${missing.join(', ')}.`;
 	}
@@ -233,8 +238,19 @@ export async function unverified(installed: Installed, surface: Surface): Promis
 		if (!origin || !isTrustworthyOrigin(origin)) {
 			return 'It was offered by an origin that is not trustworthy.';
 		}
-		if (surface.host !== 'chrome' || build.mount.slot !== 'side-panel') {
-			return 'Site-offered customizations may only run in the browser side panel.';
+		if (surface.host !== 'chrome' || (build.mount.slot !== 'side-panel' && build.mount.slot !== 'page-bridge')) {
+			return 'Site-offered customizations may only run in the browser side panel or as a page bridge.';
+		}
+		const isBridgeSlot = build.mount.slot === 'page-bridge';
+		if (isBridgeSlot !== chromeBridgeFormat.handles(build)) {
+			return 'Page-bridge customizations must use the graft-bridge/1.0 format.';
+		}
+		if (isBridgeSlot) {
+			const ns = (build.mount as { namespace?: unknown }).namespace;
+			const specNs = (installed.manifest.mount as { namespace?: unknown }).namespace;
+			if (typeof ns !== 'string' || ns !== specNs || !BRIDGE_NAMESPACE_RE.test(ns) || !isSafeRecordKey(ns)) {
+				return 'Page-bridge customization has an invalid or mismatched namespace.';
+			}
 		}
 		if (
 			(installed.manifest.triggers && Object.keys(installed.manifest.triggers).length > 0) ||
@@ -247,7 +263,7 @@ export async function unverified(installed: Installed, surface: Surface): Promis
 		return 'Its build is for another version of the app.';
 	}
 	// A UI in a format this version of Graft no longer draws (ADR 0019): the next bundle replaces it.
-	const format = extensionA2UIFormat(surface.host);
+	const format = extensionFormatForBuild(surface.host, build);
 	if (format.handles(build) && format.outdated?.(build)) {
 		return 'Its build was made for an earlier version of Graft, which drew customizations differently.';
 	}
@@ -266,7 +282,7 @@ export async function unverified(installed: Installed, surface: Surface): Promis
  * account after they asked for it, and never writes.
  */
 export function previewGrant(installed: Installed, surface: Surface): string[] {
-	const reads = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities.filter(
+	const reads = extractRefs(installed.build, surface, extensionFormatForBuild(surface.host, installed.build)).capabilities.filter(
 		(name) => surface.capabilities[name]?.kind === 'read' && surface.capabilities[name]?.guards?.previewable !== false,
 	);
 	const scopes = new Set(reads.flatMap((name) => surface.capabilities[name]!.scopes));
@@ -420,6 +436,11 @@ const REFUSALS = new Set([
 	'graft_invalid_model_output',
 	'graft_origin_mismatch',
 	'graft_url_not_allowed',
+	'graft_not_allowed',
+	'graft_safe_mode',
+	'graft_policy_disabled',
+	'graft_unknown_method',
+	'graft_invalid_output',
 	'host_permission_missing',
 	'host_unsupported',
 ]);
@@ -521,7 +542,7 @@ export function stripUndefined(value: unknown): unknown {
 }
 
 export function gatewayCall(installed: Installed, surface: Surface, run: Perform, hooks: GatewayHooks = {}, options: GatewayOptions = {}): Call {
-	const used = new Set(extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities);
+	const used = new Set(extractRefs(installed.build, surface, extensionFormatForBuild(surface.host, installed.build)).capabilities);
 	const grant = installed.grant ?? [];
 	return async (capability, input) => {
 		const declared = surface.capabilities[capability];

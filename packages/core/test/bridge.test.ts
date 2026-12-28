@@ -1,0 +1,1488 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+	auditChecks,
+	BRIDGE_CATALOG_ID,
+	BRIDGE_PROTOCOL,
+	bridgeCompiler,
+	bridgeFormat,
+	BridgeInvokeError,
+	compileSpec,
+	containsUnsafeKey,
+	createBridgeFormat,
+	createGuardTracker,
+	describeCheck,
+	diffVerifications,
+	evaluate,
+	extractRefs,
+	getPath,
+	GuardError,
+	hashSpec,
+	hashSurface,
+	isBridgeBuild,
+	isVacuousCheck,
+	MAX_EVAL_ARRAY_LENGTH,
+	migrateBridge,
+	projectToSchema,
+	slotPropsUsedBridge,
+	UNSAFE_KEYS,
+	validateBuild,
+	validateSpec,
+	verifyBuild,
+	type BridgeBuild,
+	type Build,
+	type BuildFormat,
+	type Check,
+	type EvalContext,
+	type ModelClient,
+	type Sandbox,
+	type Surface,
+	type UiFormat,
+} from '../src/index.ts';
+import * as runtimeExports from '../src/runtime.ts';
+
+const baseCtx: EvalContext = {
+	data: {},
+	slot: { topic: 'security' },
+	can: (scope) => scope === 'items:read',
+	input: { text: 'hello', nested: { flag: true } },
+	calls: {
+		list: {
+			items: [
+				{ id: 1, title: 'Alpha', active: true, url: 'https://secret.example/a?token=1', age: 20 },
+				{ id: 2, title: 'Beta', active: false, url: 'https://secret.example/b?token=2', age: 120 },
+				{ id: 3, title: 'Gamma 🚀🌍✨', active: true, url: 'https://secret.example/c?token=3', age: 400 },
+			],
+		},
+	},
+};
+
+const testSurfaceBase: Surface = {
+	graft: 1,
+	host: 'chrome',
+	hostVersion: '121',
+	slots: {
+		'page-bridge': {
+			kind: 'owned',
+			title: 'Page bridge',
+			anchor: 'page bridge',
+			options: {
+				type: 'object',
+				properties: {
+					title: { type: 'string', minLength: 1 },
+					namespace: { type: 'string', pattern: '^[a-z][a-zA-Z0-9]{1,31}$' },
+				},
+				required: ['title', 'namespace'],
+				additionalProperties: false,
+			},
+			provides: { type: 'object', properties: { topic: { type: 'string' } }, additionalProperties: false },
+		},
+	},
+	capabilities: {
+		'tabs.list': {
+			kind: 'read',
+			description: 'List open tabs',
+			scopes: ['tabs:read'],
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: {
+				type: 'object',
+				properties: {
+					tabs: {
+						type: 'array',
+						items: {
+							type: 'object',
+							properties: {
+								id: { type: 'integer' },
+								title: { type: 'string' },
+								url: { type: 'string' },
+								active: { type: 'boolean' },
+							},
+						},
+					},
+				},
+				required: ['tabs'],
+			},
+		},
+		'ai.classify': {
+			kind: 'read',
+			description: 'Bounded AI classify',
+			scopes: ['ai:read'],
+			guards: { userActivation: true, cooldownMs: 1_500 },
+			input: {
+				type: 'object',
+				properties: { text: { type: 'string', minLength: 1 } },
+				required: ['text'],
+				additionalProperties: false,
+			},
+			output: {
+				type: 'object',
+				properties: { label: { type: 'string' }, reason: { type: 'string' } },
+				required: ['label', 'reason'],
+			},
+		},
+	},
+	scopes: {
+		'tabs:read': { title: 'Read tabs' },
+		'ai:read': { title: 'Run bounded AI' },
+	},
+};
+
+const specSource = `---
+graft: 1
+id: sample-bridge
+host: chrome
+mount:
+  slot: page-bridge
+  title: Sample bridge
+  namespace: sampleBridge
+permissions:
+  - tabs:read
+  - ai:read
+---
+
+# Sample bridge
+
+Exposes quantized tab presence and user-activated classification.
+
+## Acceptance criteria
+
+- Presence returns bucketed count without raw URLs {#presence-safe}
+- Classify requires user activation {#classify-gated}
+`;
+
+async function makeValidBridgeBuild(surface: Surface): Promise<{ build: BridgeBuild; spec: NonNullable<ReturnType<typeof validateSpec>['spec']>; specHash: string }> {
+	const hashed: Surface = { ...surface, hash: await hashSurface(surface) };
+	const spec = validateSpec(specSource, { surface: hashed }).spec!;
+	const specHash = await hashSpec(specSource);
+	const build: BridgeBuild = {
+		graft: 1,
+		spec: { id: spec.manifest.id, hash: specHash },
+		surface: { host: hashed.host, hostVersion: hashed.hostVersion, hash: hashed.hash! },
+		mount: { slot: 'page-bridge', title: 'Sample bridge', namespace: 'sampleBridge' },
+		ui: {
+			protocol: BRIDGE_PROTOCOL,
+			catalogId: BRIDGE_CATALOG_ID,
+			methods: {
+				presence: {
+					description: 'Returns quantized presence without raw URLs.',
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: {
+							activeCount: { type: 'integer' },
+							bucket: { type: 'string' },
+							titles: { type: 'array', items: { type: 'string' } },
+						},
+						required: ['activeCount', 'bucket', 'titles'],
+						additionalProperties: false,
+					},
+					guards: { cooldownMs: 1_500 },
+					calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+					return: {
+						activeCount: { $clamp: [{ $count: { $filter: [{ $call: 'tabs.tabs' }, { $eq: [{ $item: 'active' }, true] }] } }, 0, 50] },
+						bucket: { $bucket: [{ $count: { $call: 'tabs.tabs' } }, [1, 4, 10], ['none', '1-3', '4-9', '10+']] },
+						titles: { $map: [{ $call: 'tabs.tabs' }, { $truncate: [{ $item: 'title' }, 20] }] },
+					},
+				},
+				classify: {
+					description: 'Classifies text with user activation.',
+					input: {
+						type: 'object',
+						properties: { text: { type: 'string', minLength: 1 } },
+						required: ['text'],
+						additionalProperties: true,
+					},
+					output: {
+						type: 'object',
+						properties: { label: { type: 'string' } },
+						required: ['label'],
+						additionalProperties: false,
+					},
+					guards: { userActivation: true },
+					calls: [{ as: 'res', call: 'ai.classify', input: { text: { $input: 'text' } } }],
+					return: { label: { $call: 'res.label' }, leakedExtra: 'stripped-by-projection' },
+				},
+			},
+		},
+		events: {},
+		data: {},
+		checks: [
+			{
+				criterion: 'presence-safe',
+				steps: [{ invoke: 'presence', input: {} }],
+				expect: [
+					{ returnedMatches: { activeCount: 1, bucket: '1-3' } },
+					{ returnedExcludesKeys: ['url', 'id'] },
+				],
+			},
+			{
+				criterion: 'classify-gated',
+				steps: [{ invoke: 'classify', input: { text: 'hello' }, userActivation: false }],
+				expect: [{ invokeRefused: 'classify', code: 'graft_user_activation_required' }],
+			},
+		],
+		refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+		provenance: { compiler: 'test' },
+	};
+	build.refs = extractRefs(build, hashed, bridgeFormat);
+	return { build, spec, specHash };
+}
+
+describe('BuildFormat & bridge exports', () => {
+	it('preserves UiFormat alias and exports runtime-safe symbols', () => {
+		const fmt: BuildFormat = bridgeFormat;
+		const compat: UiFormat = fmt;
+		expect(compat.name).toBe('Graft Bridge');
+		expect(createBridgeFormat('chrome').host).toBe('chrome');
+		expect(createBridgeFormat({ host: 'chrome', name: 'Chrome Bridge' }).name).toBe('Chrome Bridge');
+		expect(runtimeExports.BRIDGE_PROTOCOL).toBe(BRIDGE_PROTOCOL);
+		expect(runtimeExports.MAX_EVAL_ARRAY_LENGTH).toBe(500);
+		expect(runtimeExports.UNSAFE_KEYS).toBe(UNSAFE_KEYS);
+	});
+});
+
+describe('12 pure projection/redaction/quantization operators', () => {
+	it('evaluates all 12 operators accurately', () => {
+		expect(evaluate({ $input: 'text' }, baseCtx)).toBe('hello');
+		expect(evaluate({ $input: 'nested.flag' }, baseCtx)).toBe(true);
+		expect(evaluate({ $call: 'list.items.0.title' }, baseCtx)).toBe('Alpha');
+
+		// $pick and $omit on objects and arrays of objects
+		expect(evaluate({ $pick: [{ $call: 'list.items.0' }, ['title', 'active']] }, baseCtx)).toEqual({ title: 'Alpha', active: true });
+		expect(evaluate({ $omit: [{ $call: 'list.items.0' }, ['url', 'id', 'age']] }, baseCtx)).toEqual({ title: 'Alpha', active: true });
+		expect(evaluate({ $pick: [{ $call: 'list.items' }, ['title']] }, baseCtx)).toEqual([
+			{ title: 'Alpha' },
+			{ title: 'Beta' },
+			{ title: 'Gamma 🚀🌍✨' },
+		]);
+		expect(evaluate({ $omit: [{ $call: 'list.items' }, ['url', 'id', 'age', 'active']] }, baseCtx)).toEqual([
+			{ title: 'Alpha' },
+			{ title: 'Beta' },
+			{ title: 'Gamma 🚀🌍✨' },
+		]);
+
+		// $filter + $eq + $item + $count + $map
+		const active = evaluate({ $filter: [{ $call: 'list.items' }, { $eq: [{ $item: 'active' }, true] }] }, baseCtx);
+		expect(Array.isArray(active) && active.length).toBe(2);
+		expect(evaluate({ $count: { $filter: [{ $call: 'list.items' }, { $eq: [{ $item: 'active' }, true] }] } }, baseCtx)).toBe(2);
+		expect(evaluate({ $map: [{ $call: 'list.items' }, { $item: 'title' }] }, baseCtx)).toEqual(['Alpha', 'Beta', 'Gamma 🚀🌍✨']);
+
+		// $bucket (half-open ascending)
+		expect(evaluate({ $bucket: [0, [1, 4, 10], ['none', '1-3', '4-9', '10+']] }, baseCtx)).toBe('none');
+		expect(evaluate({ $bucket: [1, [1, 4, 10], ['none', '1-3', '4-9', '10+']] }, baseCtx)).toBe('1-3');
+		expect(evaluate({ $bucket: [3.99, [1, 4, 10], ['none', '1-3', '4-9', '10+']] }, baseCtx)).toBe('1-3');
+		expect(evaluate({ $bucket: [4, [1, 4, 10], ['none', '1-3', '4-9', '10+']] }, baseCtx)).toBe('4-9');
+		expect(evaluate({ $bucket: [10, [1, 4, 10], ['none', '1-3', '4-9', '10+']] }, baseCtx)).toBe('10+');
+
+		// $clamp
+		expect(evaluate({ $clamp: [-5, 0, 10] }, baseCtx)).toBe(0);
+		expect(evaluate({ $clamp: [7, 0, 10] }, baseCtx)).toBe(7);
+		expect(evaluate({ $clamp: [99, 0, 10] }, baseCtx)).toBe(10);
+
+		// $truncate (Unicode code points — never splits surrogate pairs)
+		expect(evaluate({ $truncate: ['Gamma 🚀🌍✨', 8] }, baseCtx)).toBe('Gamma 🚀🌍');
+		expect(evaluate({ $truncate: ['short', 20] }, baseCtx)).toBe('short');
+
+		// $coalesce
+		expect(evaluate({ $coalesce: [{ $input: 'missing' }, null, 'fallback', 'later'] }, baseCtx)).toBe('fallback');
+		expect(evaluate({ $coalesce: [null, { $input: 'missing' }] }, baseCtx)).toBeNull();
+	});
+
+	it('enforces the 500-item array cap (500 passes, 501 throws RangeError)', () => {
+		const ok500 = Array.from({ length: MAX_EVAL_ARRAY_LENGTH }, (_, i) => ({ n: i }));
+		const bad501 = Array.from({ length: MAX_EVAL_ARRAY_LENGTH + 1 }, (_, i) => ({ n: i }));
+		const ctx500: EvalContext = { ...baseCtx, calls: { arr: ok500 } };
+		const ctx501: EvalContext = { ...baseCtx, calls: { arr: bad501 } };
+
+		expect(evaluate({ $count: { $call: 'arr' } }, ctx500)).toBe(500);
+		expect((evaluate({ $filter: [{ $call: 'arr' }, { $gte: [{ $item: 'n' }, 0] }] }, ctx500) as unknown[]).length).toBe(500);
+		expect((evaluate({ $map: [{ $call: 'arr' }, { $item: 'n' }] }, ctx500) as unknown[]).length).toBe(500);
+		expect((evaluate({ $pick: [{ $call: 'arr' }, ['n']] }, ctx500) as unknown[]).length).toBe(500);
+		expect((evaluate({ $omit: [{ $call: 'arr' }, ['x']] }, ctx500) as unknown[]).length).toBe(500);
+
+		expect(() => evaluate({ $count: { $call: 'arr' } }, ctx501)).toThrow(RangeError);
+		expect(() => evaluate({ $filter: [{ $call: 'arr' }, { $gte: [{ $item: 'n' }, 0] }] }, ctx501)).toThrow(RangeError);
+		expect(() => evaluate({ $map: [{ $call: 'arr' }, { $item: 'n' }] }, ctx501)).toThrow(RangeError);
+		expect(() => evaluate({ $pick: [{ $call: 'arr' }, ['n']] }, ctx501)).toThrow(RangeError);
+		expect(() => evaluate({ $omit: [{ $call: 'arr' }, ['x']] }, ctx501)).toThrow(RangeError);
+	});
+
+	it('blocks prototype keys and unknown $-operators in evaluate()', () => {
+		const poisoned = JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","safe":1}') as Record<string, unknown>;
+		const ctx: EvalContext = { ...baseCtx, input: poisoned };
+
+		expect(evaluate({ $input: '__proto__' }, ctx)).toBeUndefined();
+		expect(evaluate({ $input: 'constructor' }, ctx)).toBeUndefined();
+		expect(evaluate({ $input: 'prototype' }, ctx)).toBeUndefined();
+		expect(evaluate({ $input: 'safe' }, ctx)).toBe(1);
+
+		const picked = evaluate({ $pick: [{ $input: '' }, ['__proto__', 'constructor', 'prototype', 'safe']] }, ctx) as Record<string, unknown>;
+		expect(picked).toEqual({ safe: 1 });
+		expect(Object.hasOwn(picked, '__proto__')).toBe(false);
+		expect(Object.hasOwn(picked, 'constructor')).toBe(false);
+
+		const omitted = evaluate({ $omit: [{ $input: '' }, ['other']] }, ctx) as Record<string, unknown>;
+		expect(omitted).toEqual({ safe: 1 });
+		expect(Object.hasOwn(omitted, '__proto__')).toBe(false);
+
+		expect(() => evaluate({ $eval: '1 + 1' } as never, ctx)).toThrow(/Unknown or malformed expression operator/);
+		expect(() => evaluate({ $fn: 'x => x' } as never, ctx)).toThrow(/Unknown or malformed expression operator/);
+		expect(() => evaluate({ $js: 'alert(1)' } as never, ctx)).toThrow(/Unknown or malformed expression operator/);
+		expect(() => evaluate({ $eval: '1', $data: 'a' } as never, ctx)).toThrow(/Unknown or malformed expression operator/);
+	});
+});
+
+describe('graft-bridge/1.0 validation, invocation & migration', () => {
+	it('validates a well-formed bridge build and rejects invalid/unsafe constructs', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec, specHash } = await makeValidBridgeBuild(surface);
+		expect(isBridgeBuild(build)).toBe(true);
+
+		const valid = await validateBuild(build, surface, { format: bridgeFormat, spec: { spec, hash: specHash } });
+		expect(valid.ok).toBe(true);
+
+		// Reject $eval, $fn, $js via schema/static validation
+		for (const badOp of ['$eval', '$fn', '$js'] as const) {
+			const bad = structuredClone(build);
+			bad.ui.methods.presence!.return = { [badOp]: '1+1' } as never;
+			const res = await validateBuild(bad, surface, { format: bridgeFormat });
+			expect(res.ok).toBe(false);
+		}
+
+		// Reject prototype keys in $input and $pick statically
+		const protoInput = structuredClone(build);
+		protoInput.ui.methods.presence!.return = { activeCount: { $input: 'a.__proto__' }, bucket: 'none', titles: [] };
+		const protoInputRes = await validateBuild(protoInput, surface, { format: bridgeFormat });
+		expect(protoInputRes.ok).toBe(false);
+		expect(protoInputRes.diagnostics.some((d) => d.code === 'bridge-unsafe-key')).toBe(true);
+
+		const protoPick = structuredClone(build);
+		protoPick.ui.methods.presence!.return = { $pick: [{ $call: 'tabs' }, ['__proto__']] };
+		const protoPickRes = await validateBuild(protoPick, surface, { format: bridgeFormat });
+		expect(protoPickRes.ok).toBe(false);
+		expect(protoPickRes.diagnostics.some((d) => d.code === 'bridge-unsafe-key')).toBe(true);
+
+		// Reject weakening userActivation: false when capability requires userActivation: true
+		const weakGuard = structuredClone(build);
+		weakGuard.ui.methods.classify!.guards = { userActivation: false };
+		const weakRes = await validateBuild(weakGuard, surface, { format: bridgeFormat });
+		expect(weakRes.ok).toBe(false);
+		expect(weakRes.diagnostics.some((d) => d.code === 'bridge-guard-weakening')).toBe(true);
+
+		// Reject > 5 calls
+		const tooMany = structuredClone(build);
+		tooMany.ui.methods.presence!.calls = Array.from({ length: 6 }, (_, i) => ({ as: `t${i}`, call: 'tabs.list', input: {} }));
+		const tooManyRes = await validateBuild(tooMany, surface, { format: bridgeFormat });
+		expect(tooManyRes.ok).toBe(false);
+
+		// Reject forward $call ref and $item outside loop
+		const forward = structuredClone(build);
+		forward.ui.methods.presence!.calls = [{ as: 'tabs', call: 'tabs.list', when: { $call: 'tabs.ok' }, input: {} }];
+		const forwardRes = await validateBuild(forward, surface, { format: bridgeFormat });
+		expect(forwardRes.ok).toBe(false);
+		expect(forwardRes.diagnostics.some((d) => d.code === 'bridge-unknown-call-ref')).toBe(true);
+
+		const itemOutside = structuredClone(build);
+		itemOutside.ui.methods.presence!.return = { activeCount: { $item: 'title' }, bucket: 'none', titles: [] };
+		const itemRes = await validateBuild(itemOutside, surface, { format: bridgeFormat });
+		expect(itemRes.ok).toBe(false);
+		expect(itemRes.diagnostics.some((d) => d.code === 'bridge-item-outside-loop')).toBe(true);
+	});
+
+	it('blocks prototype-key runtime inputs (even with additionalProperties: true) before any capability call', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		const callSpy = vi.fn(async () => ({ label: 'action', reason: 'ok' }));
+		const guards = createGuardTracker();
+
+		// Enumerable own __proto__ (from JSON.parse) on a method with additionalProperties: true
+		const poisoned = JSON.parse('{"text":"ok","__proto__":{"polluted":true}}') as unknown;
+		expect(containsUnsafeKey(poisoned)).toBe(true);
+		await expect(
+			bridgeFormat.invoke!(build, 'classify', poisoned, { call: callSpy, surface, guards, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_input' });
+		expect(callSpy).toHaveBeenCalledTimes(0);
+
+		// Non-enumerable own constructor key nested in input
+		const nested: Record<string, unknown> = { text: 'ok', extra: {} };
+		Object.defineProperty(nested.extra as object, 'constructor', { value: 'evil', enumerable: false });
+		await expect(
+			bridgeFormat.invoke!(build, 'classify', nested, { call: callSpy, surface, guards, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_input' });
+		expect(callSpy).toHaveBeenCalledTimes(0);
+
+		// Prototype-key method name
+		await expect(
+			bridgeFormat.invoke!(build, '__proto__', {}, { call: callSpy, surface, guards, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_input' });
+		expect(callSpy).toHaveBeenCalledTimes(0);
+
+		// Legitimate activated call succeeds and projects output (stripping undeclared leakedExtra)
+		const out = await bridgeFormat.invoke!(build, 'classify', { text: 'ship it' }, { call: callSpy, surface, guards, userActivated: true });
+		expect(out).toEqual({ label: 'action' });
+		expect(callSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('projects output strictly and supports migrations & slotPropsUsed', async () => {
+		expect(
+			projectToSchema(
+				{ type: 'object', properties: { keep: { type: 'string' } }, additionalProperties: false },
+				JSON.parse('{"keep":"yes","drop":"secret","__proto__":{"x":1}}'),
+			),
+		).toEqual({ keep: 'yes' });
+
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.presence!.return = { activeCount: 1, bucket: '1-3', titles: [{ $slot: 'topic' }] };
+		expect(slotPropsUsedBridge(build)).toEqual(['topic']);
+
+		const migrated = migrateBridge(build, { op: 'rename', kind: 'capability', from: 'tabs.list', to: 'tabs.query' }) as BridgeBuild;
+		expect(migrated.ui.methods.presence!.calls[0]!.call).toBe('tabs.query');
+	});
+
+	it('does not burn cooldown or run preceding steps on unactivated call when method omits guards.userActivation', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+		build.ui.methods.twoStepClassify = {
+			description: 'Reads tabs then unconditionally classifies without repeating guards.userActivation.',
+			input: {
+				type: 'object',
+				properties: { text: { type: 'string', minLength: 1 } },
+				required: ['text'],
+				additionalProperties: false,
+			},
+			output: {
+				type: 'object',
+				properties: { label: { type: 'string' }, tabCount: { type: 'integer' } },
+				required: ['label', 'tabCount'],
+				additionalProperties: false,
+			},
+			guards: { cooldownMs: 10_000 },
+			calls: [
+				{ as: 'tabs', call: 'tabs.list', input: {} },
+				{ as: 'res', call: 'ai.classify', input: { text: { $input: 'text' } } },
+			],
+			return: {
+				label: { $call: 'res.label' },
+				tabCount: { $count: { $call: 'tabs.tabs' } },
+			},
+		};
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		const executed: string[] = [];
+		const callSpy = vi.fn(async (cap: string) => {
+			executed.push(cap);
+			if (cap === 'tabs.list') {
+				return { tabs: [{ id: 1, title: 'One', url: 'https://a.example', active: true }] };
+			}
+			return { label: 'action', reason: 'ok' };
+		});
+		const guards = createGuardTracker();
+
+		// Unactivated call must fail closed BEFORE Step 0 runs and BEFORE cooldown is charged.
+		await expect(
+			bridgeFormat.invoke!(build, 'twoStepClassify', { text: 'ship it' }, {
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'burnTest',
+				userActivated: false,
+				now: 5_000_000,
+			}),
+		).rejects.toMatchObject({ code: 'graft_user_activation_required' });
+		expect(executed).toEqual([]);
+		expect(guards.exportState()).toEqual({});
+
+		// Immediate follow-up with userActivated: true succeeds (zero cooldown burned).
+		const ok = await bridgeFormat.invoke!(build, 'twoStepClassify', { text: 'ship it' }, {
+			call: callSpy,
+			surface,
+			guards,
+			guardKeyPrefix: 'burnTest',
+			userActivated: true,
+			now: 5_000_010,
+		});
+		expect(ok).toEqual({ label: 'action', tabCount: 1 });
+		expect(executed).toEqual(['tabs.list', 'ai.classify']);
+
+		// Also verify inside verifyBuild() 2-step check (unactivated then activated at same tick).
+		build.checks = [
+			build.checks[0]!,
+			{
+				criterion: 'classify-gated',
+				steps: [
+					{ invoke: 'twoStepClassify', input: { text: 'ship it' }, userActivation: false },
+					{ invoke: 'twoStepClassify', input: { text: 'ship it' }, userActivation: true },
+				],
+				expect: [
+					{ invokeRefused: 'twoStepClassify', code: 'graft_user_activation_required' },
+					{ returnedMatches: { label: 'action', tabCount: 1 } },
+				],
+			},
+		];
+		const verified = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: {
+				async reset() {},
+				async seed() {
+					return { users: { you: [] } };
+				},
+				async scopes(_viewer, permissions) {
+					return Object.fromEntries(permissions.map((p) => [p, true]));
+				},
+				async slotInstances() {
+					return [{}];
+				},
+				async call(_viewer, cap) {
+					if (cap === 'tabs.list') {
+						return { tabs: [{ id: 1, title: 'One', url: 'https://a.example', active: true }] };
+					}
+					return { label: 'action', reason: 'ok' };
+				},
+				async assert() {
+					return { ok: true, actual: null };
+				},
+			},
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(verified.passed).toBe(true);
+	});
+
+	it('handles undefined safely in invokeBridge inputs/outputs and stripUnsafeKeys without untyped schema crashes', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.stringIn = {
+			input: { type: 'string', minLength: 1 },
+			output: { type: 'object', properties: { echoed: { type: 'string' } }, required: ['echoed'], additionalProperties: false },
+			calls: [],
+			return: { echoed: { $input: '' } },
+		};
+		build.ui.methods.undefReturn = {
+			input: { type: 'object', properties: { opt: { type: 'string' } }, additionalProperties: false },
+			output: { type: 'string' },
+			calls: [],
+			return: { $input: 'opt' },
+		};
+		build.ui.methods.undefArrayReturn = {
+			input: { type: 'object', properties: { opt: { type: 'string' } }, additionalProperties: false },
+			output: { type: 'array', items: { type: 'string' } },
+			calls: [],
+			return: [{ $input: 'opt' }],
+		};
+		build.ui.methods.openOutput = {
+			input: { type: 'object', properties: { opt: { type: 'string' } }, additionalProperties: false },
+			output: { type: 'object', additionalProperties: true },
+			calls: [],
+			return: { present: 'yes', missing: { $input: 'opt' } },
+		};
+
+		const callSpy = vi.fn(async () => ({ label: 'action', reason: 'ok' }));
+		const guards = createGuardTracker();
+
+		// 1. { text: undefined } -> BridgeInvokeError('graft_invalid_input'), 0 calls
+		const err1 = await bridgeFormat
+			.invoke!(build, 'classify', { text: undefined }, { call: callSpy, surface, guards, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(err1).toBeInstanceOf(BridgeInvokeError);
+		expect((err1 as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(callSpy).toHaveBeenCalledTimes(0);
+
+		// 2. undefined with { type: 'string' } schema -> BridgeInvokeError('graft_invalid_input')
+		const err2 = await bridgeFormat
+			.invoke!(build, 'stringIn', undefined, { call: callSpy, surface, guards, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(err2).toBeInstanceOf(BridgeInvokeError);
+		expect((err2 as BridgeInvokeError).code).toBe('graft_invalid_input');
+
+		// 3. return: { $input: 'opt' } evaluating to undefined -> BridgeInvokeError('graft_invalid_output')
+		const err3 = await bridgeFormat
+			.invoke!(build, 'undefReturn', {}, { call: callSpy, surface, guards, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(err3).toBeInstanceOf(BridgeInvokeError);
+		expect((err3 as BridgeInvokeError).code).toBe('graft_invalid_output');
+
+		// 4. return: [{ $input: 'opt' }] evaluating to [undefined] -> BridgeInvokeError('graft_invalid_output')
+		const err4 = await bridgeFormat
+			.invoke!(build, 'undefArrayReturn', {}, { call: callSpy, surface, guards, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(err4).toBeInstanceOf(BridgeInvokeError);
+		expect((err4 as BridgeInvokeError).code).toBe('graft_invalid_output');
+
+		// 5. stripUnsafeKeys omits undefined object properties on additionalProperties: true output
+		const openOut = await bridgeFormat.invoke!(build, 'openOutput', {}, { call: callSpy, surface, guards, userActivated: true });
+		expect(openOut).toEqual({ present: 'yes' });
+		expect(Object.hasOwn(openOut as object, 'missing')).toBe(false);
+	});
+
+	it('rejects UNSAFE_KEYS method names in bridgeCompiler().assemble() without mutating prototypes', () => {
+		const compiler = bridgeCompiler();
+		const validEntry = {
+			name: 'legit',
+			description: 'Legit method',
+			input_json: '{"type":"object","properties":{},"additionalProperties":false}',
+			output_json: '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}',
+			guards_json: '',
+			calls_json: '[]',
+			return_json: '{"ok":true}',
+		};
+		for (const badName of ['__proto__', 'constructor', 'prototype'] as const) {
+			const result = compiler.assemble(
+				{ methods: [{ ...validEntry, name: badName }, validEntry] },
+				testSurfaceBase,
+			);
+			expect(result.problems.length).toBeGreaterThan(0);
+			expect(result.problems.join(' ')).toContain(badName);
+			expect(result.value).toBeUndefined();
+		}
+		expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+	});
+
+	it('accepts boolean expressions ($eq/$and/$or/$not/$can) in bridge call step capability inputs', async () => {
+		const boolCapSurfaceBase: Surface = {
+			...testSurfaceBase,
+			capabilities: {
+				...testSurfaceBase.capabilities,
+				'tabs.list': {
+					...testSurfaceBase.capabilities['tabs.list']!,
+					input: {
+						type: 'object',
+						properties: { pinned: { type: 'boolean' } },
+						additionalProperties: false,
+					},
+				},
+			},
+		};
+		const surface: Surface = { ...boolCapSurfaceBase, hash: await hashSurface(boolCapSurfaceBase) };
+		const { build, spec, specHash } = await makeValidBridgeBuild(surface);
+		build.ui.methods.listByMode = {
+			description: 'Filters tabs by pinned mode using $eq.',
+			input: {
+				type: 'object',
+				properties: { mode: { type: 'string', enum: ['pinned', 'all'] } },
+				required: ['mode'],
+				additionalProperties: false,
+			},
+			output: {
+				type: 'object',
+				properties: { count: { type: 'integer' } },
+				required: ['count'],
+				additionalProperties: false,
+			},
+			calls: [
+				{
+					as: 'tabs',
+					call: 'tabs.list',
+					input: { pinned: { $eq: [{ $input: 'mode' }, 'pinned'] } },
+				},
+			],
+			return: { count: { $count: { $call: 'tabs.tabs' } } },
+		};
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		const validation = await validateBuild(build, surface, { format: bridgeFormat, spec: { spec, hash: specHash } });
+		expect(validation.ok).toBe(true);
+
+		const seenInputs: unknown[] = [];
+		const callSpy = vi.fn(async (_cap: string, inp: unknown) => {
+			seenInputs.push(inp);
+			return { tabs: [{ id: 1, title: 'Pinned', url: 'https://a.example', active: true }] };
+		});
+		const out1 = await bridgeFormat.invoke!(build, 'listByMode', { mode: 'pinned' }, { call: callSpy, surface, userActivated: false });
+		const out2 = await bridgeFormat.invoke!(build, 'listByMode', { mode: 'all' }, { call: callSpy, surface, userActivated: false });
+		expect(out1).toEqual({ count: 1 });
+		expect(out2).toEqual({ count: 1 });
+		expect(seenInputs).toEqual([{ pinned: true }, { pinned: false }]);
+	});
+
+	it('rejects cyclic inputs, cyclic outputs, and exponential binary DAG bombs while preserving valid shared sibling references', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.eqOpen = {
+			description: 'Compares open object input with $eq.',
+			input: { type: 'object', additionalProperties: true },
+			output: { type: 'object', properties: { matched: { type: 'boolean' } }, required: ['matched'], additionalProperties: false },
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { matched: { $eq: [{ $input: '' }, { x: 1 }] } },
+		};
+		build.ui.methods.echoOpen = {
+			description: 'Echoes open object input.',
+			input: { type: 'object', additionalProperties: true },
+			output: { type: 'object', additionalProperties: true },
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { $input: '' },
+		};
+		build.ui.methods.echoArray = {
+			description: 'Echoes array input.',
+			input: { type: 'array' },
+			output: { type: 'array' },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { $input: '' },
+		};
+		build.ui.methods.capOutOpen = {
+			description: 'Returns raw capability output under open schema.',
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: { type: 'object', additionalProperties: true },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { $call: 'tabs' },
+		};
+		build.ui.methods.capOutAny = {
+			description: 'Returns raw capability output under boolean true schema.',
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: true,
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { $call: 'tabs' },
+		};
+
+		const callSpy = vi.fn(async () => ({ tabs: [] }));
+		const guards = createGuardTracker();
+
+		// 1. Single-branch object cycle into $eq -> graft_invalid_input, 0 calls, 0 guard burn
+		const singleCycle: Record<string, unknown> = { x: 1 };
+		singleCycle.self = singleCycle;
+		const singleErr = await bridgeFormat
+			.invoke!(build, 'eqOpen', singleCycle, {
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'cycleTest',
+				userActivated: true,
+				now: 1_000_000,
+			})
+			.catch((e: unknown) => e);
+		expect(singleErr).toBeInstanceOf(BridgeInvokeError);
+		expect((singleErr as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(guards.exportState()).toEqual({});
+
+		// 2. Self-referential array cycle -> graft_invalid_input, 0 calls
+		const arrayCycle: unknown[] = [1];
+		arrayCycle.push(arrayCycle);
+		const arrErr = await bridgeFormat
+			.invoke!(build, 'echoArray', arrayCycle, { call: callSpy, surface, guards, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(arrErr).toBeInstanceOf(BridgeInvokeError);
+		expect((arrErr as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(callSpy).toHaveBeenCalledTimes(0);
+
+		// 3. Two-branch cycle into invokeBridge AND direct projectToSchema -> rapid finish, no hang
+		const twoBranch: Record<string, unknown> = {};
+		twoBranch.a = twoBranch;
+		twoBranch.b = twoBranch;
+		const tTwoStart = performance.now();
+		const twoErr = await bridgeFormat
+			.invoke!(build, 'echoOpen', twoBranch, {
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'cycleTest',
+				userActivated: true,
+				now: 1_000_000,
+			})
+			.catch((e: unknown) => e);
+		expect(twoErr).toBeInstanceOf(BridgeInvokeError);
+		expect((twoErr as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(guards.exportState()).toEqual({});
+
+		const projectedCycle = projectToSchema({ type: 'object', additionalProperties: true }, twoBranch);
+		expect(projectedCycle).toEqual({ a: null, b: null });
+		expect(JSON.stringify(projectedCycle)).toBe('{"a":null,"b":null}');
+		expect(performance.now() - tTwoStart).toBeLessThan(200);
+
+		// 4. Cyclic capability output -> BridgeInvokeError('graft_invalid_output') even for output: true / open object
+		const cyclicCapCall = vi.fn(async () => twoBranch);
+		for (const methodName of ['capOutOpen', 'capOutAny'] as const) {
+			const capErr = await bridgeFormat
+				.invoke!(build, methodName, {}, { call: cyclicCapCall, surface, userActivated: true })
+				.catch((e: unknown) => e);
+			expect(capErr).toBeInstanceOf(BridgeInvokeError);
+			expect((capErr as BridgeInvokeError).code).toBe('graft_invalid_output');
+		}
+
+		// 5. Non-cyclic exponential binary DAG bomb (depth 25) into invokeBridge AND direct projectToSchema
+		let dagBomb: Record<string, unknown> = { leaf: 1 };
+		for (let i = 0; i < 25; i++) {
+			dagBomb = { a: dagBomb, b: dagBomb };
+		}
+		const tDagStart = performance.now();
+		const dagErr = await bridgeFormat
+			.invoke!(build, 'echoOpen', dagBomb, {
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'cycleTest',
+				userActivated: true,
+				now: 1_000_000,
+			})
+			.catch((e: unknown) => e);
+		expect(dagErr).toBeInstanceOf(BridgeInvokeError);
+		expect((dagErr as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(guards.exportState()).toEqual({});
+
+		const projectedDag = projectToSchema({ type: 'object', additionalProperties: true }, dagBomb);
+		expect(typeof JSON.stringify(projectedDag)).toBe('string');
+		expect(performance.now() - tDagStart).toBeLessThan(200);
+
+		// Capability returning a DAG bomb also rejects cleanly with graft_invalid_output
+		const dagCapErr = await bridgeFormat
+			.invoke!(build, 'capOutAny', {}, { call: vi.fn(async () => dagBomb), surface, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(dagCapErr).toBeInstanceOf(BridgeInvokeError);
+		expect((dagCapErr as BridgeInvokeError).code).toBe('graft_invalid_output');
+
+		// containsUnsafeKey stays fast and cycle/DAG/sparse-array safe when called independently
+		expect(containsUnsafeKey(twoBranch)).toBe(false);
+		expect(containsUnsafeKey(dagBomb)).toBe(false);
+		expect(containsUnsafeKey(new Array(100_000_000))).toBe(false);
+
+		// 6. Valid small non-cyclic shared sibling references STILL SUCCEED (and zero prior guard burn)
+		const shared = { k: 1 };
+		const sharedObjOut = await bridgeFormat.invoke!(
+			build,
+			'echoOpen',
+			{ left: shared, right: shared },
+			{
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'cycleTest',
+				userActivated: true,
+				now: 1_000_010,
+			},
+		);
+		expect(sharedObjOut).toEqual({ left: { k: 1 }, right: { k: 1 } });
+		expect(callSpy).toHaveBeenCalledTimes(1);
+
+		const sharedArrOut = await bridgeFormat.invoke!(
+			build,
+			'echoArray',
+			[shared, shared],
+			{ call: callSpy, surface, userActivated: true },
+		);
+		expect(sharedArrOut).toEqual([{ k: 1 }, { k: 1 }]);
+	});
+
+	it('rejects non-plain objects, non-JSON primitives, quadratic edge-push bombs, non-enumerable hidden graphs, and invalid capability outputs', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.strictEmpty = {
+			description: 'Accepts only an empty plain object.',
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: { type: 'object', properties: {}, additionalProperties: false },
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: {},
+		};
+		build.ui.methods.strictNum = {
+			description: 'Echoes a strict number property.',
+			input: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'], additionalProperties: false },
+			output: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'], additionalProperties: false },
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { n: { $input: 'n' } },
+		};
+		build.ui.methods.openEq = {
+			description: 'Runs $eq on open input.',
+			input: { type: 'object', additionalProperties: true },
+			output: { type: 'object', properties: { matched: { type: 'boolean' } }, required: ['matched'], additionalProperties: false },
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { matched: { $eq: [{ $input: '' }, { x: 1 }] } },
+		};
+		build.ui.methods.anyEcho = {
+			description: 'Echoes any JSON value.',
+			input: true,
+			output: true,
+			guards: { cooldownMs: 10_000 },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { $input: '' },
+		};
+		build.ui.methods.eqHidden = {
+			description: 'Compares hidden input property via $eq.',
+			input: { type: 'object', additionalProperties: true },
+			output: { type: 'object', properties: { matched: { type: 'boolean' }, picked: { type: 'object', additionalProperties: true } }, required: ['matched', 'picked'], additionalProperties: false },
+			calls: [],
+			return: {
+				matched: { $eq: [{ $input: 'hidden' }, {}] },
+				picked: { $pick: [{ $input: '' }, ['hidden', 'visible']] },
+			},
+		};
+		build.ui.methods.capIntoEq = {
+			description: 'Feeds capability output into $eq and returns open object.',
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: { type: 'object', additionalProperties: true },
+			calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+			return: { matched: { $eq: [{ $call: 'tabs' }, { ok: true }] }, raw: { $call: 'tabs' } },
+		};
+
+		const callSpy = vi.fn(async () => ({ tabs: [] }));
+		const guards = createGuardTracker();
+
+		// 1. Non-plain objects: Uint8Array(10M), boxed String(5M), Date -> O(1) rejection (< 100ms), 0 calls, 0 guard burn
+		const bigBytes = new Uint8Array(10_000_000);
+		// eslint-disable-next-line no-new-wrappers
+		const bigBoxedStr = new String('a'.repeat(5_000_000));
+		const nowDate = new Date();
+		const tNonPlainStart = performance.now();
+
+		for (const payload of [bigBytes, bigBoxedStr, nowDate] as const) {
+			expect(containsUnsafeKey(payload)).toBe(true);
+			expect(projectToSchema({ type: 'object', additionalProperties: true }, payload)).toBeNull();
+			expect(projectToSchema(true, payload)).toBeNull();
+			const err = await bridgeFormat
+				.invoke!(build, 'openEq', payload, {
+					call: callSpy,
+					surface,
+					guards,
+					guardKeyPrefix: 'hardening',
+					userActivated: true,
+					now: 2_000_000,
+				})
+				.catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(BridgeInvokeError);
+			expect((err as BridgeInvokeError).code).toBe('graft_invalid_input');
+		}
+		const strictDateErr = await bridgeFormat
+			.invoke!(build, 'strictEmpty', nowDate, {
+				call: callSpy,
+				surface,
+				guards,
+				guardKeyPrefix: 'hardening',
+				userActivated: true,
+				now: 2_000_000,
+			})
+			.catch((e: unknown) => e);
+		expect(strictDateErr).toBeInstanceOf(BridgeInvokeError);
+		expect((strictDateErr as BridgeInvokeError).code).toBe('graft_invalid_input');
+		expect(performance.now() - tNonPlainStart).toBeLessThan(100);
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(guards.exportState()).toEqual({});
+
+		// 2. Non-JSON primitives: BigInt, NaN, Infinity, -Infinity, Symbol, Function -> upfront rejection, 0 calls, 0 guard burn
+		const badOpenInputs: unknown[] = [
+			{ x: 1n },
+			{ n: Number.NaN },
+			{ n: Number.POSITIVE_INFINITY },
+			{ n: Number.NEGATIVE_INFINITY },
+			{ s: Symbol('x') },
+			{ f: () => 1 },
+		];
+		for (const bad of badOpenInputs) {
+			const err = await bridgeFormat
+				.invoke!(build, 'openEq', bad, {
+					call: callSpy,
+					surface,
+					guards,
+					guardKeyPrefix: 'hardening',
+					userActivated: true,
+					now: 2_000_000,
+				})
+				.catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(BridgeInvokeError);
+			expect((err as BridgeInvokeError).code).toBe('graft_invalid_input');
+		}
+		for (const badNum of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			const err = await bridgeFormat
+				.invoke!(build, 'strictNum', { n: badNum }, {
+					call: callSpy,
+					surface,
+					guards,
+					guardKeyPrefix: 'hardening',
+					userActivated: true,
+					now: 2_000_000,
+				})
+				.catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(BridgeInvokeError);
+			expect((err as BridgeInvokeError).code).toBe('graft_invalid_input');
+		}
+		for (const badAny of [1n, Number.NaN, Number.POSITIVE_INFINITY, Symbol('x'), () => 1]) {
+			const err = await bridgeFormat
+				.invoke!(build, 'anyEcho', badAny, {
+					call: callSpy,
+					surface,
+					guards,
+					guardKeyPrefix: 'hardening',
+					userActivated: true,
+					now: 2_000_000,
+				})
+				.catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(BridgeInvokeError);
+			expect((err as BridgeInvokeError).code).toBe('graft_invalid_input');
+		}
+		expect(callSpy).toHaveBeenCalledTimes(0);
+		expect(guards.exportState()).toEqual({});
+
+		// Capability returning BigInt, NaN, Infinity, Date, or cyclic object into $eq -> clean BridgeInvokeError('graft_invalid_output')
+		const cyclicOut: Record<string, unknown> = { ok: true };
+		cyclicOut.self = cyclicOut;
+		for (const badCapResult of [{ x: 1n }, { n: Number.NaN }, { n: Number.POSITIVE_INFINITY }, new Date(), cyclicOut] as const) {
+			const err = await bridgeFormat
+				.invoke!(build, 'capIntoEq', {}, { call: vi.fn(async () => badCapResult), surface, userActivated: true })
+				.catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(BridgeInvokeError);
+			expect((err as BridgeInvokeError).code).toBe('graft_invalid_output');
+		}
+
+		// 3. Quadratic edge-push bomb (500 distinct rows x 4900 shared-leaf refs) into containsUnsafeKey -> fails closed in < 50ms
+		const sharedLeaf = {};
+		const quadArr = Array.from({ length: 500 }, () => new Array<object>(4_900).fill(sharedLeaf));
+		const quadObj: Record<string, Record<string, object>> = {};
+		for (let r = 0; r < 5; r++) {
+			const row: Record<string, object> = {};
+			for (let c = 0; c < 4_900; c++) {
+				row[`k${c}`] = sharedLeaf;
+			}
+			quadObj[`r${r}`] = row;
+		}
+		const tQuadStart = performance.now();
+		expect(containsUnsafeKey(quadArr)).toBe(true);
+		expect(containsUnsafeKey(quadObj)).toBe(true);
+		expect(performance.now() - tQuadStart).toBeLessThan(50);
+
+		// 4. Non-enumerable own property carrying a cycle or depth-25 DAG bomb is ignored by getPath() and $eq / $pick
+		let hiddenDag: Record<string, unknown> = { leaf: 1 };
+		for (let i = 0; i < 25; i++) {
+			hiddenDag = { a: hiddenDag, b: hiddenDag };
+		}
+		const objWithHiddenCycle: Record<string, unknown> = { visible: 'ok' };
+		Object.defineProperty(objWithHiddenCycle, 'hidden', { value: cyclicOut, enumerable: false });
+		const objWithHiddenDag: Record<string, unknown> = { visible: 'ok' };
+		Object.defineProperty(objWithHiddenDag, 'hidden', { value: hiddenDag, enumerable: false });
+
+		expect(getPath(objWithHiddenCycle, 'hidden')).toBeUndefined();
+		expect(getPath(objWithHiddenDag, 'hidden')).toBeUndefined();
+		const tHiddenStart = performance.now();
+		const hiddenCycleRes = await bridgeFormat.invoke!(build, 'eqHidden', objWithHiddenCycle, { call: callSpy, surface, userActivated: true });
+		const hiddenDagRes = await bridgeFormat.invoke!(build, 'eqHidden', objWithHiddenDag, { call: callSpy, surface, userActivated: true });
+		expect(hiddenCycleRes).toEqual({ matched: false, picked: { visible: 'ok' } });
+		expect(hiddenDagRes).toEqual({ matched: false, picked: { visible: 'ok' } });
+		expect(performance.now() - tHiddenStart).toBeLessThan(50);
+
+		// 5. Valid open capability output with { keep: 1, missing: undefined }, valid finite numbers, and valid shared siblings STILL SUCCEED
+		const openCapOut = await bridgeFormat.invoke!(
+			build,
+			'capIntoEq',
+			{},
+			{ call: vi.fn(async () => ({ keep: 1, missing: undefined })), surface, userActivated: true },
+		);
+		expect(openCapOut).toEqual({ matched: false, raw: { keep: 1 } });
+		expect(Object.hasOwn((openCapOut as { raw: object }).raw, 'missing')).toBe(false);
+
+		for (const [idx, validNum] of [0, -0, 42.5].entries()) {
+			const numOut = await bridgeFormat.invoke!(
+				build,
+				'strictNum',
+				{ n: validNum },
+				{ call: callSpy, surface, guards, guardKeyPrefix: `numOk${idx}`, userActivated: true, now: 2_000_010 },
+			);
+			expect(numOut).toEqual({ n: validNum });
+		}
+		const shared = { k: 9 };
+		const validOpen = await bridgeFormat.invoke!(
+			build,
+			'anyEcho',
+			{ left: shared, right: shared },
+			{ call: callSpy, surface, guards, guardKeyPrefix: 'hardening', userActivated: true, now: 2_000_010 },
+		);
+		expect(validOpen).toEqual({ left: { k: 9 }, right: { k: 9 } });
+	});
+});
+
+describe('Verifier invoke steps, expectations, describeCheck, and compileSpec', () => {
+	function makeMockSandbox(): Sandbox {
+		return {
+			async reset() {},
+			async seed() {
+				return { users: { you: [] } };
+			},
+			async scopes(_viewer, permissions) {
+				return Object.fromEntries(permissions.map((p) => [p, true]));
+			},
+			async slotInstances() {
+				return [{}];
+			},
+			async call(_viewer, capability) {
+				if (capability === 'tabs.list') {
+					return {
+						tabs: [
+							{ id: 1, title: 'FocusNote', url: 'https://focusnote.example/?secret=1', active: true },
+							{ id: 2, title: 'Notes', url: 'https://focusnote.example/notes', active: false },
+						],
+					};
+				}
+				if (capability === 'ai.classify') {
+					return { label: 'action', reason: 'follow up' };
+				}
+				throw new BridgeInvokeError('graft_unknown', `Unexpected ${capability}`);
+			},
+			async assert() {
+				return { ok: true, actual: null };
+			},
+		};
+	}
+
+	it('verifies invoke steps, returnedMatches, recursive returnedExcludesKeys, and invokeRefused (including cooldown)', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+		const sandbox = makeMockSandbox();
+
+		const pass = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(pass.passed).toBe(true);
+
+		// Add a 2-step cooldown refusal check on presence
+		const withCooldown = structuredClone(build);
+		withCooldown.checks.push({
+			criterion: 'presence-safe',
+			steps: [
+				{ invoke: 'presence', input: {} },
+				{ invoke: 'presence', input: {} },
+			],
+			expect: [{ invokeRefused: 'presence', code: 'graft_cooldown' }],
+		});
+		const cooldownPass = await verifyBuild({
+			build: withCooldown,
+			spec,
+			surface,
+			sandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(cooldownPass.passed).toBe(true);
+
+		// Verify returnedExcludesKeys fails when a forbidden key appears inside a nested array object
+		const leaking = structuredClone(build);
+		leaking.ui.methods.presence!.output = {
+			type: 'object',
+			properties: {
+				activeCount: { type: 'integer' },
+				bucket: { type: 'string' },
+				titles: { type: 'array', items: { type: 'object', properties: { url: { type: 'string' } } } },
+			},
+			required: ['activeCount', 'bucket', 'titles'],
+		};
+		leaking.ui.methods.presence!.return = {
+			activeCount: 1,
+			bucket: '1-3',
+			titles: { $map: [{ $call: 'tabs.tabs' }, { url: { $item: 'url' } }] },
+		};
+		const leakFail = await verifyBuild({
+			build: leaking,
+			spec,
+			surface,
+			sandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(leakFail.passed).toBe(false);
+		expect(leakFail.results[0]!.failures.join(' ')).toMatch(/exclude keys.*"url"/i);
+	});
+
+	it('describes invoke steps and expectations in plain English', () => {
+		const text = describeCheck({
+			criterion: 'c1',
+			steps: [{ invoke: 'classify', input: { text: 'hi' }, userActivation: true }],
+			expect: [
+				{ returnedMatches: { label: 'action' } },
+				{ returnedExcludesKeys: ['url'] },
+				{ invokeRefused: 'classify', code: 'graft_user_activation_required' },
+			],
+		});
+		expect(text).toContain('invokes "classify"');
+		expect(text).toContain('with user activation');
+		expect(text).toContain('excludes keys "url"');
+		expect(text).toContain('graft_user_activation_required');
+	});
+
+	it('compiles a bridge spec end-to-end via compileSpec and bridgeFormat.compiler', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec, specHash } = await makeValidBridgeBuild(surface);
+		const sandbox = makeMockSandbox();
+
+		const model: ModelClient = {
+			async generate(request) {
+				if (request.purpose === 'checks') {
+					return {
+						model: 'scripted',
+						output: {
+							checks: build.checks.map((c) => ({
+								criterion: c.criterion,
+								fixtures_json: JSON.stringify(c.fixtures ?? {}),
+								view_as: '',
+								advance_days: 0,
+								steps_json: JSON.stringify(c.steps ?? []),
+								expect_json: JSON.stringify(c.expect),
+							})),
+							unverifiable: [],
+						},
+					};
+				}
+				return {
+					model: 'scripted',
+					output: bridgeFormat.compiler!.answer!(build),
+				};
+			},
+		};
+
+		const compiled = await compileSpec({
+			spec,
+			specHash,
+			surface,
+			model,
+			host: { fixtures: 'none', assertions: 'none', implicitUsers: ['you'] },
+			format: bridgeFormat,
+			verify: (candidate: Build) =>
+				verifyBuild({ build: candidate, spec, surface, sandbox, format: bridgeFormat, createCan: () => () => true }),
+		});
+		expect(compiled.ok).toBe(true);
+		expect(compiled.build?.ui.protocol).toBe(BRIDGE_PROTOCOL);
+		expect(compiled.verification?.passed).toBe(true);
+		expect(compiled.checkAudit).toBeUndefined();
+		expect(GuardError).toBeDefined();
+	});
+
+	it('audits graft-bridge/1.0 checks accurately: accepts genuine checks, flags vacuous ones, and distinguishes host-state assertions', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+
+		// Genuine bridge checks (returned, returnedMatches, returnedExcludesKeys, invokeRefused, host-state) are non-vacuous.
+		expect(auditChecks(spec, build.checks, { surface, build })).toEqual([]);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ returned: { ok: true } }] })).toBe(false);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ returnedMatches: { bucket: '1-3' } }] })).toBe(false);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ returnedExcludesKeys: ['url'] }] })).toBe(false);
+		expect(
+			isVacuousCheck({
+				criterion: 'c',
+				steps: [{ invoke: 'classify', input: { text: 'hi' }, userActivation: false }],
+				expect: [{ invokeRefused: 'classify', code: 'graft_user_activation_required' }],
+			}),
+		).toBe(false);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'save', input: {} }], expect: [{ store: { key: 'a', value: 1 } }] })).toBe(false);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'save', input: {} }], expect: [{ called: ['tabs.list'] }] })).toBe(false);
+
+		// Truly vacuous bridge checks (invoke step with empty or trivial expectations) are flagged.
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [] })).toBe(true);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ returnedMatches: {} }] })).toBe(true);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ returnedExcludesKeys: [] }] })).toBe(true);
+		expect(isVacuousCheck({ criterion: 'c', steps: [{ invoke: 'presence', input: {} }], expect: [{ rows: [] }] })).toBe(true);
+
+		const allVacuous: Check[] = [
+			{ criterion: 'presence-safe', steps: [{ invoke: 'presence', input: {} }], expect: [{ returnedMatches: {} }] },
+			{ criterion: 'classify-gated', steps: [{ invoke: 'classify', input: { text: 'hi' } }], expect: [] },
+		];
+		const suiteAudit = auditChecks(spec, allVacuous, { surface, build });
+		expect(suiteAudit.find((d) => d.code === 'checks-suite-vacuous')?.severity).toBe('error');
+		expect(suiteAudit.some((d) => d.code === 'check-vacuous')).toBe(false);
+
+		const oneVacuous: Check[] = [
+			build.checks[0]!,
+			{ criterion: 'classify-gated', steps: [{ invoke: 'classify', input: { text: 'hi' } }], expect: [{ returnedMatches: {} }] },
+		];
+		expect(auditChecks(spec, oneVacuous, { surface, build }).map((d) => d.code)).toEqual(['check-vacuous']);
+
+		// Bridge return expectations are not mistaken for host-state assertions on write-capable specs.
+		const writeSurface: Surface = {
+			...surface,
+			capabilities: {
+				...surface.capabilities,
+				'storage.set': {
+					kind: 'write',
+					description: 'Save value',
+					scopes: ['state:write'],
+					input: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
+					output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+				},
+			},
+			scopes: { ...surface.scopes, 'state:write': { title: 'Write state' } },
+		};
+		const writeSpec = {
+			...spec,
+			manifest: { ...spec.manifest, permissions: ['tabs:read', 'state:write'] },
+		};
+		const returnOnlyWriteChecks: Check[] = [
+			{ criterion: 'presence-safe', steps: [{ invoke: 'save', input: { key: 'k' } }], expect: [{ returned: { ok: true } }] },
+		];
+		expect(auditChecks(writeSpec, returnOnlyWriteChecks, { surface: writeSurface }).map((d) => d.code)).toEqual([
+			'check-write-state-unverified',
+		]);
+		const withHostState: Check[] = [
+			{
+				criterion: 'presence-safe',
+				steps: [{ invoke: 'save', input: { key: 'k' } }],
+				expect: [{ returned: { ok: true } }, { storage: { key: 'k', value: 'v' } }],
+			},
+		];
+		expect(auditChecks(writeSpec, withHostState, { surface: writeSurface })).toEqual([]);
+	});
+
+	it('verifies graft-bridge/1.0 builds cleanly with captureSnapshots: true and supports diffVerifications', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+
+		const withSlot = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: makeMockSandbox(),
+			format: bridgeFormat,
+			createCan: () => () => true,
+			captureSnapshots: true,
+		});
+		expect(withSlot.passed).toBe(true);
+		expect(withSlot.results).toHaveLength(build.checks.length);
+		for (const res of withSlot.results) {
+			expect(res.snapshots).toEqual([]);
+		}
+
+		const noSlotsSandbox: Sandbox = {
+			...makeMockSandbox(),
+			async slotInstances() {
+				return [];
+			},
+		};
+		const withoutSlot = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: noSlotsSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+			captureSnapshots: true,
+		});
+		expect(withoutSlot.passed).toBe(true);
+		for (const res of withoutSlot.results) {
+			expect(res.snapshots).toEqual([]);
+		}
+
+		const drift = diffVerifications(withSlot, withoutSlot);
+		expect(drift).toEqual({
+			compared: build.checks.length,
+			checks: [],
+			hasDrift: false,
+			summary: [],
+		});
+	});
+
+	it('handles malformed non-object and non-array check.steps in isVacuousCheck and auditChecks without throwing', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+
+		const malformedStepsCases: unknown[] = [
+			['invoke presence'],
+			[null],
+			[42],
+			[['nested']],
+			'invoke presence',
+			null,
+			{ invoke: 'presence' },
+			123,
+		];
+
+		for (const malformedSteps of malformedStepsCases) {
+			const nonVacuousCheck = {
+				criterion: 'presence-safe',
+				steps: malformedSteps,
+				expect: [{ returnedMatches: { bucket: '1-3' } }],
+			} as unknown as Check;
+			expect(() => isVacuousCheck(nonVacuousCheck)).not.toThrow();
+			expect(isVacuousCheck(nonVacuousCheck)).toBe(false);
+			expect(auditChecks(spec, [nonVacuousCheck], { surface, build })).toEqual([]);
+
+			const vacuousCheck = {
+				criterion: 'presence-safe',
+				steps: malformedSteps,
+				expect: [],
+			} as unknown as Check;
+			expect(() => isVacuousCheck(vacuousCheck)).not.toThrow();
+			expect(isVacuousCheck(vacuousCheck)).toBe(true);
+			expect(auditChecks(spec, [vacuousCheck], { surface, build }).map((d) => d.code)).toEqual(['checks-suite-vacuous']);
+
+			const mixedSuite: Check[] = [build.checks[1]!, vacuousCheck];
+			expect(auditChecks(spec, mixedSuite, { surface, build }).map((d) => d.code)).toEqual(['check-vacuous']);
+		}
+	});
+
+	it('recovers via Phase 1 retry in compileSpec when the model emits malformed steps_json before a valid bridge check', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec, specHash } = await makeValidBridgeBuild(surface);
+		const sandbox = makeMockSandbox();
+
+		let checkAttempts = 0;
+		const checkPrompts: string[] = [];
+		const model: ModelClient = {
+			async generate(request) {
+				if (request.purpose === 'checks') {
+					checkAttempts += 1;
+					checkPrompts.push(request.prompt);
+					if (checkAttempts === 1) {
+						return {
+							model: 'scripted',
+							output: {
+								checks: build.checks.map((c, index) => ({
+									criterion: c.criterion,
+									fixtures_json: JSON.stringify(c.fixtures ?? {}),
+									view_as: '',
+									advance_days: 0,
+									steps_json: index === 0 ? '["invoke presence"]' : JSON.stringify(c.steps ?? []),
+									expect_json: JSON.stringify(c.expect),
+								})),
+								unverifiable: [],
+							},
+						};
+					}
+					return {
+						model: 'scripted',
+						output: {
+							checks: build.checks.map((c) => ({
+								criterion: c.criterion,
+								fixtures_json: JSON.stringify(c.fixtures ?? {}),
+								view_as: '',
+								advance_days: 0,
+								steps_json: JSON.stringify(c.steps ?? []),
+								expect_json: JSON.stringify(c.expect),
+							})),
+							unverifiable: [],
+						},
+					};
+				}
+				return {
+					model: 'scripted',
+					output: bridgeFormat.compiler!.answer!(build),
+				};
+			},
+		};
+
+		const compiled = await compileSpec({
+			spec,
+			specHash,
+			surface,
+			model,
+			host: { fixtures: 'none', assertions: 'none', implicitUsers: ['you'] },
+			format: bridgeFormat,
+			verify: (candidate: Build) =>
+				verifyBuild({ build: candidate, spec, surface, sandbox, format: bridgeFormat, createCan: () => () => true }),
+		});
+
+		expect(compiled.ok).toBe(true);
+		expect(checkAttempts).toBe(2);
+		expect(compiled.attempts[0]?.phase).toBe('checks');
+		expect(compiled.attempts[0]?.problems.length).toBeGreaterThan(0);
+		expect(compiled.attempts[1]?.phase).toBe('checks');
+		expect(compiled.attempts[1]?.problems).toEqual([]);
+		expect(checkPrompts[1]).toContain(compiled.attempts[0]!.problems[0]!);
+		expect(compiled.build?.ui.protocol).toBe(BRIDGE_PROTOCOL);
+		expect(compiled.verification?.passed).toBe(true);
+		expect(compiled.checkAudit).toBeUndefined();
+	});
+});

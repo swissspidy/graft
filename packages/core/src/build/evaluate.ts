@@ -1,6 +1,35 @@
 import { canonicalJson } from '../surface/hash.ts';
-import { compareOp, getPath, isAnd, isCan, isDataRef, isDaysSince, isEq, isIf, isNot, isOr, isSlotRef, isTargetRef } from './expressions.ts';
+import {
+	compareOp,
+	getPath,
+	isAnd,
+	isBucket,
+	isCallRef,
+	isCan,
+	isClamp,
+	isCoalesce,
+	isCount,
+	isDataRef,
+	isDaysSince,
+	isEq,
+	isFilter,
+	isIf,
+	isInputRef,
+	isItemRef,
+	isMap,
+	isNot,
+	isOmit,
+	isOr,
+	isPick,
+	isSlotRef,
+	isTargetRef,
+	isTruncate,
+	UNSAFE_KEYS,
+} from './expressions.ts';
 import type { Value } from './types.ts';
+
+/** Maximum number of array elements processed by `$filter`, `$map`, `$count`, and array `$pick`/`$omit`. */
+export const MAX_EVAL_ARRAY_LENGTH = 500;
 
 export interface EvalContext {
 	/** Loaded data sources by name; a source that is still loading is absent. */
@@ -13,6 +42,12 @@ export interface EvalContext {
 	now?: number;
 	/** A trigger's current target, which `$target` reads. */
 	target?: unknown;
+	/** A bridge method's validated input, which `$input` reads. */
+	input?: unknown;
+	/** Outputs of earlier bridge call steps by alias, which `$call` reads. */
+	calls?: Record<string, unknown>;
+	/** Current array element inside `$filter` or `$map`, which `$item` reads. */
+	item?: unknown;
 }
 
 /**
@@ -84,8 +119,6 @@ export function isAction(value: unknown): value is Action {
 	return typeof value === 'object' && value !== null && (value as { $action?: unknown }).$action === true;
 }
 
-const UNSAFE_STEP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
 /**
  * Replaces `{"$context": key}` (when `context` is provided) and
  * `{"$step": "<as>.<path>"}` (or `{"$step": "<as>"}`) in a step's input in a
@@ -107,14 +140,14 @@ export function resolveStepInput(
 		if (keys.length === 1) {
 			if (context !== undefined && typeof record.$context === 'string') {
 				const key = record.$context;
-				if (UNSAFE_STEP_KEYS.has(key) || !Object.hasOwn(context, key)) {
+				if (UNSAFE_KEYS.has(key) || !Object.hasOwn(context, key)) {
 					return null;
 				}
 				return context[key] ?? null;
 			}
 			if (typeof record.$step === 'string') {
 				const segments = record.$step.split('.');
-				if (segments.length === 0 || segments.some((segment) => segment === '' || UNSAFE_STEP_KEYS.has(segment))) {
+				if (segments.length === 0 || segments.some((segment) => segment === '' || UNSAFE_KEYS.has(segment))) {
 					return null;
 				}
 				let current: unknown = stepOutputs;
@@ -135,15 +168,50 @@ export function resolveStepInput(
 				return current ?? null;
 			}
 		}
-		return Object.fromEntries(Object.entries(record).map(([key, inner]) => [key, resolveStepInput(inner, stepOutputs, context)]));
+		return Object.fromEntries(
+			Object.entries(record)
+				.filter(([key]) => !UNSAFE_KEYS.has(key))
+				.map(([key, inner]) => [key, resolveStepInput(inner, stepOutputs, context)]),
+		);
 	}
 	return value;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertBoundedArray(list: unknown[], op: string): void {
+	if (list.length > MAX_EVAL_ARRAY_LENGTH) {
+		throw new RangeError(`${op} array length ${list.length} exceeds limit of ${MAX_EVAL_ARRAY_LENGTH}.`);
+	}
+}
+
+function pickRecord(record: Record<string, unknown>, keys: string[]): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of keys) {
+		if (!UNSAFE_KEYS.has(key) && Object.hasOwn(record, key) && Object.prototype.propertyIsEnumerable.call(record, key)) {
+			out[key] = record[key];
+		}
+	}
+	return out;
+}
+
+function omitRecord(record: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of Object.keys(record)) {
+		if (!UNSAFE_KEYS.has(key) && !keys.has(key)) {
+			out[key] = record[key];
+		}
+	}
+	return out;
+}
+
 /**
- * Resolves a value (a data source's input) against a context: bindings
- * become their values, `$can` and the logic operators become booleans
- * (only `true` counts as true). Pure.
+ * Resolves a value (a data source's input or bridge expression) against a
+ * context: bindings become their values, `$can` and the logic operators become
+ * booleans (only `true` counts as true), and pure projection/redaction/
+ * quantization operators transform bounded values. Pure.
  */
 export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	if (value === null || value === undefined || typeof value !== 'object') {
@@ -160,6 +228,15 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	}
 	if (isTargetRef(value)) {
 		return getPath(ctx.target, value.$target);
+	}
+	if (isInputRef(value)) {
+		return getPath(ctx.input, value.$input);
+	}
+	if (isCallRef(value)) {
+		return getPath(ctx.calls, value.$call);
+	}
+	if (isItemRef(value)) {
+		return getPath(ctx.item, value.$item);
 	}
 	if (isCan(value)) {
 		return ctx.can(value.$can, value.on === undefined ? undefined : evaluate(value.on, ctx));
@@ -191,5 +268,115 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	if (isNot(value)) {
 		return evaluate(value.$not, ctx) !== true;
 	}
-	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, evaluate(item as Value, ctx)]));
+	if (isPick(value)) {
+		const [targetExpr, keys] = value.$pick;
+		const target = evaluate(targetExpr, ctx);
+		if (Array.isArray(target)) {
+			assertBoundedArray(target, '$pick');
+			return target.map((entry) => (isPlainRecord(entry) ? pickRecord(entry, keys) : null));
+		}
+		return isPlainRecord(target) ? pickRecord(target, keys) : null;
+	}
+	if (isOmit(value)) {
+		const [targetExpr, keys] = value.$omit;
+		const target = evaluate(targetExpr, ctx);
+		const drop = new Set(keys);
+		if (Array.isArray(target)) {
+			assertBoundedArray(target, '$omit');
+			return target.map((entry) => (isPlainRecord(entry) ? omitRecord(entry, drop) : null));
+		}
+		return isPlainRecord(target) ? omitRecord(target, drop) : null;
+	}
+	if (isFilter(value)) {
+		const [listExpr, predExpr] = value.$filter;
+		const list = evaluate(listExpr, ctx);
+		if (!Array.isArray(list)) {
+			return [];
+		}
+		assertBoundedArray(list, '$filter');
+		const out: unknown[] = [];
+		for (const item of list) {
+			if (evaluate(predExpr, { ...ctx, item }) === true) {
+				out.push(item);
+			}
+		}
+		return out;
+	}
+	if (isMap(value)) {
+		const [listExpr, tplExpr] = value.$map;
+		const list = evaluate(listExpr, ctx);
+		if (!Array.isArray(list)) {
+			return [];
+		}
+		assertBoundedArray(list, '$map');
+		return list.map((item) => evaluate(tplExpr, { ...ctx, item }));
+	}
+	if (isCount(value)) {
+		const list = evaluate(value.$count, ctx);
+		if (!Array.isArray(list)) {
+			return 0;
+		}
+		assertBoundedArray(list, '$count');
+		return list.length;
+	}
+	if (isBucket(value)) {
+		const [expr, thresholds, labels] = value.$bucket;
+		if (thresholds.length === 0 || labels.length !== thresholds.length + 1) {
+			return null;
+		}
+		for (let i = 0; i < thresholds.length; i++) {
+			const t = thresholds[i]!;
+			if (!Number.isFinite(t) || (i > 0 && t <= thresholds[i - 1]!)) {
+				return null;
+			}
+		}
+		const n = evaluate(expr, ctx);
+		if (typeof n !== 'number' || !Number.isFinite(n)) {
+			return null;
+		}
+		for (let i = 0; i < thresholds.length; i++) {
+			if (n < thresholds[i]!) {
+				return labels[i]!;
+			}
+		}
+		return labels[thresholds.length]!;
+	}
+	if (isClamp(value)) {
+		const [expr, min, max] = value.$clamp;
+		const n = evaluate(expr, ctx);
+		if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isFinite(min) || !Number.isFinite(max) || min > max) {
+			return null;
+		}
+		return Math.min(max, Math.max(min, n));
+	}
+	if (isTruncate(value)) {
+		const [expr, max] = value.$truncate;
+		const text = evaluate(expr, ctx);
+		if (typeof text !== 'string' || !Number.isFinite(max) || max < 0) {
+			return null;
+		}
+		const limit = Math.floor(max);
+		const chars = Array.from(text);
+		return chars.length <= limit ? text : chars.slice(0, limit).join('');
+	}
+	if (isCoalesce(value)) {
+		for (const candidate of value.$coalesce) {
+			const resolved = evaluate(candidate, ctx);
+			if (resolved !== null && resolved !== undefined) {
+				return resolved;
+			}
+		}
+		return null;
+	}
+	const unknownOp = Object.keys(value).find((key) => key.startsWith('$'));
+	if (unknownOp !== undefined) {
+		throw new Error(`Unknown or malformed expression operator "${unknownOp}".`);
+	}
+	const result: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(value)) {
+		if (!UNSAFE_KEYS.has(key)) {
+			result[key] = evaluate(item as Value, ctx);
+		}
+	}
+	return result;
 }

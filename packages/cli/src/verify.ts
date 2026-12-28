@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hashSpec, parseSpec, validateBuild, validateSpec, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
-import { hostFormat, hostTools } from './hosts.ts';
+import { formatForBuild, hostTools } from './hosts.ts';
 import { displayPath, formatSpecLocation } from './format.ts';
 import { loadSurface } from './validate.ts';
 
@@ -131,7 +131,6 @@ export async function verifyFiles(files: string[], options: VerifyCommandOptions
 	const results: VerifyCommandResult[] = [];
 	const targets: Array<{ file: string; build: Build; spec: Spec; specFile: string }> = [];
 
-	const format = await hostFormat(surface.host);
 	for (const file of files) {
 		let raw: unknown;
 		try {
@@ -166,6 +165,7 @@ export async function verifyFiles(files: string[], options: VerifyCommandOptions
 			}
 			continue;
 		}
+		const format = await formatForBuild(surface.host, build);
 		const validation = await validateBuild(build, surface, { format, spec });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => {
 			const where = formatSpecLocation(d.spec, spec.file);
