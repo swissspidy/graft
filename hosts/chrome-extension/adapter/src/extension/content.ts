@@ -1,5 +1,5 @@
 import { resolveAnchor } from '../host/anchor.ts';
-import { BRIDGE_NAMESPACE_RE, hasForbiddenProtoKey, isSafeRecordKey } from '../host/bridge-keys.ts';
+import { BRIDGE_NAMESPACE_RE, containsUndefinedOrCycle, hasForbiddenProtoKey, isSafeRecordKey } from '../host/bridge-keys.ts';
 import type { BridgeConnectReply, BridgeNamespaceInfo, ContentMessage, MountInfo, RenderReply, Reply } from './messages.ts';
 import { CustomizationView } from './view.ts';
 
@@ -54,6 +54,7 @@ if (g.__graftContentActive) {
 
 	// --- ISOLATED-world MessagePort page-bridge relay (top-level frame only, attached synchronously at document_start) ---
 	const bridgePorts = new Map<string, Set<MessagePort>>();
+	let revocationEpoch = 0;
 
 	const postBridgeReady = (): void => {
 		if (window !== window.top) {
@@ -70,6 +71,7 @@ if (g.__graftContentActive) {
 	};
 
 	const revokeBridgePorts = (namespace?: string): void => {
+		revocationEpoch++;
 		const targets =
 			typeof namespace === 'string' && namespace.length > 0
 				? (bridgePorts.has(namespace) ? [[namespace, bridgePorts.get(namespace)!] as const] : [])
@@ -197,7 +199,26 @@ if (g.__graftContentActive) {
 					}
 					return;
 				}
+				const epochAtConnect = revocationEpoch;
 				void sendRaw<BridgeConnectReply>({ type: 'bridge-connect', namespace }).then((reply) => {
+					if (epochAtConnect !== revocationEpoch) {
+						try {
+							port.postMessage({
+								__graftBridge: 'error',
+								name: 'NotAllowedError',
+								code: 'graft_not_allowed',
+								message: 'This bridge is no longer approved.',
+							});
+						} catch {
+							// Ignore closed port.
+						}
+						try {
+							port.close();
+						} catch {
+							// Ignore close errors.
+						}
+						return;
+					}
 					if (!reply.ok) {
 						try {
 							port.postMessage({
@@ -250,15 +271,20 @@ if (g.__graftContentActive) {
 						}
 						const id = typeof payload.id === 'number' ? payload.id : -1;
 						const method = payload.method;
-						const input = payload.input;
-						if (typeof method !== 'string' || !isSafeRecordKey(method) || hasForbiddenProtoKey(input)) {
+						const normalizedInput = payload.input === undefined ? {} : payload.input;
+						if (
+							typeof method !== 'string' ||
+							!isSafeRecordKey(method) ||
+							containsUndefinedOrCycle(normalizedInput) ||
+							hasForbiddenProtoKey(normalizedInput)
+						) {
 							try {
 								port.postMessage({
 									__graftBridge: 'error',
 									id,
 									name: 'DataError',
 									code: 'graft_invalid_input',
-									message: 'Invalid bridge method or forbidden prototype key in input.',
+									message: 'Invalid bridge method or input.',
 								});
 							} catch {
 								// Ignore closed port.
@@ -269,7 +295,7 @@ if (g.__graftContentActive) {
 							type: 'bridge-call',
 							namespace: ns,
 							method,
-							input: input === undefined ? {} : input,
+							input: normalizedInput,
 							userActivated,
 						}).then((callReply) => {
 							try {

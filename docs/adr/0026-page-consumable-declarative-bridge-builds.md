@@ -125,11 +125,14 @@ or malformed `$`-prefixed operator (`$eval`, `$fn`, `$js`), and `$input`,
      subframe handshakes, rejecting prototype keys before IPC, and tearing down
      ports on `graft-bridge-revoked`.
 - The service worker re-checks `frameId === 0`, trustworthy exact origin,
-  Safe Mode, managed policy, incognito isolation, and approval fresh on every
-  `bridge-list`, `bridge-connect`, and `bridge-call`, enforces method-level
-  and capability-level guards without double-charging, logs bridge writes and
-  refusals to Activity, caps outputs at 64 KiB, and redacts API keys and grant
-  metadata from all responses and errors.
+  Safe Mode, managed policy, incognito isolation, host permission, and approval
+  fresh on every `bridge-list`, `bridge-connect`, and `bridge-call` (including
+  before each capability dispatch and before returning protected results),
+  enforces method-level and capability-level guards without double-charging,
+  and logs bridge writes and refusals to Activity. Successful responses rely on
+  origin-scoped capabilities, declared output-schema projection, prototype-key
+  checks, and a 64 KiB output cap; error messages pass through the bridge error
+  sanitizer, which redacts configured API keys and grant metadata.
 
 ## Consequences
 

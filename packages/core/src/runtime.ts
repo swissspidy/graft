@@ -2,7 +2,7 @@
  * The browser-safe subset of the core used by renderers: expression
  * evaluation, without JSON Schema validation.
  */
-export { createCan, evaluate, isAction, MAX_EVAL_ARRAY_LENGTH, resolveStepInput, type Action, type ActionStep, type EvalContext } from './build/evaluate.ts';
+export { createCan, evaluate, isAction, MAX_EVAL_ARRAY_LENGTH, MAX_EVAL_STEPS, resolveStepInput, type Action, type ActionStep, type EvalBudget, type EvalContext } from './build/evaluate.ts';
 export {
 	getPath,
 	hasUnsafePath,

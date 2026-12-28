@@ -1,6 +1,4 @@
-import { createBridgeFormat, type Build, type BuildFormat, type CanaryOptions, type CanaryReport, type CorpusEntry, type HostGuide, type Sandbox, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
-
-const chromeBridgeFormat = createBridgeFormat({ host: 'chrome' });
+import type { Build, BuildFormat, CanaryOptions, CanaryReport, CorpusEntry, HostGuide, Sandbox, Spec, Surface, Verification } from '@swissspidy/graft-core';
 
 /**
  * The host adapters the CLI can drive: a compiler guide, build formats,
@@ -9,6 +7,7 @@ const chromeBridgeFormat = createBridgeFormat({ host: 'chrome' });
  */
 export interface HostTools {
 	guide: HostGuide;
+	guideForSpec?(spec: Spec): HostGuide;
 	format: BuildFormat;
 	formats?: BuildFormat[];
 	formatForSpec?(spec: Spec): BuildFormat;
@@ -78,11 +77,11 @@ export async function hostFormat(host: string): Promise<BuildFormat> {
 
 /** Loads all build formats supported by a host (default format first). */
 export async function hostFormats(host: string): Promise<BuildFormat[]> {
-	const primary = await hostFormat(host);
 	if (host === 'chrome') {
-		return [primary, chromeBridgeFormat];
+		const ext = await import('@graft/chrome-extension/host');
+		return [ext.chromeA2UIFormat, ext.chromeBridgeFormat];
 	}
-	return [primary];
+	return [await hostFormat(host)];
 }
 
 /** Picks the format that handles `build` for `host`, falling back to the host's default format. */
@@ -95,7 +94,7 @@ export async function formatForBuild(host: string, build: unknown): Promise<Buil
 export async function formatForSpec(host: string, spec: Spec): Promise<BuildFormat> {
 	const formats = await hostFormats(host);
 	if (host === 'chrome' && spec.manifest.mount.slot === 'page-bridge') {
-		return chromeBridgeFormat;
+		return formats[1]!;
 	}
 	return formats[0]!;
 }
@@ -154,9 +153,13 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 		};
 		return {
 			guide: browser.chromeHostGuide,
+			guideForSpec: (spec) =>
+				spec.manifest.mount.slot === 'page-bridge'
+					? { ...browser.chromeHostGuide, notes: browser.chromeBridgeNotes }
+					: browser.chromeHostGuide,
 			format: browser.chromeA2UIFormat,
-			formats: [browser.chromeA2UIFormat, chromeBridgeFormat],
-			formatForSpec: (spec) => (spec.manifest.mount.slot === 'page-bridge' ? chromeBridgeFormat : browser.chromeA2UIFormat),
+			formats: [browser.chromeA2UIFormat, browser.chromeBridgeFormat],
+			formatForSpec: (spec) => (spec.manifest.mount.slot === 'page-bridge' ? browser.chromeBridgeFormat : browser.chromeA2UIFormat),
 			startSandbox: () => browser.startChromeSandbox(),
 			verify: (targets, sandbox) => browser.verifyInChrome(targets, sandbox ? { sandbox: sandbox as never } : {}),
 			scenarios: [],

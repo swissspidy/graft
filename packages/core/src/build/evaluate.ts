@@ -31,6 +31,15 @@ import type { Value } from './types.ts';
 /** Maximum number of array elements processed by `$filter`, `$map`, `$count`, and array `$pick`/`$omit`. */
 export const MAX_EVAL_ARRAY_LENGTH = 500;
 
+/** Maximum total recursive evaluation steps and loop iterations per top-level evaluation or invocation. */
+export const MAX_EVAL_STEPS = 10_000;
+
+/** Shared mutable step counter threaded through recursive `evaluate()` calls. */
+export interface EvalBudget {
+	steps: number;
+	limit: number;
+}
+
 export interface EvalContext {
 	/** Loaded data sources by name; a source that is still loading is absent. */
 	data: Record<string, unknown>;
@@ -48,6 +57,8 @@ export interface EvalContext {
 	calls?: Record<string, unknown>;
 	/** Current array element inside `$filter` or `$map`, which `$item` reads. */
 	item?: unknown;
+	/** Optional shared step budget charged across all evaluations in one invocation. */
+	budget?: EvalBudget;
 }
 
 /**
@@ -207,6 +218,13 @@ function omitRecord(record: Record<string, unknown>, keys: ReadonlySet<string>):
 	return out;
 }
 
+function chargeEvalSteps(budget: EvalBudget, count = 1): void {
+	budget.steps += count;
+	if (budget.steps > budget.limit) {
+		throw new RangeError(`Expression evaluation exceeded the limit of ${budget.limit} steps.`);
+	}
+}
+
 /**
  * Resolves a value (a data source's input or bridge expression) against a
  * context: bindings become their values, `$can` and the logic operators become
@@ -214,11 +232,18 @@ function omitRecord(record: Record<string, unknown>, keys: ReadonlySet<string>):
  * quantization operators transform bounded values. Pure.
  */
 export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
+	const budget: EvalBudget = ctx.budget ?? { steps: 0, limit: MAX_EVAL_STEPS };
+	const scopedCtx: EvalContext = ctx.budget ? ctx : { ...ctx, budget };
+	return evaluateInternal(value, scopedCtx, budget);
+}
+
+function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: EvalBudget): unknown {
+	chargeEvalSteps(budget);
 	if (value === null || value === undefined || typeof value !== 'object') {
 		return value;
 	}
 	if (Array.isArray(value)) {
-		return value.map((item) => evaluate(item, ctx));
+		return value.map((item) => evaluateInternal(item, ctx, budget));
 	}
 	if (isDataRef(value)) {
 		return getPath(ctx.data, value.$data);
@@ -239,64 +264,67 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 		return getPath(ctx.item, value.$item);
 	}
 	if (isCan(value)) {
-		return ctx.can(value.$can, value.on === undefined ? undefined : evaluate(value.on, ctx));
+		return ctx.can(value.$can, value.on === undefined ? undefined : evaluateInternal(value.on, ctx, budget));
 	}
 	if (isEq(value)) {
-		const [a, b] = value.$eq.map((item) => evaluate(item, ctx));
+		const [a, b] = value.$eq.map((item) => evaluateInternal(item, ctx, budget));
 		return canonicalJson(a ?? null) === canonicalJson(b ?? null);
 	}
 	const op = compareOp(value);
 	if (op) {
-		const [a, b] = (value as unknown as Record<string, Value[]>)[op]!.map((item) => evaluate(item, ctx));
+		const [a, b] = (value as unknown as Record<string, Value[]>)[op]!.map((item) => evaluateInternal(item, ctx, budget));
 		return compare(op, a, b);
 	}
 	if (isIf(value)) {
 		const [condition, then, otherwise] = value.$if;
-		return evaluate(evaluate(condition, ctx) === true ? then : otherwise, ctx);
+		return evaluateInternal(evaluateInternal(condition, ctx, budget) === true ? then : otherwise, ctx, budget);
 	}
 	if (isDaysSince(value)) {
-		const date = evaluate(value.$daysSince, ctx);
+		const date = evaluateInternal(value.$daysSince, ctx, budget);
 		const time = typeof date === 'string' ? Date.parse(date) : Number.NaN;
 		return Number.isNaN(time) ? null : Math.floor(((ctx.now ?? Date.now()) - time) / DAY);
 	}
 	if (isAnd(value)) {
-		return value.$and.every((item) => evaluate(item, ctx) === true);
+		return value.$and.every((item) => evaluateInternal(item, ctx, budget) === true);
 	}
 	if (isOr(value)) {
-		return value.$or.some((item) => evaluate(item, ctx) === true);
+		return value.$or.some((item) => evaluateInternal(item, ctx, budget) === true);
 	}
 	if (isNot(value)) {
-		return evaluate(value.$not, ctx) !== true;
+		return evaluateInternal(value.$not, ctx, budget) !== true;
 	}
 	if (isPick(value)) {
 		const [targetExpr, keys] = value.$pick;
-		const target = evaluate(targetExpr, ctx);
+		const target = evaluateInternal(targetExpr, ctx, budget);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$pick');
+			chargeEvalSteps(budget, target.length);
 			return target.map((entry) => (isPlainRecord(entry) ? pickRecord(entry, keys) : null));
 		}
 		return isPlainRecord(target) ? pickRecord(target, keys) : null;
 	}
 	if (isOmit(value)) {
 		const [targetExpr, keys] = value.$omit;
-		const target = evaluate(targetExpr, ctx);
+		const target = evaluateInternal(targetExpr, ctx, budget);
 		const drop = new Set(keys);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$omit');
+			chargeEvalSteps(budget, target.length);
 			return target.map((entry) => (isPlainRecord(entry) ? omitRecord(entry, drop) : null));
 		}
 		return isPlainRecord(target) ? omitRecord(target, drop) : null;
 	}
 	if (isFilter(value)) {
 		const [listExpr, predExpr] = value.$filter;
-		const list = evaluate(listExpr, ctx);
+		const list = evaluateInternal(listExpr, ctx, budget);
 		if (!Array.isArray(list)) {
 			return [];
 		}
 		assertBoundedArray(list, '$filter');
 		const out: unknown[] = [];
 		for (const item of list) {
-			if (evaluate(predExpr, { ...ctx, item }) === true) {
+			chargeEvalSteps(budget);
+			if (evaluateInternal(predExpr, { ...ctx, item, budget }, budget) === true) {
 				out.push(item);
 			}
 		}
@@ -304,15 +332,20 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	}
 	if (isMap(value)) {
 		const [listExpr, tplExpr] = value.$map;
-		const list = evaluate(listExpr, ctx);
+		const list = evaluateInternal(listExpr, ctx, budget);
 		if (!Array.isArray(list)) {
 			return [];
 		}
 		assertBoundedArray(list, '$map');
-		return list.map((item) => evaluate(tplExpr, { ...ctx, item }));
+		const out: unknown[] = [];
+		for (const item of list) {
+			chargeEvalSteps(budget);
+			out.push(evaluateInternal(tplExpr, { ...ctx, item, budget }, budget));
+		}
+		return out;
 	}
 	if (isCount(value)) {
-		const list = evaluate(value.$count, ctx);
+		const list = evaluateInternal(value.$count, ctx, budget);
 		if (!Array.isArray(list)) {
 			return 0;
 		}
@@ -330,7 +363,7 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 				return null;
 			}
 		}
-		const n = evaluate(expr, ctx);
+		const n = evaluateInternal(expr, ctx, budget);
 		if (typeof n !== 'number' || !Number.isFinite(n)) {
 			return null;
 		}
@@ -343,7 +376,7 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	}
 	if (isClamp(value)) {
 		const [expr, min, max] = value.$clamp;
-		const n = evaluate(expr, ctx);
+		const n = evaluateInternal(expr, ctx, budget);
 		if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isFinite(min) || !Number.isFinite(max) || min > max) {
 			return null;
 		}
@@ -351,7 +384,7 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	}
 	if (isTruncate(value)) {
 		const [expr, max] = value.$truncate;
-		const text = evaluate(expr, ctx);
+		const text = evaluateInternal(expr, ctx, budget);
 		if (typeof text !== 'string' || !Number.isFinite(max) || max < 0) {
 			return null;
 		}
@@ -361,7 +394,7 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	}
 	if (isCoalesce(value)) {
 		for (const candidate of value.$coalesce) {
-			const resolved = evaluate(candidate, ctx);
+			const resolved = evaluateInternal(candidate, ctx, budget);
 			if (resolved !== null && resolved !== undefined) {
 				return resolved;
 			}
@@ -375,7 +408,7 @@ export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	const result: Record<string, unknown> = {};
 	for (const [key, item] of Object.entries(value)) {
 		if (!UNSAFE_KEYS.has(key)) {
-			result[key] = evaluate(item as Value, ctx);
+			result[key] = evaluateInternal(item as Value, ctx, budget);
 		}
 	}
 	return result;

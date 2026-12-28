@@ -307,6 +307,16 @@ export interface ListedStaged {
 	buildSource: 'compiled' | 'bundle';
 	reason: StagedUpdateReason;
 	stagedAt: string;
+	/** Display title of the staged update's mount slot. */
+	slot?: string;
+	/** Raw slot id of the staged update (e.g. `'side-panel'`, `'page-bridge'`). */
+	slotId?: string;
+	/** For staged `page-bridge` updates: the `navigator.graft` namespace it will expose. */
+	bridgeNamespace?: string;
+	/** For staged `page-bridge` updates: declared method summaries exposed if approved. */
+	bridgeMethods?: Array<{ name: string; description: string }>;
+	/** True when the staged update targets `page-bridge` and still lacks MV3 host permission for its origin. */
+	needsHostPermission?: boolean;
 	permissions: Array<{ scope: string; title: string }>;
 	/** Browser optional_permissions required by the staged update's scopes. */
 	optionalPermissions?: string[];

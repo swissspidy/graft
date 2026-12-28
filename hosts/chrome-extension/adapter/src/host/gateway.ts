@@ -161,11 +161,15 @@ export async function fromBundle(bundle: CustomizationBundle, surface: Surface, 
 		return { problems: [spec ? 'The bundle’s spec hash does not match its source.' : 'The bundle’s spec does not validate against this app.'] };
 	}
 	for (const { build, verification } of bundle.builds) {
-		if (build.surface.hash !== surface.hash) {
+		if (!build || typeof build !== 'object' || Array.isArray(build) || build.surface?.hash !== surface.hash) {
 			continue;
 		}
 		const format = extensionFormatForBuild(surface.host, build);
-		if ((build.mount.slot === 'page-bridge') !== chromeBridgeFormat.handles(build)) {
+		const mountSlot =
+			build.mount && typeof build.mount === 'object' && !Array.isArray(build.mount)
+				? (build.mount as { slot?: unknown }).slot
+				: undefined;
+		if (mountSlot !== undefined && (mountSlot === 'page-bridge') !== chromeBridgeFormat.handles(build)) {
 			problems.push('A page-bridge build must use graft-bridge/1.0, and graft-bridge/1.0 builds may only mount in page-bridge.');
 			continue;
 		}

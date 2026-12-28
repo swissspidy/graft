@@ -94,7 +94,7 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 
 	// Expressions in data source inputs.
 	const checkExpressions = (root: Value | undefined, base: string) =>
-		walkValue(root, base, (item, path) => {
+		walkValue(root, base, (item, path, { inLoop }) => {
 			if (isDataRef(item) && !Object.hasOwn(build.data, item.$data.split('.')[0] ?? '')) {
 				error('build-unknown-data', path, `"${item.$data}" does not start with a declared data source (${Object.keys(build.data).join(', ') || 'none'}).`);
 			}
@@ -107,7 +107,7 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 			if (isTargetRef(item)) {
 				error('build-target-outside-trigger', path, `"$target" only reads a trigger's target, in its "where" and "input".`);
 			}
-			if (isInputRef(item) || isCallRef(item) || isItemRef(item)) {
+			if (isInputRef(item) || isCallRef(item) || (isItemRef(item) && !inLoop)) {
 				error('build-bridge-expr-outside-bridge', path, '"$input", "$call", and "$item" are only valid inside bridge methods or loop expressions.');
 			}
 		});
@@ -371,8 +371,8 @@ function validateTriggers(build: Build, surface: Surface, options: ValidateBuild
 		// Expressions read the target and nothing else: there is no viewer, slot or page data.
 		const targetProps = schemaProperties(itemSchema);
 		for (const key of ['where', 'input'] as const) {
-			walkValue(trigger[key], `${path}/${key}`, (item, at) => {
-				if (isDataRef(item) || isSlotRef(item) || isCan(item) || isInputRef(item) || isCallRef(item)) {
+			walkValue(trigger[key], `${path}/${key}`, (item, at, { inLoop }) => {
+				if (isDataRef(item) || isSlotRef(item) || isCan(item) || isInputRef(item) || isCallRef(item) || (isItemRef(item) && !inLoop)) {
 					error('build-trigger-expression', at, 'A trigger has no viewer, slot, bridge input or data sources: read its target with "$target".');
 				}
 				if (isTargetRef(item) && targetProps && !targetProps.includes(item.$target.split('.')[0] ?? '')) {

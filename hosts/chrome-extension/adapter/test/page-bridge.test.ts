@@ -15,24 +15,26 @@ import {
 import { browserModel, chromeSurface } from '../src/browser/surface.ts';
 import type { ActivityReply, BridgeConnectReply, BridgeNamespaceInfo, Listed, PanelOfferAddReply, Reply } from '../src/extension/messages.ts';
 import { chromeBridgeFormat } from '../src/host/a2ui.ts';
-import { hasForbiddenProtoKey } from '../src/host/bridge-keys.ts';
-import { computeIntegrity, verifySiteBundle } from '../src/host/offers.ts';
+import { containsUndefinedOrCycle, hasForbiddenProtoKey } from '../src/host/bridge-keys.ts';
+import { fromBundle } from '../src/host/gateway.ts';
+import { checkSchemaComplexity, checkSiteBuildBounds, computeIntegrity, verifySiteBundle } from '../src/host/offers.ts';
 import { verifyInChrome } from '../src/node/chrome-sandbox.ts';
 
 const chromeSurfaceJson = JSON.parse(await readFile(new URL('../surfaces/chrome.json', import.meta.url), 'utf8')) as Surface;
 const taskletSurfaceJson = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
 const staleTabsBundle = JSON.parse(await readFile(new URL('../../../../examples/browser/bundles/stale-tabs.json', import.meta.url), 'utf8')) as CustomizationBundle;
+const openPagesBundle = JSON.parse(await readFile(new URL('../../../../examples/browser/bundles/open-pages.json', import.meta.url), 'utf8')) as CustomizationBundle;
 const myTasksBundle = JSON.parse(await readFile(new URL('../../../../examples/chrome-extension/bundles/my-tasks.json', import.meta.url), 'utf8')) as CustomizationBundle;
 
 const EXT_ID = 'test-ext-page-bridge';
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}`;
 const encode = (text: string) => new TextEncoder().encode(text);
 
-function makeBridgeSpec(namespace = 'focusNote', extraPerm = ''): string {
+function makeBridgeSpec(namespace = 'focusNote', extraPerm = '', idOverride?: string): string {
 	const perms = ['tabs:read', 'ai:read', ...(extraPerm ? [extraPerm] : [])].map((p) => `  - ${p}`).join('\n');
 	return `---
 graft: 1
-id: test-bridge-${namespace.toLowerCase()}
+id: ${idOverride ?? `test-bridge-${namespace.toLowerCase()}`}
 host: chrome
 mount:
   slot: page-bridge
@@ -55,9 +57,11 @@ Declarative page bridge for testing.
 
 async function makeVerifiedBridgeBundle(
 	options: {
+		id?: string;
 		namespace?: string;
 		extraPerm?: string;
 		withIdle?: boolean;
+		withMultiStep?: boolean;
 		withOmittedActivationCooldown?: boolean;
 		withOpenInputMethod?: boolean;
 	} = {},
@@ -68,7 +72,11 @@ async function makeVerifiedBridgeBundle(
 	integrity: string;
 }> {
 	const ns = options.namespace ?? 'focusNote';
-	const specSource = makeBridgeSpec(ns, options.extraPerm ?? (options.withIdle ? 'presence:read' : ''));
+	const specSource = makeBridgeSpec(
+		ns,
+		options.extraPerm ?? (options.withIdle || options.withMultiStep ? 'presence:read' : ''),
+		options.id,
+	);
 	const parsed = validateSpec(specSource, { surface: chromeSurfaceJson });
 	if (!parsed.spec) {
 		throw new Error(parsed.diagnostics.map((d) => d.message).join('; '));
@@ -133,6 +141,23 @@ async function makeVerifiedBridgeBundle(
 			},
 			calls: [{ as: 'idle', call: 'idle.state', input: { thresholdBucket: '5m' } }],
 			return: { state: { $call: 'idle.state' }, bucket: { $call: 'idle.bucket' } },
+		};
+	}
+	if (options.withMultiStep) {
+		methods.tabsThenIdle = {
+			description: 'Reads tabs then idle state across two capability steps.',
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: {
+				type: 'object',
+				properties: { count: { type: 'integer' }, state: { type: 'string' } },
+				required: ['count', 'state'],
+				additionalProperties: false,
+			},
+			calls: [
+				{ as: 'tabs', call: 'tabs.list', input: {} },
+				{ as: 'idle', call: 'idle.state', input: { thresholdBucket: '5m' } },
+			],
+			return: { count: { $count: { $call: 'tabs.tabs' } }, state: { $call: 'idle.state' } },
 		};
 	}
 	if (options.withOmittedActivationCooldown) {
@@ -316,6 +341,9 @@ async function loadBridgeHarness(options: {
 	);
 
 	const tabsQuery = vi.fn(async () => tabs);
+	const idleQueryState = vi.fn(async () => options.idleState ?? 'active');
+	const permissionsAddedListeners: Array<(added?: chrome.permissions.Permissions) => void> = [];
+	const permissionsRemovedListeners: Array<(removed?: chrome.permissions.Permissions) => void> = [];
 	vi.stubGlobal('browser', {
 		runtime: {
 			id: EXT_ID,
@@ -350,8 +378,16 @@ async function loadBridgeHarness(options: {
 				}
 				return true;
 			}),
-			onRemoved: { addListener: vi.fn() },
-			onAdded: { addListener: vi.fn() },
+			onRemoved: {
+				addListener: vi.fn((fn: (removed?: chrome.permissions.Permissions) => void) => {
+					permissionsRemovedListeners.push(fn);
+				}),
+			},
+			onAdded: {
+				addListener: vi.fn((fn: (added?: chrome.permissions.Permissions) => void) => {
+					permissionsAddedListeners.push(fn);
+				}),
+			},
 		},
 		scripting: {
 			getRegisteredContentScripts: vi.fn(async () => [...registeredScripts.values()]),
@@ -396,7 +432,7 @@ async function loadBridgeHarness(options: {
 			onUpdated: { addListener: vi.fn() },
 		},
 		idle: {
-			queryState: vi.fn(async () => options.idleState ?? 'active'),
+			queryState: idleQueryState,
 		},
 		sidePanel: { setPanelBehavior: vi.fn(async () => undefined) },
 		action: { onClicked: { addListener: vi.fn() } },
@@ -423,8 +459,14 @@ async function loadBridgeHarness(options: {
 		registeredScripts,
 		tabMessages,
 		executeScriptCalls,
+		grantedOrigins,
 		grantedPermissions,
+		permissionsAddedListeners,
+		permissionsRemovedListeners,
+		files,
+		tabs,
 		tabsQuery,
+		idleQueryState,
 		restore: () => {
 			vi.stubGlobal('fetch', origFetch);
 			vi.unstubAllGlobals();
@@ -961,5 +1003,554 @@ describe('page-bridge surface, bundle validation & background gateway', () => {
 		} finally {
 			harness.restore();
 		}
+	});
+
+	it('requires site host permission in resolveApprovedBridges and injects bridges on later permissions.onAdded', async () => {
+		const offerUrl = 'https://notes.example/graft/perm-bridge.bundle.json';
+		const { bundleText, integrity } = await makeVerifiedBridgeBundle({ namespace: 'permBridge' });
+		const harness = await loadBridgeHarness({
+			files: { [offerUrl]: bundleText },
+			hostPermissions: [],
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Notes home',
+					active: true,
+					links: [{ kind: 'bundle', href: '/graft/perm-bridge.bundle.json', integrity, title: 'Perm bridge' }],
+				},
+			],
+		});
+		try {
+			const {
+				api,
+				optionsSender,
+				panelSender,
+				contentSender,
+				grantedOrigins,
+				registeredScripts,
+				executeScriptCalls,
+				tabMessages,
+				permissionsAddedListeners,
+				permissionsRemovedListeners,
+				tabsQuery,
+			} = harness;
+
+			const added = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: offerUrl, integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(added.ok).toBe(true);
+			if (!added.ok) return;
+			const id = added.value.id;
+
+			const listed = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const item = listed.ok ? listed.value.find((e) => e.id === id) : undefined;
+			expect(item?.needsHostPermission).toBe(true);
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+
+			// Without host permission: 0 script injections, bridge-list returns [], bridge-connect and bridge-call refuse with NotAllowedError
+			expect(executeScriptCalls.filter((c) => c.files?.includes('bridge-main.js'))).toHaveLength(0);
+			const noPermList = await api.handle({ type: 'bridge-list' }, contentSender('https://notes.example/'));
+			expect(noPermList).toEqual({ ok: true, value: [] });
+			const noPermConnect = await api.handle({ type: 'bridge-connect', namespace: 'permBridge' }, contentSender('https://notes.example/'));
+			expect(noPermConnect).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+			tabsQuery.mockClear();
+			const noPermCall = await api.handle(
+				{ type: 'bridge-call', namespace: 'permBridge', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			expect(noPermCall).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+			expect(tabsQuery).toHaveBeenCalledTimes(0);
+
+			// Later site-permission grant fires permissions.onAdded -> registers BOTH dynamic scripts AND injects into open tab immediately!
+			executeScriptCalls.length = 0;
+			grantedOrigins.add('https://notes.example/*');
+			for (const listener of permissionsAddedListeners) {
+				listener({ origins: ['https://notes.example/*'] });
+			}
+			await vi.waitFor(() => {
+				expect(registeredScripts.size).toBeGreaterThanOrEqual(2);
+				expect(executeScriptCalls.some((c) => c.tabId === 10 && c.files?.includes('content.js') && c.world === 'ISOLATED')).toBe(true);
+				expect(executeScriptCalls.some((c) => c.tabId === 10 && c.files?.includes('bridge-main.js') && c.world === 'MAIN')).toBe(true);
+			});
+
+			// Now bridge-list, bridge-connect, and bridge-call succeed
+			const permList = (await api.handle({ type: 'bridge-list' }, contentSender('https://notes.example/'))) as Reply<BridgeNamespaceInfo[]>;
+			expect(permList.ok && permList.value.map((v) => v.namespace)).toEqual(['permBridge']);
+			const okCall = await api.handle(
+				{ type: 'bridge-call', namespace: 'permBridge', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			expect(okCall).toEqual({ ok: true, value: { tabBucket: '1-3', count: 1 } });
+
+			// Revoking host permission immediately stops held-port bridge-call and notifies tabs via permissions.onRemoved
+			grantedOrigins.delete('https://notes.example/*');
+			tabMessages.length = 0;
+			for (const listener of permissionsRemovedListeners) {
+				listener({ origins: ['https://notes.example/*'] });
+			}
+			await vi.waitFor(() => {
+				expect(tabMessages.some((m) => m.tabId === 10 && (m.message as { type?: string }).type === 'graft-bridge-revoked')).toBe(true);
+			});
+			const postRemoveList = await api.handle({ type: 'bridge-list' }, contentSender('https://notes.example/'));
+			expect(postRemoveList).toEqual({ ok: true, value: [] });
+			tabsQuery.mockClear();
+			const postRemoveCall = await api.handle(
+				{ type: 'bridge-call', namespace: 'permBridge', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			expect(postRemoveCall).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+			expect(tabsQuery).toHaveBeenCalledTimes(0);
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it('rechecks live authorization before each capability step and before returning results when revoked or Safe Mode enabled mid-invocation', async () => {
+		const offerUrl = 'https://notes.example/graft/mid-revoke.bundle.json';
+		const { bundleText, integrity } = await makeVerifiedBridgeBundle({
+			namespace: 'midRevoke',
+			withMultiStep: true,
+		});
+		const harness = await loadBridgeHarness({
+			files: { [offerUrl]: bundleText },
+			optionalPermissions: ['idle'],
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Notes home',
+					active: true,
+					links: [{ kind: 'bundle', href: '/graft/mid-revoke.bundle.json', integrity, title: 'Mid-revoke bridge' }],
+				},
+			],
+		});
+		try {
+			const { api, optionsSender, panelSender, contentSender, tabsQuery, idleQueryState, tabs } = harness;
+			const added = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: offerUrl, integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(added.ok).toBe(true);
+			if (!added.ok) return;
+			const id = added.value.id;
+
+			const listed = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const item = listed.ok ? listed.value.find((e) => e.id === id) : undefined;
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+
+			// Case 1: Pause step 1 (tabs.list), complete REVOKE, release step 1 -> step 2 (idle.state) MUST NOT run & result MUST be refused
+			let releaseStep1!: () => void;
+			let enteredStep1!: () => void;
+			const step1Entered = new Promise<void>((r) => {
+				enteredStep1 = r;
+			});
+			tabsQuery.mockImplementationOnce(() => {
+				enteredStep1();
+				return new Promise((resolve) => {
+					releaseStep1 = () => resolve(tabs);
+				});
+			});
+			idleQueryState.mockClear();
+
+			const inFlightRevoke = api.handle(
+				{ type: 'bridge-call', namespace: 'midRevoke', method: 'tabsThenIdle', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			await step1Entered;
+			expect((await api.handle({ type: 'revoke', id }, optionsSender)).ok).toBe(true);
+			releaseStep1();
+			const revokeRes = await inFlightRevoke;
+			expect(revokeRes).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+			expect(idleQueryState).toHaveBeenCalledTimes(0);
+
+			// Re-approve for Case 2: Pause step 1 (tabs.list), turn on SAFE MODE, release step 1 -> step 2 MUST NOT run & result MUST be refused
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+			let releaseStep1Safe!: () => void;
+			let enteredStep1Safe!: () => void;
+			const step1SafeEntered = new Promise<void>((r) => {
+				enteredStep1Safe = r;
+			});
+			tabsQuery.mockImplementationOnce(() => {
+				enteredStep1Safe();
+				return new Promise((resolve) => {
+					releaseStep1Safe = () => resolve(tabs);
+				});
+			});
+			idleQueryState.mockClear();
+
+			const inFlightSafe = api.handle(
+				{ type: 'bridge-call', namespace: 'midRevoke', method: 'tabsThenIdle', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			await step1SafeEntered;
+			expect((await api.handle({ type: 'safe-mode', on: true }, optionsSender)).ok).toBe(true);
+			releaseStep1Safe();
+			const safeRes = await inFlightSafe;
+			expect(safeRes).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_safe_mode' });
+			expect(idleQueryState).toHaveBeenCalledTimes(0);
+
+			// Turn Safe Mode off for Case 3: Single-step method (`presence`) revoked while in flight -> protected result NOT returned!
+			expect((await api.handle({ type: 'safe-mode', on: false }, optionsSender)).ok).toBe(true);
+			let releaseSingle!: () => void;
+			let enteredSingle!: () => void;
+			const singleEntered = new Promise<void>((r) => {
+				enteredSingle = r;
+			});
+			tabsQuery.mockImplementationOnce(() => {
+				enteredSingle();
+				return new Promise((resolve) => {
+					releaseSingle = () => resolve(tabs);
+				});
+			});
+			const inFlightSingle = api.handle(
+				{ type: 'bridge-call', namespace: 'midRevoke', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			await singleEntered;
+			expect((await api.handle({ type: 'revoke', id }, optionsSender)).ok).toBe(true);
+			releaseSingle();
+			const singleRes = await inFlightSingle;
+			expect(singleRes).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it('clears :method:<name> guard history on customization removal in both normal and incognito modes without touching sibling IDs', async () => {
+		const urlA = 'https://notes.example/graft/cleanup-a.bundle.json';
+		const urlB = 'https://notes.example/graft/cleanup-b.bundle.json';
+		const bundleA = await makeVerifiedBridgeBundle({ namespace: 'cleanA' });
+		const bundleB = await makeVerifiedBridgeBundle({ namespace: 'cleanB' });
+		const harness = await loadBridgeHarness({
+			files: { [urlA]: bundleA.bundleText, [urlB]: bundleB.bundleText },
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Normal Notes',
+					active: true,
+					incognito: false,
+					links: [
+						{ kind: 'bundle', href: '/graft/cleanup-a.bundle.json', integrity: bundleA.integrity, title: 'Clean A' },
+						{ kind: 'bundle', href: '/graft/cleanup-b.bundle.json', integrity: bundleB.integrity, title: 'Clean B' },
+					],
+				},
+				{
+					id: 20,
+					url: 'https://notes.example/',
+					title: 'Incognito Notes',
+					active: true,
+					incognito: true,
+					links: [{ kind: 'bundle', href: '/graft/cleanup-a.bundle.json', integrity: bundleA.integrity, title: 'Clean A' }],
+				},
+			],
+		});
+		try {
+			const { api, optionsSender, panelSender, contentSender } = harness;
+			const installAndApprove = async (tabId: number, url: string, integrity: string, incognito: boolean) => {
+				const add = (await api.handle({ type: 'panel-offer-add', tabId, kind: 'bundle', url, integrity }, panelSender)) as Reply<PanelOfferAddReply>;
+				expect(add.ok).toBe(true);
+				if (!add.ok) throw new Error(add.error);
+				const list = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+				const item = list.ok ? list.value.find((e) => e.id === add.value.id && Boolean(e.incognito) === incognito) : undefined;
+				expect(item).toBeDefined();
+				expect(
+					(await api.handle({ type: 'approve', id: add.value.id, specHash: item!.specHash, buildHash: item!.buildHash, incognito }, optionsSender))
+						.ok,
+				).toBe(true);
+				return add.value.id;
+			};
+
+			// Normal mode: install A and B, burn cooldown on both, remove A -> B stays on cooldown, reinstalled A runs cleanly on first call!
+			const idA = await installAndApprove(10, urlA, bundleA.integrity, false);
+			const idB = await installAndApprove(10, urlB, bundleB.integrity, false);
+			expect(
+				(await api.handle({ type: 'bridge-call', namespace: 'cleanA', method: 'presence', input: {}, userActivated: false }, contentSender('https://notes.example/')))
+					.ok,
+			).toBe(true);
+			expect(
+				(await api.handle({ type: 'bridge-call', namespace: 'cleanB', method: 'presence', input: {}, userActivated: false }, contentSender('https://notes.example/')))
+					.ok,
+			).toBe(true);
+
+			expect((await api.handle({ type: 'remove', id: idA, incognito: false }, optionsSender)).ok).toBe(true);
+
+			// Sibling B's cooldown must remain intact
+			const siblingRes = await api.handle(
+				{ type: 'bridge-call', namespace: 'cleanB', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			expect(siblingRes).toMatchObject({ ok: false, code: 'graft_cooldown' });
+
+			// Reinstall A -> first call succeeds without stale graft_cooldown!
+			await installAndApprove(10, urlA, bundleA.integrity, false);
+			const reinstalledNormal = await api.handle(
+				{ type: 'bridge-call', namespace: 'cleanA', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			expect(reinstalledNormal).toEqual({ ok: true, value: { tabBucket: '1-3', count: 1 } });
+
+			// Incognito removal branch: install A in incognito, burn cooldown, remove, reinstall -> first call succeeds!
+			const incIdA = await installAndApprove(20, urlA, bundleA.integrity, true);
+			expect(
+				(
+					await api.handle(
+						{ type: 'bridge-call', namespace: 'cleanA', method: 'presence', input: {}, userActivated: false },
+						contentSender('https://notes.example/', 0, 20, true),
+					)
+				).ok,
+			).toBe(true);
+			expect((await api.handle({ type: 'remove', id: incIdA, incognito: true }, optionsSender)).ok).toBe(true);
+			await installAndApprove(20, urlA, bundleA.integrity, true);
+			const reinstalledIncognito = await api.handle(
+				{ type: 'bridge-call', namespace: 'cleanA', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/', 0, 20, true),
+			);
+			expect(reinstalledIncognito).toEqual({ ok: true, value: { tabBucket: '1-3', count: 1 } });
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it('includes staged slot, namespace, methods, and needsHostPermission when a side-panel customization stages a page-bridge update', async () => {
+		const sidePanelUrl = 'https://notes.example/graft/v1-panel.bundle.json';
+		const bridgeUrl = 'https://notes.example/graft/v2-bridge.bundle.json';
+		const v1Text = JSON.stringify(openPagesBundle);
+		const v1Integrity = await computeIntegrity(encode(v1Text), 'sha384');
+		const v2Bridge = await makeVerifiedBridgeBundle({ id: openPagesBundle.spec.manifest.id, namespace: 'upgradedBridge' });
+
+		const harness = await loadBridgeHarness({
+			files: { [sidePanelUrl]: v1Text, [bridgeUrl]: v2Bridge.bundleText },
+			hostPermissions: [],
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Notes home',
+					active: true,
+					links: [
+						{ kind: 'bundle', href: '/graft/v1-panel.bundle.json', integrity: v1Integrity, title: 'Stale tabs v1' },
+						{ kind: 'bundle', href: '/graft/v2-bridge.bundle.json', integrity: v2Bridge.integrity, title: 'Bridge v2' },
+					],
+				},
+			],
+		});
+		try {
+			const { api, optionsSender, panelSender } = harness;
+			const addedV1 = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: sidePanelUrl, integrity: v1Integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(addedV1.ok).toBe(true);
+			if (!addedV1.ok) return;
+			const id = addedV1.value.id;
+
+			const list1 = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const v1Item = list1.ok ? list1.value.find((e) => e.id === id) : undefined;
+			expect(v1Item?.slotId).toBe('side-panel');
+			expect((await api.handle({ type: 'approve', id, specHash: v1Item!.specHash, buildHash: v1Item!.buildHash }, optionsSender)).ok).toBe(true);
+
+			// Stage v2 page-bridge replacement under the same customization ID
+			const stagedAdd = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: bridgeUrl, integrity: v2Bridge.integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(stagedAdd).toMatchObject({ ok: true, value: { id, status: 'staged' } });
+
+			const list2 = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const itemWithStaged = list2.ok ? list2.value.find((e) => e.id === id) : undefined;
+			expect(itemWithStaged?.slotId).toBe('side-panel');
+			expect(itemWithStaged?.needsHostPermission).toBeUndefined();
+			expect(itemWithStaged?.staged?.slotId).toBe('page-bridge');
+			expect(itemWithStaged?.staged?.bridgeNamespace).toBe('upgradedBridge');
+			expect(itemWithStaged?.staged?.bridgeMethods?.map((m) => m.name)).toEqual(['presence', 'classify']);
+			expect(itemWithStaged?.staged?.needsHostPermission).toBe(true);
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it('content.ts rejects stale in-flight bridge-connect after revocation and rejects non-JSON / expanded-DAG inputs before sendMessage', async () => {
+		vi.resetModules();
+		const windowListeners = new Map<string, Array<(e: unknown) => void>>();
+		let runtimeOnMessageListener: ((msg: unknown) => void) | undefined;
+		let resolveConnectReply!: (reply: Reply<BridgeConnectReply>) => void;
+		const sentMessages: unknown[] = [];
+
+		const mockWindow = {
+			location: { origin: 'https://notes.example', href: 'https://notes.example/' },
+			addEventListener: (type: string, fn: (e: unknown) => void) => {
+				const list = windowListeners.get(type) ?? [];
+				list.push(fn);
+				windowListeners.set(type, list);
+			},
+			postMessage: vi.fn(),
+		} as unknown as Window & typeof globalThis;
+		(mockWindow as unknown as { top: unknown }).top = mockWindow;
+
+		vi.stubGlobal('window', mockWindow);
+		vi.stubGlobal('location', mockWindow.location);
+		vi.stubGlobal('document', { documentElement: null, addEventListener: vi.fn() });
+		vi.stubGlobal('MutationObserver', class {
+			observe() {}
+		});
+		vi.stubGlobal('navigator', { userActivation: { isActive: false } });
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage: vi.fn((msg: { type?: string }) => {
+					sentMessages.push(msg);
+					if (msg.type === 'bridge-connect') {
+						return new Promise<Reply<BridgeConnectReply>>((resolve) => {
+							resolveConnectReply = resolve;
+						});
+					}
+					return Promise.resolve({ ok: true, value: { echoed: true } });
+				}),
+				onMessage: {
+					addListener: (fn: (msg: unknown) => void) => {
+						runtimeOnMessageListener = fn;
+					},
+				},
+			},
+		});
+
+		try {
+			delete (globalThis as { __graftContentActive?: unknown }).__graftContentActive;
+			await import('../src/extension/content.ts');
+			const onWindowMessage = windowListeners.get('message')![0]!;
+
+			const makeMockPort = () => {
+				const posted: unknown[] = [];
+				let closed = false;
+				const port = {
+					onmessage: null as ((ev: { data: unknown }) => void) | null,
+					start: vi.fn(),
+					postMessage: vi.fn((m: unknown) => {
+						posted.push(m);
+					}),
+					close: vi.fn(() => {
+						closed = true;
+					}),
+				};
+				return { port, posted, isClosed: () => closed };
+			};
+
+			// 1. In-flight connect races with graft-bridge-revoked -> MUST reject with NotAllowedError & close port without registering
+			const racePort = makeMockPort();
+			onWindowMessage({
+				origin: 'https://notes.example',
+				source: mockWindow,
+				data: { __graftBridge: 'connect', namespace: 'focusNote' },
+				ports: [racePort.port],
+			});
+			runtimeOnMessageListener?.({ type: 'graft-bridge-revoked', namespace: 'focusNote' });
+			resolveConnectReply({ ok: true, value: { namespace: 'focusNote', methods: ['presence'] } });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(racePort.posted).toEqual([
+				{
+					__graftBridge: 'error',
+					name: 'NotAllowedError',
+					code: 'graft_not_allowed',
+					message: 'This bridge is no longer approved.',
+				},
+			]);
+			expect(racePort.isClosed()).toBe(true);
+
+			// 2. Clean connect -> non-JSON inputs and 14-level shared DAG bomb rejected BEFORE browser.runtime.sendMessage!
+			const livePort = makeMockPort();
+			onWindowMessage({
+				origin: 'https://notes.example',
+				source: mockWindow,
+				data: { __graftBridge: 'connect', namespace: 'focusNote' },
+				ports: [livePort.port],
+			});
+			resolveConnectReply({ ok: true, value: { namespace: 'focusNote', methods: ['echoOpen'] } });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(livePort.posted[0]).toEqual({ __graftBridge: 'connected', namespace: 'focusNote', methods: ['echoOpen'] });
+
+			sentMessages.length = 0;
+			livePort.posted.length = 0;
+
+			// 14-level shared-reference binary DAG (2^14 = 16,384 expanded nodes > 10,000 budget)
+			let dagNode: Record<string, unknown> = { leaf: 1 };
+			for (let i = 0; i < 14; i++) {
+				dagNode = { a: dagNode, b: dagNode };
+			}
+			expect(containsUndefinedOrCycle(dagNode)).toBe(true);
+
+			const badRelayInputs: unknown[] = [
+				{ value: [undefined] },
+				{ a: Number.NaN },
+				{ a: Number.POSITIVE_INFINITY },
+				{ a: Number.NEGATIVE_INFINITY },
+				{ d: new Date() },
+				dagNode,
+			];
+			for (const [idx, badInput] of badRelayInputs.entries()) {
+				livePort.port.onmessage?.({
+					data: { __graftBridge: 'call', id: idx + 1, method: 'echoOpen', input: badInput },
+				});
+			}
+			expect(sentMessages).toHaveLength(0);
+			expect(livePort.posted).toHaveLength(badRelayInputs.length);
+			for (const msg of livePort.posted) {
+				expect(msg).toMatchObject({ __graftBridge: 'error', name: 'DataError', code: 'graft_invalid_input' });
+			}
+
+			// Small shared sibling references and omitted input (normalized to {}) pass through to sendMessage
+			const shared = { k: 1 };
+			livePort.port.onmessage?.({
+				data: { __graftBridge: 'call', id: 100, method: 'echoOpen', input: { left: shared, right: shared } },
+			});
+			livePort.port.onmessage?.({
+				data: { __graftBridge: 'call', id: 101, method: 'echoOpen', input: undefined },
+			});
+			expect(sentMessages).toHaveLength(2);
+			expect(sentMessages[1]).toMatchObject({ type: 'bridge-call', method: 'echoOpen', input: {} });
+		} finally {
+			delete (globalThis as { __graftContentActive?: unknown }).__graftContentActive;
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('fromBundle guards missing mount and continues to later valid builds, and schema complexity traverses unevaluatedProperties/unevaluatedItems', async () => {
+		// 1. Prepending a matching-surface build missing `mount` before valid stale-tabs must not throw TypeError and must install the valid build
+		const badFirst = structuredClone(staleTabsBundle);
+		const brokenEntry = structuredClone(badFirst.builds[0]!);
+		delete (brokenEntry.build as unknown as Record<string, unknown>).mount;
+		badFirst.builds = [brokenEntry, badFirst.builds[0]!];
+		const res = await fromBundle(badFirst, chromeSurfaceJson, 'user');
+		expect(res.problems).toEqual([]);
+		expect(res.installed?.id).toBe(staleTabsBundle.spec.manifest.id);
+
+		// When only the missing-mount build exists, fromBundle returns validation problems instead of throwing
+		const onlyBroken = structuredClone(staleTabsBundle);
+		onlyBroken.builds = [brokenEntry];
+		const brokenRes = await fromBundle(onlyBroken, chromeSurfaceJson, 'user');
+		expect(brokenRes.installed).toBeUndefined();
+		expect(brokenRes.problems.length).toBeGreaterThan(0);
+
+		// 2. checkSchemaComplexity and checkSiteBuildBounds reject $ref and complexity bombs under unevaluatedProperties / unevaluatedItems
+		expect(checkSchemaComplexity({ type: 'object', unevaluatedProperties: { $ref: '#' } }, 'Input')).toContain('$ref');
+		expect(checkSchemaComplexity({ type: 'array', unevaluatedItems: { $ref: '#' } }, 'Output')).toContain('$ref');
+		const deepUneval: Record<string, unknown> = { type: 'object', unevaluatedProperties: { type: 'object' } };
+		let cur = deepUneval.unevaluatedProperties as Record<string, unknown>;
+		for (let i = 0; i < 15; i++) {
+			cur.unevaluatedProperties = { type: 'object' };
+			cur = cur.unevaluatedProperties as Record<string, unknown>;
+		}
+		expect(checkSchemaComplexity(deepUneval, 'Input')).toContain('depth');
+
+		const { bundle } = await makeVerifiedBridgeBundle({ namespace: 'unevalCheck' });
+		const badBuild = structuredClone(bundle.builds[0]!.build);
+		((badBuild.ui as unknown as { methods: Record<string, { input: unknown }> }).methods.presence!.input) = {
+			type: 'object',
+			unevaluatedProperties: { $ref: '#' },
+		};
+		expect(() => checkSiteBuildBounds(badBuild)).toThrow(/\$ref/);
 	});
 });

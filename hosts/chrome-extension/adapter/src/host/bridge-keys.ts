@@ -78,3 +78,91 @@ export function hasForbiddenProtoKey(value: unknown, maxDepth = 32, maxNodes = M
 	}
 	return false;
 }
+
+const MAX_JSON_WALK_DEPTH = 64;
+const MAX_JSON_WALK_NODES = 10_000;
+
+function isJsonPrimitive(value: unknown): boolean {
+	return (
+		value === null ||
+		typeof value === 'boolean' ||
+		typeof value === 'string' ||
+		(typeof value === 'number' && Number.isFinite(value))
+	);
+}
+
+/**
+ * Validates that a bridge input is a bounded JSON-compatible value graph before
+ * IPC serialization or execution: rejects `undefined`, `NaN`, `±Infinity`,
+ * `BigInt`, `symbol`, `function`, non-plain objects (`Date`, `Map`, `Set`,
+ * `TypedArray`, etc.), sparse array holes, cyclic references, excessive depth
+ * (`> maxDepth`), and expanded shared-reference DAGs exceeding `maxNodes`
+ * (while still allowing small non-cyclic shared sibling references).
+ */
+export function containsUndefinedOrCycle(
+	value: unknown,
+	maxDepth = MAX_JSON_WALK_DEPTH,
+	maxNodes = MAX_JSON_WALK_NODES,
+): boolean {
+	if (value === null || typeof value !== 'object') {
+		return !isJsonPrimitive(value);
+	}
+	const ancestors = new Set<object>();
+	const stack: Array<{ node: object; depth: number; exiting: boolean }> = [{ node: value, depth: 0, exiting: false }];
+	let visitedNodes = 1;
+	if (visitedNodes > maxNodes) {
+		return true;
+	}
+	while (stack.length > 0) {
+		const frame = stack.pop()!;
+		if (frame.exiting) {
+			ancestors.delete(frame.node);
+			continue;
+		}
+		const { node, depth } = frame;
+		if (depth > maxDepth) {
+			return true;
+		}
+		if (ancestors.has(node)) {
+			return true;
+		}
+		const isArray = Array.isArray(node);
+		if (!isArray && !isPlainObject(node)) {
+			return true;
+		}
+		ancestors.add(node);
+		stack.push({ node, depth, exiting: true });
+		if (isArray) {
+			if (node.length > maxNodes - visitedNodes) {
+				return true;
+			}
+			visitedNodes += node.length;
+			for (let i = node.length - 1; i >= 0; i--) {
+				if (!Object.hasOwn(node, i)) {
+					return true;
+				}
+				const item = node[i];
+				if (item !== null && typeof item === 'object') {
+					stack.push({ node: item, depth: depth + 1, exiting: false });
+				} else if (!isJsonPrimitive(item)) {
+					return true;
+				}
+			}
+		} else {
+			const keys = Object.keys(node);
+			if (keys.length > maxNodes - visitedNodes) {
+				return true;
+			}
+			visitedNodes += keys.length;
+			for (let i = keys.length - 1; i >= 0; i--) {
+				const prop = (node as Record<string, unknown>)[keys[i]!];
+				if (prop !== null && typeof prop === 'object') {
+					stack.push({ node: prop, depth: depth + 1, exiting: false });
+				} else if (!isJsonPrimitive(prop)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}

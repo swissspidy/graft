@@ -62,6 +62,7 @@ export { undoCall, undoOf, undoProblems, validateUndoCall, type Undo, type UndoC
 export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstalledTrigger, stateFor, triggerKey, unrunnable, type RunOptions, type TriggerState } from './runner.ts';
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
 export { listTabs, originScopedTabs, tabJson, tabsPerform, validateChromeInput, type OriginScopeOptions, type ReadingListAddResult, type Tab, type Tabs } from '../browser/tabs.ts';
+export { containsUndefinedOrCycle } from './bridge-keys.ts';
 export {
 	APP_PREFIX,
 	appCustomizationId,

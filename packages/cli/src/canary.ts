@@ -43,7 +43,7 @@ export async function canaryCommand(options: CanaryCommandOptions): Promise<Cana
 		...(model
 			? {
 					regenerate: async ({ spec, specHash, previous, checks, surface }: { spec: Spec; specHash: string; previous: Build; checks: Build['checks']; surface: Surface }) => {
-						const result = await compileSpec({ spec, specHash, surface, model, host: host.guide, format: host.formatForSpec?.(spec) ?? host.format, previous, checks });
+						const result = await compileSpec({ spec, specHash, surface, model, host: host.guideForSpec?.(spec) ?? host.guide, format: host.formatForSpec?.(spec) ?? host.format, previous, checks });
 						return result.ok ? result.build : undefined;
 					},
 				}

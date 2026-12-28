@@ -157,17 +157,34 @@ export const isExpression = (v: unknown): v is Expression =>
 	isTruncate(v) ||
 	isCoalesce(v);
 
-/** Visits every value (depth first, parents before children) with its JSON pointer. */
-export function walkValue(value: Value | undefined, path: string, visit: (value: Value, path: string) => void): void {
+/** Visits every value (depth first, parents before children) with its JSON pointer and loop scope. */
+export function walkValue(
+	value: Value | undefined,
+	path: string,
+	visit: (value: Value, path: string, context: { inLoop: boolean }) => void,
+	inLoop = false,
+): void {
 	if (value === undefined) {
 		return;
 	}
-	visit(value, path);
+	visit(value, path, { inLoop });
+	if (isFilter(value)) {
+		visit(value.$filter as unknown as Value, `${path}/$filter`, { inLoop });
+		walkValue(value.$filter[0], `${path}/$filter/0`, visit, inLoop);
+		walkValue(value.$filter[1], `${path}/$filter/1`, visit, true);
+		return;
+	}
+	if (isMap(value)) {
+		visit(value.$map as unknown as Value, `${path}/$map`, { inLoop });
+		walkValue(value.$map[0], `${path}/$map/0`, visit, inLoop);
+		walkValue(value.$map[1], `${path}/$map/1`, visit, true);
+		return;
+	}
 	if (Array.isArray(value)) {
-		value.forEach((item, i) => walkValue(item, `${path}/${i}`, visit));
+		value.forEach((item, i) => walkValue(item, `${path}/${i}`, visit, inLoop));
 	} else if (isRecord(value)) {
 		for (const [key, item] of Object.entries(value)) {
-			walkValue(item as Value, `${path}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, visit);
+			walkValue(item as Value, `${path}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, visit, inLoop);
 		}
 	}
 }

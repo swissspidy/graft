@@ -6,6 +6,7 @@ import {
 	appFrom,
 	appOriginOf,
 	checkJsonDepth,
+	checkSchemaComplexity,
 	cleanOfferText,
 	fnv1aHex,
 	isAppFrom,
@@ -335,103 +336,16 @@ function validateFieldList(fields: unknown, context: string): void {
 	}
 }
 
-const DISALLOWED_SCHEMA_REF_KEYS = ['$ref', '$dynamicRef', '$recursiveRef'] as const;
-const COMBINATOR_KEYS = ['anyOf', 'oneOf', 'allOf'] as const;
-const SCHEMA_MAP_KEYS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies'] as const;
-const SINGLE_SUBSCHEMA_KEYS = [
-	'items',
-	'additionalItems',
-	'additionalProperties',
-	'unevaluatedProperties',
-	'unevaluatedItems',
-	'contains',
-	'propertyNames',
-	'contentSchema',
-	'not',
-	'if',
-	'then',
-	'else',
-] as const;
-
 export function validateSchemaComplexity(schema: unknown, context: string): void {
-	let nodes = 0;
-	const walk = (node: unknown, depth: number, combinatorDepth: number): void => {
-		if (typeof node === 'boolean') {
-			if (depth > MAX_SCHEMA_DEPTH) {
-				throw new SiteSurfaceError('surface-invalid', `${context} exceeds the maximum schema nesting depth (${MAX_SCHEMA_DEPTH}).`);
-			}
-			nodes += 1;
-			if (nodes > MAX_SCHEMA_NODES) {
-				throw new SiteSurfaceError('surface-invalid', `${context} exceeds the ${MAX_SCHEMA_NODES}-node schema complexity limit.`);
-			}
-			return;
-		}
-		if (!isPlainObject(node)) {
-			return;
-		}
-		for (const refKey of DISALLOWED_SCHEMA_REF_KEYS) {
-			if (Object.hasOwn(node, refKey)) {
-				throw new SiteSurfaceError('surface-invalid', `${context} must not use "${refKey}" references.`);
-			}
-		}
-		nodes += 1;
-		if (nodes > MAX_SCHEMA_NODES) {
-			throw new SiteSurfaceError('surface-invalid', `${context} exceeds the ${MAX_SCHEMA_NODES}-node schema complexity limit.`);
-		}
-		if (depth > MAX_SCHEMA_DEPTH) {
-			throw new SiteSurfaceError('surface-invalid', `${context} exceeds the maximum schema nesting depth (${MAX_SCHEMA_DEPTH}).`);
-		}
-		for (const key of COMBINATOR_KEYS) {
-			const branches = node[key];
-			if (Array.isArray(branches)) {
-				if (branches.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
-					throw new SiteSurfaceError(
-						'surface-invalid',
-						`${context} "${key}" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-branch limit.`,
-					);
-				}
-				if (combinatorDepth + 1 > MAX_SCHEMA_COMBINATOR_DEPTH) {
-					throw new SiteSurfaceError(
-						'surface-invalid',
-						`${context} exceeds the maximum schema combinator nesting depth (${MAX_SCHEMA_COMBINATOR_DEPTH}).`,
-					);
-				}
-				for (const branch of branches) {
-					walk(branch, depth + 1, combinatorDepth + 1);
-				}
-			}
-		}
-		for (const key of SCHEMA_MAP_KEYS) {
-			const map = node[key];
-			if (isPlainObject(map)) {
-				for (const sub of Object.values(map)) {
-					walk(sub, depth + 1, combinatorDepth);
-				}
-			}
-		}
-		for (const key of SINGLE_SUBSCHEMA_KEYS) {
-			const sub = node[key];
-			if (isPlainObject(sub) || typeof sub === 'boolean') {
-				walk(sub, depth + 1, combinatorDepth);
-			} else if (Array.isArray(sub)) {
-				if (sub.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
-					throw new SiteSurfaceError('surface-invalid', `${context} "${key}" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-item limit.`);
-				}
-				for (const item of sub) {
-					walk(item, depth + 1, combinatorDepth);
-				}
-			}
-		}
-		if (Array.isArray(node.prefixItems)) {
-			if (node.prefixItems.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
-				throw new SiteSurfaceError('surface-invalid', `${context} "prefixItems" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-item limit.`);
-			}
-			for (const item of node.prefixItems) {
-				walk(item, depth + 1, combinatorDepth);
-			}
-		}
-	};
-	walk(schema, 0, 0);
+	const err = checkSchemaComplexity(schema, context, {
+		maxDepth: MAX_SCHEMA_DEPTH,
+		maxNodes: MAX_SCHEMA_NODES,
+		maxCombinatorDepth: MAX_SCHEMA_COMBINATOR_DEPTH,
+		maxCombinatorBranches: MAX_SCHEMA_COMBINATOR_BRANCHES,
+	});
+	if (err) {
+		throw new SiteSurfaceError('surface-invalid', err);
+	}
 }
 
 function validateBindingUndoShape(rawUndo: unknown, capName: string): void {

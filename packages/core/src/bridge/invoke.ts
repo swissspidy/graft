@@ -1,4 +1,4 @@
-import { evaluate, type EvalContext } from '../build/evaluate.ts';
+import { evaluate, MAX_EVAL_STEPS, type EvalBudget, type EvalContext } from '../build/evaluate.ts';
 import { UNSAFE_KEYS } from '../build/expressions.ts';
 import type { BridgeRuntime } from '../build/format.ts';
 import type { Build } from '../build/types.ts';
@@ -233,7 +233,49 @@ function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState
 	}
 }
 
-function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: number, state: WalkState): unknown {
+function flattenAllOfSchemas(
+	schemas: JsonSchema[],
+	state: WalkState,
+): { hasFalse: boolean; objects: Array<Record<string, unknown>> } {
+	const objects: Array<Record<string, unknown>> = [];
+	const seen = new Set<object>();
+	const stack: Array<{ schema: JsonSchema; depth: number }> = [];
+	for (let i = schemas.length - 1; i >= 0; i--) {
+		stack.push({ schema: schemas[i]!, depth: 0 });
+	}
+	while (stack.length > 0) {
+		const { schema, depth } = stack.pop()!;
+		if (state.remaining <= 0 || depth > MAX_WALK_DEPTH) {
+			state.invalid = true;
+			return { hasFalse: true, objects };
+		}
+		if (schema === false) {
+			return { hasFalse: true, objects };
+		}
+		if (schema === true || !isPlainRecord(schema)) {
+			continue;
+		}
+		if (seen.has(schema)) {
+			continue;
+		}
+		seen.add(schema);
+		state.remaining--;
+		if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+			const { allOf, ...rest } = schema;
+			if (Object.keys(rest).length > 0) {
+				objects.push(rest);
+			}
+			for (let i = allOf.length - 1; i >= 0; i--) {
+				stack.push({ schema: allOf[i] as JsonSchema, depth: depth + 1 });
+			}
+		} else {
+			objects.push(schema);
+		}
+	}
+	return { hasFalse: false, objects };
+}
+
+function projectToSchemasInternal(schemas: JsonSchema[], value: unknown, depth: number, state: WalkState): unknown {
 	if (state.remaining <= 0) {
 		state.invalid = true;
 		return null;
@@ -242,7 +284,8 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 		state.invalid = true;
 		return null;
 	}
-	if (schema === false) {
+	const { hasFalse, objects } = flattenAllOfSchemas(schemas, state);
+	if (hasFalse) {
 		state.remaining--;
 		if (value === null || typeof value !== 'object') {
 			if (!isJsonPrimitive(value)) {
@@ -254,7 +297,7 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 		state.invalid = true;
 		return null;
 	}
-	if (schema === true || !isPlainRecord(schema)) {
+	if (objects.length === 0) {
 		return stripUnsafeKeysInternal(value, depth, state);
 	}
 	if (value === null || typeof value !== 'object') {
@@ -272,12 +315,27 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 		return null;
 	}
 
-	const branches = Array.isArray(schema.anyOf)
-		? (schema.anyOf as JsonSchema[])
-		: Array.isArray(schema.oneOf)
-			? (schema.oneOf as JsonSchema[])
-			: undefined;
-	if (branches && branches.length > 0) {
+	// Resolve anyOf/oneOf while retaining every enclosing sibling and allOf schema constraint.
+	const branchOwnerIndex = objects.findIndex(
+		(s) => (Array.isArray(s.anyOf) && s.anyOf.length > 0) || (Array.isArray(s.oneOf) && s.oneOf.length > 0),
+	);
+	if (branchOwnerIndex !== -1) {
+		const ownerSchema = objects[branchOwnerIndex]!;
+		const combinatorKey = Array.isArray(ownerSchema.anyOf) && ownerSchema.anyOf.length > 0 ? 'anyOf' : 'oneOf';
+		const branches = ownerSchema[combinatorKey] as JsonSchema[];
+		const { [combinatorKey]: _removed, ...siblingSchema } = ownerSchema;
+		const remainingSchemas: JsonSchema[] = [];
+		for (let i = 0; i < objects.length; i++) {
+			if (i === branchOwnerIndex) {
+				if (Object.keys(siblingSchema).length > 0) {
+					remainingSchemas.push(siblingSchema);
+				}
+			} else {
+				remainingSchemas.push(objects[i]!);
+			}
+		}
+
+		let fallback: { candidate: unknown; invalid: boolean } | undefined;
 		for (const branch of branches) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
@@ -288,21 +346,31 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 				remaining: state.remaining - 1,
 				invalid: false,
 			};
-			const candidate = projectToSchemaInternal(branch, value, depth + 1, branchState);
+			const candidate = projectToSchemasInternal([...remainingSchemas, branch], value, depth + 1, branchState);
 			state.remaining = branchState.remaining;
 			try {
-				const check = compileSchema(branch);
-				if (check(candidate)) {
-					if (branchState.invalid) {
-						state.invalid = true;
+				if (compileSchema(branch)(candidate)) {
+					if (compileSchema(ownerSchema)(candidate)) {
+						if (branchState.invalid) {
+							state.invalid = true;
+						}
+						return candidate;
 					}
-					return candidate;
+					if (!fallback) {
+						fallback = { candidate, invalid: branchState.invalid };
+					}
 				}
 			} catch {
 				// Try next branch.
 			}
 		}
-		return stripUnsafeKeysInternal(value, depth, state);
+		if (fallback) {
+			if (fallback.invalid) {
+				state.invalid = true;
+			}
+			return fallback.candidate;
+		}
+		return projectToSchemasInternal(remainingSchemas, value, depth + 1, state);
 	}
 
 	state.remaining--;
@@ -313,8 +381,6 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 	state.ancestors.add(value);
 	try {
 		if (isArray) {
-			const prefixItems = Array.isArray(schema.prefixItems) ? (schema.prefixItems as JsonSchema[]) : undefined;
-			const itemSchema = schema.items as JsonSchema | undefined;
 			const out: unknown[] = [];
 			for (let i = 0; i < value.length; i++) {
 				if (state.remaining <= 0) {
@@ -328,10 +394,17 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 					continue;
 				}
 				const element = value[i];
-				if (prefixItems && i < prefixItems.length) {
-					out.push(projectToSchemaInternal(prefixItems[i]!, element, depth + 1, state));
-				} else if (itemSchema !== undefined && itemSchema !== false) {
-					out.push(projectToSchemaInternal(itemSchema, element, depth + 1, state));
+				const elemSchemas: JsonSchema[] = [];
+				for (const s of objects) {
+					const prefixItems = Array.isArray(s.prefixItems) ? (s.prefixItems as JsonSchema[]) : undefined;
+					if (prefixItems && i < prefixItems.length) {
+						elemSchemas.push(prefixItems[i]!);
+					} else if (s.items !== undefined && s.items !== false) {
+						elemSchemas.push(s.items as JsonSchema);
+					}
+				}
+				if (elemSchemas.length > 0) {
+					out.push(projectToSchemasInternal(elemSchemas, element, depth + 1, state));
 				} else {
 					out.push(stripUnsafeKeysInternal(element, depth + 1, state));
 				}
@@ -340,70 +413,73 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 		}
 
 		const record = value as Record<string, unknown>;
-		const properties = isPlainRecord(schema.properties) ? (schema.properties as Record<string, JsonSchema>) : undefined;
-		const additional = schema.additionalProperties as JsonSchema | undefined;
+		const propertySchemas = new Map<string, JsonSchema[]>();
+		let additionalForbidden = false;
+		let additionalExplicitTrue = false;
+		const additionalSchemas: JsonSchema[] = [];
 
-		if (!properties) {
-			if (additional === false) {
-				return {};
-			}
-			const out: Record<string, unknown> = {};
-			const useSchema = additional !== undefined && additional !== true && isPlainRecord(additional);
-			for (const key of Object.keys(record)) {
-				if (state.remaining <= 0) {
-					state.invalid = true;
-					break;
-				}
-				const propVal = record[key];
-				if (!UNSAFE_KEYS.has(key) && propVal !== undefined) {
-					out[key] = useSchema
-						? projectToSchemaInternal(additional, propVal, depth + 1, state)
-						: stripUnsafeKeysInternal(propVal, depth + 1, state);
-				} else {
-					state.remaining--;
+		for (const s of objects) {
+			if (isPlainRecord(s.properties)) {
+				for (const key of Object.keys(s.properties)) {
+					if (UNSAFE_KEYS.has(key)) {
+						continue;
+					}
+					let list = propertySchemas.get(key);
+					if (!list) {
+						list = [];
+						propertySchemas.set(key, list);
+					}
+					list.push((s.properties as Record<string, JsonSchema>)[key]!);
 				}
 			}
-			return out;
+			if (Object.hasOwn(s, 'additionalProperties')) {
+				const additional = s.additionalProperties as JsonSchema | undefined;
+				if (additional === false) {
+					additionalForbidden = true;
+				} else if (additional === true) {
+					additionalExplicitTrue = true;
+				} else if (isPlainRecord(additional)) {
+					additionalSchemas.push(additional);
+				}
+			}
 		}
 
 		const out: Record<string, unknown> = {};
-		for (const key of Object.keys(properties)) {
+		for (const [key, propSchemas] of propertySchemas.entries()) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
 				break;
 			}
-			if (UNSAFE_KEYS.has(key) || !Object.hasOwn(record, key) || !Object.prototype.propertyIsEnumerable.call(record, key)) {
+			if (!Object.hasOwn(record, key) || !Object.prototype.propertyIsEnumerable.call(record, key)) {
 				continue;
 			}
 			const propVal = record[key];
 			if (propVal !== undefined) {
-				out[key] = projectToSchemaInternal(properties[key]!, propVal, depth + 1, state);
+				out[key] = projectToSchemasInternal(propSchemas, propVal, depth + 1, state);
 			} else {
 				state.remaining--;
 			}
 		}
 
-		if (additional === true) {
+		// Omitted additionalProperties stays closed by default; preserve undeclared fields
+		// only when explicitly permitted by additionalProperties (true or schema) and not
+		// forbidden by any sibling/allOf schema.
+		if (!additionalForbidden && (additionalSchemas.length > 0 || additionalExplicitTrue)) {
 			for (const key of Object.keys(record)) {
 				if (state.remaining <= 0) {
 					state.invalid = true;
 					break;
 				}
-				if (!UNSAFE_KEYS.has(key) && !Object.hasOwn(properties, key) && record[key] !== undefined) {
-					out[key] = stripUnsafeKeysInternal(record[key], depth + 1, state);
-				} else if (!Object.hasOwn(properties, key)) {
-					state.remaining--;
+				if (propertySchemas.has(key)) {
+					continue;
 				}
-			}
-		} else if (additional !== undefined && additional !== false && isPlainRecord(additional)) {
-			for (const key of Object.keys(record)) {
-				if (state.remaining <= 0) {
-					state.invalid = true;
-					break;
-				}
-				if (!UNSAFE_KEYS.has(key) && !Object.hasOwn(properties, key) && record[key] !== undefined) {
-					out[key] = projectToSchemaInternal(additional, record[key], depth + 1, state);
-				} else if (!Object.hasOwn(properties, key)) {
+				const propVal = record[key];
+				if (!UNSAFE_KEYS.has(key) && propVal !== undefined) {
+					out[key] =
+						additionalSchemas.length > 0
+							? projectToSchemasInternal(additionalSchemas, propVal, depth + 1, state)
+							: stripUnsafeKeysInternal(propVal, depth + 1, state);
+				} else {
 					state.remaining--;
 				}
 			}
@@ -413,6 +489,10 @@ function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: numb
 	} finally {
 		state.ancestors.delete(value);
 	}
+}
+
+function projectToSchemaInternal(schema: JsonSchema, value: unknown, depth: number, state: WalkState): unknown {
+	return projectToSchemasInternal([schema], value, depth, state);
 }
 
 /**
@@ -512,6 +592,7 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 	}
 
 	const callResults: Record<string, unknown> = Object.create(null);
+	const budget: EvalBudget = { steps: 0, limit: MAX_EVAL_STEPS };
 	const evalCtx: EvalContext = {
 		data: runtime.data ?? {},
 		slot: runtime.slot ?? {},
@@ -519,6 +600,7 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 		now: runtime.now,
 		input: normalizedInput,
 		calls: callResults,
+		budget,
 	};
 
 	for (const step of methodDef.calls) {

@@ -595,5 +595,8 @@ export function migrateBridge(build: Build, migration: Migration): Build | undef
 		}
 		return { ...build, ui: { ...build.ui, methods: nextMethods } } as BridgeBuild;
 	}
+	if (migration.kind === 'slot') {
+		return build;
+	}
 	return undefined;
 }

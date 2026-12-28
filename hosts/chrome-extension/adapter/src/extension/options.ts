@@ -1129,6 +1129,32 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					'muted',
 				),
 			);
+			const stagedIsBridge = staged.slotId === 'page-bridge';
+			const slotChanged = Boolean(staged.slotId && staged.slotId !== item.slotId);
+			if (stagedIsBridge) {
+				const accessCopy = slotChanged
+					? `Access change: moves from ${item.slot} to ${staged.slot ?? 'Page bridge'}. Approving will expose declared methods directly to ${item.origin ?? 'this site'} on navigator.graft${staged.bridgeNamespace ? ` (${staged.bridgeNamespace})` : ''} over a browser-owned MessagePort.`
+					: staged.bridgeNamespace && staged.bridgeNamespace !== item.bridgeNamespace
+						? `Page bridge namespace changes from ${item.bridgeNamespace ?? 'bridge'} to ${staged.bridgeNamespace} on ${item.origin ?? 'this site'}.`
+						: `Exposes declared methods to ${item.origin ?? 'this site'} on navigator.graft${staged.bridgeNamespace ? ` (${staged.bridgeNamespace})` : ''} over a browser-owned MessagePort.`;
+				const accessNote = el('p', accessCopy, slotChanged ? 'offer-warning' : 'muted');
+				if (slotChanged) {
+					accessNote.setAttribute('role', 'note');
+				}
+				stagedBox.append(accessNote);
+				if (staged.bridgeMethods && staged.bridgeMethods.length > 0) {
+					stagedBox.append(el('h3', `Updated page bridge methods (${staged.bridgeNamespace ?? 'bridge'})`));
+					const stagedMethodList = el('ul');
+					staged.bridgeMethods.forEach((m) =>
+						stagedMethodList.append(el('li', m.description ? `${m.name}: ${m.description}` : m.name)),
+					);
+					stagedBox.append(stagedMethodList);
+				}
+			} else if (slotChanged) {
+				const accessNote = el('p', `Access change: moves from ${item.slot} to ${staged.slot ?? staged.slotId}.`, 'offer-warning');
+				accessNote.setAttribute('role', 'note');
+				stagedBox.append(accessNote);
+			}
 			const stagedPerms = el('ul');
 			staged.permissions.forEach((p) => stagedPerms.append(el('li', p.title)));
 			stagedBox.append(el('h3', 'Updated permissions'), stagedPerms);
@@ -1167,9 +1193,9 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					'Approve update',
 					`${domKey}/approve-staged`,
 					() => {
-						const hostOrigin = item.slotId === 'page-bridge' && item.needsHostPermission ? item.origin : undefined;
+						const hostOrigin = stagedIsBridge && staged.needsHostPermission ? item.origin : undefined;
 						const permReq = requestApprovalPermissionsInGesture(staged.missingOptionalPermissions, hostOrigin);
-						return permReq.then(async ({ granted, denied }) => {
+						return permReq.then(async ({ granted, denied, hostGranted }) => {
 							await send({
 								type: 'approve-staged',
 								id: item.id,
@@ -1180,6 +1206,8 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 							});
 							if (!granted && denied.length > 0) {
 								showToast(`Update approved, but optional browser permission(s) (${denied.join(', ')}) were not granted.`, 'error');
+							} else if (hostOrigin && !hostGranted) {
+								showToast(`Update approved, but site permission for ${hostOrigin} was not granted yet.`, 'error');
 							}
 						});
 					},

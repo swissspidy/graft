@@ -31,6 +31,7 @@ import { CHROME, browserModel } from '../browser/surface.ts';
 import { originScopedTabs, putStorageEntry, tabJson, tabsPerform, validateChromeInput, validateStorageKey } from '../browser/tabs.ts';
 import { browserA2UIFormat, chromeA2UIFormat, chromeBridgeFormat, extensionFormatForBuild } from '../host/a2ui.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
+import { containsUndefinedOrCycle } from '../host/bridge-keys.ts';
 import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { describersFor } from '../host/describe.ts';
 import {
@@ -50,6 +51,7 @@ import {
 	type Installed,
 	type Mount,
 	type PageContext,
+	type Perform,
 	type PreviousApproved,
 	type SiteOfferRef,
 	type StagedPromotionApproval,
@@ -293,7 +295,15 @@ function filterGuardSnapshot(raw: GuardSnapshot | undefined, predicate: (key: st
 }
 
 function matchesGuardKeyPrefix(key: string, prefix: string): boolean {
-	return key.startsWith(prefix) && !key.slice(prefix.length).includes(':');
+	if (!key.startsWith(prefix)) {
+		return false;
+	}
+	const suffix = key.slice(prefix.length);
+	if (suffix.startsWith('method:')) {
+		const method = suffix.slice('method:'.length);
+		return method.length > 0 && !method.includes(':');
+	}
+	return suffix.length > 0 && !suffix.includes(':');
 }
 
 function ensureGuardsHydrated(): Promise<void> {
@@ -1282,13 +1292,99 @@ browser.runtime.onInstalled.addListener(() => {
 	ready = installPackaged();
 });
 
-browser.permissions?.onRemoved?.addListener?.(() => {
+async function notifyRevokedBridgeOriginPatterns(removedOrigins: string[]): Promise<void> {
+	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
+		return;
+	}
+	const patterns = new Set(removedOrigins);
+	if (patterns.size === 0) {
+		return;
+	}
+	try {
+		const tabs = await browser.tabs.query({});
+		for (const tab of tabs) {
+			if (typeof tab.id !== 'number' || !isWebUrl(tab.url)) {
+				continue;
+			}
+			const origin = parseWebOrigin(tab.url);
+			if (!origin) {
+				continue;
+			}
+			let pattern: string;
+			try {
+				pattern = originPermissionPattern(origin);
+			} catch {
+				continue;
+			}
+			if (!patterns.has(pattern)) {
+				continue;
+			}
+			void Promise.resolve(browser.tabs.sendMessage(tab.id, { type: 'graft-bridge-revoked' })).catch(() => {});
+		}
+	} catch {
+		// Ignore query errors in restricted environments.
+	}
+}
+
+async function handlePermissionsAdded(added?: chrome.permissions.Permissions): Promise<void> {
+	await syncDynamicContentScripts();
+	const addedOrigins = Array.isArray(added?.origins) ? new Set(added.origins) : undefined;
+	if (added !== undefined && (!addedOrigins || addedOrigins.size === 0)) {
+		return;
+	}
+	const [policy, localSafe, surface] = await Promise.all([readManagedPolicy(), read('safeMode', false), browserSurface()]);
+	if (policy.disableSiteOffers || policy.safeMode || localSafe || !surface) {
+		return;
+	}
+	const [localPool, incPool] = await Promise.all([localStored(), incognitoStored()]);
+	const injectApprovedBridges = async (pool: Record<string, Installed>, incognito: boolean): Promise<void> => {
+		const injectedOrigins = new Set<string>();
+		for (const installed of Object.values(pool)) {
+			if (
+				!installed ||
+				installed.grant === null ||
+				installed.build.mount?.slot !== 'page-bridge' ||
+				!chromeBridgeFormat.handles(installed.build)
+			) {
+				continue;
+			}
+			const origin = siteOriginOf(installed);
+			if (!origin || !isTrustworthyOrigin(origin) || injectedOrigins.has(origin)) {
+				continue;
+			}
+			let pattern: string;
+			try {
+				pattern = originPermissionPattern(origin);
+			} catch {
+				continue;
+			}
+			if (addedOrigins && !addedOrigins.has(pattern)) {
+				continue;
+			}
+			if (!(await hasOriginPermission(origin))) {
+				continue;
+			}
+			if ((await unservable(installed, surface)) !== undefined) {
+				continue;
+			}
+			injectedOrigins.add(origin);
+			await injectBridgeIntoOriginTabs(origin, incognito);
+		}
+	};
+	await injectApprovedBridges(localPool, false);
+	await injectApprovedBridges(incPool, true);
+}
+
+browser.permissions?.onRemoved?.addListener?.((removed) => {
 	void syncDynamicContentScripts().catch(() => {});
 	void notifyOriginTabsMountsChanged().catch(() => {});
+	if (Array.isArray(removed?.origins) && removed.origins.length > 0) {
+		void notifyRevokedBridgeOriginPatterns(removed.origins).catch(() => {});
+	}
 });
 
-browser.permissions?.onAdded?.addListener?.(() => {
-	void syncDynamicContentScripts().catch(() => {});
+browser.permissions?.onAdded?.addListener?.((added) => {
+	void handlePermissionsAdded(added).catch(() => {});
 });
 
 const appSurfaces = async () => (await loadPackaged()).surfaces.filter((surface) => surface.host === HOST);
@@ -1905,6 +2001,9 @@ async function resolveApprovedBridges(
 	if (!surface) {
 		return { surface: (await loadPackaged()).surfaces[0]!, entries: [] };
 	}
+	if (!(await hasOriginPermission(origin))) {
+		return { surface, entries: [] };
+	}
 	const pool = incognito ? await incognitoStored() : await localStored();
 	const entries: Array<{ installed: Installed; build: BridgeBuild; namespace: string }> = [];
 	for (const installed of Object.values(pool)) {
@@ -1924,6 +2023,53 @@ async function resolveApprovedBridges(
 		entries.push({ installed, build: installed.build, namespace });
 	}
 	return { surface, entries };
+}
+
+async function assertBridgeAuthorizedInLock(
+	tx: StateLockContext,
+	origin: string,
+	isIncognito: boolean,
+	expectedId: string,
+	expectedNamespace: string,
+	expectedSpecHash: string,
+	expectedBuildHash: string,
+	surface: Surface,
+): Promise<Installed> {
+	const policy = await readManagedPolicy();
+	if (policy.disableSiteOffers) {
+		throw new BridgeError('NotAllowedError', 'graft_policy_disabled', POLICY_SITE_OFFERS_REASON);
+	}
+	const localSafe = await tx.readLocal('safeMode', false);
+	if (policy.safeMode || localSafe) {
+		throw new BridgeError('NotAllowedError', 'graft_safe_mode', SAFE_MODE_REASON);
+	}
+	if (!(await hasOriginPermission(origin))) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Bridge "${expectedNamespace}" is not approved for this origin.`);
+	}
+	let current: Installed | undefined;
+	if (isIncognito) {
+		const raw = await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {});
+		current = Object.hasOwn(raw, expectedId) ? raw[expectedId] : undefined;
+	} else {
+		const [raw, sessionGrants] = await Promise.all([
+			tx.readLocal<Record<string, Installed>>('customizations', {}),
+			tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
+		]);
+		current = Object.hasOwn(raw, expectedId) && raw[expectedId] ? hydrateInstalled(raw[expectedId]!, sessionGrants) : undefined;
+	}
+	if (
+		!current ||
+		current.grant === null ||
+		current.specHash !== expectedSpecHash ||
+		(current.verification.build ?? '') !== expectedBuildHash ||
+		siteOriginOf(current) !== origin ||
+		bridgeNamespaceOf(current) !== expectedNamespace ||
+		!isBridgeBuild(current.build) ||
+		(await unservable(current, surface)) !== undefined
+	) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Bridge "${expectedNamespace}" is not approved for this origin.`);
+	}
+	return current;
 }
 
 async function bridgeList(origin: string, incognito: boolean): Promise<BridgeNamespaceInfo[]> {
@@ -1971,97 +2117,6 @@ async function bridgeConnect(origin: string, incognito: boolean, rawNamespace: u
 	};
 }
 
-const MAX_BRIDGE_WALK_DEPTH = 64;
-const MAX_BRIDGE_WALK_NODES = 10_000;
-
-function isPlainObject(value: object): boolean {
-	const proto = Object.getPrototypeOf(value);
-	if (proto !== Object.prototype && proto !== null) {
-		return false;
-	}
-	if (ArrayBuffer.isView(value)) {
-		return false;
-	}
-	try {
-		return Object.prototype.toString.call(value) === '[object Object]';
-	} catch {
-		return false;
-	}
-}
-
-function isJsonPrimitive(value: unknown): boolean {
-	return (
-		value === null ||
-		typeof value === 'boolean' ||
-		typeof value === 'string' ||
-		(typeof value === 'number' && Number.isFinite(value))
-	);
-}
-
-function containsUndefinedOrCycle(value: unknown, maxDepth = MAX_BRIDGE_WALK_DEPTH, maxNodes = MAX_BRIDGE_WALK_NODES): boolean {
-	if (value === null || typeof value !== 'object') {
-		return !isJsonPrimitive(value);
-	}
-	const ancestors = new Set<object>();
-	const stack: Array<{ node: object; depth: number; exiting: boolean }> = [{ node: value, depth: 0, exiting: false }];
-	let visitedNodes = 1;
-	if (visitedNodes > maxNodes) {
-		return true;
-	}
-	while (stack.length > 0) {
-		const frame = stack.pop()!;
-		if (frame.exiting) {
-			ancestors.delete(frame.node);
-			continue;
-		}
-		const { node, depth } = frame;
-		if (depth > maxDepth) {
-			return true;
-		}
-		if (ancestors.has(node)) {
-			return true;
-		}
-		const isArray = Array.isArray(node);
-		if (!isArray && !isPlainObject(node)) {
-			return true;
-		}
-		ancestors.add(node);
-		stack.push({ node, depth, exiting: true });
-		if (isArray) {
-			if (node.length > maxNodes - visitedNodes) {
-				return true;
-			}
-			visitedNodes += node.length;
-			for (let i = node.length - 1; i >= 0; i--) {
-				if (!Object.hasOwn(node, i)) {
-					return true;
-				}
-				const item = node[i];
-				if (item !== null && typeof item === 'object') {
-					stack.push({ node: item, depth: depth + 1, exiting: false });
-				} else if (!isJsonPrimitive(item)) {
-					return true;
-				}
-			}
-		} else {
-			const keys = Object.keys(node);
-			if (keys.length > maxNodes - visitedNodes) {
-				return true;
-			}
-			visitedNodes += keys.length;
-			for (let i = keys.length - 1; i >= 0; i--) {
-				const prop = (node as Record<string, unknown>)[keys[i]!];
-				if (prop !== null && typeof prop === 'object') {
-					stack.push({ node: prop, depth: depth + 1, exiting: false });
-				} else if (!isJsonPrimitive(prop)) {
-					return true;
-				}
-			}
-		}
-	}
-	return false;
-}
-
 async function bridgeCall(
 	origin: string,
 	tabCtx: TabContext,
@@ -2083,6 +2138,8 @@ async function bridgeCall(
 		throw new BridgeError('DataError', 'graft_invalid_input', 'Invalid bridge method name.');
 	}
 	const { installed, build, namespace } = match;
+	const expectedSpecHash = installed.specHash;
+	const expectedBuildHash = installed.verification.build ?? '';
 	if (!Object.hasOwn(build.ui.methods, rawMethod)) {
 		throw new BridgeError('DataError', 'graft_unknown_method', `Unknown bridge method "${rawMethod}".`);
 	}
@@ -2113,6 +2170,20 @@ async function bridgeCall(
 	const onCall = recorder(installed, surface, source, origin, tabCtx);
 	const primaryCapability = methodDef.calls[0]?.call ?? `bridge:${namespace}.${rawMethod}`;
 
+	const assertStillAuthorized = () =>
+		withStateLock((tx) =>
+			assertBridgeAuthorizedInLock(
+				tx,
+				origin,
+				isIncognito,
+				installed.id,
+				namespace,
+				expectedSpecHash,
+				expectedBuildHash,
+				surface,
+			),
+		);
+
 	// Enforce method-level guards ONCE before capability execution (zero double-charging in invoke()).
 	// Check effective unconditional user-activation requirement BEFORE charging cooldown/rateLimit.
 	const unconditionalActivatedStep = methodDef.calls.find(
@@ -2141,10 +2212,38 @@ async function bridgeCall(
 		await persistGuardState(effectiveIncognito);
 	}
 
+	const basePerform = tabsPerform(tabsFor(installed, tabCtx));
+	const livePerform: Perform = async (name, cap, val, signal, meta) => {
+		const dispatched = await withStateLock(async (tx) => {
+			await assertBridgeAuthorizedInLock(
+				tx,
+				origin,
+				isIncognito,
+				installed.id,
+				namespace,
+				expectedSpecHash,
+				expectedBuildHash,
+				surface,
+			);
+			// Start the capability call synchronously inside the state lock (wrapped in a
+			// non-thenable object so the lock releases immediately while preventing revocation
+			// or Safe Mode writes from interleaving between live authorization and dispatch).
+			let op: Promise<unknown>;
+			try {
+				op = Promise.resolve(basePerform(name, cap, val, signal, meta));
+			} catch (syncError) {
+				op = Promise.reject(syncError);
+			}
+			op.catch(() => {});
+			return { op };
+		});
+		return dispatched.op;
+	};
+
 	const callGateway = gatewayCall(
 		installed,
 		surface,
-		tabsPerform(tabsFor(installed, tabCtx)),
+		livePerform,
 		{ onCall },
 		{
 			readOnly: false,
@@ -2161,7 +2260,10 @@ async function bridgeCall(
 	let output: unknown;
 	try {
 		output = await chromeBridgeFormat.invoke!(build, rawMethod, normalizedInput, {
-			call: (capability, stepInput) => callGateway(capability, stepInput),
+			call: async (capability, stepInput) => {
+				await assertStillAuthorized();
+				return callGateway(capability, stepInput);
+			},
 			surface,
 			userActivated,
 		});
@@ -2180,6 +2282,9 @@ async function bridgeCall(
 		}
 		throw new BridgeError(bridgeErrorNameForCode(code), code, safeMessage);
 	}
+
+	// Recheck live authorization right before returning protected results to the page.
+	await assertStillAuthorized();
 
 	if (hasForbiddenProtoKey(output)) {
 		throw new BridgeError('OperationError', 'graft_invalid_output', `Output of bridge method "${rawMethod}" contains a forbidden property.`);
@@ -4417,6 +4522,16 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 				localSessionGrants,
 				Boolean(installed.incognito),
 			);
+			const stagedSlotId = installed.staged.build.mount.slot;
+			const stagedSlot = stagedSurface?.slots[stagedSlotId]?.title ?? stagedSlotId;
+			const stagedIsPageBridge = stagedSlotId === 'page-bridge' && chromeBridgeFormat.handles(installed.staged.build);
+			const stagedBridgeNamespace = bridgeNamespaceOf({ build: installed.staged.build });
+			const stagedBridgeMethods = isBridgeBuild(installed.staged.build)
+				? Object.entries(installed.staged.build.ui.methods)
+						.filter(([name]) => isSafeRecordKey(name))
+						.map(([name, m]) => ({ name, description: typeof m.description === 'string' ? m.description : '' }))
+				: undefined;
+			const stagedNeedsHostPermission = Boolean(stagedIsPageBridge && origin && !(await hasOriginPermission(origin)));
 			stagedInfo = {
 				title: installed.staged.title,
 				specHash: installed.staged.specHash,
@@ -4424,6 +4539,11 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 				buildSource: installed.staged.buildSource,
 				reason: installed.staged.reason,
 				stagedAt: installed.staged.stagedAt,
+				slot: stagedSlot,
+				slotId: stagedSlotId,
+				...(stagedBridgeNamespace ? { bridgeNamespace: stagedBridgeNamespace } : {}),
+				...(stagedBridgeMethods && stagedBridgeMethods.length > 0 ? { bridgeMethods: stagedBridgeMethods } : {}),
+				...(stagedNeedsHostPermission ? { needsHostPermission: true } : {}),
 				permissions: installed.staged.manifest.permissions.map((scope) => ({
 					scope,
 					title: (stagedSurface && Object.hasOwn(stagedSurface.scopes, scope) ? stagedSurface.scopes[scope]?.title : undefined) ?? scope,
@@ -5943,6 +6063,8 @@ async function approveStaged(message: Extract<OptionsMessage, { type: 'approve-s
 		}
 		if (nextBridgeNs && (await hasOriginPermission(origin))) {
 			await injectBridgeIntoOriginTabs(origin, incognito);
+		} else if (prevBridgeNs && !nextBridgeNs) {
+			await maybeRevokeUnusedOriginPermission(origin);
 		}
 	}
 	return null;

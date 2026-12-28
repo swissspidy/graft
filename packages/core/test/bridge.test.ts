@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	applyMigrations,
 	auditChecks,
 	BRIDGE_CATALOG_ID,
 	BRIDGE_PROTOCOL,
@@ -21,8 +22,10 @@ import {
 	isBridgeBuild,
 	isVacuousCheck,
 	MAX_EVAL_ARRAY_LENGTH,
+	MAX_EVAL_STEPS,
 	migrateBridge,
 	projectToSchema,
+	SandboxCallError,
 	slotPropsUsedBridge,
 	UNSAFE_KEYS,
 	validateBuild,
@@ -1484,5 +1487,485 @@ describe('Verifier invoke steps, expectations, describeCheck, and compileSpec', 
 		expect(compiled.build?.ui.protocol).toBe(BRIDGE_PROTOCOL);
 		expect(compiled.verification?.passed).toBe(true);
 		expect(compiled.checkAudit).toBeUndefined();
+	});
+
+	it('applies sibling constraints with anyOf/oneOf, keeps omitted additionalProperties closed by default, and projects through allOf', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const makeMethodBuild = async (outputSchema: Record<string, unknown>): Promise<BridgeBuild> => {
+			const localSpecSource = `---
+graft: 1
+id: projection-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: Projection test
+  namespace: projTest
+permissions:
+  - tabs:read
+---
+
+# Projection test
+
+## Acceptance criteria
+
+- Projects output cleanly {#proj}
+`;
+			const specHash = await hashSpec(localSpecSource);
+			const b: BridgeBuild = {
+				graft: 1,
+				spec: { id: 'projection-test', hash: specHash },
+				surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+				mount: { slot: 'page-bridge', title: 'Projection test', namespace: 'projTest' },
+				ui: {
+					protocol: BRIDGE_PROTOCOL,
+					catalogId: BRIDGE_CATALOG_ID,
+					methods: {
+						read: {
+							input: { type: 'object', properties: {}, additionalProperties: false },
+							output: outputSchema,
+							calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+							return: { $call: 'res' },
+						},
+					},
+				},
+				events: {},
+				data: {},
+				checks: [{ criterion: 'proj', steps: [{ invoke: 'read', input: {} }], expect: [{ returnedExcludesKeys: ['url'] }] }],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			};
+			b.refs = extractRefs(b, surface, bridgeFormat);
+			return b;
+		};
+		const runtime = {
+			call: async () => ({ keep: 'yes', url: 'private' }),
+			surface,
+			userActivated: true,
+		};
+
+		// 1. anyOf with sibling properties (additionalProperties omitted) strips undeclared url
+		const anyOfOmittedSchema = {
+			type: 'object',
+			properties: { keep: { type: 'string' } },
+			required: ['keep'],
+			anyOf: [{ required: ['keep'] }],
+		};
+		expect(projectToSchema(anyOfOmittedSchema, { keep: 'yes', url: 'private' })).toEqual({ keep: 'yes' });
+		const anyOfOmittedBuild = await makeMethodBuild(anyOfOmittedSchema);
+		expect((await validateBuild(anyOfOmittedBuild, surface, { format: bridgeFormat })).ok).toBe(true);
+		expect(await bridgeFormat.invoke!(anyOfOmittedBuild, 'read', {}, runtime)).toEqual({ keep: 'yes' });
+
+		// 2. anyOf with sibling properties and additionalProperties: false redacts url instead of refusing
+		const anyOfClosedSchema = {
+			...anyOfOmittedSchema,
+			additionalProperties: false,
+		};
+		expect(projectToSchema(anyOfClosedSchema, { keep: 'yes', url: 'private' })).toEqual({ keep: 'yes' });
+		const anyOfClosedBuild = await makeMethodBuild(anyOfClosedSchema);
+		expect(await bridgeFormat.invoke!(anyOfClosedBuild, 'read', {}, runtime)).toEqual({ keep: 'yes' });
+
+		// 3. oneOf with enclosing sibling properties combines both and strips undeclared url
+		const oneOfSiblingSchema = {
+			type: 'object',
+			properties: { keep: { type: 'string' } },
+			required: ['keep'],
+			oneOf: [
+				{ properties: { extraA: { type: 'string' } }, required: ['extraA'] },
+				{ properties: { extraB: { type: 'number' } }, required: ['extraB'] },
+			],
+		};
+		expect(projectToSchema(oneOfSiblingSchema, { keep: 'yes', extraB: 7, url: 'private' })).toEqual({ keep: 'yes', extraB: 7 });
+
+		// 4. Omitted additionalProperties without properties is closed by default (matches properties: {})
+		const bareObjectSchema = { type: 'object' };
+		expect(projectToSchema(bareObjectSchema, { keep: 'yes', url: 'private' })).toEqual({});
+		const bareObjectBuild = await makeMethodBuild(bareObjectSchema);
+		expect(await bridgeFormat.invoke!(bareObjectBuild, 'read', {}, runtime)).toEqual({});
+
+		// Explicit additionalProperties: true still preserves safe fields
+		const openObjectSchema = { type: 'object', additionalProperties: true };
+		expect(projectToSchema(openObjectSchema, { keep: 'yes', url: 'private' })).toEqual({ keep: 'yes', url: 'private' });
+		// Explicit additionalProperties schema projects nested fields
+		const typedAdditionalSchema = {
+			type: 'object',
+			additionalProperties: { type: 'object', properties: { ok: { type: 'boolean' } } },
+		};
+		expect(projectToSchema(typedAdditionalSchema, { item: { ok: true, secret: 'drop' } })).toEqual({ item: { ok: true } });
+
+		// 5. allOf subschema properties and additionalProperties: false are applied during projection
+		const allOfSchema = {
+			allOf: [
+				{
+					type: 'object',
+					properties: { keep: { type: 'string' } },
+					required: ['keep'],
+					additionalProperties: false,
+				},
+			],
+		};
+		expect(projectToSchema(allOfSchema, { keep: 'yes', url: 'private' })).toEqual({ keep: 'yes' });
+		const allOfBuild = await makeMethodBuild(allOfSchema);
+		expect((await validateBuild(allOfBuild, surface, { format: bridgeFormat })).ok).toBe(true);
+		expect(await bridgeFormat.invoke!(allOfBuild, 'read', {}, runtime)).toEqual({ keep: 'yes' });
+	});
+
+	it('preserves the build and earlier migrations when core handles a slot rename', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+
+		// Unrelated slot rename paired with a capability rename must keep the build and capability rename intact
+		const migrated = applyMigrations(
+			build,
+			[
+				{ op: 'rename', kind: 'capability', from: 'tabs.list', to: 'tabs.fetch' },
+				{ op: 'rename', kind: 'slot', from: 'other-slot', to: 'other-slot-v2' },
+			],
+			bridgeFormat,
+		) as BridgeBuild | undefined;
+		expect(migrated).toBeDefined();
+		expect(migrated!.mount.slot).toBe('page-bridge');
+		expect(migrated!.ui.methods.presence!.calls[0]!.call).toBe('tabs.fetch');
+
+		// Matching slot rename also succeeds and keeps core's updated mount.slot
+		const movedSlot = applyMigrations(
+			build,
+			[{ op: 'rename', kind: 'slot', from: 'page-bridge', to: 'page-bridge-v2' }],
+			bridgeFormat,
+		) as BridgeBuild | undefined;
+		expect(movedSlot).toBeDefined();
+		expect(movedSlot!.mount.slot).toBe('page-bridge-v2');
+	});
+
+	it('enforces one shared evaluation step budget across nested $map/$count while keeping single 500-item pipelines passing', async () => {
+		const twenty = Array.from({ length: 20 }, (_, i) => ({ id: i }));
+		// 3-level nested $count/$map over 20 items = 20^3 = 8,000 leaf evaluations (> MAX_EVAL_STEPS = 10,000)
+		const nestedBomb = {
+			$count: {
+				$map: [
+					{ $input: 'items' },
+					{
+						$count: {
+							$map: [
+								{ $input: 'items' },
+								{
+									$count: {
+										$map: [{ $input: 'items' }, 1],
+									},
+								},
+							],
+						},
+					},
+				],
+			},
+		};
+		const tStart = performance.now();
+		expect(() => evaluate(nestedBomb, { ...baseCtx, input: { items: twenty } })).toThrow(RangeError);
+		expect(performance.now() - tStart).toBeLessThan(100);
+		expect(MAX_EVAL_STEPS).toBe(10_000);
+
+		// Same bomb inside invokeBridge refuses rapidly with RangeError
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.bomb = {
+			input: { type: 'object', properties: { items: { type: 'array', items: { type: 'object', additionalProperties: true } } }, required: ['items'], additionalProperties: false },
+			output: { type: 'integer' },
+			calls: [],
+			return: nestedBomb,
+		};
+		await expect(bridgeFormat.invoke!(build, 'bomb', { items: twenty }, { call: async () => null, surface, userActivated: true })).rejects.toThrow(RangeError);
+
+		// Single 500-item pipeline still passes cleanly within the shared budget
+		const fiveHundred = Array.from({ length: MAX_EVAL_ARRAY_LENGTH }, (_, i) => ({ n: i, title: `Item ${i}` }));
+		const mapped = evaluate(
+			{
+				count: { $count: { $call: 'arr' } },
+				filtered: { $count: { $filter: [{ $call: 'arr' }, { $gte: [{ $item: 'n' }, 250] }] } },
+				titles: { $map: [{ $call: 'arr' }, { $truncate: [{ $item: 'title' }, 20] }] },
+			},
+			{ ...baseCtx, calls: { arr: fiveHundred } },
+		) as { count: number; filtered: number; titles: string[] };
+		expect(mapped.count).toBe(500);
+		expect(mapped.filtered).toBe(250);
+		expect(mapped.titles).toHaveLength(500);
+	});
+
+	it('allows $item inside data-source $map/$filter loops while still rejecting $item outside loops and $input/$call outside bridge methods', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const a2uiLikeFormat: BuildFormat = {
+			name: 'StubUI',
+			host: surface.host,
+			handles: (b) => Boolean(b && typeof b === 'object' && (b as Build).ui?.protocol === 'stub/1.0'),
+			validate: () => [],
+			refs: () => ({ capabilities: [], scopes: [], catalog: {} }),
+			snapshot: () => ({ texts: [], tables: [], actions: [] }),
+			migrate: (b) => b,
+			slotPropsUsed: () => [],
+		};
+		const makeUiBuild = (dataInput: Record<string, unknown>): Build => {
+			const b: Build = {
+				graft: 1,
+				spec: { id: 'ui-loop', hash: 'sha256:0000000000000000000000000000000000000000000000000000000000000000' },
+				surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+				mount: { slot: 'page-bridge', title: 'UI', namespace: 'uiLoop' },
+				ui: { protocol: 'stub/1.0', catalogId: 'stub:ui' },
+				events: {},
+				data: {
+					tabs: {
+						call: 'tabs.list',
+						input: dataInput as Build['data'][string]['input'],
+					},
+				},
+				checks: [],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			};
+			b.refs = extractRefs(b, surface, a2uiLikeFormat);
+			return b;
+		};
+
+		// Valid $item inside $map and $filter in a data-source input
+		const validLoopBuild = makeUiBuild({
+			ids: { $map: [[{ id: 1 }, { id: 2 }], { $item: 'id' }] },
+			filtered: { $filter: [[{ id: 1 }, { id: 2 }], { $eq: [{ $item: 'id' }, 1] }] },
+		});
+		const validRes = await validateBuild(validLoopBuild, surface, { format: a2uiLikeFormat });
+		expect(validRes.diagnostics.some((d) => d.code === 'build-bridge-expr-outside-bridge')).toBe(false);
+
+		// $item outside a loop in a data-source input is rejected
+		const outsideItemBuild = makeUiBuild({ bad: { $item: 'id' } });
+		const outsideRes = await validateBuild(outsideItemBuild, surface, { format: a2uiLikeFormat });
+		expect(outsideRes.diagnostics.some((d) => d.code === 'build-bridge-expr-outside-bridge')).toBe(true);
+
+		// $item inside the list argument (index 0) of $map (outside loop body) is rejected
+		const listArgItemBuild = makeUiBuild({ bad: { $map: [{ $item: 'id' }, 1] } });
+		const listArgRes = await validateBuild(listArgItemBuild, surface, { format: a2uiLikeFormat });
+		expect(listArgRes.diagnostics.some((d) => d.code === 'build-bridge-expr-outside-bridge')).toBe(true);
+
+		// $input and $call inside a data-source loop are STILL rejected
+		const inputInLoopBuild = makeUiBuild({ bad: { $map: [[{ id: 1 }], { $input: 'x' }] } });
+		const inputRes = await validateBuild(inputInLoopBuild, surface, { format: a2uiLikeFormat });
+		expect(inputRes.diagnostics.some((d) => d.code === 'build-bridge-expr-outside-bridge')).toBe(true);
+	});
+
+	it('exempts only refusals matching invokeRefused method and code in verifyBuild', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build, spec } = await makeValidBridgeBuild(surface);
+		const secondCheck = build.checks[1]!;
+		build.checks = [
+			{
+				criterion: 'presence-safe',
+				steps: [
+					{ invoke: 'presence', input: {} },
+					{ invoke: 'presence', input: {} },
+				],
+				expect: [{ invokeRefused: 'presence', code: 'graft_cooldown' }],
+			},
+			secondCheck,
+		];
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		// Step 1 fails with unrelated host_unavailable, step 2 hits graft_cooldown -> check MUST FAIL
+		let callCount = 0;
+		const failingSandbox: Sandbox = {
+			reset: async () => {},
+			seed: async () => ({ users: { you: ['member'] } }),
+			scopes: async () => ({ 'tabs:read': true, 'ai:read': true }),
+			slotInstances: async () => [{}],
+			call: async () => {
+				callCount += 1;
+				throw new SandboxCallError('host_unavailable', 'Upstream backend down');
+			},
+			assert: async () => ({ ok: true, actual: null }),
+		};
+		const failedReport = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: failingSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(callCount).toBe(1);
+		expect(failedReport.passed).toBe(false);
+		expect(failedReport.results[0]?.failures.some((f) => f.includes('Step 1') && f.includes('Upstream backend down'))).toBe(true);
+
+		// Step 1 succeeds and step 2 hits graft_cooldown -> check PASSES
+		const passingSandbox: Sandbox = {
+			...failingSandbox,
+			call: async () => ({ tabs: [{ id: 1, title: 'Ok', url: 'https://x.example', active: true }] }),
+		};
+		const passedReport = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: passingSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(passedReport.passed).toBe(true);
+
+		// invokeRefused without a code still matches any refusal of that method
+		const noCodeBuild = structuredClone(build);
+		noCodeBuild.checks = [
+			{
+				criterion: 'presence-safe',
+				steps: [{ invoke: 'presence', input: {} }],
+				expect: [{ invokeRefused: 'presence' }],
+			},
+			secondCheck,
+		];
+		const noCodeReport = await verifyBuild({
+			build: noCodeBuild,
+			spec,
+			surface,
+			sandbox: failingSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(noCodeReport.passed).toBe(true);
+	});
+
+	it('keeps verifier concurrency slot held until timed-out sandbox call settles, and releases immediately on sync throw', async () => {
+		const rawSurface: Surface = {
+			...testSurfaceBase,
+			capabilities: {
+				...testSurfaceBase.capabilities,
+				'slow.read': {
+					kind: 'read',
+					description: 'Slow read',
+					scopes: ['tabs:read'],
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+					guards: { maxConcurrency: 1, timeoutMs: 15 },
+				},
+			},
+		};
+		const surface: Surface = { ...rawSurface, hash: await hashSurface(rawSurface) };
+		const concSpecSource = `---
+graft: 1
+id: concurrency-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: Concurrency test
+  namespace: concTest
+permissions:
+  - tabs:read
+---
+
+# Concurrency test
+
+## Acceptance criteria
+
+- Concurrency slot stays occupied after timeout until call settles {#conc}
+`;
+		const spec = validateSpec(concSpecSource, { surface }).spec!;
+		const specHash = await hashSpec(concSpecSource);
+		const build: BridgeBuild = {
+			graft: 1,
+			spec: { id: 'concurrency-test', hash: specHash },
+			surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'page-bridge', title: 'Concurrency test', namespace: 'concTest' },
+			ui: {
+				protocol: BRIDGE_PROTOCOL,
+				catalogId: BRIDGE_CATALOG_ID,
+				methods: {
+					read: {
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+						calls: [{ as: 'r', call: 'slow.read', input: {} }],
+						return: { ok: { $call: 'r.ok' } },
+					},
+				},
+			},
+			events: {},
+			data: {},
+			checks: [
+				{
+					criterion: 'conc',
+					steps: [
+						{ invoke: 'read', input: {} },
+						{ invoke: 'read', input: {} },
+					],
+					expect: [
+						{ invokeRefused: 'read', code: 'graft_timeout' },
+						{ invokeRefused: 'read', code: 'graft_concurrency_limit' },
+					],
+				},
+			],
+			refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test' },
+		};
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		let inFlight = 0;
+		let maxConcurrent = 0;
+		let totalCalls = 0;
+		let releaseFirst!: () => void;
+		const slowSandbox: Sandbox = {
+			reset: async () => {},
+			seed: async () => ({ users: { you: ['member'] } }),
+			scopes: async () => ({ 'tabs:read': true }),
+			slotInstances: async () => [{}],
+			call: () => {
+				totalCalls += 1;
+				inFlight += 1;
+				maxConcurrent = Math.max(maxConcurrent, inFlight);
+				return new Promise((resolve) => {
+					releaseFirst = () => {
+						inFlight -= 1;
+						resolve({ ok: true });
+					};
+				});
+			},
+			assert: async () => ({ ok: true, actual: null }),
+		};
+
+		const report = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: slowSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(report.passed).toBe(true);
+		expect(totalCalls).toBe(1);
+		expect(maxConcurrent).toBe(1);
+		releaseFirst();
+
+		// Synchronous throw inside sandbox.call releases the slot immediately so step 2 runs
+		let syncStep = 0;
+		const syncThrowBuild = structuredClone(build);
+		syncThrowBuild.checks = [
+			{
+				criterion: 'conc',
+				steps: [
+					{ invoke: 'read', input: {} },
+					{ invoke: 'read', input: {} },
+				],
+				expect: [{ invokeRefused: 'read', code: 'host_boom' }, { returned: { ok: true } }],
+			},
+		];
+		const syncSandbox: Sandbox = {
+			...slowSandbox,
+			call: () => {
+				syncStep += 1;
+				if (syncStep === 1) {
+					throw new SandboxCallError('host_boom', 'Sync failure');
+				}
+				return Promise.resolve({ ok: true });
+			},
+		};
+		const syncReport = await verifyBuild({
+			build: syncThrowBuild,
+			spec,
+			surface,
+			sandbox: syncSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(syncReport.passed).toBe(true);
+		expect(syncStep).toBe(2);
 	});
 });

@@ -1351,26 +1351,54 @@ export function buildCacheKey(specHash: string, surfaceHash: string, version: st
 
 const TRIGGER_ID_RE = /^[a-z][a-z0-9-]{0,40}$/;
 
+export interface SchemaComplexityLimits {
+	maxDepth?: number;
+	maxNodes?: number;
+	maxCombinatorDepth?: number;
+	maxCombinatorBranches?: number;
+}
+
 const MAX_UNTRUSTED_SCHEMA_DEPTH = 12;
 const MAX_UNTRUSTED_SCHEMA_NODES = 200;
 const MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH = 4;
 const MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES = 10;
 const DISALLOWED_UNTRUSTED_SCHEMA_REFS = ['$ref', '$dynamicRef', '$recursiveRef'] as const;
 const UNTRUSTED_COMBINATORS = ['anyOf', 'oneOf', 'allOf'] as const;
-const UNTRUSTED_SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const;
-const UNTRUSTED_SINGLE_SUBSCHEMAS = ['additionalProperties', 'items', 'propertyNames', 'contains', 'not', 'if', 'then', 'else'] as const;
+const UNTRUSTED_SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies'] as const;
+const UNTRUSTED_SINGLE_SUBSCHEMAS = [
+	'items',
+	'additionalItems',
+	'additionalProperties',
+	'unevaluatedProperties',
+	'unevaluatedItems',
+	'contains',
+	'propertyNames',
+	'contentSchema',
+	'not',
+	'if',
+	'then',
+	'else',
+] as const;
 
 /** Bounded complexity check for untrusted JSON Schemas (returns an error message string, or undefined when valid). */
-export function checkSchemaComplexity(schema: unknown, context: string): string | undefined {
+export function checkSchemaComplexity(
+	schema: unknown,
+	context: string,
+	limits: SchemaComplexityLimits = {},
+): string | undefined {
+	const maxDepth = limits.maxDepth ?? MAX_UNTRUSTED_SCHEMA_DEPTH;
+	const maxNodes = limits.maxNodes ?? MAX_UNTRUSTED_SCHEMA_NODES;
+	const maxCombinatorDepth = limits.maxCombinatorDepth ?? MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH;
+	const maxCombinatorBranches = limits.maxCombinatorBranches ?? MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES;
 	let nodes = 0;
 	const walk = (node: unknown, depth: number, combinatorDepth: number): string | undefined => {
 		if (typeof node === 'boolean') {
-			if (depth > MAX_UNTRUSTED_SCHEMA_DEPTH) {
-				return `${context} exceeds the maximum schema nesting depth (${MAX_UNTRUSTED_SCHEMA_DEPTH}).`;
+			if (depth > maxDepth) {
+				return `${context} exceeds the maximum schema nesting depth (${maxDepth}).`;
 			}
 			nodes += 1;
-			if (nodes > MAX_UNTRUSTED_SCHEMA_NODES) {
-				return `${context} exceeds the ${MAX_UNTRUSTED_SCHEMA_NODES}-node schema complexity limit.`;
+			if (nodes > maxNodes) {
+				return `${context} exceeds the ${maxNodes}-node schema complexity limit.`;
 			}
 			return undefined;
 		}
@@ -1384,20 +1412,20 @@ export function checkSchemaComplexity(schema: unknown, context: string): string 
 			}
 		}
 		nodes += 1;
-		if (nodes > MAX_UNTRUSTED_SCHEMA_NODES) {
-			return `${context} exceeds the ${MAX_UNTRUSTED_SCHEMA_NODES}-node schema complexity limit.`;
+		if (nodes > maxNodes) {
+			return `${context} exceeds the ${maxNodes}-node schema complexity limit.`;
 		}
-		if (depth > MAX_UNTRUSTED_SCHEMA_DEPTH) {
-			return `${context} exceeds the maximum schema nesting depth (${MAX_UNTRUSTED_SCHEMA_DEPTH}).`;
+		if (depth > maxDepth) {
+			return `${context} exceeds the maximum schema nesting depth (${maxDepth}).`;
 		}
 		for (const key of UNTRUSTED_COMBINATORS) {
 			const branches = rec[key];
 			if (Array.isArray(branches)) {
-				if (branches.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
-					return `${context} "${key}" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-branch limit.`;
+				if (branches.length > maxCombinatorBranches) {
+					return `${context} "${key}" exceeds the ${maxCombinatorBranches}-branch limit.`;
 				}
-				if (combinatorDepth + 1 > MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH) {
-					return `${context} exceeds the maximum schema combinator nesting depth (${MAX_UNTRUSTED_SCHEMA_COMBINATOR_DEPTH}).`;
+				if (combinatorDepth + 1 > maxCombinatorDepth) {
+					return `${context} exceeds the maximum schema combinator nesting depth (${maxCombinatorDepth}).`;
 				}
 				for (const branch of branches) {
 					const err = walk(branch, depth + 1, combinatorDepth + 1);
@@ -1426,8 +1454,8 @@ export function checkSchemaComplexity(schema: unknown, context: string): string 
 					return err;
 				}
 			} else if (Array.isArray(sub)) {
-				if (sub.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
-					return `${context} "${key}" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-item limit.`;
+				if (sub.length > maxCombinatorBranches) {
+					return `${context} "${key}" exceeds the ${maxCombinatorBranches}-item limit.`;
 				}
 				for (const item of sub) {
 					const err = walk(item, depth + 1, combinatorDepth);
@@ -1438,8 +1466,8 @@ export function checkSchemaComplexity(schema: unknown, context: string): string 
 			}
 		}
 		if (Array.isArray(rec.prefixItems)) {
-			if (rec.prefixItems.length > MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES) {
-				return `${context} "prefixItems" exceeds the ${MAX_UNTRUSTED_SCHEMA_COMBINATOR_BRANCHES}-item limit.`;
+			if (rec.prefixItems.length > maxCombinatorBranches) {
+				return `${context} "prefixItems" exceeds the ${maxCombinatorBranches}-item limit.`;
 			}
 			for (const item of rec.prefixItems) {
 				const err = walk(item, depth + 1, combinatorDepth);

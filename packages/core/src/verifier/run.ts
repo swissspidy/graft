@@ -170,14 +170,34 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		if (refusal) {
 			throw new GuardError(refusal.code, refusal.message, refusal.retryAfterMs);
 		}
-		try {
-			return await enforceCeilings(() => sandbox.call(viewer, capability, input), {
-				timeoutMs: declared.guards?.timeoutMs,
-				maxOutputBytes: declared.guards?.maxOutputBytes,
-			});
-		} finally {
-			if (declared.guards?.maxConcurrency !== undefined) {
+		const tracked = declared.guards?.maxConcurrency !== undefined;
+		let started = false;
+		let released = false;
+		const releaseOnce = () => {
+			if (tracked && !released) {
+				released = true;
 				guards.releaseConcurrency(guardKey);
+			}
+		};
+		try {
+			return await enforceCeilings(
+				() => {
+					const promise = Promise.resolve(sandbox.call(viewer, capability, input));
+					started = true;
+					// Release only when the underlying sandbox call settles (not on timeout),
+					// using .then(releaseOnce, releaseOnce) so post-timeout rejections never
+					// create unhandled rejections.
+					promise.then(releaseOnce, releaseOnce);
+					return promise;
+				},
+				{
+					timeoutMs: declared.guards?.timeoutMs,
+					maxOutputBytes: declared.guards?.maxOutputBytes,
+				},
+			);
+		} finally {
+			if (!started) {
+				releaseOnce();
 			}
 		}
 	};
@@ -404,17 +424,17 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		view = reload ? await render() : view.map((item) => (item === instance ? snap({ slot: item.slot, data, entered: nextEntered }) : item));
 	}
 
-	const assertedRefusedMethods = new Set(
-		check.expect
-			.filter((e) => Object.hasOwn(e, 'invokeRefused') && typeof e.invokeRefused === 'string')
-			.map((e) => e.invokeRefused as string),
-	);
+	const refusalExpectations = check.expect.filter((e) => Object.hasOwn(e, 'invokeRefused') && typeof e.invokeRefused === 'string');
+	const isAssertedRefusal = (inv: InvokeRecord): boolean =>
+		refusalExpectations.some(
+			(e) => e.invokeRefused === inv.method && (typeof e.code !== 'string' || e.code === inv.refused?.code),
+		);
 	const expectsInvokeReturn = check.expect.some(
 		(e) => Object.hasOwn(e, 'returned') || Object.hasOwn(e, 'returnedMatches') || Object.hasOwn(e, 'returnedExcludesKeys'),
 	);
 	const latestInvocation = invocations.at(-1);
 	for (const inv of invocations) {
-		if (!inv.refused || assertedRefusedMethods.has(inv.method)) {
+		if (!inv.refused || isAssertedRefusal(inv)) {
 			continue;
 		}
 		if (expectsInvokeReturn && inv === latestInvocation) {

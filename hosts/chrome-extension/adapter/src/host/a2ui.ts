@@ -28,10 +28,48 @@ export const browserA2UIFormat = createA2UIFormat(browserA2UI);
 /** The same catalog on the browser's own surface (`host: chrome`), drawn in the side panel. */
 export const chromeA2UI: A2UIFormatHost = { ...browserA2UI, host: 'chrome' };
 
-export const chromeA2UIFormat = createA2UIFormat(chromeA2UI);
+const baseChromeA2UIFormat = createA2UIFormat(chromeA2UI);
+
+export const chromeA2UIFormat: UiFormat = {
+	...baseChromeA2UIFormat,
+	validate(build, surface, spec) {
+		const diagnostics = baseChromeA2UIFormat.validate(build, surface, spec);
+		if (build.mount?.slot === 'page-bridge') {
+			return [
+				...diagnostics,
+				{
+					severity: 'error',
+					code: 'build-bridge-slot',
+					path: '/mount/slot',
+					message: 'A build targeting "page-bridge" must use the graft-bridge/1.0 format.',
+				},
+			];
+		}
+		return diagnostics;
+	},
+};
+
+const baseChromeBridgeFormat = createBridgeFormat({ host: chromeA2UI.host });
 
 /** Declarative non-UI bridge format (`graft-bridge/1.0`) for `host: chrome` `page-bridge` builds. */
-export const chromeBridgeFormat: BuildFormat = createBridgeFormat({ host: chromeA2UI.host });
+export const chromeBridgeFormat: BuildFormat = {
+	...baseChromeBridgeFormat,
+	validate(build, surface, spec) {
+		const diagnostics = baseChromeBridgeFormat.validate(build, surface, spec);
+		if (build.mount?.slot !== 'page-bridge') {
+			return [
+				...diagnostics,
+				{
+					severity: 'error',
+					code: 'build-bridge-slot',
+					path: '/mount/slot',
+					message: 'A graft-bridge/1.0 build on chrome may only mount in "page-bridge".',
+				},
+			];
+		}
+		return diagnostics;
+	},
+};
 
 /** The A2UI format for either extension host (`chrome` or `browser`). */
 export const extensionA2UIFormat = (host: string): UiFormat => (host === chromeA2UI.host ? chromeA2UIFormat : browserA2UIFormat);
