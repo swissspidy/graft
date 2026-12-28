@@ -87,12 +87,36 @@ describe('CLI extract and build --audit', () => {
 		expect(String(err.mock.calls.at(-1)?.[0])).toContain('--audit requires --spec');
 	});
 
-	it('runs check-strength audit via checkBuildFile with audit: true', async () => {
+	it('runs check-strength audit via checkBuildFile with audit: true and skips auditing schema-invalid builds', async () => {
 		const clean = await checkBuildFile(reviewBuild, { surface: wpSurface, spec: reviewSpec, audit: true });
 		expect(clean.ok).toBe(true);
 
 		const missingSpec = await checkBuildFile(reviewBuild, { surface: wpSurface, audit: true });
 		expect(missingSpec.ok).toBe(false);
 		expect(missingSpec.diagnostics.some((d) => d.code === 'build-audit-requires-spec')).toBe(true);
+
+		// A build failing schema validation (e.g. missing check.expect) must return build-schema diagnostics without crashing in auditChecks.
+		const dir = await mkdtemp(join(tmpdir(), 'graft-audit-invalid-'));
+		dirs.push(dir);
+		const invalidBuild = JSON.parse(await readFile(reviewBuild, 'utf8')) as { checks: Array<Record<string, unknown>> };
+		delete invalidBuild.checks[0]!.expect;
+		const invalidFile = join(dir, 'invalid.json');
+		await writeFile(invalidFile, JSON.stringify(invalidBuild));
+
+		const invalidResult = await checkBuildFile(invalidFile, { surface: wpSurface, spec: reviewSpec, audit: true });
+		expect(invalidResult.ok).toBe(false);
+		expect(invalidResult.diagnostics.some((d) => d.code === 'build-schema')).toBe(true);
+	});
+
+	it('includes surface gaps and state contracts in formatted output when extraction fails', () => {
+		const formatted = formatExtractResult({
+			ok: false,
+			errors: ['Model returned an empty spec.'],
+			gaps: [{ behavior: 'Outbound Slack webhook', reason: 'Outside the WordPress surface.' }],
+			stateContracts: [{ kind: 'meta', name: '_slack_sent', format: 'boolean' }],
+		});
+		expect(formatted).toContain('Could not extract a valid spec');
+		expect(formatted).toContain('Outbound Slack webhook');
+		expect(formatted).toContain('[meta] _slack_sent');
 	});
 });

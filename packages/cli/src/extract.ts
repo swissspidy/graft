@@ -44,24 +44,25 @@ export async function extractFile(file: string, options: ExtractCommandOptions):
 
 /** Formats an extraction result for plain-text terminal output. */
 export function formatExtractResult(result: ExtractSpecResult, out?: string): string {
-	if (!result.ok) {
-		return ['✖ Could not extract a valid spec:', ...result.errors.map((e) => `  - ${e}`)].join('\n');
-	}
 	const lines: string[] = [];
-	if (out) {
+	if (!result.ok) {
+		lines.push('✖ Could not extract a valid spec:', ...result.errors.map((e) => `  - ${e}`));
+	} else if (out) {
 		lines.push(`✔ Extracted "${result.parsed.manifest.id}" to ${out}`);
 	} else {
 		lines.push(result.spec);
 	}
-	if (result.stateContracts.length > 0) {
+	const stateContracts = result.stateContracts ?? [];
+	if (stateContracts.length > 0) {
 		lines.push('', 'State contracts to preserve:');
-		for (const contract of result.stateContracts) {
+		for (const contract of stateContracts) {
 			lines.push(`  - [${contract.kind}] ${contract.name}: ${contract.format}`);
 		}
 	}
-	if (result.gaps.length > 0) {
+	const gaps = result.gaps ?? [];
+	if (gaps.length > 0) {
 		lines.push('', 'Behaviors outside the target surface (omitted):');
-		for (const gap of result.gaps) {
+		for (const gap of gaps) {
 			lines.push(`  - ${gap.behavior} — ${gap.reason}`);
 		}
 	}

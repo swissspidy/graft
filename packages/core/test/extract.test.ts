@@ -149,4 +149,46 @@ describe('extractSpec', () => {
 			expect(result.gaps).toHaveLength(1);
 		}
 	});
+
+	it('retries when gap or stateContract metadata has blank fields instead of dropping them silently', async () => {
+		const model = scripted([
+			{
+				spec: validSpec,
+				gaps: [{ behavior: 'Slack ping', reason: '' }],
+				stateContracts: [{ kind: 'status', name: '_item_status', format: '   ' }],
+			},
+			{
+				spec: validSpec,
+				gaps: [{ behavior: 'Slack ping', reason: 'No outbound HTTP capability.' }],
+				stateContracts: [{ kind: 'status', name: '_item_status', format: 'open | done' }],
+			},
+		]);
+		const result = await extractSpec({ code: legacyPhp, surface, model, maxAttempts: 2 });
+		expect(result.ok).toBe(true);
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[1]!.prompt).toContain('gaps[0]');
+		expect(model.requests[1]!.prompt).toContain('stateContracts[0]');
+		if (result.ok) {
+			expect(result.gaps).toHaveLength(1);
+			expect(result.stateContracts).toHaveLength(1);
+		}
+	});
+
+	it('clears stale candidate spec when a subsequent retry returns an empty spec', async () => {
+		const badSpec = validSpec.replace('items:read', 'bogus:read');
+		const model = scripted([
+			{ spec: badSpec, gaps: [], stateContracts: [] },
+			{
+				spec: '',
+				gaps: [{ behavior: 'Direct SQL migration', reason: 'Outside host surface.' }],
+				stateContracts: [],
+			},
+		]);
+		const result = await extractSpec({ code: legacyPhp, surface, model, maxAttempts: 2 });
+		expect(result.ok).toBe(false);
+		if (!result.ok) {
+			expect(result.spec).toBeUndefined();
+			expect(result.gaps).toEqual([{ behavior: 'Direct SQL migration', reason: 'Outside host surface.' }]);
+		}
+	});
 });

@@ -152,41 +152,49 @@ function extractPrompt(options: ExtractSpecOptions, feedback: string[]): string 
 	return parts.join('\n\n');
 }
 
-function normalizeGaps(raw: unknown): SurfaceGap[] {
+function parseGaps(raw: unknown): { value: SurfaceGap[]; problems: string[] } {
 	if (!Array.isArray(raw)) {
-		return [];
+		return { value: [], problems: ['"gaps" must be an array.'] };
 	}
-	const gaps: SurfaceGap[] = [];
-	for (const item of raw) {
+	const value: SurfaceGap[] = [];
+	const problems: string[] = [];
+	raw.forEach((item, index) => {
 		if (!item || typeof item !== 'object') {
-			continue;
+			problems.push(`gaps[${index}] must be an object with non-empty "behavior" and "reason".`);
+			return;
 		}
 		const behavior = typeof (item as { behavior?: unknown }).behavior === 'string' ? (item as { behavior: string }).behavior.trim() : '';
 		const reason = typeof (item as { reason?: unknown }).reason === 'string' ? (item as { reason: string }).reason.trim() : '';
-		if (behavior && reason) {
-			gaps.push({ behavior, reason });
+		if (!behavior || !reason) {
+			problems.push(`gaps[${index}] must include non-empty "behavior" and "reason".`);
+			return;
 		}
-	}
-	return gaps;
+		value.push({ behavior, reason });
+	});
+	return { value, problems };
 }
 
-function normalizeStateContracts(raw: unknown): StateContract[] {
+function parseStateContracts(raw: unknown): { value: StateContract[]; problems: string[] } {
 	if (!Array.isArray(raw)) {
-		return [];
+		return { value: [], problems: ['"stateContracts" must be an array.'] };
 	}
-	const contracts: StateContract[] = [];
-	for (const item of raw) {
+	const value: StateContract[] = [];
+	const problems: string[] = [];
+	raw.forEach((item, index) => {
 		if (!item || typeof item !== 'object') {
-			continue;
+			problems.push(`stateContracts[${index}] must be an object with non-empty "kind", "name", and "format".`);
+			return;
 		}
 		const kind = typeof (item as { kind?: unknown }).kind === 'string' ? (item as { kind: string }).kind.trim() : '';
 		const name = typeof (item as { name?: unknown }).name === 'string' ? (item as { name: string }).name.trim() : '';
 		const format = typeof (item as { format?: unknown }).format === 'string' ? (item as { format: string }).format.trim() : '';
-		if (kind && name && format) {
-			contracts.push({ kind, name, format });
+		if (!kind || !name || !format) {
+			problems.push(`stateContracts[${index}] must include non-empty "kind", "name", and "format".`);
+			return;
 		}
-	}
-	return contracts;
+		value.push({ kind, name, format });
+	});
+	return { value, problems };
 }
 
 /**
@@ -219,33 +227,36 @@ export async function extractSpec(options: ExtractSpecOptions): Promise<ExtractS
 		lastModel = response.model;
 		const output = response.output as { spec?: unknown; gaps?: unknown; stateContracts?: unknown } | null;
 		const specText = typeof output?.spec === 'string' ? output.spec.trim() : '';
-		const gaps = normalizeGaps(output?.gaps);
-		const stateContracts = normalizeStateContracts(output?.stateContracts);
-		lastGaps = gaps;
-		lastContracts = stateContracts;
+		const parsedGaps = parseGaps(output?.gaps);
+		const parsedContracts = parseStateContracts(output?.stateContracts);
+		const metadataProblems = [...parsedGaps.problems, ...parsedContracts.problems];
+		// Keep spec and metadata from the same attempt so failures never mix fields across retries.
+		lastSpec = specText || undefined;
+		lastGaps = parsedGaps.value;
+		lastContracts = parsedContracts.value;
 
 		if (!specText) {
-			lastErrors = ['Model returned an empty spec.'];
+			lastErrors = ['Model returned an empty spec.', ...metadataProblems];
 			feedback = lastErrors;
 			continue;
 		}
-		lastSpec = specText;
 
 		const validation = validateSpec(specText, { surface: options.surface });
 		const errors = validation.diagnostics.filter((d) => d.severity === 'error').map((d) => `${d.path ?? ''}: ${d.message}`.replace(/^:\s*/, ''));
-		if (validation.ok && validation.spec) {
+		if (validation.ok && validation.spec && metadataProblems.length === 0) {
 			return {
 				ok: true,
 				spec: specText,
 				parsed: validation.spec,
-				gaps,
-				stateContracts,
+				gaps: parsedGaps.value,
+				stateContracts: parsedContracts.value,
 				model: response.model,
 			};
 		}
 
-		// Surface parse/validation diagnostics back to the model for the next attempt.
-		lastErrors = errors.length > 0 ? errors : parseSpec(specText).diagnostics.map((d) => d.message);
+		// Surface parse/validation/metadata diagnostics back to the model for the next attempt.
+		const specErrors = validation.ok ? [] : errors.length > 0 ? errors : parseSpec(specText).diagnostics.map((d) => d.message);
+		lastErrors = [...specErrors, ...metadataProblems];
 		feedback = lastErrors;
 	}
 

@@ -119,6 +119,37 @@ describe('diffSnapshots', () => {
 		expect(changes[0]?.kind).toBe('cells-changed');
 		expect(changes[0]?.detail).toContain('"done" -> "archived"');
 	});
+
+	it('detects when an available action moves from one row to another', () => {
+		const rowAFirst = snapshot({
+			tables: [
+				{
+					columns: ['Title'],
+					rows: [
+						{ label: 'Row A', record: { title: 'Row A' }, actions: [{ id: 'close', label: 'Close', available: true }] },
+						{ label: 'Row B', record: { title: 'Row B' }, actions: [] },
+					],
+				},
+			],
+		});
+		const rowBFirst = snapshot({
+			tables: [
+				{
+					columns: ['Title'],
+					rows: [
+						{ label: 'Row A', record: { title: 'Row A' }, actions: [] },
+						{ label: 'Row B', record: { title: 'Row B' }, actions: [{ id: 'close', label: 'Close', available: true }] },
+					],
+				},
+			],
+		});
+
+		const changes = diffSnapshots([rowAFirst], [rowBFirst]);
+		expect(changes).toHaveLength(1);
+		expect(changes[0]?.kind).toBe('actions-changed');
+		expect(changes[0]?.detail).toContain('Row A');
+		expect(changes[0]?.detail).toContain('Row B');
+	});
 });
 
 describe('verifyBuild captureSnapshots and differential upgrade oracle', () => {

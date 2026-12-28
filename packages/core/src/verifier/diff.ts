@@ -1,6 +1,6 @@
 import { canonicalJson } from '../surface/hash.ts';
 import type { Verification } from './run.ts';
-import { allActions, type Snapshot, type SnapshotRow } from './snapshot.ts';
+import type { Snapshot, SnapshotAction, SnapshotRow } from './snapshot.ts';
 
 export type SnapshotChangeKind =
 	| 'instance-count-changed'
@@ -40,14 +40,57 @@ function list(items: readonly string[]): string {
 	return items.length === 0 ? '(none)' : items.map((item) => `"${item}"`).join(', ');
 }
 
-function actionKeys(snapshot: Snapshot): string[] {
-	return [
-		...new Set(
-			allActions(snapshot)
-				.filter((action) => action.available)
-				.map((action) => (action.label && action.label !== action.id ? `${action.id} (${action.label})` : action.id)),
-		),
-	].sort();
+function formatAction(action: SnapshotAction): string {
+	return action.label && action.label !== action.id ? `${action.id} (${action.label})` : action.id;
+}
+
+/**
+ * Lists every available action with its row/table location and multiplicity so
+ * moving an action from one row to another (or losing a duplicate row action)
+ * is reported as drift.
+ */
+function actionEntries(snapshot: Snapshot): string[] {
+	const entries: string[] = [];
+	for (const action of snapshot.actions) {
+		if (action.available) {
+			entries.push(formatAction(action));
+		}
+	}
+	for (const [t, table] of snapshot.tables.entries()) {
+		const scope = table.zone ? `in "${table.zone}"` : snapshot.tables.length > 1 ? `in table ${t + 1}` : '';
+		for (const row of table.rows) {
+			for (const action of row.actions) {
+				if (action.available) {
+					const target = scope ? `"${row.label}" ${scope}` : `"${row.label}"`;
+					entries.push(`${formatAction(action)} on ${target}`);
+				}
+			}
+		}
+	}
+	return entries.sort();
+}
+
+function multisetDiff(before: readonly string[], after: readonly string[]): { added: string[]; removed: string[] } {
+	const counts = new Map<string, number>();
+	for (const item of before) {
+		counts.set(item, (counts.get(item) ?? 0) + 1);
+	}
+	const added: string[] = [];
+	for (const item of after) {
+		const remaining = counts.get(item) ?? 0;
+		if (remaining > 0) {
+			counts.set(item, remaining - 1);
+		} else {
+			added.push(item);
+		}
+	}
+	const removed: string[] = [];
+	for (const [item, remaining] of counts) {
+		for (let i = 0; i < remaining; i++) {
+			removed.push(item);
+		}
+	}
+	return { added, removed };
 }
 
 function inputEntries(snapshot: Snapshot): Map<string, string> {
@@ -163,11 +206,10 @@ export function diffSnapshots(before: Snapshot[], after: Snapshot[]): SnapshotCh
 			}
 		}
 
-		const beforeActions = actionKeys(prev);
-		const afterActions = actionKeys(next);
+		const beforeActions = actionEntries(prev);
+		const afterActions = actionEntries(next);
 		if (canonicalJson(beforeActions) !== canonicalJson(afterActions)) {
-			const added = afterActions.filter((a) => !beforeActions.includes(a));
-			const removed = beforeActions.filter((a) => !afterActions.includes(a));
+			const { added, removed } = multisetDiff(beforeActions, afterActions);
 			const parts = [
 				...(added.length > 0 ? [`added ${list(added)}`] : []),
 				...(removed.length > 0 ? [`removed ${list(removed)}`] : []),

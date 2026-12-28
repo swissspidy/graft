@@ -85,7 +85,7 @@ export async function checkBuildFile(file: string, options: BuildCommandOptions)
 				message: 'Pass --spec alongside --audit so check strength can be audited against the spec.',
 			});
 			ok = false;
-		} else if (Array.isArray(build.checks)) {
+		} else if (result.refs && Array.isArray(build.checks)) {
 			const audit = auditChecks(validateOptions.spec.spec, build.checks, { surface, build });
 			diagnostics = [...diagnostics, ...audit];
 			if (audit.some((d) => d.severity === 'error')) {
