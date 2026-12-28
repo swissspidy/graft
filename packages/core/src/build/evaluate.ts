@@ -1,4 +1,3 @@
-import { canonicalJson } from '../surface/hash.ts';
 import {
 	compareOp,
 	getPath,
@@ -198,7 +197,94 @@ function assertBoundedArray(list: unknown[], op: string): void {
 	}
 }
 
-function pickRecord(record: Record<string, unknown>, keys: string[]): Record<string, unknown> {
+const MAX_EQ_DEPTH = 64;
+
+function normalizeJsonValue(value: unknown): unknown {
+	if (typeof value === 'number') {
+		return Number.isFinite(value) ? value : null;
+	}
+	if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+		return null;
+	}
+	return value;
+}
+
+function isOmittedObjectProp(value: unknown): boolean {
+	return value === undefined || typeof value === 'function' || typeof value === 'symbol';
+}
+
+function equalJsonValues(a: unknown, b: unknown, budget: EvalBudget, depth = 0): boolean {
+	chargeEvalSteps(budget);
+	const na = normalizeJsonValue(a);
+	const nb = normalizeJsonValue(b);
+	if (na === nb) {
+		return true;
+	}
+	if (na === null || nb === null || typeof na !== 'object' || typeof nb !== 'object') {
+		return false;
+	}
+	if (depth >= MAX_EQ_DEPTH) {
+		throw new RangeError(`Expression equality exceeded the maximum nesting depth of ${MAX_EQ_DEPTH}.`);
+	}
+	const aIsArray = Array.isArray(na);
+	const bIsArray = Array.isArray(nb);
+	if (aIsArray !== bIsArray) {
+		return false;
+	}
+	if (aIsArray) {
+		const arrA = na as unknown[];
+		const arrB = nb as unknown[];
+		if (arrA.length !== arrB.length) {
+			return false;
+		}
+		for (let i = 0; i < arrA.length; i++) {
+			if (!equalJsonValues(arrA[i], arrB[i], budget, depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	const objA = na as Record<string, unknown>;
+	const objB = nb as Record<string, unknown>;
+	const keysA = Object.keys(objA);
+	const keysB = Object.keys(objB);
+	chargeEvalSteps(budget, keysA.length + keysB.length);
+	let definedA = 0;
+	for (const key of keysA) {
+		if (!isOmittedObjectProp(objA[key])) {
+			definedA++;
+		}
+	}
+	let definedB = 0;
+	for (const key of keysB) {
+		if (!isOmittedObjectProp(objB[key])) {
+			definedB++;
+		}
+	}
+	if (definedA !== definedB) {
+		return false;
+	}
+	for (const key of keysA) {
+		const valA = objA[key];
+		if (isOmittedObjectProp(valA)) {
+			continue;
+		}
+		if (!Object.hasOwn(objB, key) || !Object.prototype.propertyIsEnumerable.call(objB, key)) {
+			return false;
+		}
+		const valB = objB[key];
+		if (isOmittedObjectProp(valB)) {
+			return false;
+		}
+		if (!equalJsonValues(valA, valB, budget, depth + 1)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function pickRecord(record: Record<string, unknown>, keys: string[], budget: EvalBudget): Record<string, unknown> {
+	chargeEvalSteps(budget, keys.length);
 	const out: Record<string, unknown> = {};
 	for (const key of keys) {
 		if (!UNSAFE_KEYS.has(key) && Object.hasOwn(record, key) && Object.prototype.propertyIsEnumerable.call(record, key)) {
@@ -208,9 +294,11 @@ function pickRecord(record: Record<string, unknown>, keys: string[]): Record<str
 	return out;
 }
 
-function omitRecord(record: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> {
+function omitRecord(record: Record<string, unknown>, keys: ReadonlySet<string>, budget: EvalBudget): Record<string, unknown> {
+	const recordKeys = Object.keys(record);
+	chargeEvalSteps(budget, recordKeys.length);
 	const out: Record<string, unknown> = {};
-	for (const key of Object.keys(record)) {
+	for (const key of recordKeys) {
 		if (!UNSAFE_KEYS.has(key) && !keys.has(key)) {
 			out[key] = record[key];
 		}
@@ -268,7 +356,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isEq(value)) {
 		const [a, b] = value.$eq.map((item) => evaluateInternal(item, ctx, budget));
-		return canonicalJson(a ?? null) === canonicalJson(b ?? null);
+		return equalJsonValues(a ?? null, b ?? null, budget);
 	}
 	const op = compareOp(value);
 	if (op) {
@@ -299,9 +387,9 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$pick');
 			chargeEvalSteps(budget, target.length);
-			return target.map((entry) => (isPlainRecord(entry) ? pickRecord(entry, keys) : null));
+			return target.map((entry) => (isPlainRecord(entry) ? pickRecord(entry, keys, budget) : null));
 		}
-		return isPlainRecord(target) ? pickRecord(target, keys) : null;
+		return isPlainRecord(target) ? pickRecord(target, keys, budget) : null;
 	}
 	if (isOmit(value)) {
 		const [targetExpr, keys] = value.$omit;
@@ -310,9 +398,9 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$omit');
 			chargeEvalSteps(budget, target.length);
-			return target.map((entry) => (isPlainRecord(entry) ? omitRecord(entry, drop) : null));
+			return target.map((entry) => (isPlainRecord(entry) ? omitRecord(entry, drop, budget) : null));
 		}
-		return isPlainRecord(target) ? omitRecord(target, drop) : null;
+		return isPlainRecord(target) ? omitRecord(target, drop, budget) : null;
 	}
 	if (isFilter(value)) {
 		const [listExpr, predExpr] = value.$filter;

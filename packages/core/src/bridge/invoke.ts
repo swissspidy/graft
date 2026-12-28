@@ -42,6 +42,7 @@ interface WalkState {
 	ancestors: Set<object>;
 	remaining: number;
 	invalid: boolean;
+	schemaCycle?: boolean;
 }
 
 /**
@@ -275,7 +276,21 @@ function flattenAllOfSchemas(
 	return { hasFalse: false, objects };
 }
 
-function projectToSchemasInternal(schemas: JsonSchema[], value: unknown, depth: number, state: WalkState): unknown {
+function safeValidateSchema(schema: JsonSchema, value: unknown): boolean {
+	try {
+		return compileSchema(schema)(value);
+	} catch {
+		return false;
+	}
+}
+
+function projectToSchemasInternal(
+	schemas: JsonSchema[],
+	value: unknown,
+	depth: number,
+	state: WalkState,
+	activeOwners?: ReadonlySet<object>,
+): unknown {
 	if (state.remaining <= 0) {
 		state.invalid = true;
 		return null;
@@ -321,6 +336,11 @@ function projectToSchemasInternal(schemas: JsonSchema[], value: unknown, depth: 
 	);
 	if (branchOwnerIndex !== -1) {
 		const ownerSchema = objects[branchOwnerIndex]!;
+		if (activeOwners?.has(ownerSchema)) {
+			state.schemaCycle = true;
+			state.invalid = true;
+			return isArray ? [] : {};
+		}
 		const combinatorKey = Array.isArray(ownerSchema.anyOf) && ownerSchema.anyOf.length > 0 ? 'anyOf' : 'oneOf';
 		const branches = ownerSchema[combinatorKey] as JsonSchema[];
 		const { [combinatorKey]: _removed, ...siblingSchema } = ownerSchema;
@@ -335,42 +355,65 @@ function projectToSchemasInternal(schemas: JsonSchema[], value: unknown, depth: 
 			}
 		}
 
-		let fallback: { candidate: unknown; invalid: boolean } | undefined;
+		const nextActiveOwners = new Set(activeOwners);
+		nextActiveOwners.add(ownerSchema);
+
+		let ownerFallback: { candidate: unknown; invalid: boolean } | undefined;
+		let branchFallback: { candidate: unknown; invalid: boolean } | undefined;
+		let invalidFallback: { candidate: unknown; invalid: boolean } | undefined;
 		for (const branch of branches) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
 				return null;
+			}
+			if (isPlainRecord(branch) && nextActiveOwners.has(branch)) {
+				state.schemaCycle = true;
+				state.invalid = true;
+				return isArray ? [] : {};
 			}
 			const branchState: WalkState = {
 				ancestors: state.ancestors,
 				remaining: state.remaining - 1,
 				invalid: false,
 			};
-			const candidate = projectToSchemasInternal([...remainingSchemas, branch], value, depth + 1, branchState);
+			const candidate = projectToSchemasInternal([...remainingSchemas, branch], value, depth + 1, branchState, nextActiveOwners);
 			state.remaining = branchState.remaining;
-			try {
-				if (compileSchema(branch)(candidate)) {
-					if (compileSchema(ownerSchema)(candidate)) {
-						if (branchState.invalid) {
-							state.invalid = true;
-						}
-						return candidate;
-					}
-					if (!fallback) {
-						fallback = { candidate, invalid: branchState.invalid };
-					}
+			if (branchState.schemaCycle) {
+				state.schemaCycle = true;
+				state.invalid = true;
+				return isArray ? [] : {};
+			}
+			if (!safeValidateSchema(branch, candidate)) {
+				continue;
+			}
+			const matchesOwner = safeValidateSchema(ownerSchema, candidate);
+			const matchesAll = matchesOwner && schemas.every((s) => s === ownerSchema || safeValidateSchema(s, candidate));
+			if (!branchState.invalid) {
+				if (matchesAll) {
+					return candidate;
 				}
-			} catch {
-				// Try next branch.
+				if (matchesOwner) {
+					if (!ownerFallback) {
+						ownerFallback = { candidate, invalid: false };
+					}
+				} else if (!branchFallback) {
+					branchFallback = { candidate, invalid: false };
+				}
+			} else if (!invalidFallback) {
+				invalidFallback = { candidate, invalid: true };
 			}
 		}
-		if (fallback) {
-			if (fallback.invalid) {
+		const chosen = ownerFallback ?? branchFallback ?? invalidFallback;
+		if (chosen) {
+			if (chosen.invalid) {
 				state.invalid = true;
 			}
-			return fallback.candidate;
+			return chosen.candidate;
 		}
-		return projectToSchemasInternal(remainingSchemas, value, depth + 1, state);
+		// No anyOf/oneOf branch matched after projection: fail closed so empty
+		// remainingSchemas can never fall through to an unredacted pass-through.
+		state.invalid = true;
+		return isArray ? [] : {};
 	}
 
 	state.remaining--;

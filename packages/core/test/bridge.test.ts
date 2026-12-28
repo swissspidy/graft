@@ -1968,4 +1968,422 @@ permissions:
 		expect(syncReport.passed).toBe(true);
 		expect(syncStep).toBe(2);
 	});
+
+	it('fails closed when anyOf/oneOf has no matching branch and never leaks undeclared properties', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const makeMethodBuild = async (
+			outputSchema: Record<string, unknown>,
+			returnExpr: BridgeBuild['ui']['methods'][string]['return'] = { $call: 'res' },
+		): Promise<BridgeBuild> => {
+			const localSpecSource = `---
+graft: 1
+id: fail-closed-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: Fail closed test
+  namespace: failClosed
+permissions:
+  - tabs:read
+---
+
+# Fail closed test
+
+## Acceptance criteria
+
+- Fails closed on unmatched union branches {#fc}
+`;
+			const specHash = await hashSpec(localSpecSource);
+			const b: BridgeBuild = {
+				graft: 1,
+				spec: { id: 'fail-closed-test', hash: specHash },
+				surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+				mount: { slot: 'page-bridge', title: 'Fail closed test', namespace: 'failClosed' },
+				ui: {
+					protocol: BRIDGE_PROTOCOL,
+					catalogId: BRIDGE_CATALOG_ID,
+					methods: {
+						read: {
+							input: { type: 'object', properties: {}, additionalProperties: false },
+							output: outputSchema,
+							calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+							return: returnExpr,
+						},
+					},
+				},
+				events: {},
+				data: {},
+				checks: [{ criterion: 'fc', steps: [{ invoke: 'read', input: {} }], expect: [{ returnedExcludesKeys: ['url'] }] }],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			};
+			b.refs = extractRefs(b, surface, bridgeFormat);
+			return b;
+		};
+
+		const secretTab = {
+			id: 1,
+			title: 'Bank Login',
+			url: 'https://bank.example/session?token=SECRET_TOKEN',
+			secret: 'TOP_SECRET',
+			cookie: 'sess=abc',
+			active: true,
+		};
+
+		// 1. anyOf with no enclosing sibling keywords and required-only object branch fails closed
+		const anyOfNoProps = { anyOf: [{ type: 'object', required: ['title'] }, { type: 'null' }] };
+		expect(projectToSchema(anyOfNoProps, secretTab)).toEqual({});
+		const anyOfBuild = await makeMethodBuild(anyOfNoProps, { $call: 'res.tabs.0' });
+		expect((await validateBuild(anyOfBuild, surface, { format: bridgeFormat })).ok).toBe(true);
+		const anyOfErr = await bridgeFormat
+			.invoke!(anyOfBuild, 'read', {}, { call: async () => ({ tabs: [secretTab] }), surface, userActivated: true })
+			.catch((e: unknown) => e);
+		expect(anyOfErr).toBeInstanceOf(BridgeInvokeError);
+		expect((anyOfErr as BridgeInvokeError).code).toBe('graft_invalid_output');
+		// Legitimate null return matching the second branch still succeeds
+		expect(
+			await bridgeFormat.invoke!(anyOfBuild, 'read', {}, { call: async () => ({ tabs: [null] }), surface, userActivated: true }),
+		).toBeNull();
+
+		// 2. oneOf variant fails closed
+		const oneOfNoProps = { oneOf: [{ type: 'object', required: ['title'] }, { type: 'null' }] };
+		expect(projectToSchema(oneOfNoProps, secretTab)).toEqual({});
+		const oneOfBuild = await makeMethodBuild(oneOfNoProps, { $call: 'res.tabs.0' });
+		await expect(
+			bridgeFormat.invoke!(oneOfBuild, 'read', {}, { call: async () => ({ tabs: [secretTab] }), surface, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 3. properties + extra undeclared required key fails closed
+		const extraReqSchema = {
+			anyOf: [{ type: 'object', properties: { title: { type: 'string' } }, required: ['title', 'id'] }, { type: 'null' }],
+		};
+		expect(projectToSchema(extraReqSchema, secretTab)).toEqual({});
+		const extraReqBuild = await makeMethodBuild(extraReqSchema, { $call: 'res.tabs.0' });
+		await expect(
+			bridgeFormat.invoke!(extraReqBuild, 'read', {}, { call: async () => ({ tabs: [secretTab] }), surface, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 4. Nested inside closed parent array items fails closed
+		const nestedArraySchema = {
+			type: 'object',
+			properties: {
+				items: {
+					type: 'array',
+					items: {
+						anyOf: [{ type: 'object', properties: { title: { type: 'string' } }, required: ['title', 'id'] }, { type: 'null' }],
+					},
+				},
+			},
+			required: ['items'],
+			additionalProperties: false,
+		};
+		expect(projectToSchema(nestedArraySchema, { items: [secretTab] })).toEqual({ items: [{}] });
+		const nestedArrayBuild = await makeMethodBuild(nestedArraySchema, { items: { $call: 'res.tabs' } });
+		expect((await validateBuild(nestedArrayBuild, surface, { format: bridgeFormat })).ok).toBe(true);
+		await expect(
+			bridgeFormat.invoke!(nestedArrayBuild, 'read', {}, { call: async () => ({ tabs: [secretTab] }), surface, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 5. $defs + $ref inside closed parent fails closed instead of leaking undeclared fields
+		const defsRefSchema = {
+			$defs: {
+				Tab: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+			},
+			type: 'object',
+			additionalProperties: false,
+			properties: {
+				tab: { anyOf: [{ $ref: '#/$defs/Tab' }, { type: 'null' }] },
+			},
+		};
+		expect(projectToSchema(defsRefSchema, { tab: secretTab })).toEqual({ tab: {} });
+		const defsRefBuild = await makeMethodBuild(defsRefSchema, { tab: { $call: 'res.tabs.0' } });
+		await expect(
+			bridgeFormat.invoke!(defsRefBuild, 'read', {}, { call: async () => ({ tabs: [secretTab] }), surface, userActivated: true }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// 6. Direct projectToSchema never leaks on unmatched object or array unions
+		const disjointUnion = {
+			anyOf: [
+				{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'] },
+				{ type: 'object', properties: { b: { type: 'number' } }, required: ['b'] },
+			],
+		};
+		expect(projectToSchema(disjointUnion, { secret: 'TOP_SECRET', url: 'https://private' })).toEqual({});
+		expect(projectToSchema(disjointUnion, [{ secret: 'TOP_SECRET' }])).toEqual([]);
+
+		// 7. Cyclic in-memory anyOf schemas fail closed rapidly without hanging, while recursive property schemas still project
+		const cyclicSelf: Record<string, unknown> = { type: 'object', properties: { a: { type: 'string' } } };
+		cyclicSelf.anyOf = [cyclicSelf];
+		const cyclicA: Record<string, unknown> = { type: 'object', properties: { a: { type: 'string' } } };
+		const cyclicB: Record<string, unknown> = { type: 'object', properties: { a: { type: 'string' } } };
+		cyclicA.anyOf = [cyclicB];
+		cyclicB.anyOf = [cyclicA];
+		const tCycleStart = performance.now();
+		expect(projectToSchema(cyclicSelf, { a: 'ok', secret: 'drop' })).toEqual({});
+		expect(projectToSchema(cyclicA, { a: 'ok', secret: 'drop' })).toEqual({});
+		expect(performance.now() - tCycleStart).toBeLessThan(100);
+
+		const recursiveNode: Record<string, unknown> = {
+			type: 'object',
+			properties: { name: { type: 'string' } },
+			required: ['name'],
+		};
+		(recursiveNode.properties as Record<string, unknown>).child = recursiveNode;
+		expect(projectToSchema(recursiveNode, { name: 'root', secret: 'drop', child: { name: 'leaf', url: 'private' } })).toEqual({
+			name: 'root',
+			child: { name: 'leaf' },
+		});
+	});
+
+	it('charges EvalBudget inside $eq and $omit against DAG amplification while preserving JSON equality semantics', async () => {
+		// 1. Key-order-independent JSON equality semantics (objects, nested arrays, undefined props, null, -0, NaN)
+		expect(
+			evaluate(
+				{ $eq: [{ a: 1, b: { y: 2, x: [1, 2] } }, { b: { x: [1, 2], y: 2 }, a: 1 }] },
+				baseCtx,
+			),
+		).toBe(true);
+		expect(evaluate({ $eq: [{ $input: 'missing' }, null] }, baseCtx)).toBe(true);
+		expect(evaluate({ $eq: [{ $input: 'objWithUndef' }, { a: 1 }] }, { ...baseCtx, input: { objWithUndef: { a: 1, b: undefined } } })).toBe(true);
+		expect(evaluate({ $eq: [{ $input: 'objWithUndef' }, { a: 1, b: null }] }, { ...baseCtx, input: { objWithUndef: { a: 1, b: undefined } } })).toBe(false);
+		expect(evaluate({ $eq: [{ $input: 'arrWithUndef' }, [1, null]] }, { ...baseCtx, input: { arrWithUndef: [1, undefined] } })).toBe(true);
+		expect(evaluate({ $eq: [0, -0] }, baseCtx)).toBe(true);
+		expect(evaluate({ $eq: [{ $input: 'nanVal' }, null] }, { ...baseCtx, input: { nanVal: Number.NaN } })).toBe(true);
+		expect(evaluate({ $eq: [[], {}] }, baseCtx)).toBe(false);
+		expect(evaluate({ $eq: [{ a: 1 }, { a: 1, b: 2 }] }, baseCtx)).toBe(false);
+
+		// 2. Shared-reference DAG compared to null (or to itself) finishes instantaneously (< 200ms)
+		const fourHundred = Array.from({ length: 400 }, (_, i) => ({
+			k0: i,
+			k1: i,
+			k2: i,
+			k3: i,
+			k4: i,
+			k5: i,
+			k6: i,
+			k7: i,
+			k8: i,
+			k9: i,
+			k10: i,
+			k11: i,
+			k12: i,
+			k13: i,
+			k14: i,
+		}));
+		const dagNullExpr = {
+			$map: [
+				[1, 2, 3, 4, 5, 6],
+				{ $eq: [{ $map: [{ $input: '' }, { $input: '' }] }, null] },
+			],
+		};
+		const tNullStart = performance.now();
+		expect(evaluate(dagNullExpr, { ...baseCtx, input: fourHundred })).toEqual([false, false, false, false, false, false]);
+		expect(performance.now() - tNullStart).toBeLessThan(200);
+
+		// Same expression via invokeBridge with zero capabilities finishes rapidly
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		build.ui.methods.dagNull = {
+			input: { type: 'array', items: { type: 'object', additionalProperties: true } },
+			output: { type: 'array', items: { type: 'boolean' } },
+			calls: [],
+			return: dagNullExpr,
+		};
+		const tInvokeNull = performance.now();
+		const nullFlags = await bridgeFormat.invoke!(build, 'dagNull', fourHundred, { call: async () => null, surface, userActivated: false });
+		expect(nullFlags).toEqual([false, false, false, false, false, false]);
+		expect(performance.now() - tInvokeNull).toBeLessThan(200);
+
+		// Identical shared-reference DAG compared to itself completes instantaneously (< 200ms)
+		const tSelfStart = performance.now();
+		expect(
+			evaluate(
+				{
+					$eq: [
+						{ $map: [{ $input: '' }, { $input: '' }] },
+						{ $map: [{ $input: '' }, { $input: '' }] },
+					],
+				},
+				{ ...baseCtx, input: fourHundred },
+			),
+		).toBe(true);
+		expect(performance.now() - tSelfStart).toBeLessThan(200);
+
+		// 3. Two distinct structurally-identical $map-amplified DAGs trip MAX_EVAL_STEPS (RangeError) within milliseconds
+		// Build two non-identical 2-level DAGs in ~500 steps each via 120 refs to distinct 120-element arrays of objects
+		const listA = Array.from({ length: 120 }, (_, i) => ({ v: i }));
+		const listB = Array.from({ length: 120 }, (_, i) => ({ v: i }));
+		const twoDistinctDagsExpr = {
+			$eq: [
+				{ $map: [{ $input: 'a' }, { $input: 'a' }] },
+				{ $map: [{ $input: 'b' }, { $input: 'b' }] },
+			],
+		};
+		const tDistinctStart = performance.now();
+		expect(() => evaluate(twoDistinctDagsExpr, { ...baseCtx, input: { a: listA, b: listB } })).toThrow(RangeError);
+		expect(performance.now() - tDistinctStart).toBeLessThan(200);
+
+		build.ui.methods.dagDistinct = {
+			input: { type: 'object', additionalProperties: true },
+			output: { type: 'boolean' },
+			calls: [],
+			return: twoDistinctDagsExpr,
+		};
+		const tInvokeDistinct = performance.now();
+		await expect(
+			bridgeFormat.invoke!(build, 'dagDistinct', { a: listA, b: listB }, { call: async () => null, surface, userActivated: false }),
+		).rejects.toThrow(RangeError);
+		expect(performance.now() - tInvokeDistinct).toBeLessThan(200);
+
+		// 4. Direct $eq on distinct cyclic JS objects hits depth cap with RangeError rapidly
+		const cycA: Record<string, unknown> = {};
+		cycA.self = cycA;
+		const cycB: Record<string, unknown> = {};
+		cycB.self = cycB;
+		const tCycEq = performance.now();
+		expect(() => evaluate({ $eq: [{ $input: 'a' }, { $input: 'b' }] }, { ...baseCtx, input: { a: cycA, b: cycB } })).toThrow(RangeError);
+		expect(performance.now() - tCycEq).toBeLessThan(50);
+
+		// 5. $omit DAG key-copy amplification (500 refs to a 100-key object = 50,000 keys) trips EvalBudget rapidly
+		const wideObj: Record<string, number> = {};
+		for (let i = 0; i < 100; i++) {
+			wideObj[`k${i}`] = i;
+		}
+		const fiveHundred = Array.from({ length: MAX_EVAL_ARRAY_LENGTH }, (_, i) => i);
+		const tOmitStart = performance.now();
+		expect(() =>
+			evaluate(
+				{ $omit: [{ $map: [{ $input: 'idx' }, { $input: 'wide' }] }, ['none']] },
+				{ ...baseCtx, input: { idx: fiveHundred, wide: wideObj } },
+			),
+		).toThrow(RangeError);
+		expect(performance.now() - tOmitStart).toBeLessThan(100);
+	});
+
+	it('checks sibling allOf constraints before early-accepting an anyOf/oneOf branch during output projection', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const makeAllOfBuild = async (outputSchema: Record<string, unknown>): Promise<BridgeBuild> => {
+			const localSpecSource = `---
+graft: 1
+id: allof-branch-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: allOf branch test
+  namespace: allOfBranch
+permissions:
+  - tabs:read
+---
+
+# allOf branch test
+
+## Acceptance criteria
+
+- Selects branch matching sibling allOf constraints {#allof}
+`;
+			const specHash = await hashSpec(localSpecSource);
+			const b: BridgeBuild = {
+				graft: 1,
+				spec: { id: 'allof-branch-test', hash: specHash },
+				surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+				mount: { slot: 'page-bridge', title: 'allOf branch test', namespace: 'allOfBranch' },
+				ui: {
+					protocol: BRIDGE_PROTOCOL,
+					catalogId: BRIDGE_CATALOG_ID,
+					methods: {
+						run: {
+							input: { type: 'object', properties: {}, additionalProperties: false },
+							output: outputSchema,
+							calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+							return: { $call: 'res' },
+						},
+					},
+				},
+				events: {},
+				data: {},
+				checks: [{ criterion: 'allof', steps: [{ invoke: 'run', input: {} }], expect: [{ returnedExcludesKeys: ['secret'] }] }],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			};
+			b.refs = extractRefs(b, surface, bridgeFormat);
+			return b;
+		};
+
+		// 1. allOf combining anyOf + sibling required: ['y'] selects branch 1 and strips secret
+		const allOfAnyOfSchema = {
+			allOf: [
+				{
+					anyOf: [
+						{ type: 'object', properties: { x: { type: 'string' } } },
+						{ type: 'object', properties: { y: { type: 'string' } } },
+					],
+				},
+				{ type: 'object', required: ['y'] },
+			],
+		};
+		expect(projectToSchema(allOfAnyOfSchema, { y: 'hello', secret: 'leak' })).toEqual({ y: 'hello' });
+		const allOfAnyOfBuild = await makeAllOfBuild(allOfAnyOfSchema);
+		expect((await validateBuild(allOfAnyOfBuild, surface, { format: bridgeFormat })).ok).toBe(true);
+		expect(
+			await bridgeFormat.invoke!(allOfAnyOfBuild, 'run', {}, { call: async () => ({ y: 'hello', secret: 'leak' }), surface, userActivated: true }),
+		).toEqual({ y: 'hello' });
+
+		// 2. allOf combining oneOf + sibling required: ['y'] selects branch 1 and strips secret
+		const allOfOneOfSchema = {
+			allOf: [
+				{
+					oneOf: [
+						{ type: 'object', properties: { x: { type: 'string' } }, additionalProperties: false },
+						{ type: 'object', properties: { y: { type: 'string' } }, additionalProperties: false },
+					],
+				},
+				{ type: 'object', required: ['y'] },
+			],
+		};
+		expect(projectToSchema(allOfOneOfSchema, { y: 'hello', secret: 'leak' })).toEqual({ y: 'hello' });
+		const allOfOneOfBuild = await makeAllOfBuild(allOfOneOfSchema);
+		expect(
+			await bridgeFormat.invoke!(allOfOneOfBuild, 'run', {}, { call: async () => ({ y: 'hello', secret: 'leak' }), surface, userActivated: true }),
+		).toEqual({ y: 'hello' });
+
+		// 3. allOf + anyOf + outer unevaluatedProperties: false selects branch 1 and passes invokeBridge
+		const allOfUnevalSchema = {
+			...allOfAnyOfSchema,
+			unevaluatedProperties: false,
+		};
+		expect(projectToSchema(allOfUnevalSchema, { y: 'hello', secret: 'leak' })).toEqual({ y: 'hello' });
+		const allOfUnevalBuild = await makeAllOfBuild(allOfUnevalSchema);
+		expect(
+			await bridgeFormat.invoke!(allOfUnevalBuild, 'run', {}, { call: async () => ({ y: 'hello', secret: 'leak' }), surface, userActivated: true }),
+		).toEqual({ y: 'hello' });
+
+		// 4. Multiple anyOf siblings under allOf with combined required constraint
+		const multiAnyOfSchema = {
+			allOf: [
+				{
+					anyOf: [
+						{ type: 'object', properties: { x: { type: 'string' } } },
+						{ type: 'object', properties: { y: { type: 'string' } } },
+					],
+				},
+				{
+					anyOf: [
+						{ type: 'object', properties: { z: { type: 'string' } } },
+						{ type: 'object', properties: { w: { type: 'string' } } },
+					],
+				},
+				{ type: 'object', required: ['y', 'w'] },
+			],
+		};
+		expect(projectToSchema(multiAnyOfSchema, { y: 'hello', w: 'world', secret: 'leak' })).toEqual({ y: 'hello', w: 'world' });
+		const multiAnyOfBuild = await makeAllOfBuild(multiAnyOfSchema);
+		expect(
+			await bridgeFormat.invoke!(
+				multiAnyOfBuild,
+				'run',
+				{},
+				{ call: async () => ({ y: 'hello', w: 'world', secret: 'leak' }), surface, userActivated: true },
+			),
+		).toEqual({ y: 'hello', w: 'world' });
+	});
 });
