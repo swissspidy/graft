@@ -12,7 +12,7 @@ import { createCan as makeCan } from '@swissspidy/graft-core/runtime';
 export function usableScopes(surface: Surface, role: string | undefined, granted: string[], scopes: string[] = Object.keys(surface.scopes)): Record<string, boolean> {
 	return Object.fromEntries(
 		scopes.map((scope) => {
-			const declared = surface.scopes[scope];
+			const declared = Object.hasOwn(surface.scopes, scope) ? surface.scopes[scope] : undefined;
 			const roles = declared?.host;
 			return [scope, declared !== undefined && granted.includes(scope) && (roles === undefined || (role !== undefined && roles.includes(role)))];
 		}),

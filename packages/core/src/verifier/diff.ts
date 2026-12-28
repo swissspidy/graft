@@ -107,7 +107,7 @@ function uniqueTexts(snapshot: Snapshot): string[] {
 
 /**
  * Compares the semantic snapshots rendered by an incumbent build against a
- * candidate build on the same fixtures (ADR 0024). Captures unasserted visual
+ * candidate build on the same fixtures (ADR 0025). Captures unasserted visual
  * and behavioral drift (column changes, row ordering, cell formatting, added
  * or removed actions, inputs, and visible text) even when frozen checks pass.
  */
@@ -256,7 +256,7 @@ export function diffSnapshots(before: Snapshot[], after: Snapshot[]): SnapshotCh
 /**
  * Compares baseline verification snapshots (from an incumbent build) against
  * candidate verification snapshots (from an upgraded build) for every shared
- * check that captured snapshots (ADR 0024).
+ * check that captured snapshots (ADR 0025).
  */
 export function diffVerifications(baseline: Verification, candidate: Verification): UpgradeDrift {
 	const baselineByKey = new Map(baseline.results.map((r) => [`${r.criterion}#${r.check}`, r]));

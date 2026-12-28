@@ -105,7 +105,7 @@ function hasHostStateExpectation(check: Check): boolean {
 }
 
 /**
- * Audits a spec's checks for common verification blind spots (ADR 0024):
+ * Audits a spec's checks for common verification blind spots (ADR 0025):
  *
  * - `checks-suite-vacuous` (error): every check in the suite passes trivially
  *   on an empty/unmounted surface, so a blank build would pass verification.

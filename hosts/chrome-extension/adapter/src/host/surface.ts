@@ -24,7 +24,7 @@ export const HOST = 'browser';
 
 /** A call to the app's API. `{name}` in the path, query and body take input fields of that name. */
 export interface HttpBinding {
-	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+	method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 	/** Path on the app's origin, e.g. `/api/projects/{project}/tasks`. */
 	path: string;
 	/** Input fields sent as query parameters, when present. */
@@ -64,6 +64,8 @@ export interface AppModel {
 		title: string;
 		/** Match patterns of the app's origins (also the extension's host permissions), e.g. `https://app.example.com/*`. */
 		origins: string[];
+		/** Optional path prefix for multi-tenant apps sharing an origin (e.g. `/app1`). */
+		basePath?: string;
 	};
 	/** The app's "who am I" endpoint and the JSON Pointer of the viewer's role in it. */
 	viewer: { binding: HttpBinding; role: string };
@@ -76,6 +78,8 @@ export interface AppDescription {
 	id: string;
 	title: string;
 	origins: string[];
+	/** Optional path prefix for multi-tenant apps sharing an origin (e.g. `/app1`). */
+	basePath?: string;
 	/** App roles, lowest first; they are the surface's audiences. */
 	roles: string[];
 	viewer: AppModel['viewer'];
@@ -103,7 +107,11 @@ export function appSurface(app: AppDescription, observed?: { hostVersion: string
 		anchors[id] = app.locked?.length ? { ...at, locked: app.locked } : at;
 		slots[id] = { ...slot, anchor: describeLandmark(at.landmark) };
 	}
-	const model: AppModel = { app: { id: app.id, title: app.title, origins: app.origins }, viewer: app.viewer, anchors };
+	const model: AppModel = {
+		app: { id: app.id, title: app.title, origins: app.origins, ...(app.basePath ? { basePath: app.basePath } : {}) },
+		viewer: app.viewer,
+		anchors,
+	};
 	const problems = undoProblems(app.capabilities);
 	if (problems.length > 0) {
 		throw new Error(`The description of ${app.title} is invalid: ${problems.join(' ')}`);

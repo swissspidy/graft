@@ -1,4 +1,5 @@
 import { compileSchema, type Capability, type SchemaError } from '@swissspidy/graft-core';
+import { pathWithinBasePath } from './pages.ts';
 import { httpBinding, type HttpBinding } from './surface.ts';
 
 /**
@@ -28,11 +29,28 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 const text = (value: unknown) => (typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'boolean' ? String(value) : JSON.stringify(value));
 
-/** The request a binding makes for an input on an origin. */
-export function buildRequest(binding: HttpBinding, input: unknown, origin: string): { url: string; init: RequestInit } {
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
+
+/** The request a binding makes for an input on an origin (and optional multi-tenant `basePath`). */
+export function buildRequest(
+	binding: HttpBinding,
+	input: unknown,
+	origin: string,
+	basePath?: string,
+	credentials: RequestCredentials = 'include',
+): { url: string; init: RequestInit } {
+	if (!binding.path.startsWith('/') || binding.path.startsWith('//') || binding.path.includes('\\') || /[?#\u0000-\u001f\u007f]/.test(binding.path)) {
+		throw new CallError('graft_invalid_binding', 'The binding path must stay on the app’s origin.');
+	}
+	if (ENCODED_TRAVERSAL_RE.test(binding.path) || binding.path.split('/').some((part) => part === '.' || part === '..')) {
+		throw new CallError('graft_invalid_binding', 'The binding path must not contain "." or ".." segments.');
+	}
+	if ((binding.method === 'GET' || binding.method === 'HEAD') && binding.body !== undefined) {
+		throw new CallError('graft_invalid_binding', `${binding.method} bindings cannot send a request body.`);
+	}
 	const fields = isObject(input) ? input : {};
 	const path = binding.path.replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, (_, name: string) => {
-		const value = fields[name];
+		const value = Object.hasOwn(fields, name) ? fields[name] : undefined;
 		if (value === undefined || value === null || value === '') {
 			throw new CallError('graft_invalid_input', `The input has no "${name}" for the request path.`);
 		}
@@ -43,21 +61,29 @@ export function buildRequest(binding: HttpBinding, input: unknown, origin: strin
 		}
 		return encodeURIComponent(segment);
 	});
+	if (path.split('/').some((part) => part === '.' || part === '..')) {
+		throw new CallError('graft_invalid_input', 'The request path must not contain "." or ".." segments.');
+	}
 	const url = new URL(path, origin);
-	if (url.origin !== new URL(origin).origin) {
+	if (url.origin !== new URL(origin).origin || url.pathname !== path) {
 		throw new CallError('graft_invalid_binding', 'The binding leaves the app.');
 	}
+	if (basePath !== undefined && !pathWithinBasePath(url.pathname, basePath)) {
+		throw new CallError('graft_invalid_binding', `The binding leaves the app’s basePath (${basePath}).`);
+	}
 	for (const name of binding.query ?? []) {
-		const value = fields[name];
+		const value = Object.hasOwn(fields, name) ? fields[name] : undefined;
 		if (value !== undefined && value !== null) {
 			url.searchParams.set(name, text(value));
 		}
 	}
 	const headers: Record<string, string> = { accept: 'application/json', ...binding.headers };
-	const init: RequestInit = { method: binding.method, headers, credentials: 'include', redirect: 'error', cache: 'no-store' };
+	const init: RequestInit = { method: binding.method, headers, credentials, redirect: 'error', cache: 'no-store' };
 	if (binding.body) {
 		headers['content-type'] = 'application/json';
-		init.body = JSON.stringify(Object.fromEntries(binding.body.filter((name) => fields[name] !== undefined).map((name) => [name, fields[name]])));
+		init.body = JSON.stringify(
+			Object.fromEntries(binding.body.filter((name) => Object.hasOwn(fields, name) && fields[name] !== undefined).map((name) => [name, fields[name]])),
+		);
 	}
 	return { url: url.href, init };
 }
@@ -75,8 +101,13 @@ export function project(schema: unknown, value: unknown): unknown {
 	for (const key of ['anyOf', 'oneOf'] as const) {
 		const branches = schema[key];
 		if (Array.isArray(branches)) {
-			const fitting = branches.find((branch) => compileSchema(branch as object)(project(branch, value)));
-			return fitting === undefined ? value : project(fitting, value);
+			for (const branch of branches) {
+				const projected = project(branch, value);
+				if (compileSchema(branch as object)(projected)) {
+					return projected;
+				}
+			}
+			return value;
 		}
 	}
 	if (Array.isArray(value)) {
@@ -90,11 +121,21 @@ export function project(schema: unknown, value: unknown): unknown {
 }
 
 /** Runs a capability against the app on `origin` with `fetch` (which carries the session), and returns its projected output. */
-export async function perform(capability: Capability, input: unknown, origin: string, fetch: Fetch): Promise<unknown> {
-	const { url, init } = buildRequest(httpBinding(capability), input, origin);
+export async function perform(
+	capability: Capability,
+	input: unknown,
+	origin: string,
+	fetch: Fetch,
+	basePath?: string,
+	signal?: AbortSignal,
+	credentials: RequestCredentials = 'include',
+): Promise<unknown> {
+	const binding = httpBinding(capability);
+	const { url, init } = buildRequest(binding, input, origin, basePath, credentials);
+	const requestInit: RequestInit = signal ? { ...init, signal } : init;
 	let response: Response;
 	try {
-		response = await fetch(url, init);
+		response = await fetch(url, requestInit);
 	} catch (error) {
 		throw new CallError('host_unreachable', `The app did not answer: ${(error as Error).message}`);
 	}
@@ -107,7 +148,7 @@ export async function perform(capability: Capability, input: unknown, origin: st
 	if (!response.ok) {
 		throw new CallError('host_error', `The app answered ${response.status}.`);
 	}
-	if (response.status === 204) {
+	if (response.status === 204 || binding.method === 'HEAD') {
 		const { output, problems } = checkEmptyOutput(capability);
 		if (problems.length > 0) {
 			throw new CallError('graft_drift', `The app's answer no longer matches what this customization expects (${problems.slice(0, 3).join('; ')}).`, problems);
@@ -146,7 +187,7 @@ export function checkOutput(capability: Capability, body: unknown): { output: un
 	return { output, problems: problems.length > 0 ? problems : ['/ does not match the declared output schema'] };
 }
 
-/** An empty (HTTP 204) response checked against a capability's output: accepts `null`, then `{}`. */
+/** An empty (HTTP 204 or HEAD) response checked against a capability's output: accepts `null`, then `{}`. */
 export function checkEmptyOutput(capability: Capability): { output: unknown; problems: string[] } {
 	const asNull = checkOutput(capability, null);
 	if (asNull.problems.length === 0) {
@@ -156,9 +197,39 @@ export function checkEmptyOutput(capability: Capability): { output: unknown; pro
 	return asEmpty.problems.length === 0 ? asEmpty : asNull;
 }
 
+/** Resolves an RFC 6901 JSON Pointer (`""` for root, or `/seg/...` with `~1` -> `/` and `~0` -> `~`). */
+function resolveJsonPointer(root: unknown, pointer: string): unknown {
+	if (pointer === '') {
+		return root;
+	}
+	if (!pointer.startsWith('/')) {
+		return undefined;
+	}
+	return pointer
+		.slice(1)
+		.split('/')
+		.reduce<unknown>((value, rawSegment) => {
+			const key = rawSegment.replace(/~1/g, '/').replace(/~0/g, '~');
+			if (Array.isArray(value)) {
+				if (!/^(?:0|[1-9][0-9]*)$/.test(key)) {
+					return undefined;
+				}
+				const idx = Number(key);
+				return idx < value.length ? value[idx] : undefined;
+			}
+			return isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+		}, root);
+}
+
 /** The viewer's role from the app's "who am I" endpoint. */
-export async function viewerRole(viewer: { binding: HttpBinding; role: string }, origin: string, fetch: Fetch): Promise<string | undefined> {
-	const { url, init } = buildRequest(viewer.binding, {}, origin);
+export async function viewerRole(
+	viewer: { binding: HttpBinding; role: string },
+	origin: string,
+	fetch: Fetch,
+	basePath?: string,
+	credentials: RequestCredentials = 'include',
+): Promise<string | undefined> {
+	const { url, init } = buildRequest(viewer.binding, {}, origin, basePath, credentials);
 	const response = await fetch(url, init);
 	if (!response.ok) {
 		return undefined;
@@ -169,9 +240,6 @@ export async function viewerRole(viewer: { binding: HttpBinding; role: string },
 	} catch {
 		return undefined;
 	}
-	const role = viewer.role
-		.replace(/^\//, '')
-		.split('/')
-		.reduce<unknown>((value, key) => (isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined), body);
+	const role = resolveJsonPointer(body, viewer.role);
 	return typeof role === 'string' ? role : undefined;
 }

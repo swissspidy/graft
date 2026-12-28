@@ -27,7 +27,7 @@ export interface CanaryOptions {
 	verify(build: Build, spec: Spec, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
 	/**
 	 * Optional verifier for the incumbent build on `from` (with `captureSnapshots: true`).
-	 * When provided, each upgraded build's snapshots are diffed against its baseline (ADR 0024).
+	 * When provided, each upgraded build's snapshots are diffed against its baseline (ADR 0025).
 	 */
 	baselineVerify?(build: Build, spec: Spec, grant: string[], triggerGrant?: Record<string, string[]>): Promise<Verification>;
 	regenerate?(args: { spec: Spec; specHash: string; previous: Build; checks: Check[]; surface: Surface }): Promise<Build | undefined>;
@@ -49,7 +49,7 @@ export interface CanaryEntry {
 	extraTriggerScopes?: Record<string, string[]>;
 	/** The build to serve on the new surface, when there is one. */
 	build?: Build;
-	/** Semantic snapshot drift against the incumbent build, when baseline snapshots were captured (ADR 0024). */
+	/** Semantic snapshot drift against the incumbent build, when baseline snapshots were captured (ADR 0025). */
 	drift?: UpgradeDrift;
 	/** Criteria that still fail, for failed outcomes. */
 	failing?: string[];

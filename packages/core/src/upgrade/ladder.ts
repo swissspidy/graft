@@ -49,7 +49,7 @@ export interface UpgradeOptions {
 	/**
 	 * Optional baseline verification captured from the incumbent build on `from`
 	 * with `captureSnapshots: true`. When provided alongside a snapshot-capturing
-	 * `verify`, semantic snapshot drift is attached to the upgrade result (ADR 0024).
+	 * `verify`, semantic snapshot drift is attached to the upgrade result (ADR 0025).
 	 */
 	baseline?: Verification;
 	/** Compiles the spec anew for `to`, reusing the frozen checks. Without it the rung does not apply. */
@@ -63,7 +63,7 @@ export interface UpgradeResult {
 	/** The build to serve on the new surface (or to approve). */
 	build?: Build;
 	verification?: Verification;
-	/** Semantic snapshot diff against `options.baseline`, when both captured snapshots (ADR 0024). */
+	/** Semantic snapshot diff against `options.baseline`, when both captured snapshots (ADR 0025). */
 	drift?: UpgradeDrift;
 	changes: RefChange[];
 	/** Scopes the new build needs beyond the grant (needs_approval). */

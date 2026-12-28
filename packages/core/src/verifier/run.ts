@@ -29,7 +29,7 @@ interface VerifyOptionsBase {
 	/**
 	 * When true, attach the final rendered snapshots of each check to its
 	 * `CheckResult` so callers can diff an upgraded build against a baseline
-	 * verification (ADR 0024). Default false.
+	 * verification (ADR 0025). Default false.
 	 */
 	captureSnapshots?: boolean;
 }

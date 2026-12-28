@@ -95,7 +95,7 @@ export interface CompileResult {
 	build?: Build;
 	checks?: Check[];
 	verification?: Verification;
-	/** Non-blocking check-strength warnings found by `auditChecks` (ADR 0024). */
+	/** Non-blocking check-strength warnings found by `auditChecks` (ADR 0025). */
 	checkAudit?: Diagnostic[];
 	attempts: CompileAttempt[];
 }

@@ -1,9 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { PROTOCOL } from '@swissspidy/graft-a2ui';
-import { buildHash, COMPILER_VERSION, type Build, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
+import { applyMigrations, buildHash, COMPILER_VERSION, extractRefs, hashSpec, hashSurface, upgradeBuild, validateBuild, type Build, type CustomizationBundle, type Surface } from '@swissspidy/graft-core';
 import { originScopedTabs, tabsPerform } from '../src/browser/tabs.ts';
+import { browserA2UIFormat } from '../src/host/a2ui.ts';
+import { verifyInContractSandbox } from '../src/host/contract-sandbox.ts';
 import { fromBundle, gatewayCall, unverified, type CallRecord, type Installed } from '../src/host/gateway.ts';
+import { appSurface } from '../src/host/surface.ts';
 import {
 	buildCacheKey,
 	checkSiteBuildBounds,
@@ -45,6 +48,7 @@ import {
 	siteCustomizationId,
 	siteFrom,
 	siteOriginOf,
+	validateBrowserSpecForSurface,
 	validateSiteSpec,
 	verifyIntegrity,
 	verifySiteBundle,
@@ -966,6 +970,194 @@ describe('isSafeTriggerId', () => {
 			'a'.repeat(42),
 		]) {
 			expect(isSafeTriggerId(invalid), invalid).toBe(false);
+		}
+	});
+});
+
+describe('validateBrowserSpecForSurface declared-order rename semantics (Finding 8)', () => {
+	const makeMultiSlotSurface = async (slots: string[], migrations?: Surface['migrations']): Promise<Surface> => {
+		const slotDefs = Object.fromEntries(
+			slots.map((slot) => [
+				slot,
+				{
+					kind: 'extension' as const,
+					title: `Slot ${slot}`,
+					provides: { type: 'object', properties: { board: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } } },
+					at: { pages: ['/boards/:board'], selectors: [`[data-slot="${slot}"]`], insert: 'append' as const },
+				},
+			]),
+		);
+		const raw = appSurface({
+			id: 'issuedesk',
+			title: 'IssueDesk',
+			origins: ['https://issues.example/*'],
+			roles: ['maintainer'],
+			viewer: { binding: { method: 'GET', path: '/api/me' }, role: '/role' },
+			slots: slotDefs,
+			capabilities: {
+				'issues.list': {
+					kind: 'read',
+					input: { type: 'object', properties: { board: { type: 'string' } }, additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { issues: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' } }, required: ['id', 'title'] } } },
+						required: ['issues'],
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/issues', query: ['board'] },
+				},
+			},
+			scopes: { 'issues:read': { title: 'Read issues', host: ['maintainer'] } },
+		});
+		const surface: Surface = { ...raw, hostVersion: migrations ? '2.0' : '1.0', ...(migrations ? { migrations } : {}) };
+		surface.hash = await hashSurface(surface);
+		return surface;
+	};
+
+	const specOnA = `---
+graft: 1
+id: reverse-rename-check
+host: browser
+mount:
+  slot: slot.a
+  title: Triage
+permissions:
+  - issues:read
+audience:
+  - maintainer
+---
+
+# Triage
+
+## Acceptance criteria
+
+- Lists open issues {#open-issues}
+`;
+
+	it('aligns reverse-ordered [B->C, A->B] multi-slot spec validation with core applyMigrations/upgradeBuild without build-unknown-slot', async () => {
+		const v1 = await makeMultiSlotSurface(['slot.a', 'slot.b']);
+		const specHash = await hashSpec(specOnA);
+
+		const buildV1: Build = {
+			graft: 1,
+			spec: { id: 'reverse-rename-check', hash: specHash },
+			surface: { host: 'browser', hostVersion: '1.0', hash: v1.hash! },
+			mount: { slot: 'slot.a', title: 'Triage' },
+			data: { open: { call: 'issues.list', input: { board: { $slot: 'board.id' } } } },
+			events: {},
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['table'] },
+					{ id: 'table', component: 'Table', rows: { '@path': '/open/issues' }, empty: 'None', fields: [{ id: 'title', label: 'Issue', primary: true }] },
+				],
+			},
+			checks: [
+				{
+					criterion: 'open-issues',
+					fixtures: {
+						users: [{ as: 'alice', role: 'maintainer' }],
+						slots: { 'slot.a': [{ board: { id: 'core' } }] },
+						issues: [{ id: 'i1', board: 'core', title: 'Fix reverse rename' }],
+					},
+					view_as: 'alice',
+					expect: [{ rows: ['Fix reverse rename'] }],
+				},
+			],
+			refs: { slot: 'slot.a', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
+		};
+		buildV1.refs = extractRefs(buildV1, v1, browserA2UIFormat);
+
+		// Case 1: Reverse-ordered [B->C, A->B] where v2 declares { C, D } (NOT B):
+		// Core applyMigrations maps A -> B (undeclared), so validateBrowserSpecForSurface MUST NOT falsely map A -> C.
+		const v2MissingB = await makeMultiSlotSurface(
+			['slot.c', 'slot.d'],
+			[
+				{ op: 'rename', kind: 'slot', from: 'slot.b', to: 'slot.c' },
+				{ op: 'rename', kind: 'slot', from: 'slot.a', to: 'slot.b' },
+			],
+		);
+		const coreMigratedMissingB = applyMigrations(buildV1, v2MissingB.migrations!, browserA2UIFormat);
+		expect(coreMigratedMissingB?.mount.slot).toBe('slot.b');
+		const specResMissingB = validateBrowserSpecForSurface(specOnA, v2MissingB);
+		expect(specResMissingB.ok).toBe(false);
+		expect(!specResMissingB.ok && specResMissingB.invalidMigrations).toBeFalsy();
+
+		// Case 2: Reverse-ordered shift [B->C, A->B] where v2 declares BOTH { B, C }:
+		// Spec validation maps A -> B, core applyMigrations maps A -> B, and upgradeBuild + ContractSandbox succeed with zero build-unknown-slot!
+		const v2ShiftBC = await makeMultiSlotSurface(
+			['slot.b', 'slot.c'],
+			[
+				{ op: 'rename', kind: 'slot', from: 'slot.b', to: 'slot.c' },
+				{ op: 'rename', kind: 'slot', from: 'slot.a', to: 'slot.b' },
+			],
+		);
+		const specResShift = validateBrowserSpecForSurface(specOnA, v2ShiftBC);
+		expect(specResShift.ok).toBe(true);
+		expect(specResShift.ok && specResShift.targetSpec.manifest.mount.slot).toBe('slot.b');
+
+		const migratedBuild = applyMigrations(buildV1, v2ShiftBC.migrations!, browserA2UIFormat)!;
+		expect(migratedBuild.mount.slot).toBe('slot.b');
+		const reStamped: Build = {
+			...migratedBuild,
+			surface: { host: 'browser', hostVersion: v2ShiftBC.hostVersion, hash: v2ShiftBC.hash! },
+			refs: extractRefs(migratedBuild, v2ShiftBC, browserA2UIFormat),
+		};
+		const buildValidation = await validateBuild(reStamped, v2ShiftBC, {
+			format: browserA2UIFormat,
+			spec: { spec: specResShift.ok ? specResShift.targetSpec : undefined!, hash: specHash },
+		});
+		expect(buildValidation.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+
+		const upgraded = await upgradeBuild({
+			build: buildV1,
+			spec: specResShift.ok ? specResShift.targetSpec : undefined!,
+			specHash,
+			grant: ['issues:read'],
+			from: v1,
+			to: v2ShiftBC,
+			format: browserA2UIFormat,
+			verify: async (candidate, grant) => {
+				const [v] = await verifyInContractSandbox(
+					[{ build: candidate, spec: specResShift.ok ? specResShift.targetSpec : undefined!, surface: v2ShiftBC }],
+					{ grant },
+				);
+				return v!;
+			},
+		});
+		expect(upgraded.outcome).toBe('migrated');
+		expect(upgraded.build?.mount.slot).toBe('slot.b');
+		expect(upgraded.verification?.passed).toBe(true);
+
+		// Case 3: Forward-ordered [A->B, B->C] with multi-slot { C, D } still resolves A -> C cleanly.
+		const v2Forward = await makeMultiSlotSurface(
+			['slot.c', 'slot.d'],
+			[
+				{ op: 'rename', kind: 'slot', from: 'slot.a', to: 'slot.b' },
+				{ op: 'rename', kind: 'slot', from: 'slot.b', to: 'slot.c' },
+			],
+		);
+		const specResForward = validateBrowserSpecForSurface(specOnA, v2Forward);
+		expect(specResForward.ok).toBe(true);
+		expect(specResForward.ok && specResForward.targetSpec.manifest.mount.slot).toBe('slot.c');
+
+		// Case 4: Reverse-ordered cycles ([B->B, A->B] and [B->A, A->B]) are still rejected with invalidMigrations: true.
+		for (const badMigrations of [
+			[
+				{ op: 'rename' as const, kind: 'slot' as const, from: 'slot.b', to: 'slot.b' },
+				{ op: 'rename' as const, kind: 'slot' as const, from: 'slot.a', to: 'slot.b' },
+			],
+			[
+				{ op: 'rename' as const, kind: 'slot' as const, from: 'slot.b', to: 'slot.a' },
+				{ op: 'rename' as const, kind: 'slot' as const, from: 'slot.a', to: 'slot.b' },
+			],
+		]) {
+			const badSurface = await makeMultiSlotSurface(['slot.b', 'slot.c'], badMigrations);
+			const res = validateBrowserSpecForSurface(specOnA, badSurface);
+			expect(res.ok).toBe(false);
+			expect(!res.ok && res.invalidMigrations).toBe(true);
 		}
 	});
 });
