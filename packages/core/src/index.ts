@@ -10,9 +10,9 @@ export type { Criterion, Section, Spec, SpecManifest, SpecTrigger } from './spec
 export { createBundle, type CustomizationBundle } from './bundle.ts';
 export { validateSurface, type SurfaceValidation } from './surface/validate.ts';
 export { canonicalJson, hashSurface, sha256 } from './surface/hash.ts';
-export type { Capability, JsonSchema, Migration, Scope, Slot, Surface, SurfaceTriggers, TriggerEvent } from './surface/types.ts';
+export type { Capability, CapabilityGuards, CapabilityRateLimit, JsonSchema, Migration, Scope, Slot, Surface, SurfaceTriggers, TriggerEvent } from './surface/types.ts';
 export { hashSpec, normalizeSpecSource } from './spec/hash.ts';
-export type { AndExpr, Binding, Build, BuildUi, CanExpr, Check, CheckStep, CompareExpr, Computed, DataRef, DataSource, DaysSinceExpr, EqExpr, EventBinding, Expression, IfExpr, Logic, NotExpr, OrExpr, Refs, Schedule, SlotRef, TargetRef, Trigger, TriggerRefs, Value } from './build/types.ts';
+export type { AndExpr, Binding, Build, BuildUi, CanExpr, Check, CheckStep, CompareExpr, Computed, DataRef, DataSource, DaysSinceExpr, EqExpr, EventBinding, EventStep, Expression, IfExpr, Logic, NotExpr, OrExpr, Refs, Schedule, SlotRef, TargetRef, Trigger, TriggerRefs, Value } from './build/types.ts';
 export { getPath, isAnd, isBinding, isCan, isDataRef, isEq, isExpression, isNot, isOr, isSlotRef, isTargetRef, walkValue } from './build/expressions.ts';
 export {
 	describeWhen,
@@ -29,7 +29,19 @@ export {
 	type TriggerCall,
 	type TriggerRun,
 } from './build/triggers.ts';
-export { createCan, evaluate, isAction, type Action, type EvalContext } from './build/evaluate.ts';
+export { createCan, evaluate, isAction, resolveStepInput, type Action, type ActionStep, type EvalContext } from './build/evaluate.ts';
+export {
+	createGuardTracker,
+	enforceCeilings,
+	GUARD_REFUSAL_CODES,
+	GuardError,
+	type CeilingOptions,
+	type GuardCheckOptions,
+	type GuardRefusal,
+	type GuardRefusalCode,
+	type GuardTracker,
+	type GuardTrackerOptions,
+} from './gateway/guards.ts';
 export { extractRefs } from './build/refs.ts';
 export { validateBuild, type BuildValidation, type ValidateBuildOptions } from './build/validate.ts';
 export { nextSpecState, specEvents, specLifecycle, type SpecEvent, type SpecState } from './lifecycle/spec.ts';

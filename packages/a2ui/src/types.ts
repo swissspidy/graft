@@ -1,6 +1,6 @@
-import type { Build, EventBinding } from '@swissspidy/graft-core';
+import type { Build, EventBinding, EventStep } from '@swissspidy/graft-core';
 
-export type { EventBinding };
+export type { EventBinding, EventStep };
 
 /** One A2UI component as written in a build: an id, its type, its properties. */
 export interface A2UIComponent {

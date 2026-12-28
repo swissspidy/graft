@@ -107,7 +107,33 @@
         "binding": {
           "description": "Host-specific binding, e.g. { ability: 'graft/posts-list' }. Opaque to the core.",
           "type": "object"
+        },
+        "guards": {
+          "description": "Host-enforced runtime guards for this capability (cooldown, rate limit, user activation, previewability, ceilings).",
+          "$ref": "#/$defs/capabilityGuards"
         }
+      }
+    },
+    "capabilityRateLimit": {
+      "type": "object",
+      "required": ["maxCalls", "windowMs"],
+      "additionalProperties": false,
+      "properties": {
+        "maxCalls": { "type": "integer", "minimum": 1 },
+        "windowMs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "capabilityGuards": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cooldownMs": { "type": "integer", "minimum": 0 },
+        "rateLimit": { "$ref": "#/$defs/capabilityRateLimit" },
+        "userActivation": { "type": "boolean" },
+        "previewable": { "type": "boolean" },
+        "timeoutMs": { "type": "integer", "minimum": 1 },
+        "maxOutputBytes": { "type": "integer", "minimum": 1 },
+        "maxConcurrency": { "type": "integer", "minimum": 1 }
       }
     },
     "scope": {

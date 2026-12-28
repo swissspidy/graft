@@ -1,6 +1,7 @@
 import {
 	canonicalJson,
 	compileSchema,
+	createGuardTracker,
 	describeChange,
 	describeCheck,
 	extractRefs,
@@ -13,6 +14,7 @@ import {
 	validateSpec,
 	verificationProblem,
 	type Build,
+	type Capability,
 	type CustomizationBundle,
 	type Migration,
 	type Spec,
@@ -21,7 +23,7 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { CHROME, browserModel } from '../browser/surface.ts';
-import { originScopedTabs, tabJson, tabsPerform } from '../browser/tabs.ts';
+import { originScopedTabs, putStorageEntry, tabJson, tabsPerform, validateChromeInput, validateStorageKey } from '../browser/tabs.ts';
 import { chromeA2UIFormat, extensionA2UIFormat } from '../host/a2ui.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
 import { describersFor } from '../host/describe.ts';
@@ -114,8 +116,10 @@ import type {
 	SiteOfferInfo,
 	UpgradeCustomizationReply,
 } from './messages.ts';
+import { checkDailyAiBudget, createAiCapabilities, reserveDailyAiBudget, type AiCapabilityUsage } from './ai.ts';
+import { normalizeProviderBaseUrl } from './authoring.ts';
 import { createQueue, type Storage } from './queue.ts';
-import { chromeTabs, cookieStoreIdOf, toTab } from './tabs.ts';
+import { checkOptionalPermission, chromeTabs, collectPageContext, cookieStoreIdOf, toTab, type ChromeTabsAiHooks, type ChromeTabsStorageHooks } from './tabs.ts';
 
 /**
  * The background script (service worker in Chrome, event page in Firefox):
@@ -156,10 +160,13 @@ interface SessionGrantEntry {
 }
 
 interface TabContext {
+	tabId?: number;
 	incognito?: boolean;
 	cookieStoreId?: string;
 	windowId?: number;
 }
+
+const guardTracker = createGuardTracker();
 
 let packaged: Promise<Packaged> | undefined;
 
@@ -656,16 +663,130 @@ function appPage(surface: Surface, url: string, installed: Installed): PageConte
 	};
 }
 
+const OPTIONAL_PERMISSION_CAPABILITY: Record<string, { permission: string; feature: string; apiCheck: () => boolean }> = {
+	'idle.state': { permission: 'idle', feature: 'Idle state', apiCheck: () => typeof browser.idle?.queryState === 'function' },
+	'notifications.notify': { permission: 'notifications', feature: 'Browser notifications', apiCheck: () => typeof browser.notifications?.create === 'function' },
+	'reading-list.list': { permission: 'readingList', feature: 'Reading list', apiCheck: () => typeof browser.readingList?.query === 'function' },
+	'reading-list.add': { permission: 'readingList', feature: 'Reading list', apiCheck: () => typeof browser.readingList?.addEntry === 'function' },
+	'reading-list.remove': { permission: 'readingList', feature: 'Reading list', apiCheck: () => typeof browser.readingList?.removeEntry === 'function' },
+	'history.search': { permission: 'history', feature: 'Browsing history', apiCheck: () => typeof browser.history?.search === 'function' },
+};
+
+const AI_CAPABILITIES = new Set(['ai.classify', 'ai.extract', 'ai.summarize']);
+
+function chromePreflight(installed: Installed, incognito: boolean): (name: string, declared: Capability) => Promise<void> {
+	const originKey = siteOriginOf(installed) ?? 'user';
+	return async (name) => {
+		if (Object.hasOwn(OPTIONAL_PERMISSION_CAPABILITY, name)) {
+			const spec = OPTIONAL_PERMISSION_CAPABILITY[name]!;
+			await checkOptionalPermission(spec.permission, spec.apiCheck(), spec.feature);
+		}
+		if (AI_CAPABILITIES.has(name)) {
+			const [config, localUsage, sessionUsage] = await withStateLock(async (tx) => [
+				await tx.readLocal<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING),
+				await tx.readLocal<AiCapabilityUsage | undefined>('aiCapabilityUsage', undefined),
+				await tx.readSession<AiCapabilityUsage | undefined>('incognitoAiCapabilityUsage', undefined),
+			] as const);
+			if (!config.apiKey.trim()) {
+				throw new CallError('graft_ai_not_configured', 'Configure an AI provider API key in Graft Options before using AI capabilities.');
+			}
+			const primary = incognito ? sessionUsage : localUsage;
+			const secondary = incognito ? localUsage : sessionUsage;
+			const budget = checkDailyAiBudget(primary, originKey, Date.now(), { secondary });
+			if (!budget.allowed) {
+				throw new CallError('graft_ai_budget_exceeded', budget.reason ?? 'Daily AI capability budget exceeded.');
+			}
+		}
+	};
+}
+
+function customizationStorageHooks(installed: Installed, incognito: boolean): ChromeTabsStorageHooks {
+	const id = installed.id;
+	const keyName = incognito ? 'incognitoCustomizationState' : 'customizationState';
+	const readMap = () =>
+		incognito
+			? readSession<Record<string, Record<string, unknown>>>(keyName, {})
+			: read<Record<string, Record<string, unknown>>>(keyName, {});
+	const updateMap = (fn: (current: Record<string, Record<string, unknown>>) => Record<string, Record<string, unknown>>) =>
+		incognito ? updateSession<Record<string, Record<string, unknown>>>(keyName, {}, fn) : update<Record<string, Record<string, unknown>>>(keyName, {}, fn);
+
+	return {
+		async get(key) {
+			const safeKey = validateStorageKey(key);
+			const all = await readMap();
+			const bag = Object.hasOwn(all, id) ? all[id] : undefined;
+			if (!bag || !Object.hasOwn(bag, safeKey)) {
+				return { key: safeKey, value: null, found: false };
+			}
+			return { key: safeKey, value: bag[safeKey] ?? null, found: true };
+		},
+		async set(key, value) {
+			let result: { key: string; value: unknown } | undefined;
+			await updateMap((all) => {
+				const bag = Object.hasOwn(all, id) && all[id] ? all[id]! : {};
+				const updated = putStorageEntry(bag, key, value);
+				result = { key: updated.key, value: updated.value };
+				return { ...all, [id]: updated.next };
+			});
+			return result!;
+		},
+		async delete(key) {
+			const safeKey = validateStorageKey(key);
+			let deleted = false;
+			await updateMap((all) => {
+				const bag = Object.hasOwn(all, id) ? all[id] : undefined;
+				if (!bag || !Object.hasOwn(bag, safeKey)) {
+					return all;
+				}
+				deleted = true;
+				const { [safeKey]: _removed, ...rest } = bag;
+				return { ...all, [id]: rest };
+			});
+			return { key: safeKey, deleted };
+		},
+	};
+}
+
+function aiHooksFor(installed: Installed, incognito: boolean): ChromeTabsAiHooks {
+	const originKey = siteOriginOf(installed) ?? 'user';
+	return createAiCapabilities({
+		readConfig: () => read<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING),
+		reserveBudget: async (now) =>
+			withStateLock(async (tx) => {
+				const localUsage = await tx.readLocal<AiCapabilityUsage | undefined>('aiCapabilityUsage', undefined);
+				const sessionUsage = await tx.readSession<AiCapabilityUsage | undefined>('incognitoAiCapabilityUsage', undefined);
+				const primary = incognito ? sessionUsage : localUsage;
+				const secondary = incognito ? localUsage : sessionUsage;
+				const outcome = reserveDailyAiBudget(primary, originKey, now, { secondary });
+				if (outcome.allowed) {
+					if (incognito) {
+						await tx.writeSession('incognitoAiCapabilityUsage', outcome.next);
+					} else {
+						await tx.writeLocal('aiCapabilityUsage', outcome.next);
+					}
+				}
+				return { allowed: outcome.allowed, ...(outcome.reason ? { reason: outcome.reason } : {}) };
+			}),
+	});
+}
+
 /** The browser's tab API for one customization: scoped to its offering origin + incognito/container context when site-offered (ADR 0021). */
 function tabsFor(installed: Installed, tabCtx?: TabContext) {
+	const isSite = isSiteFrom(installed.from) || installed.origin !== undefined;
+	const origin = isSite ? (siteOriginOf(installed) ?? '') : undefined;
+	const effectiveIncognito = installed.incognito ? true : tabCtx?.incognito;
+	const isIncognito = Boolean(effectiveIncognito);
 	const tabsApi = chromeTabs({
+		...(typeof tabCtx?.tabId === 'number' ? { tabId: tabCtx.tabId } : {}),
 		...(typeof tabCtx?.windowId === 'number' ? { windowId: tabCtx.windowId } : {}),
+		...(effectiveIncognito !== undefined ? { incognito: effectiveIncognito } : {}),
 		...(tabCtx?.cookieStoreId ? { cookieStoreId: tabCtx.cookieStoreId } : {}),
+		...(origin ? { origin } : {}),
+		storage: customizationStorageHooks(installed, isIncognito),
+		ai: aiHooksFor(installed, isIncognito),
 	});
-	if (isSiteFrom(installed.from) || installed.origin !== undefined) {
-		const origin = siteOriginOf(installed) ?? '';
-		const effectiveIncognito = installed.incognito ? true : tabCtx?.incognito;
-		return originScopedTabs(tabsApi, origin, {
+	if (isSite) {
+		return originScopedTabs(tabsApi, origin ?? '', {
 			allowedUrls: collectBuildLiteralUrls(installed.build),
 			grantedScopes: new Set(installed.grant ?? []),
 			...(effectiveIncognito !== undefined ? { incognito: effectiveIncognito } : {}),
@@ -675,14 +796,20 @@ function tabsFor(installed: Installed, tabCtx?: TabContext) {
 	return tabsApi;
 }
 
-/** The side panel's context for one customization: the browser's tab functions. */
-function panelContext(surface: Surface, installed: Installed, tabCtx?: TabContext): Context {
+/** The side panel's context for one customization: the browser's capability functions + guards. */
+function panelContext(surface: Surface, installed: Installed, tabCtx?: TabContext, userActivated = false): Context {
 	const origin = siteOriginOf(installed);
+	const isIncognito = Boolean(installed.incognito || tabCtx?.incognito);
 	return {
 		surface,
 		perform: tabsPerform(tabsFor(installed, tabCtx)),
 		role: async () => undefined,
 		onCall: recorder(installed, surface, { kind: 'view' }, origin, tabCtx),
+		guards: guardTracker,
+		guardKeyPrefix: isIncognito ? `incognito:${installed.id}` : installed.id,
+		preflight: chromePreflight(installed, isIncognito),
+		validateInput: (name, _declared, input) => validateChromeInput(name, input),
+		userActivated,
 	};
 }
 
@@ -871,6 +998,7 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 		}
 	}
 	const tabCtx: TabContext = {
+		...(typeof tab?.id === 'number' ? { tabId: tab.id } : {}),
 		incognito: activeIncognito,
 		...(cookieStoreId ? { cookieStoreId } : {}),
 		...(typeof tab?.windowId === 'number' ? { windowId: tab.windowId } : {}),
@@ -901,7 +1029,8 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 		}
 		throw new Error('That customization is not in the side panel.');
 	}
-	const context = panelContext(found.surface, mount.installed, tabCtx);
+	const userActivated = type === 'panel-act' && (message as { userActivated?: unknown }).userActivated === true;
+	const context = panelContext(found.surface, mount.installed, tabCtx, userActivated);
 	const state = stateOf(rawState);
 	if (type === 'panel-render') {
 		const rendered = await renderMount(context, mount, state);
@@ -2222,6 +2351,41 @@ function detectUpgrade(installed: Installed, targetSurface: Surface | undefined,
 	};
 }
 
+async function optionalPermissionsForScopes(
+	surface: Surface | undefined,
+	scopes: string[],
+): Promise<{ optionalPermissions: string[]; missingOptionalPermissions: string[] }> {
+	if (!surface || surface.host !== CHROME) {
+		return { optionalPermissions: [], missingOptionalPermissions: [] };
+	}
+	const map = browserModel(surface).optionalPermissions ?? {};
+	const manifest = typeof browser.runtime?.getManifest === 'function' ? browser.runtime.getManifest() : undefined;
+	const declaredOptional = Array.isArray(manifest?.optional_permissions) ? new Set(manifest.optional_permissions) : undefined;
+	const needed = new Set<string>();
+	for (const scope of scopes) {
+		for (const perm of Object.hasOwn(map, scope) ? map[scope]! : []) {
+			if (!declaredOptional || declaredOptional.has(perm)) {
+				needed.add(perm);
+			}
+		}
+	}
+	const optionalPermissions = [...needed].sort();
+	const missingOptionalPermissions: string[] = [];
+	if (optionalPermissions.length > 0 && typeof browser.permissions?.contains === 'function') {
+		for (const perm of optionalPermissions) {
+			try {
+				const has = await browser.permissions.contains({ permissions: [perm as chrome.runtime.ManifestPermission] });
+				if (!has) {
+					missingOptionalPermissions.push(perm);
+				}
+			} catch {
+				// Unsupported permission in this browser; omit from requestable missing list.
+			}
+		}
+	}
+	return { optionalPermissions, missingOptionalPermissions };
+}
+
 async function listed(now: number = Date.now()): Promise<Listed[]> {
 	const [localMap, incognitoMap, states, policy, localSafe, localPreviewing, incognitoPreviewing, buildCache, surfaceHistory] = await Promise.all([
 		localStored(),
@@ -2312,6 +2476,13 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 					may: perms.map((p) => p.title),
 				};
 			});
+			const stagedAllScopes = [
+				...new Set([
+					...installed.staged.manifest.permissions,
+					...stagedTriggers.flatMap((t) => t.permissions.map((p) => p.scope)),
+				]),
+			];
+			const stagedOpt = await optionalPermissionsForScopes(stagedSurface, stagedAllScopes);
 			stagedInfo = {
 				title: installed.staged.title,
 				specHash: installed.staged.specHash,
@@ -2323,6 +2494,8 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 					scope,
 					title: (stagedSurface && Object.hasOwn(stagedSurface.scopes, scope) ? stagedSurface.scopes[scope]?.title : undefined) ?? scope,
 				})),
+				...(stagedOpt.optionalPermissions.length > 0 ? { optionalPermissions: stagedOpt.optionalPermissions } : {}),
+				...(stagedOpt.missingOptionalPermissions.length > 0 ? { missingOptionalPermissions: stagedOpt.missingOptionalPermissions } : {}),
 				...(stagedTriggers.length > 0 ? { triggers: stagedTriggers } : {}),
 				criteria: describeCriteriaFor(installed.staged.source, installed.staged.build, installed.staged.manifest.host),
 			};
@@ -2330,6 +2503,15 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 
 		const upgrade = detectUpgrade(installed, targetSurface, surfaceHistory);
 		const loopback = origin ? isLoopbackOrigin(origin) : false;
+		const activeAllScopes = [
+			...new Set([
+				...installed.manifest.permissions,
+				...Object.entries(installed.manifest.triggers ?? {})
+					.filter(([tid]) => isSafeTriggerId(tid))
+					.flatMap(([, trigger]) => trigger.permissions ?? []),
+			]),
+		];
+		const activeOpt = await optionalPermissionsForScopes(exactSurface ?? targetSurface, activeAllScopes);
 
 		result.push({
 			id: installed.id,
@@ -2345,6 +2527,8 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			...(loopback ? { loopback: true } : {}),
 			slot: (exactSurface ?? targetSurface)?.slots[installed.build.mount.slot]?.title ?? installed.build.mount.slot,
 			permissions: installed.manifest.permissions.map((scope) => ({ scope, title: (exactSurface ?? targetSurface)?.scopes[scope]?.title ?? scope })),
+			...(activeOpt.optionalPermissions.length > 0 ? { optionalPermissions: activeOpt.optionalPermissions } : {}),
+			...(activeOpt.missingOptionalPermissions.length > 0 ? { missingOptionalPermissions: activeOpt.missingOptionalPermissions } : {}),
 			criteria: describeCriteriaFor(installed.source, installed.build, installed.manifest.host),
 			approved: installed.grant !== null,
 			...(blocked ? { blocked } : {}),
@@ -2523,6 +2707,11 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 			}
 			const { [id]: _removed, ...rest } = latest;
 			await tx.writeSession('incognitoCustomizations', rest);
+			const kv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
+			if (Object.hasOwn(kv, id)) {
+				const { [id]: _kvRemoved, ...kvRest } = kv;
+				await tx.writeSession('incognitoCustomizationState', kvRest);
+			}
 			await clearPreviewInLock(tx, id, true);
 			return;
 		}
@@ -2536,6 +2725,16 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 		}
 		const { [id]: _removed, ...rest } = latest;
 		await tx.writeLocal('customizations', rest);
+		const kv = await tx.readLocal<Record<string, Record<string, unknown>>>('customizationState', {});
+		if (Object.hasOwn(kv, id)) {
+			const { [id]: _kvRemoved, ...kvRest } = kv;
+			await tx.writeLocal('customizationState', kvRest);
+		}
+		const incKv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
+		if (Object.hasOwn(incKv, id)) {
+			const { [id]: _incKvRemoved, ...incKvRest } = incKv;
+			await tx.writeSession('incognitoCustomizationState', incKvRest);
+		}
 		const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 		if (Object.hasOwn(sessionGrants, id)) {
 			await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'all'));
@@ -3826,14 +4025,20 @@ const optionsHandlers: OptionsHandlers = {
 		const provider = patch.provider;
 		const rawModel = patch.model;
 		const rawApiKey = patch.apiKey;
+		const hasBaseUrl = Object.hasOwn(patch, 'baseUrl');
+		const nextBaseUrl = hasBaseUrl ? normalizeProviderBaseUrl(typeof patch.baseUrl === 'string' ? patch.baseUrl : undefined) : undefined;
 		const nextProvider = provider === 'anthropic' || provider === 'openai' || provider === 'gemini' ? provider : undefined;
 		const nextModel = typeof rawModel === 'string' && rawModel.trim() ? rawModel.trim() : undefined;
 		const nextApiKey = typeof rawApiKey === 'string' ? rawApiKey.trim() : undefined;
-		return update<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING, (current) => ({
-			provider: nextProvider ?? current.provider,
-			model: nextModel ?? current.model,
-			apiKey: nextApiKey !== undefined ? nextApiKey : current.apiKey,
-		}));
+		return update<AuthoringConfig>('authoringConfig', DEFAULT_AUTHORING, (current) => {
+			const baseUrl = hasBaseUrl ? nextBaseUrl : current.baseUrl;
+			return {
+				provider: nextProvider ?? current.provider,
+				model: nextModel ?? current.model,
+				apiKey: nextApiKey !== undefined ? nextApiKey : current.apiKey,
+				...(baseUrl ? { baseUrl } : {}),
+			};
+		});
 	},
 	activity: () => activity(),
 	undo: async (message) => {
@@ -4235,7 +4440,9 @@ if (typeof browser.sidePanel?.open === 'function') {
 	installPackaged,
 	installUserBundle,
 	collectOfferLinks,
+	collectPageContext,
 	fetchOfferInTab,
+	guardTracker,
 	tick,
 	fireEvent,
 	runTrigger: async (id: string, trigger: string, options: { now?: number; dryRun?: boolean } = {}) => {

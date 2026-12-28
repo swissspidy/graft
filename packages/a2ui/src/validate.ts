@@ -15,6 +15,9 @@ const isDynamic = (value: unknown) => isBinding(value) || isCall(value);
 const ENVELOPE = ['id', 'component', '@accessibility', '@metadata', '@catalogId'];
 
 const FORBIDDEN_TEMPLATE_CALLS = new Set(['can', 'openUrl', 'regex', 'replace', 'set']);
+const UNSAFE_STEP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasUnsafePointerSegment = (pointer: string): boolean =>
+	pointer.split('/').some((seg) => seg !== '' && UNSAFE_STEP_KEYS.has(seg.replace(/~1/g, '/').replace(/~0/g, '~')));
 const expressionParser = new ExpressionParser();
 
 function findForbiddenTemplateCall(node: unknown): string | undefined {
@@ -119,7 +122,7 @@ export function inputProblems(surface: Surface, capability: string, input: unkno
 	}
 	const placeholders: string[] = [];
 	const fill = (value: unknown, path: string): unknown => {
-		if (isObject(value) && Object.keys(value).length === 1 && (typeof value.$context === 'string' || typeof value.$slot === 'string')) {
+		if (isObject(value) && Object.keys(value).length === 1 && (typeof value.$context === 'string' || typeof value.$slot === 'string' || typeof value.$step === 'string')) {
 			placeholders.push(path);
 			return null;
 		}
@@ -432,18 +435,103 @@ export function validateA2UI(value: Build, surface: Surface, host: A2UIHost): Di
 			error('a2ui-unbound-event', '/events', `The event "${name}" is not bound in "events".`);
 		}
 	}
+	const checkStorePointer = (store: unknown, storePath: string) => {
+		if (typeof store !== 'string' || !store.startsWith('/') || store === '/') {
+			error('a2ui-model-key', storePath, `Event "store" pointer ${JSON.stringify(store)} must be an absolute JSON Pointer such as "/result".`);
+		} else if (writesLoaded(store, loaded)) {
+			error('a2ui-model-key', storePath, `"${store}" is loaded by the host (a data source or the slot), so an event cannot store to it.`);
+		} else if (hasUnsafePointerSegment(store)) {
+			error('a2ui-model-key', storePath, `Event "store" pointer "${store}" cannot contain reserved prototype segments.`);
+		}
+	};
+	const checkStepRefs = (value: unknown, refPath: string, definedSteps: ReadonlySet<string>, allowSteps: boolean) => {
+		const walkStack: Array<{ item: unknown; at: string }> = [{ item: value, at: refPath }];
+		while (walkStack.length > 0) {
+			const { item, at } = walkStack.pop()!;
+			if (Array.isArray(item)) {
+				for (let j = item.length - 1; j >= 0; j--) {
+					walkStack.push({ item: item[j], at: `${at}/${j}` });
+				}
+				continue;
+			}
+			if (!isObject(item)) {
+				continue;
+			}
+			if (Object.hasOwn(item, '$step')) {
+				const ref = item.$step;
+				if (!allowSteps) {
+					error('a2ui-event-step', at, '"$step" can only be used inside a multi-step event binding.');
+					continue;
+				}
+				if (typeof ref !== 'string' || Object.keys(item).length !== 1) {
+					error('a2ui-event-step', at, '"$step" must be a single-key object with a string path such as {"$step": "page.title"}.');
+					continue;
+				}
+				const segments = ref.split('.');
+				const alias = segments[0] ?? '';
+				if (segments.some((seg) => seg === '' || UNSAFE_STEP_KEYS.has(seg))) {
+					error('a2ui-event-step', at, `Invalid "$step" path "${ref}".`);
+				} else if (!definedSteps.has(alias)) {
+					error('a2ui-event-step', at, `"$step" references "${alias}", which is not defined by an earlier step.`);
+				}
+				continue;
+			}
+			for (const [k, inner] of Object.entries(item)) {
+				walkStack.push({ item: inner, at: `${at}/${k}` });
+			}
+		}
+	};
+
 	for (const [name, binding] of Object.entries(build.events)) {
 		const path = `/events/${name}`;
 		if (!sent.has(name)) {
 			error('a2ui-unused-event', path, `The event "${name}" is bound but nothing sends it.`);
 		}
-		if (!Object.hasOwn(surface.capabilities, binding.call)) {
-			error('build-unknown-capability', `${path}/call`, `Unknown capability "${binding.call}".`);
-			continue;
-		}
-		// Scopes the spec does not request: core checks refs, which include these calls (a warning when upgrading).
-		for (const problem of inputProblems(surface, binding.call, binding.input ?? {})) {
-			error('build-invalid-value', `${path}/input`, `Input for "${binding.call}": ${problem}.`);
+		if (Array.isArray(binding.steps)) {
+			if (binding.steps.length < 1 || binding.steps.length > 5) {
+				error('a2ui-event-step', `${path}/steps`, `Event "${name}" must have between 1 and 5 steps.`);
+			}
+			const definedSteps = new Set<string>();
+			binding.steps.forEach((step, s) => {
+				const stepPath = `${path}/steps/${s}`;
+				if (!isObject(step) || typeof step.call !== 'string' || !Object.hasOwn(surface.capabilities, step.call)) {
+					error('build-unknown-capability', `${stepPath}/call`, `Unknown capability "${String((step as { call?: unknown })?.call)}".`);
+				} else {
+					for (const problem of inputProblems(surface, step.call, step.input ?? {})) {
+						error('build-invalid-value', `${stepPath}/input`, `Input for "${step.call}": ${problem}.`);
+					}
+				}
+				if (isObject(step)) {
+					checkStepRefs(step.input, `${stepPath}/input`, definedSteps, true);
+					if (step.store !== undefined) {
+						checkStorePointer(step.store, `${stepPath}/store`);
+					}
+					if (step.as !== undefined) {
+						if (typeof step.as !== 'string' || !/^[a-z][a-zA-Z0-9_]{0,31}$/.test(step.as)) {
+							error('a2ui-event-step', `${stepPath}/as`, `Step alias ${JSON.stringify(step.as)} must be a lowercase identifier.`);
+						} else if (UNSAFE_STEP_KEYS.has(step.as)) {
+							error('a2ui-event-step', `${stepPath}/as`, `Step alias "${step.as}" is a reserved prototype key.`);
+						} else if (definedSteps.has(step.as)) {
+							error('a2ui-event-step', `${stepPath}/as`, `Step alias "${step.as}" is used twice in event "${name}".`);
+						} else {
+							definedSteps.add(step.as);
+						}
+					}
+				}
+			});
+		} else {
+			if (typeof binding.call !== 'string' || !Object.hasOwn(surface.capabilities, binding.call)) {
+				error('build-unknown-capability', `${path}/call`, `Unknown capability "${String(binding.call)}".`);
+				continue;
+			}
+			// Scopes the spec does not request: core checks refs, which include these calls (a warning when upgrading).
+			for (const problem of inputProblems(surface, binding.call, binding.input ?? {})) {
+				error('build-invalid-value', `${path}/input`, `Input for "${binding.call}": ${problem}.`);
+			}
+			checkStepRefs(binding.input, `${path}/input`, new Set(), false);
+			if (binding.store !== undefined) {
+				checkStorePointer(binding.store, `${path}/store`);
+			}
 		}
 		(binding.then ?? []).forEach((op, i) => {
 			const sep = op.indexOf(':');
@@ -508,6 +596,7 @@ export function collectScopes(value: unknown, into: Set<string>): Set<string> {
  * they target. Anything else in it was not put there by the build.
  */
 export function localState(build: A2UIBuild, state: Record<string, unknown>): Record<string, unknown> {
+	const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
 	const targets = new Set<string>();
 	const stack: unknown[] = [build.ui.components];
 	while (stack.length > 0) {
@@ -517,11 +606,26 @@ export function localState(build: A2UIBuild, state: Record<string, unknown>): Re
 				stack.push(value[i]);
 			}
 		} else if (isObject(value)) {
-			if (value['@call'] === 'set' && isObject(value.args) && typeof value.args.target === 'string') {
+			if (value['@call'] === 'set' && isObject(value.args) && typeof value.args.target === 'string' && !hasUnsafePointerSegment(value.args.target)) {
 				targets.add(value.args.target);
 			}
 			for (const inner of Object.values(value)) {
 				stack.push(inner);
+			}
+		}
+	}
+	for (const binding of Object.values(build.events ?? {})) {
+		if (!isObject(binding)) {
+			continue;
+		}
+		if (typeof binding.store === 'string' && binding.store.startsWith('/') && !writesLoaded(binding.store, loaded) && !hasUnsafePointerSegment(binding.store)) {
+			targets.add(binding.store);
+		}
+		if (Array.isArray(binding.steps)) {
+			for (const step of binding.steps) {
+				if (isObject(step) && typeof step.store === 'string' && step.store.startsWith('/') && !writesLoaded(step.store, loaded) && !hasUnsafePointerSegment(step.store)) {
+					targets.add(step.store);
+				}
 			}
 		}
 	}

@@ -17,6 +17,28 @@ export interface Slot {
 	deprecated?: boolean;
 }
 
+export interface CapabilityRateLimit {
+	maxCalls: number;
+	windowMs: number;
+}
+
+export interface CapabilityGuards {
+	/** Minimum milliseconds between consecutive calls to this capability. */
+	cooldownMs?: number;
+	/** Sliding-window rate limit. */
+	rateLimit?: CapabilityRateLimit;
+	/** Requires a browser-verified transient user gesture; forbidden in triggers. */
+	userActivation?: boolean;
+	/** Whether read-only preview may call this capability (default true for reads, false for writes). */
+	previewable?: boolean;
+	/** Maximum execution wall-time in milliseconds. */
+	timeoutMs?: number;
+	/** Maximum serialized UTF-8 output size in bytes. */
+	maxOutputBytes?: number;
+	/** Maximum concurrent in-flight calls. */
+	maxConcurrency?: number;
+}
+
 export interface Capability {
 	kind: 'read' | 'write';
 	description?: string;
@@ -26,6 +48,8 @@ export interface Capability {
 	scopes: string[];
 	/** Host-specific binding, opaque to the core. */
 	binding?: Record<string, unknown>;
+	/** Optional host-enforced runtime guards. */
+	guards?: CapabilityGuards;
 }
 
 export interface Scope {

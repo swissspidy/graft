@@ -1,4 +1,4 @@
-import { evaluate, isAction, type EvalContext } from '../build/evaluate.ts';
+import { evaluate, isAction, resolveStepInput, type EvalContext } from '../build/evaluate.ts';
 import { removeRow } from '../build/rows.ts';
 import { buildHash } from '../build/hash.ts';
 import type { Build, Check, CheckStep } from '../build/types.ts';
@@ -139,7 +139,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 	const can = options.createCan(await sandbox.scopes(viewer, permissions));
 	// The check's clock: now, or later than the fixtures by `clock.advanceDays`.
 	const now = Date.now() + (check.clock?.advanceDays ?? 0) * 24 * 60 * 60 * 1000;
-	const call = async (capability: string, input: unknown): Promise<unknown> => {
+	const call = async (capability: string, input: unknown, userActivated = false): Promise<unknown> => {
 		// The gateway's checks, as the host runtime applies them.
 		const declared = Object.hasOwn(options.surface.capabilities, capability) ? options.surface.capabilities[capability] : undefined;
 		if (!build.refs.capabilities.includes(capability) || !declared) {
@@ -147,6 +147,9 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		}
 		if (!declared.scopes.every((scope) => permissions.includes(scope))) {
 			throw new SandboxCallError('graft_not_granted', `"${capability}" needs scopes the spec does not request.`);
+		}
+		if (declared.guards?.userActivation === true && !userActivated) {
+			throw new SandboxCallError('graft_user_activation_required', `"${capability}" requires a user gesture and cannot be loaded passively.`);
 		}
 		return sandbox.call(viewer, capability, input);
 	};
@@ -159,7 +162,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 				continue;
 			}
 			try {
-				next[name] = await call(source.call, evaluate(source.input, { data: {}, slot, can, now }) ?? null);
+				next[name] = await call(source.call, evaluate(source.input, { data: {}, slot, can, now }) ?? null, false);
 			} catch (error) {
 				delete next[name];
 				failures.push(`Loading "${name}" failed: ${describeError(error)}.`);
@@ -268,8 +271,26 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			failures.push(`Step ${i + 1}: "${step.action}" does nothing.`);
 			return result();
 		}
+		const stored: Array<[string, unknown]> = [];
 		try {
-			await call(action.action.capability, action.action.input ?? null);
+			if (action.action.steps && action.action.steps.length > 0) {
+				const stepOutputs: Record<string, unknown> = Object.create(null);
+				for (const actionStep of action.action.steps) {
+					const stepInput = resolveStepInput(actionStep.input ?? null, stepOutputs, action.action.context ?? {});
+					const output = await call(actionStep.capability, stepInput, true);
+					if (actionStep.as) {
+						stepOutputs[actionStep.as] = output;
+					}
+					if (actionStep.store) {
+						stored.push([actionStep.store, output ?? null]);
+					}
+				}
+			} else {
+				const output = await call(action.action.capability, action.action.input ?? null, true);
+				if (action.action.store) {
+					stored.push([action.action.store, output ?? null]);
+				}
+			}
 			if (step.direct) {
 				direct.push({ id: step.action, row: action.row });
 			}
@@ -281,6 +302,15 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 			// Refused: nothing changed, so nothing to refresh.
 			direct.push({ id: step.action, row: action.row, refused: describeError(error) });
 			continue;
+		}
+		let nextEntered = instance.entered;
+		if (stored.length > 0) {
+			let nextSurface: Record<string, unknown> = { ...(instance.entered.surface ?? {}) };
+			for (const [pointer, value] of stored) {
+				const { [pointer]: _previous, ...rest } = nextSurface;
+				nextSurface = { ...rest, [pointer]: value };
+			}
+			nextEntered = { ...instance.entered, surface: nextSurface };
 		}
 		let reload = false;
 		let data = instance.data;
@@ -307,7 +337,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		if (!reload && refresh.length > 0) {
 			data = await loadData(instance.slot, refresh, data);
 		}
-		view = reload ? await render() : view.map((item) => (item === instance ? snap({ slot: item.slot, data, entered: item.entered }) : item));
+		view = reload ? await render() : view.map((item) => (item === instance ? snap({ slot: item.slot, data, entered: nextEntered }) : item));
 	}
 
 	const merged: Snapshot = {

@@ -52,10 +52,45 @@ function describeChromeFixtures(fixtures: Record<string, unknown>): string | und
 			);
 		}
 	}
+	if (Array.isArray(fixtures.reading_list)) {
+		const items = fixtures.reading_list.filter(isRecord);
+		parts.push(
+			items.length === 0
+				? 'an empty reading list'
+				: list(items.map((item) => `a reading-list item "${typeof item.title === 'string' && item.title ? item.title : '(untitled)'}"`)),
+		);
+	}
+	if (Array.isArray(fixtures.history)) {
+		const entries = fixtures.history.filter(isRecord);
+		parts.push(entries.length === 0 ? 'no browsing history' : `${entries.length} history ${entries.length === 1 ? 'entry' : 'entries'}`);
+	}
+	if (isRecord(fixtures.idle) && typeof fixtures.idle.state === 'string') {
+		parts.push(`presence state "${fixtures.idle.state}"`);
+	}
+	if (isRecord(fixtures.page_context) && typeof fixtures.page_context.title === 'string') {
+		parts.push(`active page "${fixtures.page_context.title}"`);
+	}
+	if (isRecord(fixtures.storage)) {
+		const count = Object.keys(fixtures.storage).length;
+		parts.push(count === 0 ? 'empty saved state' : `${count} saved ${count === 1 ? 'entry' : 'entries'}`);
+	}
+	if (Array.isArray(fixtures.ai_summarize) && fixtures.ai_summarize.length > 0) {
+		parts.push('a stubbed AI summary');
+	}
+	if (Array.isArray(fixtures.ai_classify) && fixtures.ai_classify.length > 0) {
+		parts.push('a stubbed AI classification');
+	}
+	if (Array.isArray(fixtures.ai_extract) && fixtures.ai_extract.length > 0) {
+		parts.push('a stubbed AI extraction');
+	}
 	return parts.length > 0 ? list(parts) : undefined;
 }
 
 function describeChromeAssertion(kind: string, expected: unknown): string | undefined {
+	if (kind === 'storage' && isRecord(expected)) {
+		const entries = Object.entries(expected).map(([k, v]) => `"${k}" = ${JSON.stringify(v)}`);
+		return entries.length === 0 ? 'saved state is unchanged' : `saved state has ${list(entries)}`;
+	}
 	if (!Array.isArray(expected)) {
 		return undefined;
 	}
@@ -67,6 +102,12 @@ function describeChromeAssertion(kind: string, expected: unknown): string | unde
 	}
 	if (kind === 'bookmarks') {
 		return expected.length === 0 ? 'no bookmarks exist' : `the bookmarks are ${list(expected.map((title) => `"${String(title)}"`))}`;
+	}
+	if (kind === 'reading_list') {
+		return expected.length === 0 ? 'the reading list is empty' : `the reading list contains ${list(expected.map((title) => `"${String(title)}"`))}`;
+	}
+	if (kind === 'notifications') {
+		return expected.length === 0 ? 'no notifications were shown' : `notifications ${list(expected.map((title) => `"${String(title)}"`))} were shown`;
 	}
 	return undefined;
 }
@@ -115,7 +156,16 @@ export const describers: CheckDescribers = {
 		if (!isRecord(fixtures)) {
 			return undefined;
 		}
-		if (Array.isArray(fixtures.tabs) || Array.isArray(fixtures.groups) || Array.isArray(fixtures.bookmarks)) {
+		if (
+			Array.isArray(fixtures.tabs) ||
+			Array.isArray(fixtures.groups) ||
+			Array.isArray(fixtures.bookmarks) ||
+			Array.isArray(fixtures.reading_list) ||
+			Array.isArray(fixtures.history) ||
+			isRecord(fixtures.idle) ||
+			isRecord(fixtures.page_context) ||
+			isRecord(fixtures.storage)
+		) {
 			return describeChromeFixtures(fixtures);
 		}
 		return describeTaskletFixtures(fixtures);

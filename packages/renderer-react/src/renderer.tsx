@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState, type ComponentType } from 'react';
-import { evaluate, isAction, removeRow, type Action, type Build, type EvalContext } from '@swissspidy/graft-core/runtime';
+import { evaluate, isAction, removeRow, resolveStepInput, type Action, type Build, type EvalContext } from '@swissspidy/graft-core/runtime';
 
 export { removeRow };
 
@@ -42,7 +42,7 @@ export interface UiRootProps {
 	data: Record<string, unknown>;
 	slot: Record<string, unknown>;
 	can: EvalContext['can'];
-	invoke(action: Action): Promise<void>;
+	invoke(action: Action, onStore?: (pointer: string, value: unknown) => void): Promise<void>;
 }
 
 const EMPTY_SLOT: Record<string, unknown> = Object.freeze({});
@@ -139,14 +139,35 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 	}, [activation, load]);
 
 	const invoke = useCallback(
-		async (value: unknown) => {
+		async (value: unknown, onStore?: (pointer: string, value: unknown) => void) => {
 			const isCurrent = () => activeRef.current === activation;
 			if (!isCurrent() || !isAction(value)) {
 				return;
 			}
 			const action: Action = value;
+			const stored: Array<[string, unknown]> = [];
 			try {
-				await activation.gateway.call(action.capability, action.input ?? null);
+				if (action.steps && action.steps.length > 0) {
+					const stepOutputs: Record<string, unknown> = Object.create(null);
+					for (const step of action.steps) {
+						const stepInput = resolveStepInput(step.input ?? null, stepOutputs, action.context ?? {});
+						const output = await activation.gateway.call(step.capability, stepInput);
+						if (!isCurrent()) {
+							return;
+						}
+						if (step.as) {
+							stepOutputs[step.as] = output;
+						}
+						if (step.store) {
+							stored.push([step.store, output ?? null]);
+						}
+					}
+				} else {
+					const output = await activation.gateway.call(action.capability, action.input ?? null);
+					if (action.store) {
+						stored.push([action.store, output ?? null]);
+					}
+				}
 			} catch (error) {
 				if (isCurrent()) {
 					onNoticeRef.current?.({ status: 'error', message: errorMessage(error) });
@@ -155,6 +176,9 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 			}
 			if (!isCurrent()) {
 				return;
+			}
+			for (const [pointer, storedValue] of stored) {
+				onStore?.(pointer, storedValue);
 			}
 			if (action.notice) {
 				onNoticeRef.current?.({ status: 'success', message: action.notice });

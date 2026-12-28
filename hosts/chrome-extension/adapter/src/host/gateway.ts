@@ -1,5 +1,22 @@
-import { compileSchema, evaluate, extractRefs, hashSpec, validateBuild, validateSpec, verificationProblem, type Build, type CustomizationBundle, type SpecManifest, type Surface, type Verification } from '@swissspidy/graft-core';
-import type { Capability } from '@swissspidy/graft-core';
+import {
+	compileSchema,
+	enforceCeilings,
+	evaluate,
+	extractRefs,
+	GuardError,
+	hashSpec,
+	resolveStepInput,
+	validateBuild,
+	validateSpec,
+	verificationProblem,
+	type Build,
+	type Capability,
+	type CustomizationBundle,
+	type GuardTracker,
+	type SpecManifest,
+	type Surface,
+	type Verification,
+} from '@swissspidy/graft-core';
 import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNode } from './a2ui.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
@@ -210,7 +227,9 @@ export async function unverified(installed: Installed, surface: Surface): Promis
  * account after they asked for it, and never writes.
  */
 export function previewGrant(installed: Installed, surface: Surface): string[] {
-	const reads = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities.filter((name) => surface.capabilities[name]?.kind === 'read');
+	const reads = extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities.filter(
+		(name) => surface.capabilities[name]?.kind === 'read' && surface.capabilities[name]?.guards?.previewable !== false,
+	);
 	const scopes = new Set(reads.flatMap((name) => surface.capabilities[name]!.scopes));
 	return installed.manifest.permissions.filter((scope) => scopes.has(scope));
 }
@@ -260,8 +279,13 @@ export async function mountsFor(list: Installed[], surface: Surface, url: string
 
 export type Call = (capability: string, input: unknown) => Promise<unknown>;
 
+/** Pure semantic input validator run at gateway Step 5 before userActivation, preflight, and stateful guards. */
+export type InputValidator = (name: string, declared: Capability, input: unknown) => void;
+
 /** Runs a capability the gateway let through: a request to the app, or a tab function. Rejects with a CallError. */
-export type Perform = (name: string, capability: Capability, input: unknown) => Promise<unknown>;
+export type Perform = ((name: string, capability: Capability, input: unknown, signal?: AbortSignal) => Promise<unknown>) & {
+	validateInput?: InputValidator;
+};
 
 /** Capability calls as requests to the app on `origin`, with the session `fetch` carries. */
 export function httpPerform(origin: string, fetch: Fetch): Perform {
@@ -295,8 +319,20 @@ const REFUSALS = new Set([
 	'graft_capability_not_unattended',
 	'graft_trigger_stopped',
 	'graft_preview_read_only',
+	'graft_preview_not_allowed',
+	'graft_user_activation_required',
+	'graft_cooldown',
+	'graft_rate_limited',
+	'graft_concurrency_limit',
+	'graft_timeout',
+	'graft_output_too_large',
+	'graft_ai_not_configured',
+	'graft_ai_budget_exceeded',
+	'graft_invalid_model_output',
 	'graft_origin_mismatch',
 	'graft_url_not_allowed',
+	'host_permission_missing',
+	'host_unsupported',
 ]);
 
 /**
@@ -341,8 +377,29 @@ export async function guarded(
 	return output;
 }
 
-/** The gateway for one customization on one page; read-only for a preview. */
-export function gatewayCall(installed: Installed, surface: Surface, run: Perform, hooks: GatewayHooks = {}, options: { readOnly?: boolean } = {}): Call {
+export interface GatewayOptions {
+	readOnly?: boolean;
+	userActivated?: boolean;
+	guards?: GuardTracker;
+	guardKeyPrefix?: string;
+	preflight?: (name: string, declared: Capability) => Promise<void>;
+	validateInput?: InputValidator;
+}
+
+/**
+ * The gateway for one customization on one page; read-only for a preview.
+ * Enforces exact 9-step precedence:
+ * 1. build refs (`graft_capability_not_in_build`)
+ * 2. previewable guard (`graft_preview_not_allowed`, before scopes)
+ * 3. preview write guard (`graft_preview_read_only`)
+ * 4. granted scopes (`graft_not_granted`)
+ * 5. input schema + semantic validation (`graft_invalid_input`, before userActivation/preflight/cooldown/budget)
+ * 6. userActivation guard (`graft_user_activation_required`, before preflight/cooldown/budget)
+ * 7. host preflight (`host_unsupported` / `host_permission_missing` / `graft_ai_not_configured` / `graft_ai_budget_exceeded`)
+ * 8. stateful guards (`graft_concurrency_limit` / `graft_cooldown` / `graft_rate_limited`)
+ * 9. runtime ceilings (`graft_timeout` / `graft_output_too_large`) with guaranteed concurrency release
+ */
+export function gatewayCall(installed: Installed, surface: Surface, run: Perform, hooks: GatewayHooks = {}, options: GatewayOptions = {}): Call {
 	const used = new Set(extractRefs(installed.build, surface, extensionA2UIFormat(surface.host)).capabilities);
 	const grant = installed.grant ?? [];
 	return async (capability, input) => {
@@ -351,6 +408,8 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 		let refusal: CallError | undefined;
 		if (!declared || !used.has(capability)) {
 			refusal = new CallError('graft_capability_not_in_build', `This customization does not use "${capability}".`);
+		} else if (options.readOnly && declared.guards?.previewable === false) {
+			refusal = new CallError('graft_preview_not_allowed', `"${capability}" cannot be called during a preview.`);
 		} else if (options.readOnly && declared.kind !== 'read') {
 			refusal = new CallError('graft_preview_read_only', 'This is a preview: nothing changes until you approve it.');
 		} else if (!declared.scopes.every((scope) => grant.includes(scope))) {
@@ -358,7 +417,58 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 		} else if (!compileSchema(declared.input as object)(value)) {
 			refusal = new CallError('graft_invalid_input', `Invalid input for "${capability}".`);
 		}
-		return guarded(capability, declared, value, refusal, run, hooks);
+		if (!refusal && declared) {
+			const validator = options.validateInput ?? run.validateInput;
+			if (validator) {
+				try {
+					validator(capability, declared, value);
+				} catch (error) {
+					refusal = error instanceof CallError ? error : new CallError('graft_invalid_input', errorMessage(error));
+				}
+			}
+		}
+		if (!refusal && declared?.guards?.userActivation === true && !options.userActivated) {
+			refusal = new CallError('graft_user_activation_required', `"${capability}" requires a direct user click or gesture.`);
+		}
+		const wrappedRun: Perform = async (name, cap, val) => {
+			if (options.preflight) {
+				await options.preflight(name, cap);
+			}
+			const guardKey = `${options.guardKeyPrefix ?? installed.id}:${name}`;
+			let acquiredConcurrency = false;
+			if (options.guards && cap.guards) {
+				const blocked = options.guards.checkGuards(guardKey, cap.guards, {
+					userActivated: options.userActivated === true,
+					readOnly: options.readOnly === true,
+				});
+				if (blocked) {
+					throw new CallError(blocked.code, blocked.message);
+				}
+				acquiredConcurrency = cap.guards.maxConcurrency !== undefined;
+			}
+			try {
+				const hasCeilings = cap.guards?.timeoutMs !== undefined || cap.guards?.maxOutputBytes !== undefined;
+				if (!hasCeilings) {
+					return await run(name, cap, val);
+				}
+				try {
+					return await enforceCeilings((signal) => run(name, cap, val, signal), {
+						...(cap.guards?.timeoutMs !== undefined ? { timeoutMs: cap.guards.timeoutMs } : {}),
+						...(cap.guards?.maxOutputBytes !== undefined ? { maxOutputBytes: cap.guards.maxOutputBytes } : {}),
+					});
+				} catch (error) {
+					if (error instanceof GuardError) {
+						throw new CallError(error.code, error.message);
+					}
+					throw error;
+				}
+			} finally {
+				if (acquiredConcurrency && options.guards) {
+					options.guards.releaseConcurrency(guardKey);
+				}
+			}
+		};
+		return guarded(capability, declared, value, refusal, wrappedRun, hooks);
 	};
 }
 
@@ -370,6 +480,16 @@ export interface Context extends GatewayHooks {
 	role(): Promise<string | undefined>;
 	/** The render's clock, in ms since the epoch. Default: now. */
 	now?: number;
+	/** Guard tracker enforcing cooldown, rateLimit, and maxConcurrency across calls. */
+	guards?: GuardTracker;
+	/** Optional prefix scoping guardTracker keys (e.g. `incognito:<id>` vs `<id>`). */
+	guardKeyPrefix?: string;
+	/** Host preflight run after schema/userActivation checks and before cooldown/rateLimit mutation. */
+	preflight?: (name: string, declared: Capability) => Promise<void>;
+	/** Optional Step-5 semantic input validator run before userActivation, preflight, and stateful guards. */
+	validateInput?: InputValidator;
+	/** Whether an action invocation has browser-verified user activation. */
+	userActivated?: boolean;
 }
 
 /** An app's page. */
@@ -414,7 +534,14 @@ export async function renderMount(where: PageContext | Context, mount: Mount, st
 	const { installed } = mount;
 	const viewer = role ?? (await ctx.role());
 	const audience = installed.manifest.audience ?? [];
-	const call = gatewayCall(installed, ctx.surface, ctx.perform, ctx, { readOnly: mount.preview === true });
+	const call = gatewayCall(installed, ctx.surface, ctx.perform, ctx, {
+		readOnly: mount.preview === true,
+		userActivated: false,
+		...(ctx.guards ? { guards: ctx.guards } : {}),
+		...(ctx.guardKeyPrefix ? { guardKeyPrefix: ctx.guardKeyPrefix } : {}),
+		...(ctx.preflight ? { preflight: ctx.preflight } : {}),
+		...(ctx.validateInput ? { validateInput: ctx.validateInput } : {}),
+	});
 	if (audience.length > 0 && (viewer === undefined || !audience.includes(viewer))) {
 		return { view: [], actions: [], problems: [], call, state };
 	}
@@ -469,6 +596,41 @@ export interface ActResult {
 	notice?: { tone: 'success' | 'error'; text: string };
 }
 
+function formatReadActionOutput(capability: string, output: unknown): ViewNode | undefined {
+	if (typeof output !== 'object' || output === null || Array.isArray(output)) {
+		return undefined;
+	}
+	const rec = output as Record<string, unknown>;
+	const children: ViewNode[] = [];
+	if (capability === 'ai.summarize' && typeof rec.summary === 'string') {
+		children.push({ type: 'text', variant: 'body', text: rec.summary });
+		if (Array.isArray(rec.bullets)) {
+			for (const bullet of rec.bullets) {
+				if (typeof bullet === 'string' && bullet.trim()) {
+					children.push({ type: 'text', variant: 'caption', text: `• ${bullet}` });
+				}
+			}
+		}
+	} else if (capability === 'ai.classify' && typeof rec.label === 'string') {
+		children.push({ type: 'text', variant: 'body', text: rec.label });
+		if (typeof rec.reason === 'string' && rec.reason.trim()) {
+			children.push({ type: 'text', variant: 'caption', text: rec.reason });
+		}
+	} else if (capability === 'ai.extract' && typeof rec.values === 'object' && rec.values !== null && !Array.isArray(rec.values)) {
+		for (const [k, v] of Object.entries(rec.values as Record<string, unknown>)) {
+			if (typeof v === 'string' && v.trim()) {
+				children.push({ type: 'text', variant: 'body', text: `${k}: ${v}` });
+			}
+		}
+	} else if (capability === 'page.context' && typeof rec.title === 'string') {
+		children.push({ type: 'text', variant: 'body', text: rec.title });
+		if (typeof rec.description === 'string' && rec.description.trim()) {
+			children.push({ type: 'text', variant: 'caption', text: rec.description });
+		}
+	}
+	return children.length > 0 ? { type: 'group', kind: 'Card', children } : undefined;
+}
+
 /**
  * A click on a button: finds its key in a fresh render (with the state the
  * content script sent back) and runs what it does through the gateway, or
@@ -487,11 +649,52 @@ export async function act(where: PageContext | Context, mount: Mount, key: strin
 		return { view: (await renderMount(page, mount, next, role)).view, state: next };
 	}
 	const action = found.action!;
+	const actionCall = gatewayCall(mount.installed, page.surface, page.perform, page, {
+		readOnly: mount.preview === true,
+		userActivated: page.userActivated === true,
+		...(page.guards ? { guards: page.guards } : {}),
+		...(page.guardKeyPrefix ? { guardKeyPrefix: page.guardKeyPrefix } : {}),
+		...(page.preflight ? { preflight: page.preflight } : {}),
+		...(page.validateInput ? { validateInput: page.validateInput } : {}),
+	});
+	let next = state;
+	let usedStore = false;
+	let lastOutput: unknown;
+	let lastCapability = action.capability;
 	try {
-		await before.call(action.capability, action.input ?? null);
+		if (action.steps && action.steps.length > 0) {
+			const stepOutputs: Record<string, unknown> = Object.create(null);
+			for (const step of action.steps) {
+				const stepInput = resolveStepInput(step.input ?? null, stepOutputs, action.context ?? {});
+				const output = await actionCall(step.capability, stepInput);
+				lastOutput = output;
+				lastCapability = step.capability;
+				if (step.as) {
+					stepOutputs[step.as] = output;
+				}
+				if (step.store) {
+					next = nextState(next, { target: step.store, value: output ?? null });
+					usedStore = true;
+				}
+			}
+		} else {
+			lastOutput = await actionCall(action.capability, action.input ?? null);
+			if (action.store) {
+				next = nextState(next, { target: action.store, value: lastOutput ?? null });
+				usedStore = true;
+			}
+		}
 	} catch (error) {
 		return { view: before.view, state, notice: { tone: 'error', text: errorMessage(error) } };
 	}
 	// The data is loaded again whatever `then` says: nothing here keeps a view to update in place.
-	return { view: (await renderMount(page, mount, state, role)).view, state, notice: { tone: 'success', text: action.notice ?? 'Done.' } };
+	const after = await renderMount(page, mount, next, role);
+	let view = after.view;
+	if (!usedStore && !action.steps && page.surface.capabilities[lastCapability]?.kind === 'read' && lastOutput !== undefined) {
+		const card = formatReadActionOutput(lastCapability, lastOutput);
+		if (card) {
+			view = [...view, card];
+		}
+	}
+	return { view, state: next, notice: { tone: 'success', text: action.notice ?? 'Done.' } };
 }

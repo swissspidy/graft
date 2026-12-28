@@ -29,19 +29,40 @@ export interface TabsBinding {
 		| 'tab-groups.ungroup'
 		| 'bookmarks.list'
 		| 'bookmarks.create'
-		| 'bookmarks.remove';
+		| 'bookmarks.remove'
+		| 'idle.state'
+		| 'notifications.notify'
+		| 'reading-list.list'
+		| 'reading-list.add'
+		| 'reading-list.remove'
+		| 'history.search'
+		| 'storage.get'
+		| 'storage.set'
+		| 'storage.delete'
+		| 'page.context'
+		| 'ai.classify'
+		| 'ai.extract'
+		| 'ai.summarize';
 	undo?: Undo;
 }
 
 /** The host-defined part of the browser surface (`surface.model`). */
 export interface BrowserModel {
-	/** Chrome permissions each scope needs; the manifest asks for them. */
+	/** Chrome permissions each scope needs; the manifest asks for them at install time. */
 	permissions: Record<string, string[]>;
+	/** Optional browser permissions requested on approval and checked via permissions.contains before calling. */
+	optionalPermissions?: Record<string, string[]>;
 	/** The extension page each owned slot is drawn in. */
 	pages: Record<string, string>;
 }
 
 const GROUP_COLORS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'] as const;
+const IDLE_THRESHOLD_BUCKETS = ['1m', '5m', '15m', '60m'] as const;
+const IDLE_BUCKETS = ['active', '1-5m', '5-15m', '15m+'] as const;
+const HISTORY_RANGE_BUCKETS = ['today', 'week', 'month'] as const;
+const HISTORY_RECENCY_BUCKETS = ['today', 'this-week', 'this-month', 'older'] as const;
+const HISTORY_VISIT_BUCKETS = ['1', '2-5', '6-20', '20+'] as const;
+const STORAGE_KEY_PATTERN = '^[a-zA-Z0-9._-]{1,64}$';
 
 const tab: JsonSchema = {
 	type: 'object',
@@ -93,6 +114,39 @@ const bookmarkSummary: JsonSchema = {
 	required: ['id', 'title', 'url'],
 	additionalProperties: false,
 };
+
+const readingListItem: JsonSchema = {
+	type: 'object',
+	properties: {
+		title: { type: 'string' },
+		url: { type: 'string' },
+		hasBeenRead: { type: 'boolean' },
+	},
+	required: ['title', 'url', 'hasBeenRead'],
+	additionalProperties: false,
+};
+
+const historyEntry: JsonSchema = {
+	type: 'object',
+	properties: {
+		title: { type: 'string' },
+		urlPath: { type: 'string' },
+		lastVisitedBucket: { type: 'string', enum: [...HISTORY_RECENCY_BUCKETS] },
+		visitCountBucket: { type: 'string', enum: [...HISTORY_VISIT_BUCKETS] },
+	},
+	required: ['title', 'urlPath', 'lastVisitedBucket', 'visitCountBucket'],
+	additionalProperties: false,
+};
+
+const AI_GUARDS = {
+	userActivation: true,
+	previewable: false,
+	cooldownMs: 1_500,
+	rateLimit: { maxCalls: 20, windowMs: 3_600_000 },
+	timeoutMs: 30_000,
+	maxOutputBytes: 16_384,
+	maxConcurrency: 1,
+} as const;
 
 const capabilities: Record<string, Capability & { binding: TabsBinding }> = {
 	'tabs.list': {
@@ -239,6 +293,309 @@ const capabilities: Record<string, Capability & { binding: TabsBinding }> = {
 		scopes: ['bookmarks:write'],
 		binding: { api: 'bookmarks.remove', undo: { capability: 'bookmarks.create', input: { title: { output: '/title' }, url: { output: '/url' } } } },
 	},
+	'idle.state': {
+		kind: 'read',
+		description: 'Reads your quantized presence state (active, idle, or locked) bucketed into coarse intervals without exposing exact idle seconds.',
+		input: {
+			type: 'object',
+			properties: {
+				thresholdBucket: { type: 'string', enum: [...IDLE_THRESHOLD_BUCKETS] },
+			},
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				state: { type: 'string', enum: ['active', 'idle', 'locked'] },
+				bucket: { type: 'string', enum: [...IDLE_BUCKETS] },
+				locked: { type: 'boolean' },
+				thresholdBucket: { type: 'string', enum: [...IDLE_THRESHOLD_BUCKETS] },
+			},
+			required: ['state', 'bucket', 'locked', 'thresholdBucket'],
+			additionalProperties: false,
+		},
+		scopes: ['presence:read'],
+		guards: { rateLimit: { maxCalls: 60, windowMs: 60_000 } },
+		binding: { api: 'idle.state' },
+	},
+	'notifications.notify': {
+		kind: 'write',
+		description: 'Shows a browser notification.',
+		input: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', minLength: 1, maxLength: 80 },
+				message: { type: 'string', minLength: 1, maxLength: 240 },
+			},
+			required: ['title', 'message'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				id: { type: 'string' },
+				title: { type: 'string' },
+			},
+			required: ['id', 'title'],
+			additionalProperties: false,
+		},
+		scopes: ['notifications:write'],
+		guards: { cooldownMs: 1_500, rateLimit: { maxCalls: 5, windowMs: 3_600_000 } },
+		binding: { api: 'notifications.notify' },
+	},
+	'reading-list.list': {
+		kind: 'read',
+		description: 'Lists items in your reading list.',
+		input: {
+			type: 'object',
+			properties: {
+				hasBeenRead: { type: 'boolean' },
+				limit: { type: 'integer', minimum: 1, maximum: 200 },
+			},
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: { items: { type: 'array', items: readingListItem } },
+			required: ['items'],
+			additionalProperties: false,
+		},
+		scopes: ['reading_list:read'],
+		binding: { api: 'reading-list.list' },
+	},
+	'reading-list.add': {
+		kind: 'write',
+		description: 'Adds a page to your reading list.',
+		input: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', minLength: 1, maxLength: 200 },
+				url: { type: 'string', pattern: '^https?://', maxLength: 2048 },
+				hasBeenRead: { type: 'boolean' },
+			},
+			required: ['title', 'url'],
+			additionalProperties: false,
+		},
+		output: readingListItem,
+		scopes: ['reading_list:write'],
+		binding: { api: 'reading-list.add', undo: { capability: 'reading-list.remove', input: { url: { output: '/url' } } } },
+	},
+	'reading-list.remove': {
+		kind: 'write',
+		description: 'Removes a page from your reading list. Answers with the entry as it was, so it can be added again.',
+		input: {
+			type: 'object',
+			properties: {
+				url: { type: 'string', pattern: '^https?://', maxLength: 2048 },
+			},
+			required: ['url'],
+			additionalProperties: false,
+		},
+		output: readingListItem,
+		scopes: ['reading_list:write'],
+		binding: {
+			api: 'reading-list.remove',
+			undo: {
+				capability: 'reading-list.add',
+				input: { title: { output: '/title' }, url: { output: '/url' }, hasBeenRead: { output: '/hasBeenRead' } },
+			},
+		},
+	},
+	'history.search': {
+		kind: 'read',
+		description: 'Searches recent browsing history with URL query strings stripped and visit counts and timestamps coarsened into buckets.',
+		input: {
+			type: 'object',
+			properties: {
+				query: { type: 'string', maxLength: 100 },
+				rangeBucket: { type: 'string', enum: [...HISTORY_RANGE_BUCKETS] },
+				limit: { type: 'integer', minimum: 1, maximum: 50 },
+			},
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: { entries: { type: 'array', items: historyEntry } },
+			required: ['entries'],
+			additionalProperties: false,
+		},
+		scopes: ['history:read'],
+		guards: { rateLimit: { maxCalls: 20, windowMs: 60_000 } },
+		binding: { api: 'history.search' },
+	},
+	'storage.get': {
+		kind: 'read',
+		description: 'Reads one value from this customization’s isolated key-value storage.',
+		input: {
+			type: 'object',
+			properties: { key: { type: 'string', pattern: STORAGE_KEY_PATTERN } },
+			required: ['key'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				key: { type: 'string' },
+				value: {},
+				found: { type: 'boolean' },
+			},
+			required: ['key', 'value', 'found'],
+			additionalProperties: false,
+		},
+		scopes: ['state:read'],
+		binding: { api: 'storage.get' },
+	},
+	'storage.set': {
+		kind: 'write',
+		description: 'Saves one JSON value (up to 4 KiB) in this customization’s isolated key-value storage.',
+		input: {
+			type: 'object',
+			properties: {
+				key: { type: 'string', pattern: STORAGE_KEY_PATTERN },
+				value: {},
+			},
+			required: ['key', 'value'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				key: { type: 'string' },
+				value: {},
+			},
+			required: ['key', 'value'],
+			additionalProperties: false,
+		},
+		scopes: ['state:write'],
+		binding: { api: 'storage.set' },
+	},
+	'storage.delete': {
+		kind: 'write',
+		description: 'Deletes one key from this customization’s isolated key-value storage.',
+		input: {
+			type: 'object',
+			properties: { key: { type: 'string', pattern: STORAGE_KEY_PATTERN } },
+			required: ['key'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				key: { type: 'string' },
+				deleted: { type: 'boolean' },
+			},
+			required: ['key', 'deleted'],
+			additionalProperties: false,
+		},
+		scopes: ['state:write'],
+		binding: { api: 'storage.delete' },
+	},
+	'page.context': {
+		kind: 'read',
+		description: 'Reads the title, URL path, description, headings, and selected text of the active page when you click.',
+		input: { type: 'object', properties: {}, additionalProperties: false },
+		output: {
+			type: 'object',
+			properties: {
+				title: { type: 'string' },
+				urlPath: { type: 'string' },
+				description: { type: 'string' },
+				selection: { type: 'string' },
+				headings: { type: 'array', items: { type: 'string' } },
+			},
+			required: ['title', 'urlPath', 'description', 'selection', 'headings'],
+			additionalProperties: false,
+		},
+		scopes: ['page_context:read'],
+		guards: {
+			userActivation: true,
+			previewable: false,
+			cooldownMs: 1_500,
+			rateLimit: { maxCalls: 20, windowMs: 60_000 },
+			timeoutMs: 10_000,
+			maxOutputBytes: 16_384,
+			maxConcurrency: 1,
+		},
+		binding: { api: 'page.context' },
+	},
+	'ai.classify': {
+		kind: 'read',
+		description: 'Classifies text into one of a fixed set of labels using your configured AI provider.',
+		input: {
+			type: 'object',
+			properties: {
+				text: { type: 'string', minLength: 1, maxLength: 8000 },
+				instruction: { type: 'string', minLength: 1, maxLength: 1000 },
+				labels: { type: 'array', minItems: 2, maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 80 } },
+			},
+			required: ['text', 'instruction', 'labels'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				label: { type: 'string' },
+				reason: { type: 'string' },
+			},
+			required: ['label', 'reason'],
+			additionalProperties: false,
+		},
+		scopes: ['ai:read'],
+		guards: AI_GUARDS,
+		binding: { api: 'ai.classify' },
+	},
+	'ai.extract': {
+		kind: 'read',
+		description: 'Extracts named string fields from text using your configured AI provider.',
+		input: {
+			type: 'object',
+			properties: {
+				text: { type: 'string', minLength: 1, maxLength: 8000 },
+				instruction: { type: 'string', minLength: 1, maxLength: 1000 },
+				fields: { type: 'array', minItems: 1, maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 64 } },
+			},
+			required: ['text', 'instruction', 'fields'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				values: { type: 'object', additionalProperties: { type: 'string' } },
+			},
+			required: ['values'],
+			additionalProperties: false,
+		},
+		scopes: ['ai:read'],
+		guards: AI_GUARDS,
+		binding: { api: 'ai.extract' },
+	},
+	'ai.summarize': {
+		kind: 'read',
+		description: 'Summarizes text into a short summary and bullet points using your configured AI provider.',
+		input: {
+			type: 'object',
+			properties: {
+				text: { type: 'string', minLength: 1, maxLength: 8000 },
+				instruction: { type: 'string', minLength: 1, maxLength: 500 },
+				format: { type: 'string', enum: ['paragraph', 'bullets'] },
+				maxBullets: { type: 'integer', minimum: 1, maximum: 7 },
+			},
+			required: ['text'],
+			additionalProperties: false,
+		},
+		output: {
+			type: 'object',
+			properties: {
+				summary: { type: 'string' },
+				bullets: { type: 'array', items: { type: 'string' } },
+			},
+			required: ['summary', 'bullets'],
+			additionalProperties: false,
+		},
+		scopes: ['ai:read'],
+		guards: AI_GUARDS,
+		binding: { api: 'ai.summarize' },
+	},
 };
 
 const scopes: Record<string, Scope> = {
@@ -248,6 +605,15 @@ const scopes: Record<string, Scope> = {
 	'tab_groups:write': { title: 'Group and ungroup your tabs' },
 	'bookmarks:read': { title: 'Search and read your bookmarks' },
 	'bookmarks:write': { title: 'Create and remove your bookmarks' },
+	'presence:read': { title: 'See roughly how long your computer has been idle' },
+	'notifications:write': { title: 'Show browser notifications' },
+	'reading_list:read': { title: 'See items in your reading list' },
+	'reading_list:write': { title: 'Add and remove items in your reading list' },
+	'history:read': { title: 'Search recent pages in your browsing history without URL parameters or exact timestamps' },
+	'state:read': { title: 'Read data saved by this customization' },
+	'state:write': { title: 'Save and delete data for this customization' },
+	'page_context:read': { title: 'Read the title, description, headings and selected text of the active page when you click' },
+	'ai:read': { title: 'Run bounded AI classification, extraction, or summarization with your configured AI provider' },
 };
 
 const slots: Record<string, Slot> = {
@@ -303,6 +669,17 @@ const model: BrowserModel = {
 		'tab_groups:write': ['tabGroups'],
 		'bookmarks:read': ['bookmarks'],
 		'bookmarks:write': ['bookmarks'],
+		'state:read': ['storage'],
+		'state:write': ['storage'],
+		'page_context:read': [],
+		'ai:read': [],
+	},
+	optionalPermissions: {
+		'presence:read': ['idle'],
+		'notifications:write': ['notifications'],
+		'reading_list:read': ['readingList'],
+		'reading_list:write': ['readingList'],
+		'history:read': ['history'],
 	},
 	pages: { 'side-panel': 'sidepanel.html' },
 };

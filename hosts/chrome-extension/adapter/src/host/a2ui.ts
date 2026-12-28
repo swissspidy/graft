@@ -156,5 +156,6 @@ export const chromeA2UINotes = `Browser surface specifics:
 - There is one person and no audiences: leave "audience" out. Buttons the grant does not cover are not drawn.
 - A table field's "tone" ("success", "warning", "error", "info") marks the cell.
 - The side panel provides no slot props.
-- Capabilities are the browser's tab functions; their output is exactly the declared schema. "tabs.list" does the filtering (pinned, unusedForDays) and sorts least recently used first.
+- Capabilities are the browser's functions; their output is exactly the declared schema. "tabs.list" does the filtering (pinned, unusedForDays) and sorts least recently used first.
+- Capabilities with guards.userActivation: true (such as "page.context" and "ai.*") can only be called from button events (not "data"); use event "store" and bounded "steps" to run them on click and display their results in local UI state.
 - After an action, use "then": ["refresh:<source>"] to load the data again, or "remove-row:<source>".`;

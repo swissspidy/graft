@@ -42,18 +42,37 @@
       }
     },
     "events": {
-      "description": "What each action event of the UI does: a capability call. {\"$context\": \"<key>\"} in the input stands for a value of the event's context.",
+      "description": "What each action event of the UI does: a capability call or a bounded sequence of calls. {\"$context\": \"<key>\"} stands for a value of the event's context; in multi-step events, {\"$step\": \"<as>.<path>\"} reads an earlier step's output.",
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["call"],
-        "additionalProperties": false,
-        "properties": {
-          "call": { "type": "string" },
-          "input": true,
-          "then": { "type": "array", "items": { "type": "string" } },
-          "notice": { "type": "string" }
-        }
+        "oneOf": [
+          {
+            "required": ["call"],
+            "additionalProperties": false,
+            "properties": {
+              "call": { "type": "string" },
+              "input": true,
+              "store": { "type": "string", "pattern": "^/.+" },
+              "then": { "type": "array", "items": { "type": "string" } },
+              "notice": { "type": "string" }
+            }
+          },
+          {
+            "required": ["steps"],
+            "additionalProperties": false,
+            "properties": {
+              "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": { "$ref": "#/$defs/eventStep" }
+              },
+              "then": { "type": "array", "items": { "type": "string" } },
+              "notice": { "type": "string" }
+            }
+          }
+        ]
       }
     },
     "data": {
@@ -252,6 +271,17 @@
         { "properties": { "schedule": true, "targets": true, "event": false }, "required": ["schedule", "targets"] },
         { "properties": { "event": true, "targets": false, "schedule": false }, "required": ["event"] }
       ]
+    },
+    "eventStep": {
+      "type": "object",
+      "required": ["call"],
+      "additionalProperties": false,
+      "properties": {
+        "as": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_]{0,31}$" },
+        "call": { "type": "string" },
+        "input": true,
+        "store": { "type": "string", "pattern": "^/.+" }
+      }
     },
     "daysSince": {
       "description": "Whole days from a date (ISO 8601) to now: {\"$daysSince\": date}. Null when it is not a date.",

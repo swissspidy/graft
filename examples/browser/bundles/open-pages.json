@@ -31,7 +31,7 @@
 				"surface": {
 					"host": "chrome",
 					"hostVersion": "121",
-					"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
+					"hash": "sha256:8f610311100480afa1f39d8b3db62a7bee2ad3edcf6c1a1b947ad1280091a4cb"
 				},
 				"mount": {
 					"slot": "side-panel",
@@ -380,7 +380,7 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:2b6dbe723b474ddc4c439417201e07e3bcc126152e8f18c495ece144fdc9a546",
+				"build": "sha256:f1b9df68ee7e18b1ee6770c52ac4298e9b546834df9968a95cbfa6493ba7e466",
 				"spec": {
 					"id": "open-pages",
 					"hash": "sha256:9bd00051b6ebb2de136a8e07c4c01c4be02bd566f9816fb8dcec2cc5759bd440"
@@ -388,7 +388,7 @@
 				"surface": {
 					"host": "chrome",
 					"hostVersion": "121",
-					"hash": "sha256:bfd04e41be3c4b34d6abc9d9d622bd6a4d5a960a9052f78a6212e5634b27d584"
+					"hash": "sha256:8f610311100480afa1f39d8b3db62a7bee2ad3edcf6c1a1b947ad1280091a4cb"
 				},
 				"results": [
 					{
@@ -429,7 +429,7 @@
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2026-12-23T18:56:26.035Z"
+				"verifiedAt": "2026-12-28T01:27:52.305Z"
 			}
 		}
 	]
