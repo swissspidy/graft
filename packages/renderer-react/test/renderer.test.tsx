@@ -647,6 +647,78 @@ describe('GraftRoot', () => {
 		expect(call).toHaveBeenCalledTimes(2); // initial items.list + items.act only, no refresh
 	});
 
+	it('stops remaining onStore calls, notice, and then ops if onStore unmounts the root synchronously', async () => {
+		let capturedInvoke!: UiRootProps['invoke'];
+		function CaptureUi({ invoke }: UiRootProps) {
+			capturedInvoke = invoke;
+			return <p>ok</p>;
+		}
+		const call = vi.fn(async (capability: string) => {
+			if (capability === 'items.list') {
+				return { items: [{ id: 1, title: 'One' }] };
+			}
+			return { from: capability };
+		});
+		const onNotice = vi.fn();
+		const { root } = mountRoot();
+		await act(async () => {
+			root.render(<GraftRoot build={build} ui={CaptureUi} gateway={{ call }} can={() => true} onNotice={onNotice} />);
+		});
+		expect(call).toHaveBeenCalledTimes(1);
+
+		const onStore = vi.fn(() => {
+			root.unmount();
+		});
+		await act(async () => {
+			await capturedInvoke(
+				{
+					$action: true,
+					capability: 'items.a',
+					input: {},
+					steps: [
+						{ capability: 'items.a', input: {}, store: '/first' },
+						{ capability: 'items.b', input: {}, store: '/second' },
+					],
+					notice: 'Done.',
+					then: ['refresh:queue'],
+				},
+				onStore,
+			);
+		});
+		expect(onStore).toHaveBeenCalledTimes(1);
+		expect(onStore).toHaveBeenCalledWith('/first', { from: 'items.a' });
+		expect(onNotice).not.toHaveBeenCalled();
+		expect(call).toHaveBeenCalledTimes(3); // initial items.list + items.a + items.b only, no refresh
+
+		// Single-call action.store unmounting synchronously also suppresses action.notice and refresh.
+		call.mockClear();
+		onNotice.mockClear();
+		const { root: root2 } = mountRoot();
+		await act(async () => {
+			root2.render(<GraftRoot build={build} ui={CaptureUi} gateway={{ call }} can={() => true} onNotice={onNotice} />);
+		});
+		const onStore2 = vi.fn(() => {
+			root2.unmount();
+		});
+		await act(async () => {
+			await capturedInvoke(
+				{
+					$action: true,
+					capability: 'items.single',
+					input: {},
+					store: '/only',
+					notice: 'Single done.',
+					then: ['refresh:queue'],
+				},
+				onStore2,
+			);
+		});
+		expect(onStore2).toHaveBeenCalledTimes(1);
+		expect(onStore2).toHaveBeenCalledWith('/only', { from: 'items.single' });
+		expect(onNotice).not.toHaveBeenCalled();
+		expect(call).toHaveBeenCalledTimes(2); // initial items.list + items.single only, no refresh
+	});
+
 	it('reports initial load errors with error message or fallback', async () => {
 		const call = vi.fn(async () => {
 			throw { message: 'Gateway unavailable.' };

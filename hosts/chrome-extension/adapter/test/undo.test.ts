@@ -5,7 +5,7 @@ import { tasklet } from '../src/apps/tasklet.ts';
 import { activityFrom, appendActivity, changedNothing, describeActivity, undoRefusal, worthRecording } from '../src/host/activity.ts';
 import { CallError } from '../src/host/http.ts';
 import { appSurface } from '../src/host/surface.ts';
-import { undoCall, undoProblems } from '../src/host/undo.ts';
+import { undoCall, undoProblems, validateUndoCall } from '../src/host/undo.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
 
@@ -50,6 +50,59 @@ describe('undo', () => {
 		const invalid = structuredClone(tasklet);
 		invalid.capabilities['tasks.reopen']!.scopes = ['tasks.status:write', 'members:read'];
 		expect(() => appSurface(invalid)).toThrow('needs members:read');
+	});
+
+	it('validateUndoCall fails closed on every invalid path and accepts valid write reverses', () => {
+		const readCap: Capability = {
+			kind: 'read',
+			input: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+			output: { type: 'object' },
+			scopes: ['tasks:read'],
+		};
+		const writeStrict = (scopes: string[]): Capability => ({
+			kind: 'write',
+			input: {
+				type: 'object',
+				properties: { id: { type: 'string', minLength: 1 } },
+				required: ['id'],
+				additionalProperties: false,
+			},
+			output: { type: 'object' },
+			scopes,
+		});
+		const declared = writeStrict(['tasks:write']);
+		const caps: Record<string, Capability> = {
+			'tasks.close': declared,
+			'tasks.reopen': writeStrict(['tasks:write']),
+			'tasks.list': readCap,
+			'tasks.wider': writeStrict(['tasks:write', 'admin:write']),
+		};
+		const validCandidate = { capability: 'tasks.reopen', input: { id: 't1' } };
+
+		// Valid write reverse with subset scopes and schema-valid input succeeds.
+		expect(validateUndoCall(declared, validCandidate, caps)).toEqual(validCandidate);
+
+		// Missing declared or non-write declared fails closed.
+		expect(validateUndoCall(undefined, validCandidate, caps)).toBeUndefined();
+		expect(validateUndoCall(readCap, validCandidate, caps)).toBeUndefined();
+
+		// Missing or omitted capabilities map fails closed.
+		expect(validateUndoCall(declared, validCandidate)).toBeUndefined();
+		expect(validateUndoCall(declared, validCandidate, undefined)).toBeUndefined();
+
+		// Read-kind reverse, wider-scope reverse, and unknown reverse fail closed.
+		expect(validateUndoCall(declared, { capability: 'tasks.list', input: { id: 't1' } }, caps)).toBeUndefined();
+		expect(validateUndoCall(declared, { capability: 'tasks.wider', input: { id: 't1' } }, caps)).toBeUndefined();
+		expect(validateUndoCall(declared, { capability: 'tasks.missing', input: { id: 't1' } }, caps)).toBeUndefined();
+
+		// Prototype-key reverses fail closed even when present on Object.prototype.
+		expect(validateUndoCall(declared, { capability: '__proto__', input: {} }, caps)).toBeUndefined();
+		expect(validateUndoCall(declared, { capability: 'toString', input: {} }, caps)).toBeUndefined();
+		expect(validateUndoCall(declared, { capability: 'constructor', input: {} }, caps)).toBeUndefined();
+
+		// Schema-invalid candidate input fails closed.
+		expect(validateUndoCall(declared, { capability: 'tasks.reopen', input: { id: '' } }, caps)).toBeUndefined();
+		expect(validateUndoCall(declared, { capability: 'tasks.reopen', input: { extra: true } }, caps)).toBeUndefined();
 	});
 });
 
@@ -123,5 +176,26 @@ describe('the activity log', () => {
 			log = appendActivity(log, activityFrom({ capability: 'tasks.complete', kind: 'write', input: { id: `t${i}` }, outcome: 'ok', output: {} }, where), 3);
 		}
 		expect(log.map((e) => (e.input as { id: string }).id)).toEqual(['t2', 't3', 't4']);
+	});
+
+	it('ignores prototype-key capability names in activityFrom and undoRefusal', () => {
+		const protoAct = activityFrom(
+			{
+				capability: 'toString',
+				kind: 'write',
+				input: {},
+				outcome: 'ok',
+				undo: { capability: 'tasks.reopen', input: { id: 't1' } },
+			},
+			where,
+		);
+		expect(protoAct.description).toBeUndefined();
+		expect(protoAct.undo).toBeUndefined();
+		expect(
+			undoRefusal(
+				{ ...protoAct, undo: { capability: 'toString', input: {} } },
+				surface,
+			),
+		).toBe('This version of the app has no way to undo it.');
 	});
 });

@@ -307,13 +307,13 @@ export async function stopReason(peek: Peek, installed: Installed, trigger: stri
  * revocation is saved, and none of them is saved while a call is starting.
  */
 export function stoppable(exclusive: <T>(step: (peek: Peek) => Promise<T>) => Promise<T>, check: (peek: Peek) => Promise<string | undefined>, perform: Perform): Perform {
-	return (name, capability, input) =>
+	return (name, capability, input, signal, meta) =>
 		exclusive(async (peek) => {
 			const why = await check(peek);
 			if (why) {
 				throw new CallError('graft_trigger_stopped', why);
 			}
-			return perform(name, capability, input);
+			return perform(name, capability, input, signal, meta);
 		});
 }
 

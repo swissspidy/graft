@@ -72,7 +72,11 @@ function getOrCreateView(info: PanelInfo, tabId: number | undefined): Customizat
 			info.title,
 			{
 				render: (state) => send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state }),
-				act: (key, state) => send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state }),
+				act: (key, state) => {
+					const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
+					const userActivated = ua ? ua.isActive === true : true;
+					return send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
+				},
 			},
 			info.origin ? `From ${info.origin}` : undefined,
 		);

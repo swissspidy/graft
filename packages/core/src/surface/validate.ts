@@ -2,6 +2,7 @@ import surfaceSchema from '../../../../schemas/surface.schema.json' with { type:
 import { compileSchema, lazyValidator } from '../schema.ts';
 import { hasErrors, type Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';
+import { MAX_TIMEOUT_MS } from '../gateway/guards.ts';
 import { hashSurface } from './hash.ts';
 import type { JsonSchema, Surface } from './types.ts';
 
@@ -55,6 +56,29 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 				error('surface-unknown-scope', `${path}/scopes`, `Capability "${name}" requires undeclared scope "${scope}".`);
 			}
 		}
+		if (capability.guards) {
+			const g = capability.guards;
+			if (g.cooldownMs !== undefined && (!Number.isInteger(g.cooldownMs) || g.cooldownMs < 0)) {
+				error('surface-invalid-guard', `${path}/guards/cooldownMs`, `Capability "${name}" guard "cooldownMs" must be a finite non-negative integer.`);
+			}
+			if (g.rateLimit !== undefined) {
+				if (!Number.isInteger(g.rateLimit.maxCalls) || g.rateLimit.maxCalls < 1) {
+					error('surface-invalid-guard', `${path}/guards/rateLimit/maxCalls`, `Capability "${name}" guard "rateLimit.maxCalls" must be a finite positive integer.`);
+				}
+				if (!Number.isInteger(g.rateLimit.windowMs) || g.rateLimit.windowMs < 1) {
+					error('surface-invalid-guard', `${path}/guards/rateLimit/windowMs`, `Capability "${name}" guard "rateLimit.windowMs" must be a finite positive integer.`);
+				}
+			}
+			if (g.timeoutMs !== undefined && (!Number.isInteger(g.timeoutMs) || g.timeoutMs < 1 || g.timeoutMs > MAX_TIMEOUT_MS)) {
+				error('surface-invalid-guard', `${path}/guards/timeoutMs`, `Capability "${name}" guard "timeoutMs" must be a finite positive integer up to ${MAX_TIMEOUT_MS}.`);
+			}
+			for (const field of ['maxOutputBytes', 'maxConcurrency'] as const) {
+				const v = g[field];
+				if (v !== undefined && (!Number.isInteger(v) || v < 1)) {
+					error('surface-invalid-guard', `${path}/guards/${field}`, `Capability "${name}" guard "${field}" must be a finite positive integer.`);
+				}
+			}
+		}
 		checkEmbedded(capability.input, `${path}/input`, diagnostics);
 		checkEmbedded(capability.output, `${path}/output`, diagnostics);
 	}
@@ -63,6 +87,12 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 		surface.triggers.capabilities.forEach((name, i) => {
 			if (!Object.hasOwn(surface.capabilities, name)) {
 				error('surface-unknown-capability', `/triggers/capabilities/${i}`, `Triggers may use "${name}", which the surface does not declare.`);
+			} else if (surface.capabilities[name]?.guards?.userActivation === true) {
+				error(
+					'surface-trigger-user-activation',
+					`/triggers/capabilities/${i}`,
+					`Triggers may not use "${name}", which requires user activation.`,
+				);
 			}
 		});
 		for (const [name, event] of Object.entries(surface.triggers.events)) {

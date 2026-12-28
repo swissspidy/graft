@@ -22,7 +22,7 @@ export type ContentMessage =
 export type PanelMessage =
 	| { type: 'panel-mounts'; tabId?: number }
 	| { type: 'panel-render'; id: string; tabId?: number; state?: Record<string, unknown> }
-	| { type: 'panel-act'; id: string; key: string; tabId?: number; state?: Record<string, unknown> }
+	| { type: 'panel-act'; id: string; key: string; tabId?: number; state?: Record<string, unknown>; userActivated?: boolean }
 	| { type: 'panel-offers'; tabId?: number }
 	| { type: 'panel-offer-add'; tabId: number; kind: OfferKind; url: string; integrity: string };
 
@@ -32,6 +32,8 @@ export interface AuthoringConfig {
 	provider: AuthoringProvider;
 	model: string;
 	apiKey: string;
+	/** Optional trustworthy (https or loopback http) provider API base URL override. */
+	baseUrl?: string;
 }
 
 export interface ManagedPolicy {
@@ -221,6 +223,10 @@ export interface ListedStaged {
 	reason: StagedUpdateReason;
 	stagedAt: string;
 	permissions: Array<{ scope: string; title: string }>;
+	/** Browser optional_permissions required by the staged update's scopes. */
+	optionalPermissions?: string[];
+	/** Subset of `optionalPermissions` not yet granted by the browser. */
+	missingOptionalPermissions?: string[];
 	/** Present when the staged update declares or implements any triggers, so humans review trigger permissions before approving. */
 	triggers?: ListedStagedTrigger[];
 	criteria: Array<{ text: string; checks: string[] }>;
@@ -257,6 +263,10 @@ export interface Listed {
 	loopback?: boolean;
 	slot: string;
 	permissions: Array<{ scope: string; title: string }>;
+	/** Browser optional_permissions required by this customization's scopes. */
+	optionalPermissions?: string[];
+	/** Subset of `optionalPermissions` not yet granted by the browser. */
+	missingOptionalPermissions?: string[];
 	criteria: Array<{ text: string; checks: string[] }>;
 	approved: boolean;
 	/** Why it is not served, if it is not. */

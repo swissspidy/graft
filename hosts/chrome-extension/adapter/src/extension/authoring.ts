@@ -12,7 +12,7 @@ import {
 	type Verification,
 } from '@swissspidy/graft-core';
 import { chromeHostGuide } from '../host/guide.ts';
-import { checkSiteBuildBounds, siteCompilerNotes } from '../host/offers.ts';
+import { checkSiteBuildBounds, hasUrlCredentials, isTrustworthyOrigin, siteCompilerNotes } from '../host/offers.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type { AuthoringConfig, AuthoringProvider } from './messages.ts';
 import { chromeA2UIFormat } from '../host/a2ui.ts';
@@ -45,11 +45,125 @@ export interface ProviderModelOption {
 	name: string;
 }
 
-function timeoutSignal(timeoutMs: number): AbortSignal | undefined {
-	if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
-		return AbortSignal.timeout(timeoutMs);
+function combineSignals(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal | undefined {
+	const timeout = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+	if (externalSignal && timeout) {
+		if (typeof AbortSignal.any === 'function') {
+			return AbortSignal.any([externalSignal, timeout]);
+		}
+		return externalSignal;
 	}
-	return undefined;
+	return externalSignal ?? timeout;
+}
+
+/** Validates an optional provider API base URL (https or loopback http, no credentials, query, or fragment). */
+export function normalizeProviderBaseUrl(raw: string | undefined): string | undefined {
+	if (typeof raw !== 'string') {
+		return undefined;
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+		throw new Error('Provider base URL must be a valid https:// or loopback http:// URL.');
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		throw new Error('Provider base URL must be a valid https:// or loopback http:// URL.');
+	}
+	if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !isTrustworthyOrigin(parsed.origin) || hasUrlCredentials(trimmed)) {
+		throw new Error('Provider base URL must use https:// or a loopback http:// origin without credentials.');
+	}
+	if (parsed.search !== '' || parsed.hash !== '' || trimmed.includes('?') || trimmed.includes('#')) {
+		throw new Error('Provider base URL must not include a query string or fragment.');
+	}
+	return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function resolveProviderEndpoint(provider: AuthoringProvider, baseUrl?: string): string {
+	const base = normalizeProviderBaseUrl(baseUrl);
+	if (provider === 'anthropic') {
+		if (!base) {
+			return 'https://api.anthropic.com/v1/messages';
+		}
+		if (base.endsWith('/v1/messages')) {
+			return base;
+		}
+		return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
+	}
+	if (provider === 'openai') {
+		if (!base) {
+			return 'https://api.openai.com/v1/chat/completions';
+		}
+		if (base.endsWith('/chat/completions')) {
+			return base;
+		}
+		return base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+	}
+	if (!base) {
+		return 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+	}
+	if (base.endsWith('/chat/completions')) {
+		return base;
+	}
+	if (base.endsWith('/openai')) {
+		return `${base}/chat/completions`;
+	}
+	if (base.endsWith('/v1beta')) {
+		return `${base}/openai/chat/completions`;
+	}
+	return `${base}/v1beta/openai/chat/completions`;
+}
+
+function resolveProviderModelsEndpoint(provider: AuthoringProvider, baseUrl?: string): string {
+	const base = normalizeProviderBaseUrl(baseUrl);
+	if (provider === 'anthropic') {
+		if (!base) {
+			return 'https://api.anthropic.com/v1/models';
+		}
+		if (base.endsWith('/v1/messages')) {
+			return `${base.slice(0, -'/messages'.length)}/models`;
+		}
+		if (base.endsWith('/v1/models')) {
+			return base;
+		}
+		return base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+	}
+	if (provider === 'openai') {
+		if (!base) {
+			return 'https://api.openai.com/v1/models';
+		}
+		if (base.endsWith('/chat/completions')) {
+			return `${base.slice(0, -'/chat/completions'.length)}/models`;
+		}
+		if (base.endsWith('/models')) {
+			return base;
+		}
+		return base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+	}
+	// gemini
+	if (!base) {
+		return 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000';
+	}
+	if (base.endsWith('/openai/chat/completions')) {
+		return `${base.slice(0, -'/openai/chat/completions'.length)}/models?pageSize=1000`;
+	}
+	if (base.endsWith('/chat/completions')) {
+		return `${base.slice(0, -'/chat/completions'.length)}/models?pageSize=1000`;
+	}
+	if (base.endsWith('/openai')) {
+		return `${base.slice(0, -'/openai'.length)}/models?pageSize=1000`;
+	}
+	if (base.endsWith('/models')) {
+		return `${base}?pageSize=1000`;
+	}
+	if (base.endsWith('/v1beta')) {
+		return `${base}/models?pageSize=1000`;
+	}
+	return `${base}/v1beta/models?pageSize=1000`;
 }
 
 function extractErrorMessage(body: string): string | null {
@@ -108,13 +222,26 @@ function formatProviderFetchError(provider: AuthoringProvider, error: unknown, t
 	return new Error(`${label} request failed.`);
 }
 
-async function fetchJson<T>(provider: AuthoringProvider, url: string, init: RequestInit, fetchFn: typeof globalThis.fetch, timeoutMs: number): Promise<T> {
-	const signal = timeoutSignal(timeoutMs);
+async function fetchJson<T>(
+	provider: AuthoringProvider,
+	url: string,
+	init: RequestInit,
+	fetchFn: typeof globalThis.fetch,
+	timeoutMs: number,
+	externalSignal?: AbortSignal,
+): Promise<T> {
+	const signal = combineSignals(timeoutMs, externalSignal);
 	let response: Response;
 	try {
-		response = await fetchFn(url, { ...init, ...(signal ? { signal } : {}) });
+		response = await fetchFn(url, { ...init, redirect: 'error', ...(signal ? { signal } : {}) });
 	} catch (error) {
+		if (externalSignal?.aborted) {
+			throw error;
+		}
 		throw formatProviderFetchError(provider, error, timeoutMs);
+	}
+	if (response.redirected || response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+		throw new Error(`${PROVIDER_LABELS[provider]} redirected the request, which is not allowed.`);
 	}
 	if (!response.ok) {
 		const text = await response.text().catch(() => '');
@@ -123,6 +250,9 @@ async function fetchJson<T>(provider: AuthoringProvider, url: string, init: Requ
 	try {
 		return (await response.json()) as T;
 	} catch (error) {
+		if (externalSignal?.aborted) {
+			throw error;
+		}
 		if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
 			throw formatProviderFetchError(provider, error, timeoutMs);
 		}
@@ -138,13 +268,47 @@ async function fetchJson<T>(provider: AuthoringProvider, url: string, init: Requ
 export async function listProviderModels(
 	provider: AuthoringProvider,
 	apiKey: string,
-	fetchFn: typeof globalThis.fetch = globalThis.fetch,
-	timeoutMs = 30_000,
+	baseUrl?: string,
+	fetchFn?: typeof globalThis.fetch,
+	timeoutMs?: number,
+): Promise<ProviderModelOption[]>;
+export async function listProviderModels(
+	provider: AuthoringProvider,
+	apiKey: string,
+	fetchFn: typeof globalThis.fetch,
+	timeoutMs?: number,
+	baseUrl?: string,
+): Promise<ProviderModelOption[]>;
+export async function listProviderModels(
+	provider: AuthoringProvider,
+	apiKey: string,
+	baseUrlOrFetch?: string | typeof globalThis.fetch,
+	fetchOrTimeout?: typeof globalThis.fetch | number,
+	timeoutOrBaseUrl?: number | string,
 ): Promise<ProviderModelOption[]> {
+	const isFnThird = typeof baseUrlOrFetch === 'function';
+	const baseUrl = isFnThird
+		? typeof timeoutOrBaseUrl === 'string'
+			? timeoutOrBaseUrl
+			: undefined
+		: baseUrlOrFetch;
+	const fetchFn: typeof globalThis.fetch = isFnThird
+		? baseUrlOrFetch
+		: typeof fetchOrTimeout === 'function'
+			? fetchOrTimeout
+			: (input, init) => globalThis.fetch(input, init);
+	const timeoutMs = isFnThird
+		? typeof fetchOrTimeout === 'number'
+			? fetchOrTimeout
+			: 30_000
+		: typeof timeoutOrBaseUrl === 'number'
+			? timeoutOrBaseUrl
+			: 30_000;
 	const key = apiKey.trim();
 	if (!key) {
 		throw new Error('Enter an API key first to load available models.');
 	}
+	const endpoint = resolveProviderModelsEndpoint(provider, baseUrl);
 
 	if (provider === 'gemini') {
 		const payload = await fetchJson<{
@@ -156,7 +320,7 @@ export async function listProviderModels(
 			}>;
 		}>(
 			'gemini',
-			'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',
+			endpoint,
 			{
 				method: 'GET',
 				headers: { 'x-goog-api-key': key },
@@ -186,7 +350,7 @@ export async function listProviderModels(
 	if (provider === 'anthropic') {
 		const payload = await fetchJson<{ data?: Array<{ id?: string; display_name?: string }> }>(
 			'anthropic',
-			'https://api.anthropic.com/v1/models',
+			endpoint,
 			{
 				method: 'GET',
 				headers: {
@@ -205,7 +369,7 @@ export async function listProviderModels(
 
 	const payload = await fetchJson<{ data?: Array<{ id?: string }> }>(
 		'openai',
-		'https://api.openai.com/v1/models',
+		endpoint,
 		{
 			method: 'GET',
 			headers: { authorization: `Bearer ${key}` },
@@ -242,14 +406,17 @@ Lists your open tabs in the side panel.
 /** Creates a browser-safe ModelClient for the configured provider. */
 export function createBrowserModel(
 	config: AuthoringConfig,
-	fetchFn: typeof globalThis.fetch = globalThis.fetch,
+	fetchFn?: typeof globalThis.fetch,
 	timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+	externalSignal?: AbortSignal,
 ): ModelClient {
+	const callFetch: typeof globalThis.fetch = fetchFn ?? ((input, init) => globalThis.fetch(input, init));
 	const apiKey = config.apiKey.trim();
 	if (!apiKey) {
 		throw new Error('Configure an API key in Provider settings before drafting or compiling.');
 	}
 	const model = config.model.trim() || DEFAULT_MODELS[config.provider];
+	const endpoint = resolveProviderEndpoint(config.provider, config.baseUrl);
 
 	if (config.provider === 'anthropic') {
 		return {
@@ -260,7 +427,7 @@ export function createBrowserModel(
 					content?: Array<{ type: string; text?: string }>;
 				}>(
 					'anthropic',
-					'https://api.anthropic.com/v1/messages',
+					endpoint,
 					{
 						method: 'POST',
 						headers: {
@@ -277,8 +444,9 @@ export function createBrowserModel(
 							output_config: { format: { type: 'json_schema', schema } },
 						}),
 					},
-					fetchFn,
+					callFetch,
 					timeoutMs,
+					externalSignal,
 				);
 				if (payload.stop_reason === 'max_tokens') {
 					throw new Error('Anthropic ran out of output tokens before finishing.');
@@ -295,10 +463,6 @@ export function createBrowserModel(
 		};
 	}
 
-	const endpoint =
-		config.provider === 'openai'
-			? 'https://api.openai.com/v1/chat/completions'
-			: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 	const maxTokens = config.provider === 'openai' ? 16384 : 65536;
 
 	return {
@@ -332,8 +496,9 @@ export function createBrowserModel(
 						},
 					}),
 				},
-				fetchFn,
+				callFetch,
 				timeoutMs,
+				externalSignal,
 			);
 			const choice = payload.choices?.[0];
 			if (choice?.message?.refusal) {

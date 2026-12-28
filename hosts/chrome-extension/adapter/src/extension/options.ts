@@ -178,6 +178,24 @@ const updateCheckFeedback = new Map<string, CheckSiteUpdateReply | { status: 'er
 const loopbackPersistChoices = new Map<string, boolean>();
 let authoringSpecLoader: ((source: string, fromOrigin?: string) => void) | undefined;
 
+/**
+ * Requests missing optional MV3 browser permissions synchronously inside a
+ * click handler (before any `await`) so Firefox and Chrome preserve user activation.
+ * Never throws or blocks approval indefinitely if the user declines.
+ */
+function requestOptionalPermissionsInGesture(permissions: string[] | undefined): Promise<{ granted: boolean; denied: string[] }> {
+	if (!permissions || permissions.length === 0 || typeof browser.permissions?.request !== 'function') {
+		return Promise.resolve({ granted: true, denied: [] });
+	}
+	try {
+		return Promise.resolve(browser.permissions.request({ permissions: permissions as chrome.runtime.ManifestPermission[] }))
+			.then((granted) => ({ granted: Boolean(granted), denied: granted ? [] : permissions }))
+			.catch(() => ({ granted: false, denied: permissions }));
+	} catch {
+		return Promise.resolve({ granted: false, denied: permissions });
+	}
+}
+
 function clearCompileOfferParam(): void {
 	try {
 		const url = new URL(location.href);
@@ -884,15 +902,22 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 				button(
 					'Approve update',
 					`${domKey}/approve-staged`,
-					() =>
-						send({
-							type: 'approve-staged',
-							id: item.id,
-							specHash: staged.specHash,
-							buildHash: staged.buildHash ?? '',
-							...(stagedPersistCheckbox?.checked ? { persistLoopback: true } : {}),
-							...incArg,
-						}),
+					() => {
+						const permReq = requestOptionalPermissionsInGesture(staged.missingOptionalPermissions);
+						return permReq.then(async ({ granted, denied }) => {
+							await send({
+								type: 'approve-staged',
+								id: item.id,
+								specHash: staged.specHash,
+								buildHash: staged.buildHash ?? '',
+								...(stagedPersistCheckbox?.checked ? { persistLoopback: true } : {}),
+								...incArg,
+							});
+							if (!granted && denied.length > 0) {
+								showToast(`Update approved, but optional browser permission(s) (${denied.join(', ')}) were not granted.`, 'error');
+							}
+						});
+					},
 					{ describedBy: heading.id },
 				),
 				button('Discard update', `${domKey}/discard-staged`, () => send({ type: 'discard-staged', id: item.id, ...incArg }), {
@@ -911,6 +936,13 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : approvedText) : 'Waiting for approval.', 'status');
 		status.id = `customization-${index}-status`;
 		section.append(status);
+
+		if (item.approved && item.missingOptionalPermissions && item.missingOptionalPermissions.length > 0) {
+			const missing = item.missingOptionalPermissions;
+			section.append(
+				el('p', `Optional browser permissions not yet granted (${missing.join(', ')}): features needing them will be refused until granted.`, 'muted'),
+			);
+		}
 
 		if (item.approved && item.grantScope === 'session' && !item.incognito) {
 			section.append(el('p', 'Session-only approval (loopback origin): clears when the browser restarts.', 'muted'));
@@ -935,22 +967,46 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			button(
 				item.approved ? 'Revoke' : 'Approve',
 				`${domKey}/approval`,
-				() =>
-					send(
-						item.approved
-							? { type: 'revoke', id: item.id, ...incArg }
-							: {
-									type: 'approve',
-									id: item.id,
-									specHash: item.specHash,
-									...(item.buildHash ? { buildHash: item.buildHash } : {}),
-									...(approvePersistCheckbox?.checked ? { persistLoopback: true } : {}),
-									...incArg,
-								},
-					),
+				() => {
+					if (item.approved) {
+						return send({ type: 'revoke', id: item.id, ...incArg });
+					}
+					const permReq = requestOptionalPermissionsInGesture(item.missingOptionalPermissions);
+					return permReq.then(async ({ granted, denied }) => {
+						await send({
+							type: 'approve',
+							id: item.id,
+							specHash: item.specHash,
+							...(item.buildHash ? { buildHash: item.buildHash } : {}),
+							...(approvePersistCheckbox?.checked ? { persistLoopback: true } : {}),
+							...incArg,
+						});
+						if (!granted && denied.length > 0) {
+							showToast(`Approved, but optional browser permission(s) (${denied.join(', ')}) were not granted.`, 'error');
+						}
+					});
+				},
 				{ describedBy: `${heading.id} ${status.id}` },
 			),
 		);
+		if (item.approved && item.missingOptionalPermissions && item.missingOptionalPermissions.length > 0) {
+			const missing = item.missingOptionalPermissions;
+			section.append(
+				button(
+					'Grant browser permissions',
+					`${domKey}/grant-optional`,
+					() =>
+						requestOptionalPermissionsInGesture(missing).then(({ granted, denied }) => {
+							if (granted) {
+								showToast(`Granted browser permission(s): ${missing.join(', ')}.`, 'ok');
+							} else {
+								showToast(`Browser permission(s) still denied: ${denied.join(', ')}.`, 'error');
+							}
+						}),
+					{ secondary: true, describedBy: heading.id },
+				),
+			);
+		}
 		if (item.hasPrevious) {
 			section.append(
 				button('Rollback to previous version', `${domKey}/rollback`, () => send({ type: 'rollback', id: item.id, ...incArg }), {
@@ -1144,6 +1200,11 @@ function setupAuthoring(): void {
 	keyInput.type = 'password';
 	keyInput.placeholder = 'API key (stays in local extension storage)';
 	keyInput.autocomplete = 'off';
+	const baseUrlInput = el('input');
+	baseUrlInput.id = 'authoring-base-url';
+	baseUrlInput.type = 'url';
+	baseUrlInput.placeholder = 'Optional API base URL (default provider endpoint)';
+	baseUrlInput.autocomplete = 'off';
 
 	const configStatus = el('span', '', 'muted');
 	const loadModelsBtn = el('button', 'Load models', 'secondary');
@@ -1154,8 +1215,10 @@ function setupAuthoring(): void {
 	clearKeyBtn.type = 'button';
 
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
-	let loadedModelsForProvider: AuthoringProvider | null = null;
+	let loadedModelsKey: string | null = null;
+	let configLoaded = false;
 	let modelLoadToken = 0;
+	const currentBaseUrl = (): string | undefined => baseUrlInput.value.trim() || undefined;
 
 	const populateModelList = (models: Array<{ id: string; name: string }>) => {
 		modelList.replaceChildren();
@@ -1172,6 +1235,8 @@ function setupAuthoring(): void {
 	const loadModels = async (silent: boolean) => {
 		const provider = providerSelect.value as AuthoringProvider;
 		const apiKey = (keyInput.value || currentConfig.apiKey).trim();
+		const baseUrl = currentBaseUrl();
+		const loadKey = `${provider}|${baseUrl ?? ''}`;
 		if (!apiKey) {
 			if (!silent) {
 				configStatus.textContent = 'Enter an API key first to load models.';
@@ -1184,17 +1249,17 @@ function setupAuthoring(): void {
 			configStatus.textContent = 'Loading models…';
 		}
 		try {
-			const models = await listProviderModels(provider, apiKey);
-			if (token !== modelLoadToken || providerSelect.value !== provider) {
+			const models = await listProviderModels(provider, apiKey, baseUrl);
+			if (token !== modelLoadToken || providerSelect.value !== provider || currentBaseUrl() !== baseUrl) {
 				return;
 			}
 			populateModelList(models);
-			loadedModelsForProvider = provider;
+			loadedModelsKey = loadKey;
 			if (!silent) {
 				configStatus.textContent = models.length > 0 ? `Loaded ${models.length} models.` : 'No models returned.';
 			}
 		} catch (error) {
-			if (token !== modelLoadToken || providerSelect.value !== provider) {
+			if (token !== modelLoadToken || providerSelect.value !== provider || currentBaseUrl() !== baseUrl) {
 				return;
 			}
 			if (!silent) {
@@ -1203,7 +1268,7 @@ function setupAuthoring(): void {
 				showToast(msg, 'error');
 			}
 		} finally {
-			if (token === modelLoadToken && providerSelect.value === provider) {
+			if (token === modelLoadToken) {
 				loadModelsBtn.disabled = false;
 			}
 		}
@@ -1215,6 +1280,11 @@ function setupAuthoring(): void {
 		providerBadge.textContent = hasKey ? `${providerSelect.value} · configured` : 'API key needed for AI drafting';
 	};
 	keyInput.addEventListener('input', refreshProviderBadge);
+	baseUrlInput.addEventListener('input', () => {
+		modelLoadToken++;
+		loadModelsBtn.disabled = false;
+		loadedModelsKey = null;
+	});
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
@@ -1225,8 +1295,8 @@ function setupAuthoring(): void {
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
-		if (loadedModelsForProvider !== p) {
-			loadedModelsForProvider = null;
+		if (!loadedModelsKey?.startsWith(`${p}|`)) {
+			loadedModelsKey = null;
 			populateModelList([]);
 		}
 		refreshProviderBadge();
@@ -1234,7 +1304,8 @@ function setupAuthoring(): void {
 
 	settings.addEventListener('toggle', () => {
 		const p = providerSelect.value as AuthoringProvider;
-		if (settings.open && loadedModelsForProvider !== p && (keyInput.value || currentConfig.apiKey).trim()) {
+		const loadKey = `${p}|${currentBaseUrl() ?? ''}`;
+		if (settings.open && configLoaded && loadedModelsKey !== loadKey && (keyInput.value || currentConfig.apiKey).trim()) {
 			void loadModels(true);
 		}
 	});
@@ -1249,8 +1320,10 @@ function setupAuthoring(): void {
 					provider: providerSelect.value as AuthoringProvider,
 					model: modelInput.value,
 					apiKey: keyInput.value,
+					baseUrl: baseUrlInput.value,
 				},
 			});
+			baseUrlInput.value = currentConfig.baseUrl ?? '';
 			configStatus.textContent = currentConfig.apiKey ? 'Saved.' : 'Saved (no API key set).';
 			refreshProviderBadge();
 			if (currentConfig.apiKey) {
@@ -1272,7 +1345,7 @@ function setupAuthoring(): void {
 	});
 
 	const providerRow = el('div', undefined, 'row');
-	providerRow.append(providerSelect, modelInput, modelList, keyInput, loadModelsBtn, saveConfigBtn, clearKeyBtn, configStatus);
+	providerRow.append(providerSelect, modelInput, modelList, keyInput, baseUrlInput, loadModelsBtn, saveConfigBtn, clearKeyBtn, configStatus);
 	settings.append(providerRow);
 
 	// Load saved provider config.
@@ -1282,12 +1355,15 @@ function setupAuthoring(): void {
 			providerSelect.value = loaded.provider;
 			modelInput.value = loaded.model;
 			keyInput.value = loaded.apiKey;
+			baseUrlInput.value = loaded.baseUrl ?? '';
+			configLoaded = true;
 			refreshProviderBadge();
 			if (settings.open && loaded.apiKey.trim()) {
 				void loadModels(true);
 			}
 		})
 		.catch(() => {
+			configLoaded = true;
 			refreshProviderBadge();
 		});
 
@@ -1542,10 +1618,12 @@ function setupAuthoring(): void {
 		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
+			const baseUrl = currentBaseUrl();
 			const model = createBrowserModel({
 				provider: providerSelect.value as AuthoringProvider,
 				model: modelInput.value || currentConfig.model,
 				apiKey: keyInput.value || currentConfig.apiKey,
+				...(baseUrl ? { baseUrl } : {}),
 			});
 			const drafted = await draftSpec({
 				request: activeRequest || 'Refine the customization spec based on the clarifying answers.',
@@ -1643,10 +1721,12 @@ function setupAuthoring(): void {
 		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
+			const baseUrl = currentBaseUrl();
 			const model = createBrowserModel({
 				provider: providerSelect.value as AuthoringProvider,
 				model: modelInput.value || currentConfig.model,
 				apiKey: keyInput.value || currentConfig.apiKey,
+				...(baseUrl ? { baseUrl } : {}),
 			});
 			const result = await compileAndVerifyChromeSpec({
 				source: specInput.value,

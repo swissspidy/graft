@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DataContext } from '@a2ui/web_core/v1_0';
 import { PROTOCOL, type A2UIBuild } from '@swissspidy/graft-a2ui/client';
-import { createProcessor, surfaceId } from '../src/client/a2ui.tsx';
+import { applyStore, createProcessor, surfaceId } from '../src/client/a2ui.tsx';
 
 // Tests run from the repository root.
 const example = (name: string) => JSON.parse(readFileSync(`${process.cwd()}/examples/builds/${name}.json`, 'utf8')) as A2UIBuild;
@@ -94,6 +94,18 @@ describe('the A2UI client', () => {
 		sub.unsubscribe();
 		expect(model.get('/form/note')).toBe('ok');
 		expect(notifications).toBe(1);
+
+		// Event store helper applyStore blocks root, slot, declared data sources, relative paths, and prototype segments.
+		const loaded = new Set(['slot', ...Object.keys(build.data ?? {})]);
+		for (const badPointer of ['/', '/slot', '/slot/user', '//slot/user', '/pending', '/pending/items', 'relative', '/__proto__/polluted', '/a/constructor/b', '/prototype']) {
+			applyStore(processor, loaded, badPointer, 'forged');
+		}
+		expect(model.get('/slot/user')).toBe('alice');
+		expect(model.get('/pending/items')).toEqual(real);
+		expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+
+		applyStore(processor, loaded, '/form/stored', { ok: true });
+		expect(model.get('/form/stored')).toEqual({ ok: true });
 	});
 });
 

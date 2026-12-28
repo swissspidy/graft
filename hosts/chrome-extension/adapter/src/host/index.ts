@@ -23,21 +23,24 @@ export {
 	type CallRecord,
 	type Context,
 	type GatewayHooks,
+	type GatewayOptions,
+	type InputValidator,
 	type Installed,
 	type Mount,
 	type MountRender,
 	type PageContext,
 	type Perform,
+	type PerformMeta,
 	type PreviousApproved,
 	type SiteOfferRef,
 	type StagedUpdate,
 	type StagedUpdateReason,
 } from './gateway.ts';
 export { activityFrom, appendActivity, describeActivity, undoRefusal, worthRecording, ACTIVITY_LIMIT, type Activity, type ActivitySource } from './activity.ts';
-export { undoCall, undoOf, undoProblems, type Undo, type UndoCall, type UndoValue } from './undo.ts';
+export { undoCall, undoOf, undoProblems, validateUndoCall, type Undo, type UndoCall, type UndoValue } from './undo.ts';
 export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstalledTrigger, stateFor, triggerKey, unrunnable, type RunOptions, type TriggerState } from './runner.ts';
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
-export { listTabs, originScopedTabs, tabJson, tabsPerform, type OriginScopeOptions, type Tab, type Tabs } from '../browser/tabs.ts';
+export { listTabs, originScopedTabs, tabJson, tabsPerform, validateChromeInput, type OriginScopeOptions, type ReadingListAddResult, type Tab, type Tabs } from '../browser/tabs.ts';
 export {
 	BUILD_CACHE_LIMIT,
 	buildCacheKey,

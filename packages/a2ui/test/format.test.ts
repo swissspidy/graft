@@ -541,4 +541,246 @@ describe('A2UI isolation and validation hardening', () => {
 		expect(problems.length).toBeGreaterThan(0);
 		expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
 	});
+
+	it('validates, migrates, retains localState, and round-trips declarative event store and bounded steps', async () => {
+		const validSingleStore = await a2uiBuild((b) => {
+			b.events.close = { call: 'items.close', input: { id: { $context: 'id' } }, store: '/lastClosed', then: ['refresh:open'] };
+		});
+		expect((await validateBuild(validSingleStore, surface, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect(localState(validSingleStore as unknown as A2UIBuild, { '/lastClosed': { ok: true }, '/open': [], '/other': 1 })).toEqual({
+			'/lastClosed': { ok: true },
+		});
+		expect(assembleA2UI(answerA2UI(validSingleStore as unknown as A2UIBuild), 'graft:acme')).toEqual({
+			value: { ui: validSingleStore.ui, data: validSingleStore.data, events: validSingleStore.events },
+			problems: [],
+		});
+
+		const validSteps = await a2uiBuild((b) => {
+			b.events.close = {
+				steps: [
+					{ as: 'first', call: 'items.list', input: { status: 'open' }, store: '/stepList' },
+					{ as: 'closed', call: 'items.close', input: { id: { $context: 'id' } }, store: '/stepResult' },
+				],
+				then: ['refresh:open'],
+				notice: 'Done',
+			};
+		});
+		expect((await validateBuild(validSteps, surface, { format })).diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+		expect(extractRefs(validSteps, surface, format).capabilities).toEqual(['items.close', 'items.list']);
+		const migrated = format.migrate!(validSteps, { op: 'rename', kind: 'capability', from: 'items.close', to: 'items.finish' })!;
+		expect(migrated.events.close!.steps![1]!.call).toBe('items.finish');
+		expect(localState(validSteps as unknown as A2UIBuild, { '/stepList': [], '/stepResult': 1, '/slot': {} })).toEqual({
+			'/stepList': [],
+			'/stepResult': 1,
+		});
+		expect(assembleA2UI(answerA2UI(validSteps as unknown as A2UIBuild), 'graft:acme')).toEqual({
+			value: { ui: validSteps.ui, data: validSteps.data, events: validSteps.events },
+			problems: [],
+		});
+
+		// Rejects forward $step references, >5 steps, prototype keys, and store overwriting loaded data.
+		const badSteps = await a2uiBuild((b) => {
+			b.events.close = {
+				steps: [
+					{ as: 'a', call: 'items.close', input: { id: { $step: 'b.id' } }, store: '/open/items' },
+					{ as: 'a', call: 'items.close', input: { id: { $step: 'a.__proto__' } }, store: '/slot/x' },
+				],
+			};
+		});
+		const badDiags = (await validateBuild(badSteps, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(badDiags).toEqual(
+			expect.arrayContaining([
+				'a2ui-event-step /events/close/steps/0/input/id',
+				'a2ui-model-key /events/close/steps/0/store',
+				'a2ui-event-step /events/close/steps/1/input/id',
+				'a2ui-model-key /events/close/steps/1/store',
+				'a2ui-event-step /events/close/steps/1/as',
+			]),
+		);
+
+		const tooMany = await a2uiBuild((b) => {
+			b.events.close = {
+				steps: Array.from({ length: 6 }, () => ({ call: 'items.list', input: { status: 'open' } })),
+			};
+		});
+		expect((await validateBuild(tooMany, surface, { format })).diagnostics.some((d) => d.code === 'build-schema')).toBe(true);
+	});
+
+	it('rejects prototype segments in store pointers, step.as aliases, and strips them from localState', async () => {
+		const badSingle = await a2uiBuild((b) => {
+			b.events.close = { call: 'items.close', input: { id: { $context: 'id' } }, store: '/__proto__/polluted' };
+		});
+		const singleDiags = (await validateBuild(badSingle, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(singleDiags).toContain('a2ui-model-key /events/close/store');
+		expect(localState(badSingle as unknown as A2UIBuild, { '/__proto__/polluted': 'yes' })).toEqual({});
+
+		const badMulti = await a2uiBuild((b) => {
+			b.events.close = {
+				steps: [
+					{ as: 'constructor', call: 'items.list', input: { status: 'open' }, store: '/a/constructor/b' },
+					{ as: 'prototype', call: 'items.close', input: { id: { $context: 'id' } }, store: '/prototype' },
+				],
+			};
+		});
+		const multiDiags = (await validateBuild(badMulti, surface, { format })).diagnostics.map((d) => `${d.code} ${d.path}`);
+		expect(multiDiags).toEqual(
+			expect.arrayContaining([
+				'a2ui-event-step /events/close/steps/0/as',
+				'a2ui-model-key /events/close/steps/0/store',
+				'a2ui-event-step /events/close/steps/1/as',
+				'a2ui-model-key /events/close/steps/1/store',
+			]),
+		);
+		expect(localState(badMulti as unknown as A2UIBuild, { '/a/constructor/b': 1, '/prototype': 2 })).toEqual({});
+	});
+
+	it('enforces single-pass $context/$step resolution and latest-last store order inside verifyBuild', async () => {
+		const seenInputs: unknown[] = [];
+		const multiBuild = await a2uiBuild((b) => {
+			b.ui.components = [
+				{ id: 'root', component: 'Column', children: ['out', 'run_btn'] },
+				{ id: 'out', component: 'Text', text: { '@call': 'formatString', args: { value: 'child=${/obj/child}|fresh=${/obj/fresh}' } } },
+				{
+					id: 'run_btn',
+					component: 'Button',
+					actionId: 'run',
+					child: 'run_label',
+					action: { event: { name: 'run', context: { note: { '@path': '/open/items/0/title' } } } },
+				},
+				{ id: 'run_label', component: 'Text', text: 'Run' },
+			];
+			b.events = {
+				run: {
+					steps: [
+						{ as: 'first', call: 'items.list', input: { status: 'open' }, store: '/obj' },
+						{ as: 'second', call: 'items.list', input: { status: 'open' }, store: '/obj/child' },
+						{ call: 'items.close', input: { id: { $context: 'note' } }, store: '/obj' },
+					],
+				},
+			};
+			b.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ action: 'run' }],
+					expect: [{ text: 'child=|fresh=replaces-child' }],
+				},
+			];
+		});
+
+		const baseSandbox = fakeSandbox();
+		let listCallCount = 0;
+		const customSandbox = {
+			...baseSandbox,
+			call: async (user: string, name: string, input: unknown) => {
+				if (name === 'items.list') {
+					listCallCount++;
+					if (listCallCount === 1) {
+						return { items: [{ id: 1, title: { $step: 'first.secret' } }] };
+					}
+					if (listCallCount === 2) {
+						return { secret: 'TOP_SECRET', child: 'initial' };
+					}
+					return 'child-val';
+				}
+				if (name === 'items.close') {
+					seenInputs.push(input);
+					return { fresh: 'replaces-child' };
+				}
+				return baseSandbox.call(user, name, input);
+			},
+		};
+		const verification = await verifyBuild({ build: multiBuild, spec, surface, sandbox: customSandbox, createCan, format });
+		expect(verification.results.flatMap((r) => r.failures)).toEqual([]);
+		expect(verification.results[0]?.passed).toBe(true);
+		// Step 3 received the literal untrusted object from $context, NOT 'TOP_SECRET' from step 1!
+		expect(seenInputs).toEqual([{ id: { $step: 'first.secret' } }]);
+	});
+
+	it('preserves chronological write order across fill and event store and clones stored parent objects', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.initial = { form: { title: '', note: '' } };
+			b.ui.components = [
+				{ id: 'root', component: 'Column', children: ['title', 'note_text', 'autofill_btn', 'populate_form_btn'] },
+				{ id: 'title', component: 'TextField', label: 'Title', value: { '@path': '/form/title' } },
+				{ id: 'note_text', component: 'Text', text: { '@call': 'formatString', args: { value: 'note=${/form/note}|title=${/form/title}' } } },
+				{
+					id: 'autofill_btn',
+					component: 'Button',
+					actionId: 'autofill',
+					child: 'autofill_label',
+					action: { event: { name: 'autofill' } },
+				},
+				{ id: 'autofill_label', component: 'Text', text: 'Autofill' },
+				{
+					id: 'populate_form_btn',
+					component: 'Button',
+					actionId: 'populate_form',
+					child: 'populate_form_label',
+					action: { event: { name: 'populate_form' } },
+				},
+				{ id: 'populate_form_label', component: 'Text', text: 'Populate form' },
+			];
+			b.events = {
+				autofill: { call: 'items.list', input: { status: 'autofill' }, store: '/form/title' },
+				populate_form: { call: 'items.close', input: { id: 1 }, store: '/form' },
+			};
+			b.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ fill: 'title', value: 'first' },
+						{ action: 'autofill' },
+						{ fill: 'title', value: 'manual' },
+					],
+					expect: [{ input: 'title', value: 'manual' }, { text: 'note=|title=manual' }],
+				},
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ fill: 'title', value: 'first' },
+						{ action: 'autofill' },
+						{ fill: 'title', value: 'manual' },
+						{ action: 'autofill' },
+					],
+					expect: [{ input: 'title', value: 'automatic' }],
+				},
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ action: 'populate_form' },
+						{ fill: 'title', value: 'manual-override' },
+					],
+					expect: [{ input: 'title', value: 'manual-override' }, { text: 'note=kept|title=manual-override' }],
+				},
+			];
+		});
+
+		const baseSandbox = fakeSandbox();
+		const storedForm = { title: 'auto', note: 'kept' };
+		const deterministicSandbox = {
+			...baseSandbox,
+			call: async (user: string, name: string, input: unknown) => {
+				if (name === 'items.list' && (input as { status?: string } | null)?.status === 'autofill') {
+					return 'automatic';
+				}
+				if (name === 'items.close') {
+					return storedForm;
+				}
+				return baseSandbox.call(user, name, input);
+			},
+		};
+		const verification = await verifyBuild({ build, spec, surface, sandbox: deterministicSandbox, createCan, format });
+		expect(verification.results.flatMap((r) => r.failures)).toEqual([]);
+		expect(verification.results.every((r) => r.passed)).toBe(true);
+		// Replaying entered state with structuredClone must not mutate the stored parent object in place.
+		expect(storedForm).toEqual({ title: 'auto', note: 'kept' });
+	});
 });

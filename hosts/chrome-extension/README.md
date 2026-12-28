@@ -5,8 +5,14 @@ with no plugin API. A Manifest V3 extension draws verified A2UI builds
 into the app's own pages, and a gateway in its service worker makes
 every call to the app's API with your session, only as far as you
 approved. The same extension also customizes the browser itself: a
-second surface whose capabilities cover your tabs, tab groups and
-bookmarks, and whose slot is the extension's side panel. Everything
+second surface whose capabilities cover your tabs, tab groups,
+bookmarks, quantized presence (`idle.state`), notifications, reading list,
+privacy-quantized history search, isolated per-customization storage,
+user-activated active-page context, and bounded user AI (`ai.classify`,
+`ai.extract`, `ai.summarize`), and whose slot is the extension's side panel.
+Higher-sensitivity browser APIs (`idle`, `notifications`, `readingList`,
+`history`) live behind MV3 `optional_permissions` requested on approval rather
+than at install time. Everything
 customizations change is in an activity log, with Undo where the change
 can be put back, and customizations can run on their own on a schedule or
 on tab events. Websites can also offer `host: chrome` customizations for
@@ -16,8 +22,9 @@ scopes them to the offering origin, and waits for your approval. The
 design and its limits are in
 [ADR 0011](../../docs/adr/0011-browser-extension-host.md),
 [ADR 0017](../../docs/adr/0017-browser-activity-undo-and-triggers.md),
-[ADR 0018](../../docs/adr/0018-preview-and-safe-mode-in-the-extension.md)
-and [ADR 0021](../../docs/adr/0021-site-offered-customizations.md).
+[ADR 0018](../../docs/adr/0018-preview-and-safe-mode-in-the-extension.md),
+[ADR 0021](../../docs/adr/0021-site-offered-customizations.md)
+and [ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md).
 
 The target app here is **Tasklet** (`fixtures/tasklet`), a small task
 tracker standing in for a third-party app: pages with ARIA landmarks, a
@@ -114,13 +121,13 @@ CORS headers on `/graft/*`.)
 | Path | What |
 | --- | --- |
 | `fixtures/tasklet/server.ts` | The target app, and the fixture protocol (`/__fixture/*`) that makes a copy of it a sandbox |
-| `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, plus `/spec-only` and `/bad-offers` |
+| `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, `reading-digest` at `/digest`, plus `/spec-only` and `/bad-offers` |
 | `adapter/src/apps/tasklet.ts` | Tasklet described from the outside: slots as DOM anchors, capabilities as API bindings, scopes as app roles, and where the drift probe looks. A description may also list `locked` areas (a payment form, legal text): an anchor found inside one is broken, never re-anchored there ([ADR 0013](../../docs/adr/0013-operating-and-recovering.md)) |
 | `adapter/src/host` | The browser host: surface model, URL patterns, HTTP bindings and output projection, anchor resolution, the `graft:browser` catalog and view renderer, the gateway |
 | `adapter/src/host/offers.ts` | Site-offered customizations: origin checks, SRI verification, bounded credential-less fetching, local bundle re-verification, and the shared build cache ([ADR 0021](../../docs/adr/0021-site-offered-customizations.md)) |
 | `adapter/src/host/undo.ts`, `activity.ts`, `runner.ts` | Undo declared next to a write's binding, the activity log, and running triggers through the gateway |
-| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, tab/tab-group/bookmark capabilities, and `originScopedTabs` for site-offered customizations |
-| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, store, activity, undo, triggers on `alarms` and tab events), content script, side panel/sidebar, options page, generated manifest |
+| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, privacy-quantized browser capabilities, bounded AI bindings, and `originScopedTabs` for site-offered customizations |
+| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, activity, undo, triggers), content script, side panel/sidebar, options page, generated manifest |
 | `adapter/src/node` | The sandbox, the drift probe, upgrading after drift, and the CLI |
 | `adapter/surfaces/tasklet.json` | The Tasklet surface, fingerprinted against Tasklet 1 |
 | `adapter/surfaces/chrome.json` | The browser surface, generated from `src/browser` |
@@ -130,8 +137,8 @@ The example customizations are in
 [`examples/chrome-extension`](../../examples/chrome-extension) (for
 Tasklet) and [`examples/browser`](../../examples/browser) (for the
 browser): their specs, builds, and bundles (`my-tasks` and `stale-tabs`
-ship inside the extension; `open-pages` is offered by the Fieldnotes
-fixture site rather than bundled into the extension).
+ship inside the extension; `open-pages` and `reading-digest` are offered
+by the Fieldnotes fixture site rather than bundled into the extension).
 
 ## Commands
 

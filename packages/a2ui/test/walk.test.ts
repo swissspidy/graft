@@ -1,6 +1,7 @@
 import { DataContext, DataModel } from '@a2ui/web_core/v1_0';
+import { resolveStepInput } from '@swissspidy/graft-core';
 import { describe, expect, it } from 'vitest';
-import { createGraftCatalog, headingOf, seed, slotPropsUsedA2UI, snapshotA2UI, type A2UIBuild, type A2UIHost } from '../src/index.ts';
+import { createGraftCatalog, headingOf, seed, slotPropsUsedA2UI, snapshotA2UI, withContext, type A2UIBuild, type A2UIHost } from '../src/index.ts';
 
 const host: A2UIHost = { catalogId: 'graft:acme' };
 
@@ -305,6 +306,155 @@ describe('hidden containers and tables', () => {
 				expect.objectContaining({ id: 'publish', available: true }),
 			]),
 		);
+	});
+
+	it('evaluates computed keys in dependency order even when object keys are alphabetically sorted', () => {
+		const build = makeBuild([
+			{ id: 'root', component: 'Column', children: ['summary'] },
+			{ id: 'summary', component: 'Text', visible: { '@path': '/a_has_items' }, text: { '@path': '/b_label' } },
+		]);
+		// Deliberately alphabetical order where dependents (a_has_items, b_label) precede dependencies (z_count).
+		build.ui.computed = {
+			a_has_items: { '@call': 'greaterThan', args: { a: { '@path': '/z_count' }, b: 0 } },
+			b_label: { '@call': 'formatString', args: { value: 'Found ${/z_count} items' } },
+			z_count: { '@call': 'count', args: { value: { '@path': '/items/items' } } },
+		};
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.problems).toBeUndefined();
+		expect(snapshot.texts).toContain('Found 2 items');
+	});
+
+	it('sorts computed keys for formatString function calls, subpaths, repeated slashes, and malformed templates in linear time', () => {
+		const build = makeBuild([
+			{ id: 'root', component: 'Column', children: ['t1', 't2', 't3', 't4', 't5', 't6'] },
+			{ id: 't1', component: 'Text', text: { '@path': '/a_count' } },
+			{ id: 't2', component: 'Text', text: { '@path': '/b_upper' } },
+			{ id: 't3', component: 'Text', text: { '@path': '/c_plural' } },
+			{ id: 't4', component: 'Text', text: { '@path': '/d_slash' } },
+			{ id: 't5', component: 'Text', text: { '@path': '/e_subpath' } },
+			{ id: 't6', component: 'Text', text: { '@path': '/f_number' } },
+		]);
+		build.ui.computed = {
+			a_count: { '@call': 'formatString', args: { value: 'Total: ${count(value: /z_items)}' } },
+			b_upper: { '@call': 'formatString', args: { value: '${upper(value: /z_word)}' } },
+			c_plural: { '@call': 'formatString', args: { value: '${pluralize(value: /z_n, one: "1 item", other: "many")}' } },
+			d_slash: { '@call': 'formatString', args: { value: '${//z_word}' } },
+			e_subpath: { '@call': 'formatString', args: { value: '${upper(value: /z_obj/name)}' } },
+			f_number: { '@call': 'formatString', args: { value: '${formatNumber(value: /z_n)}' } },
+			z_items: { '@path': '/items/items' },
+			z_n: 1,
+			z_obj: { name: 'alice' },
+			z_word: 'hello',
+		};
+		const snapshot = snapshotA2UI(build, ctx, {}, host);
+		expect(snapshot.problems).toBeUndefined();
+		expect(snapshot.texts).toEqual(['Total: 2', 'HELLO', '1 item', 'hello', 'ALICE', '1']);
+
+		// Malformed template with 40,000 unmatched "${" sequences finishes cleanly in linear time.
+		const malformedBuild = makeBuild([
+			{ id: 'root', component: 'Column', children: ['out'] },
+			{ id: 'out', component: 'Text', text: { '@path': '/a_malformed' } },
+		]);
+		malformedBuild.ui.computed = {
+			a_malformed: { '@call': 'formatString', args: { value: '${'.repeat(40_000) } },
+			z_dep: 'ok',
+		};
+		const started = performance.now();
+		snapshotA2UI(malformedBuild, ctx, {}, host);
+		expect(performance.now() - started).toBeLessThan(1_000);
+	});
+
+	it('preserves declaration order across cyclic computed dependencies while ordering external dependencies first', () => {
+		const cycleBuild = makeBuild([
+			{ id: 'root', component: 'Column', children: ['t_a', 't_b'] },
+			{ id: 't_a', component: 'Text', text: { '@path': '/a' } },
+			{ id: 't_b', component: 'Text', text: { '@path': '/b' } },
+		]);
+		cycleBuild.ui.computed = {
+			a: { '@call': 'if', args: { condition: false, then: { '@path': '/b' }, else: 'default' } },
+			b: { '@path': '/a' },
+		};
+		const cycleSnap = snapshotA2UI(cycleBuild, ctx, {}, host);
+		expect(cycleSnap.problems).toBeUndefined();
+		expect(cycleSnap.texts).toEqual(['default', 'default']);
+
+		const mixedBuild = makeBuild([
+			{ id: 'root', component: 'Column', children: ['t_z', 't_a', 't_b', 't_c'] },
+			{ id: 't_z', component: 'Text', text: { '@path': '/z' } },
+			{ id: 't_a', component: 'Text', text: { '@path': '/a' } },
+			{ id: 't_b', component: 'Text', text: { '@path': '/b' } },
+			{ id: 't_c', component: 'Text', text: { '@path': '/c' } },
+		]);
+		mixedBuild.ui.computed = {
+			c: { '@path': '/b' },
+			a: { '@call': 'if', args: { condition: false, then: { '@path': '/b' }, else: { '@path': '/z' } } },
+			b: { '@path': '/a' },
+			z: 'from-z',
+		};
+		const mixedSnap = snapshotA2UI(mixedBuild, ctx, {}, host);
+		expect(mixedSnap.problems).toBeUndefined();
+		expect(mixedSnap.texts).toEqual(['from-z', 'from-z', 'from-z', 'from-z']);
+	});
+
+	it('orders deep computed dependency chains iteratively without stack overflow', () => {
+		const dataModel = new DataModel({ slot: null });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		const values: Record<string, unknown> = {};
+		const depth = 10_000;
+		for (let i = 0; i < depth - 1; i++) {
+			values[`k_${i}`] = { '@path': `/k_${i + 1}` };
+		}
+		values[`k_${depth - 1}`] = 'ok';
+		seed(root, values);
+		expect(dataModel.get('/k_0')).toBe('ok');
+		expect(dataModel.get(`/k_${depth - 1}`)).toBe('ok');
+	});
+
+	it('prevents second-order $context -> $step injection in multi-step events and blocks prototype keys in withContext', () => {
+		const build = makeBuild(
+			[
+				{ id: 'root', component: 'Column', children: ['run_btn'] },
+				{
+					id: 'run_btn',
+					component: 'Button',
+					actionId: 'run',
+					child: 'run_label',
+					action: { event: { name: 'run', context: { payload: { '@path': '/items/items/0/payload' } } } },
+				},
+				{ id: 'run_label', component: 'Text', text: 'Run' },
+			],
+			{
+				run: {
+					steps: [
+						{ as: 'secret', call: 'items.list' },
+						{ call: 'items.close', input: { note: { $context: 'payload' }, id: { $step: 'secret.publicId' } } },
+					],
+				},
+			},
+		);
+		const injectedCtx = {
+			...ctx,
+			data: { items: { items: [{ id: 1, title: 'T', payload: { $step: 'secret.privateToken' } }] } },
+		};
+		const snapshot = snapshotA2UI(build, injectedCtx, {}, host);
+		const action = snapshot.actions[0]!.action!;
+		expect(action.steps![1]!.input).toEqual({ note: { $context: 'payload' }, id: { $step: 'secret.publicId' } });
+		expect(action.context).toEqual({ payload: { $step: 'secret.privateToken' } });
+		const resolved = resolveStepInput(
+			action.steps![1]!.input,
+			{ secret: { privateToken: 'LEAK', publicId: 9 } },
+			action.context,
+		);
+		expect(resolved).toEqual({ note: { $step: 'secret.privateToken' }, id: 9 });
+
+		// Single-call withContext blocks prototype properties.
+		expect(
+			withContext({ a: { $context: 'constructor' }, b: { $context: 'toString' }, c: { $context: '__proto__' }, ok: { $context: 'id' } }, { id: 7 }),
+		).toEqual({ a: null, b: null, c: null, ok: 7 });
 	});
 });
 
