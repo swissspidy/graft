@@ -298,7 +298,7 @@ async function persistGuardState(incognito: boolean): Promise<void> {
 
 async function removeGuardStateInLock(tx: StateLockContext, prefix: string, incognito: boolean): Promise<void> {
 	for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, prefix)))) {
-		guardTracker.reset(key);
+		guardTracker.clearHistory(key);
 	}
 	const current = incognito
 		? await tx.readSession<GuardSnapshot>('incognitoGuardState', {})

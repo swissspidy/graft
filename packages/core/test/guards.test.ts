@@ -587,4 +587,196 @@ describe('createGuardTracker and enforceCeilings', () => {
 		now = 35_000;
 		expect(tracker.exportState()).toEqual({});
 	});
+
+	it('clearHistory preserves live concurrency counts, omits active-only keys from exportState, and cleans up on release', () => {
+		let now = 20_000;
+		const tracker = createGuardTracker({ now: () => now });
+		const singleGuards = {
+			maxConcurrency: 1,
+			cooldownMs: 1500,
+			rateLimit: { maxCalls: 2, windowMs: 10_000 },
+		};
+		const doubleGuards = {
+			maxConcurrency: 2,
+			cooldownMs: 1500,
+			rateLimit: { maxCalls: 2, windowMs: 10_000 },
+		};
+
+		// Idle key: clearHistory(key) removes its history immediately.
+		expect(tracker.checkGuards('idle', singleGuards)).toBeUndefined();
+		tracker.releaseConcurrency('idle');
+		expect(tracker.exportState()).toHaveProperty('idle');
+		tracker.clearHistory('idle');
+		expect(tracker.exportState()).toEqual({});
+		expect(tracker.activeConcurrency('idle')).toBe(0);
+		expect(tracker.checkGuards('idle', singleGuards)).toBeUndefined();
+		tracker.releaseConcurrency('idle');
+		tracker.clearHistory('idle');
+
+		// Active key under maxConcurrency: 1: clearHistory(key) drops cooldown/rate-limit history
+		// while preserving active=1 so a concurrent call cannot slip in.
+		expect(tracker.checkGuards('one', singleGuards)).toBeUndefined();
+		expect(tracker.activeConcurrency('one')).toBe(1);
+		expect(tracker.exportState()).toEqual({ one: { lastCall: 20_000, timestamps: [20_000] } });
+
+		tracker.clearHistory('one');
+		expect(tracker.activeConcurrency('one')).toBe(1);
+		expect(tracker.exportState()).toEqual({});
+		expect(tracker.checkGuards('one', singleGuards)?.code).toBe('graft_concurrency_limit');
+
+		// Once the in-flight call finishes, releaseConcurrency drops active to 0 and cleans up the empty entry;
+		// the next call succeeds immediately without hitting the old cooldown.
+		tracker.releaseConcurrency('one');
+		expect(tracker.activeConcurrency('one')).toBe(0);
+		expect(tracker.exportState()).toEqual({});
+		now += 100;
+		expect(tracker.checkGuards('one', singleGuards)).toBeUndefined();
+		tracker.releaseConcurrency('one');
+		tracker.clearHistory('one');
+
+		// Active key under maxConcurrency: 2: clearHistory preserves slot 1 so call 2 uses slot 2
+		// and call 1 settling does NOT release call 2's slot.
+		expect(tracker.checkGuards('two', doubleGuards)).toBeUndefined();
+		expect(tracker.activeConcurrency('two')).toBe(1);
+		tracker.clearHistory('two');
+		expect(tracker.activeConcurrency('two')).toBe(1);
+		expect(tracker.exportState()).toEqual({});
+
+		// Call 2 is admitted immediately (cooldown history was cleared), bringing active to 2.
+		now += 100;
+		expect(tracker.checkGuards('two', doubleGuards)).toBeUndefined();
+		expect(tracker.activeConcurrency('two')).toBe(2);
+		// Call 3 is blocked while both call 1 and call 2 remain in flight.
+		expect(tracker.checkGuards('two', doubleGuards)?.code).toBe('graft_concurrency_limit');
+		// Call 1 settles -> active drops to 1 (call 2's slot remains held).
+		tracker.releaseConcurrency('two');
+		expect(tracker.activeConcurrency('two')).toBe(1);
+		// Call 2 settles -> active drops to 0 while call 2's cooldown/rate-limit history remains exported.
+		tracker.releaseConcurrency('two');
+		expect(tracker.activeConcurrency('two')).toBe(0);
+		expect(tracker.exportState()).toEqual({ two: { lastCall: 20_200, timestamps: [20_200] } });
+
+		// clearHistory() without a key clears history across all entries while keeping live concurrency intact.
+		expect(tracker.checkGuards('active-a', singleGuards)).toBeUndefined();
+		expect(tracker.checkGuards('idle-b', singleGuards)).toBeUndefined();
+		tracker.releaseConcurrency('idle-b');
+		tracker.clearHistory();
+		expect(tracker.exportState()).toEqual({});
+		expect(tracker.activeConcurrency('active-a')).toBe(1);
+		expect(tracker.activeConcurrency('idle-b')).toBe(0);
+		tracker.releaseConcurrency('active-a');
+		expect(tracker.activeConcurrency('active-a')).toBe(0);
+		expect(tracker.exportState()).toEqual({});
+
+		// Nonexistent key is a safe no-op.
+		tracker.clearHistory('does-not-exist');
+		expect(tracker.activeConcurrency('does-not-exist')).toBe(0);
+	});
+
+	it('enforceCeilings rejects synchronous blocking callbacks, honors remaining deadline after sync work, and lets fast sync callbacks succeed', async () => {
+		// (c) Fast synchronous callback succeeds without false-positive timeout, still enforces maxOutputBytes,
+		// and propagates fast synchronous throws without turning them into timeouts.
+		expect(await enforceCeilings(() => 'fast-sync', { timeoutMs: 1000 })).toBe('fast-sync');
+		await expect(enforceCeilings(() => 'too-large-sync', { timeoutMs: 1000, maxOutputBytes: 4 })).rejects.toMatchObject({
+			name: 'GuardError',
+			code: 'graft_output_too_large',
+		});
+		await expect(
+			enforceCeilings(
+				() => {
+					throw new Error('sync-boom');
+				},
+				{ timeoutMs: 1000 },
+			),
+		).rejects.toThrow('sync-boom');
+
+		// (a) Real synchronous busy-wait exceeding timeoutMs rejects with GuardError('graft_timeout') and aborts signal.
+		let realSyncSignal: AbortSignal | undefined;
+		await expect(
+			enforceCeilings(
+				(signal) => {
+					realSyncSignal = signal;
+					const t0 = Date.now();
+					while (Date.now() - t0 < 25) {
+						// Busy-wait synchronously past the deadline.
+					}
+					return 'late-sync-result';
+				},
+				{ timeoutMs: 10 },
+			),
+		).rejects.toMatchObject({ name: 'GuardError', code: 'graft_timeout' });
+		expect(realSyncSignal?.aborted).toBe(true);
+		expect(realSyncSignal?.reason).toBeInstanceOf(GuardError);
+
+		// Deterministic fake-timer checks for sync overrun, sync overrun returning a rejecting promise,
+		// partial sync block + remaining async budget, and post-await deadline check.
+		vi.useFakeTimers();
+		try {
+			// Sync overrun with a returned promise that rejects on abort (must not cause unhandled rejection)
+			// and external signal listener cleanup.
+			const external = new AbortController();
+			let syncPromiseSignal: AbortSignal | undefined;
+			await expect(
+				enforceCeilings(
+					(signal) => {
+						syncPromiseSignal = signal;
+						vi.setSystemTime(Date.now() + 50);
+						return new Promise<string>((_resolve, reject) => {
+							signal.addEventListener('abort', () => reject(signal.reason));
+						});
+					},
+					{ timeoutMs: 25, signal: external.signal },
+				),
+			).rejects.toMatchObject({ name: 'GuardError', code: 'graft_timeout' });
+			expect(syncPromiseSignal?.aborted).toBe(true);
+
+			// (b) Partial synchronous block (60ms) + pending async promise honors the remaining 40ms budget
+			// rather than granting a fresh 100ms timer.
+			let settled = false;
+			let partialSignal: AbortSignal | undefined;
+			const partialPending = enforceCeilings(
+				(signal) => {
+					partialSignal = signal;
+					vi.setSystemTime(Date.now() + 60);
+					return new Promise<string>(() => {});
+				},
+				{ timeoutMs: 100 },
+			);
+			const partialOutcome = partialPending.then(
+				() => {
+					settled = true;
+					return 'resolved';
+				},
+				(err) => {
+					settled = true;
+					return err;
+				},
+			);
+			await vi.advanceTimersByTimeAsync(39);
+			expect(settled).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toBe(true);
+			expect(partialSignal?.aborted).toBe(true);
+			expect(await partialOutcome).toMatchObject({ name: 'GuardError', code: 'graft_timeout' });
+
+			// Post-await deadline check: result resolving after wall-clock deadline (before timer fires) is rejected.
+			let resolveLate!: (value: string) => void;
+			let postAwaitSignal: AbortSignal | undefined;
+			const postAwaitPending = enforceCeilings(
+				(signal) => {
+					postAwaitSignal = signal;
+					return new Promise<string>((resolve) => {
+						resolveLate = resolve;
+					});
+				},
+				{ timeoutMs: 100 },
+			);
+			vi.setSystemTime(Date.now() + 120);
+			resolveLate('resolved-past-deadline');
+			await expect(postAwaitPending).rejects.toMatchObject({ name: 'GuardError', code: 'graft_timeout' });
+			expect(postAwaitSignal?.aborted).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

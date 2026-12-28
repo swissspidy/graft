@@ -1268,7 +1268,7 @@ function setupAuthoring(): void {
 				showToast(msg, 'error');
 			}
 		} finally {
-			if (token === modelLoadToken && providerSelect.value === provider && currentBaseUrl() === baseUrl) {
+			if (token === modelLoadToken) {
 				loadModelsBtn.disabled = false;
 			}
 		}

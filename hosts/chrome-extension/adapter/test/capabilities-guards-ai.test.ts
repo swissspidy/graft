@@ -941,6 +941,9 @@ interface SwDebugApi {
 	store(customizations: Record<string, Installed>): Promise<void>;
 	guardTracker: {
 		reset(key?: string): Promise<void> | void;
+		clearHistory(key?: string): void;
+		activeConcurrency(key: string): number;
+		exportState(filter?: (key: string) => boolean): Record<string, unknown>;
 	};
 }
 
@@ -949,7 +952,7 @@ async function loadSwHarness(options: {
 	initialLocal?: Record<string, unknown>;
 	initialSession?: Record<string, unknown>;
 	grantedOptional?: string[];
-	onAiCall?: () => unknown;
+	onAiCall?: () => unknown | Promise<unknown>;
 }) {
 	vi.resetModules();
 	const EXT_ID = 'test-ext-m2';
@@ -1045,7 +1048,7 @@ async function loadSwHarness(options: {
 		}
 		if (url.includes('/chat/completions')) {
 			aiFetchCount++;
-			const output = options.onAiCall ? options.onAiCall() : { summary: 'Digest summary.', bullets: ['Point A'] };
+			const output = options.onAiCall ? await options.onAiCall() : { summary: 'Digest summary.', bullets: ['Point A'] };
 			return new Response(
 				JSON.stringify({ model: 'mock', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(output) } }] }),
 				{ status: 200, headers: { 'content-type': 'application/json' } },
@@ -2202,5 +2205,107 @@ describe('Service worker (background.ts) guards, incognito isolation, daily AI b
 		expect(verification!.results[0]?.failures).toEqual(['Expected storage {"result":null}, found {}.']);
 		expect(verification!.results[1]?.failures).toEqual([]);
 		expect(verification!.results[1]?.passed).toBe(true);
+	});
+
+	it('removing and reinstalling a customization while ai.summarize is in flight clears history without dropping live maxConcurrency', async () => {
+		let resolveFirst!: (val: { summary: string; bullets: string[] }) => void;
+		let resolveSecond!: (val: { summary: string; bullets: string[] }) => void;
+		let callCount = 0;
+		const installed = await makeSimpleInstalled({
+			id: 'ai-reinstall-conc',
+			from: 'user',
+			permissions: ['ai:read'],
+			eventName: 'summarize',
+			call: 'ai.summarize',
+			input: { text: 'Graft capability guards test.' },
+		});
+
+		const sw = await loadSwHarness({
+			tabs: [{ id: 1, url: 'https://example.com/', title: 'Home', active: true, windowId: 1, incognito: false }],
+			initialLocal: {
+				authoringConfig: { provider: 'openai', model: 'mock-gpt', apiKey: 'sk-test', baseUrl: 'http://127.0.0.1:4555' },
+				customizations: { [installed.id]: installed },
+			},
+			onAiCall: () => {
+				callCount++;
+				if (callCount === 1) {
+					return new Promise((resolve) => {
+						resolveFirst = resolve;
+					});
+				}
+				return new Promise((resolve) => {
+					resolveSecond = resolve;
+				});
+			},
+		});
+
+		const guardKey = `normal:${installed.id}:ai.summarize`;
+		const rendered = (await sw.graft.handle({ type: 'panel-render', id: installed.id, tabId: 1, state: {} }, sw.panelSender)) as Reply<RenderReply>;
+		const actionKey = findActionKey(rendered.ok ? rendered.value.view : []);
+
+		// 1. Start call #1 (stays in flight inside onAiCall).
+		const firstCall = sw.graft.handle(
+			{ type: 'panel-act', id: installed.id, key: actionKey, tabId: 1, state: {}, userActivated: true },
+			sw.panelSender,
+		) as Promise<Reply<RenderReply>>;
+
+		// Wait until call #1 has entered fetch and holds the live concurrency slot.
+		await vi.waitFor(() => {
+			expect(sw.getAiFetchCount()).toBe(1);
+			expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(1);
+		});
+		expect(sw.data.guardState).toHaveProperty(guardKey);
+
+		// 2. Remove the customization while call #1 is still in flight.
+		const removed = await sw.graft.handle({ type: 'remove', id: installed.id, incognito: false }, sw.optionsSender);
+		expect(removed.ok).toBe(true);
+
+		// Cooldown/rate-limit history is cleared from both memory export and storage, while active=1 is preserved!
+		expect(sw.graft.guardTracker.exportState()).not.toHaveProperty(guardKey);
+		expect(Object.hasOwn((sw.data.guardState ?? {}) as Record<string, unknown>, guardKey)).toBe(false);
+		expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(1);
+
+		// 3. Reinstall the customization with the same ID while call #1 is still pending.
+		await sw.graft.store({ [installed.id]: installed });
+
+		// 4. Attempting a concurrent call #2 while call #1 is still in flight MUST be blocked by maxConcurrency: 1.
+		const concurrentAttempt = (await sw.graft.handle(
+			{ type: 'panel-act', id: installed.id, key: actionKey, tabId: 1, state: {}, userActivated: true },
+			sw.panelSender,
+		)) as Reply<RenderReply>;
+		expect(concurrentAttempt.ok).toBe(true);
+		expect(concurrentAttempt.ok && concurrentAttempt.value.notice?.tone).toBe('error');
+		expect(concurrentAttempt.ok && concurrentAttempt.value.notice?.text).toMatch(/At most 1 concurrent call/i);
+		expect(sw.getAiFetchCount()).toBe(1);
+		expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(1);
+
+		// 5. Settle call #1 -> live concurrency releases cleanly back to 0.
+		resolveFirst({ summary: 'First done.', bullets: ['A'] });
+		await firstCall;
+		expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(0);
+
+		// 6. Replacement call #2 is admitted immediately (old cooldown was cleared!) and holds its own slot cleanly.
+		const secondCall = sw.graft.handle(
+			{ type: 'panel-act', id: installed.id, key: actionKey, tabId: 1, state: {}, userActivated: true },
+			sw.panelSender,
+		) as Promise<Reply<RenderReply>>;
+		await vi.waitFor(() => {
+			expect(sw.getAiFetchCount()).toBe(2);
+			expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(1);
+		});
+
+		// While call #2 is pending, a third overlapping call is still blocked by maxConcurrency: 1.
+		const thirdAttempt = (await sw.graft.handle(
+			{ type: 'panel-act', id: installed.id, key: actionKey, tabId: 1, state: {}, userActivated: true },
+			sw.panelSender,
+		)) as Reply<RenderReply>;
+		expect(thirdAttempt.ok && thirdAttempt.value.notice?.tone).toBe('error');
+		expect(thirdAttempt.ok && thirdAttempt.value.notice?.text).toMatch(/At most 1 concurrent call/i);
+		expect(sw.getAiFetchCount()).toBe(2);
+
+		resolveSecond({ summary: 'Second done.', bullets: ['B'] });
+		const secondReply = await secondCall;
+		expect(secondReply.ok && secondReply.value.notice?.tone).toBe('success');
+		expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(0);
 	});
 });

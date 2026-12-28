@@ -72,6 +72,11 @@ export interface GuardTracker {
 	activeConcurrency(key: string): number;
 	/** Clears recorded state for `key`, or all keys when omitted. */
 	reset(key?: string): void;
+	/**
+	 * Clears persisted cooldown and rate-limit history for `key` (or all keys when omitted)
+	 * while preserving live in-flight concurrency counts.
+	 */
+	clearHistory(key?: string): void;
 	/** Exports JSON-serializable cooldown and rate-limit state (excluding live concurrency). */
 	exportState(filter?: (key: string) => boolean): GuardSnapshot;
 	/** Restores persisted cooldown and rate-limit state without clobbering live concurrency counts. */
@@ -200,8 +205,17 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 
 		releaseConcurrency(key: string): void {
 			const state = states.get(key);
-			if (state) {
-				state.active = Math.max(0, state.active - 1);
+			if (!state) {
+				return;
+			}
+			state.active = Math.max(0, state.active - 1);
+			if (
+				state.active === 0 &&
+				state.lastCall === undefined &&
+				state.cooldownUntil === undefined &&
+				state.timestamps.length === 0
+			) {
+				states.delete(key);
 			}
 		},
 
@@ -217,6 +231,28 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 			}
 		},
 
+		clearHistory(key?: string): void {
+			const clearOne = (k: string, state: KeyState): void => {
+				state.lastCall = undefined;
+				state.cooldownUntil = undefined;
+				state.timestamps = [];
+				state.windowMs = undefined;
+				if (state.active === 0) {
+					states.delete(k);
+				}
+			};
+			if (key === undefined) {
+				for (const [k, state] of [...states.entries()]) {
+					clearOne(k, state);
+				}
+				return;
+			}
+			const state = states.get(key);
+			if (state) {
+				clearOne(key, state);
+			}
+		},
+
 		exportState(filter?: (key: string) => boolean): GuardSnapshot {
 			const now = clock();
 			const entries: Array<[string, PersistedGuardEntry]> = [];
@@ -227,6 +263,9 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 				}
 				if (state.windowMs !== undefined && state.timestamps.length > 0) {
 					state.timestamps = state.timestamps.filter((ts) => now - ts < state.windowMs!);
+				}
+				if (state.timestamps.length === 0) {
+					state.windowMs = undefined;
 				}
 				if (state.lastCall === undefined && state.timestamps.length === 0) {
 					if (state.active === 0) {
@@ -279,6 +318,13 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 	};
 }
 
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false;
+	}
+	return typeof (value as { then?: unknown }).then === 'function';
+}
+
 /**
  * Enforces runtime wall-time (`timeoutMs`) and UTF-8 output byte size
  * (`maxOutputBytes`) ceilings on an async capability invocation.
@@ -306,46 +352,81 @@ export async function enforceCeilings<T>(fn: (signal: AbortSignal) => Promise<T>
 	let timedOut = false;
 	let timeoutError: GuardError | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let awaited = false;
 
-	let runPromise: Promise<T>;
-	try {
-		runPromise = Promise.resolve(fn(controller.signal));
-	} catch (error) {
-		runPromise = Promise.reject(error);
-	}
+	const startedAt = timeoutMs !== undefined ? Date.now() : 0;
+	const triggerTimeout = (): GuardError => {
+		const err = new GuardError('graft_timeout', `Capability call timed out after ${timeoutMs} ms.`);
+		timedOut = true;
+		timeoutError = err;
+		controller.abort(err);
+		return err;
+	};
+
 	let result: T;
 	try {
+		let raw: Promise<T> | T;
+		let syncThrew = false;
+		let syncError: unknown;
+		try {
+			raw = fn(controller.signal);
+		} catch (error) {
+			syncThrew = true;
+			syncError = error;
+			raw = undefined as T;
+		}
+
 		if (timeoutMs !== undefined) {
-			const limit = timeoutMs;
-			const timeoutPromise = new Promise<never>((_, reject) => {
-				let remaining = limit;
-				const fire = () => {
-					if (done) {
-						return;
-					}
-					timedOut = true;
-					timeoutError = new GuardError('graft_timeout', `Capability call timed out after ${limit} ms.`);
-					reject(timeoutError);
-					controller.abort(timeoutError);
-				};
-				const schedule = () => {
-					if (done) {
-						return;
-					}
-					if (remaining <= MAX_TIMEOUT_MS) {
-						timer = setTimeout(fire, remaining);
-						return;
-					}
-					remaining -= MAX_TIMEOUT_MS;
-					timer = setTimeout(schedule, MAX_TIMEOUT_MS);
-				};
-				schedule();
-			});
-			// Suppress unhandled rejection from the losing branch after timeout settles.
-			runPromise.catch(() => undefined);
-			result = await Promise.race([runPromise, timeoutPromise]);
+			const elapsed = Math.max(0, Date.now() - startedAt);
+			if (elapsed >= timeoutMs) {
+				if (!syncThrew) {
+					Promise.resolve(raw).catch(() => undefined);
+				}
+				throw triggerTimeout();
+			}
+			if (syncThrew) {
+				throw syncError;
+			}
+			if (!isPromiseLike<T>(raw)) {
+				result = raw;
+			} else {
+				awaited = true;
+				const runPromise = Promise.resolve(raw);
+				const limit = timeoutMs;
+				const remainingMs = limit - elapsed;
+				const timeoutPromise = new Promise<never>((_, reject) => {
+					let remaining = remainingMs;
+					const fire = () => {
+						if (done) {
+							return;
+						}
+						timedOut = true;
+						timeoutError = new GuardError('graft_timeout', `Capability call timed out after ${limit} ms.`);
+						reject(timeoutError);
+						controller.abort(timeoutError);
+					};
+					const schedule = () => {
+						if (done) {
+							return;
+						}
+						if (remaining <= MAX_TIMEOUT_MS) {
+							timer = setTimeout(fire, remaining);
+							return;
+						}
+						remaining -= MAX_TIMEOUT_MS;
+						timer = setTimeout(schedule, MAX_TIMEOUT_MS);
+					};
+					schedule();
+				});
+				// Suppress unhandled rejection from the losing branch after timeout settles.
+				runPromise.catch(() => undefined);
+				result = await Promise.race([runPromise, timeoutPromise]);
+			}
 		} else {
-			result = await runPromise;
+			if (syncThrew) {
+				throw syncError;
+			}
+			result = await Promise.resolve(raw);
 		}
 	} catch (error) {
 		if (timedOut && timeoutError) {
@@ -364,6 +445,9 @@ export async function enforceCeilings<T>(fn: (signal: AbortSignal) => Promise<T>
 
 	if (timedOut && timeoutError) {
 		throw timeoutError;
+	}
+	if (awaited && timeoutMs !== undefined && !timedOut && Date.now() - startedAt >= timeoutMs) {
+		throw triggerTimeout();
 	}
 
 	if (ceilings?.maxOutputBytes !== undefined) {
