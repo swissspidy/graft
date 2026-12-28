@@ -103,16 +103,18 @@ describe('the Table’s row actions', () => {
 			resolveStepInput(action.steps![1]!.input, { secret: { private: 'LEAK', public: 'OK' } }, action.context),
 		).toEqual({ id: 5, note: { $step: 'secret.private' }, token: 'OK' });
 
-		// onStore must not throw on prototype segments or overwrite host-loaded /slot or /queue data.
+		// onStore must be forwarded and must not throw on prototype segments or overwrite host-loaded /slot or /queue data.
+		expect(typeof onStore).toBe('function');
+		const store = onStore!;
 		expect(() => {
 			act(() => {
-				onStore?.('/slot/user', 'mallory');
-				onStore?.('//slot/user', 'mallory');
-				onStore?.('/queue/items', []);
-				onStore?.('/', {});
-				onStore?.('relative', 'bad');
-				onStore?.('/__proto__/polluted', 'yes');
-				onStore?.('/form/stored', { ok: true });
+				store('/slot/user', 'mallory');
+				store('//slot/user', 'mallory');
+				store('/queue/items', []);
+				store('/', {});
+				store('relative', 'bad');
+				store('/__proto__/polluted', 'yes');
+				store('/form/stored', { ok: true });
 			});
 		}).not.toThrow();
 		expect(({} as { polluted?: unknown }).polluted).toBeUndefined();

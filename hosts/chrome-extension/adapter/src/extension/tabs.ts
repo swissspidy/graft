@@ -379,12 +379,16 @@ export function chromeTabs(context?: ChromeTabsContext): Tabs {
 		async addReadingList(title, url, hasBeenRead = false) {
 			await checkOptionalPermission('readingList', typeof browser.readingList?.addEntry === 'function', 'Reading list');
 			const existing = typeof browser.readingList.query === 'function' ? await browser.readingList.query({ url }) : [];
-			if (existing.length > 0 && typeof browser.readingList.updateEntry === 'function') {
+			const found = existing.find((item) => item.url === url);
+			const previous: ReadingListItem | undefined = found
+				? { title: found.title, url: found.url, hasBeenRead: Boolean(found.hasBeenRead) }
+				: undefined;
+			if (found && typeof browser.readingList.updateEntry === 'function') {
 				await browser.readingList.updateEntry({ url, title, hasBeenRead });
 			} else {
 				await browser.readingList.addEntry({ title, url, hasBeenRead });
 			}
-			return { title, url, hasBeenRead };
+			return previous ? { title, url, hasBeenRead, previous } : { title, url, hasBeenRead };
 		},
 		async removeReadingList(url) {
 			await checkOptionalPermission('readingList', typeof browser.readingList?.removeEntry === 'function', 'Reading list');
@@ -401,14 +405,40 @@ export function chromeTabs(context?: ChromeTabsContext): Tabs {
 			if (context?.incognito === true) {
 				return [];
 			}
-			const results = await browser.history.search({
-				text: options.query ?? '',
-				startTime: options.startTime,
-				maxResults: options.limit !== undefined ? Math.max(options.limit * 4, 200) : 200,
-			});
+			const targetOrigin = options.origin ?? context?.origin;
+			const queryText = options.query?.trim() ? options.query : (targetOrigin ?? '');
+			const pageSize = 500;
+			const maxPages = 20;
+			const seen = new Set<string>();
 			const mapped: RawHistoryItem[] = [];
-			for (const item of results) {
-				if (typeof item.url === 'string' && item.url.length > 0) {
+			let endTime: number | undefined;
+
+			for (let page = 0; page < maxPages; page++) {
+				const results = await browser.history.search({
+					text: queryText,
+					startTime: options.startTime,
+					...(endTime !== undefined ? { endTime } : {}),
+					maxResults: pageSize,
+				});
+				let addedNew = 0;
+				let minTime: number | undefined;
+				for (const item of results) {
+					if (typeof item.lastVisitTime === 'number' && Number.isFinite(item.lastVisitTime)) {
+						if (minTime === undefined || item.lastVisitTime < minTime) {
+							minTime = item.lastVisitTime;
+						}
+					}
+					if (typeof item.url !== 'string' || item.url.length === 0 || seen.has(item.url)) {
+						continue;
+					}
+					seen.add(item.url);
+					addedNew++;
+					if (!/^https?:\/\//.test(item.url)) {
+						continue;
+					}
+					if (targetOrigin && !sameOrigin(item.url, targetOrigin)) {
+						continue;
+					}
 					mapped.push({
 						...(typeof item.title === 'string' ? { title: item.title } : {}),
 						url: item.url,
@@ -416,8 +446,18 @@ export function chromeTabs(context?: ChromeTabsContext): Tabs {
 						...(typeof item.visitCount === 'number' ? { visitCount: item.visitCount } : {}),
 					});
 				}
+				if (options.limit !== undefined && mapped.length >= options.limit) {
+					break;
+				}
+				if (results.length < pageSize || addedNew === 0 || minTime === undefined || minTime <= options.startTime) {
+					break;
+				}
+				if (endTime !== undefined && minTime >= endTime) {
+					break;
+				}
+				endTime = minTime;
 			}
-			return mapped;
+			return options.limit !== undefined ? mapped.slice(0, options.limit) : mapped;
 		},
 		async storageGet(key) {
 			if (!context?.storage) {

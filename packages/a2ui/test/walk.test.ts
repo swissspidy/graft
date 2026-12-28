@@ -364,6 +364,56 @@ describe('hidden containers and tables', () => {
 		expect(performance.now() - started).toBeLessThan(1_000);
 	});
 
+	it('preserves declaration order across cyclic computed dependencies while ordering external dependencies first', () => {
+		const cycleBuild = makeBuild([
+			{ id: 'root', component: 'Column', children: ['t_a', 't_b'] },
+			{ id: 't_a', component: 'Text', text: { '@path': '/a' } },
+			{ id: 't_b', component: 'Text', text: { '@path': '/b' } },
+		]);
+		cycleBuild.ui.computed = {
+			a: { '@call': 'if', args: { condition: false, then: { '@path': '/b' }, else: 'default' } },
+			b: { '@path': '/a' },
+		};
+		const cycleSnap = snapshotA2UI(cycleBuild, ctx, {}, host);
+		expect(cycleSnap.problems).toBeUndefined();
+		expect(cycleSnap.texts).toEqual(['default', 'default']);
+
+		const mixedBuild = makeBuild([
+			{ id: 'root', component: 'Column', children: ['t_z', 't_a', 't_b', 't_c'] },
+			{ id: 't_z', component: 'Text', text: { '@path': '/z' } },
+			{ id: 't_a', component: 'Text', text: { '@path': '/a' } },
+			{ id: 't_b', component: 'Text', text: { '@path': '/b' } },
+			{ id: 't_c', component: 'Text', text: { '@path': '/c' } },
+		]);
+		mixedBuild.ui.computed = {
+			c: { '@path': '/b' },
+			a: { '@call': 'if', args: { condition: false, then: { '@path': '/b' }, else: { '@path': '/z' } } },
+			b: { '@path': '/a' },
+			z: 'from-z',
+		};
+		const mixedSnap = snapshotA2UI(mixedBuild, ctx, {}, host);
+		expect(mixedSnap.problems).toBeUndefined();
+		expect(mixedSnap.texts).toEqual(['from-z', 'from-z', 'from-z', 'from-z']);
+	});
+
+	it('orders deep computed dependency chains iteratively without stack overflow', () => {
+		const dataModel = new DataModel({ slot: null });
+		const catalog = createGraftCatalog({ id: 'graft:acme', can: () => false, now: new Date(0) });
+		const root = new DataContext(
+			{ dataModel, catalog, componentsModel: { get: () => undefined } } as never,
+			'/',
+		);
+		const values: Record<string, unknown> = {};
+		const depth = 10_000;
+		for (let i = 0; i < depth - 1; i++) {
+			values[`k_${i}`] = { '@path': `/k_${i + 1}` };
+		}
+		values[`k_${depth - 1}`] = 'ok';
+		seed(root, values);
+		expect(dataModel.get('/k_0')).toBe('ok');
+		expect(dataModel.get(`/k_${depth - 1}`)).toBe('ok');
+	});
+
 	it('prevents second-order $context -> $step injection in multi-step events and blocks prototype keys in withContext', () => {
 		const build = makeBuild(
 			[

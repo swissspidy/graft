@@ -74,6 +74,11 @@ export interface ReadingListItem {
 	hasBeenRead: boolean;
 }
 
+export interface ReadingListAddResult extends ReadingListItem {
+	/** Previous entry when an existing URL was updated in place (internal; stripped before returning to builds). */
+	previous?: ReadingListItem;
+}
+
 export type HistoryRangeBucket = 'today' | 'week' | 'month';
 export type HistoryRecencyBucket = 'today' | 'this-week' | 'this-month' | 'older';
 export type HistoryVisitCountBucket = '1' | '2-5' | '6-20' | '20+';
@@ -163,11 +168,11 @@ export interface Tabs {
 	/** Lists Chrome reading-list items (Chrome-only optional permission: `readingList`). */
 	listReadingList?(options?: { hasBeenRead?: boolean; limit?: number }): Promise<ReadingListItem[]>;
 	/** Adds or updates a reading-list entry (Chrome-only optional permission: `readingList`). */
-	addReadingList?(title: string, url: string, hasBeenRead?: boolean): Promise<ReadingListItem>;
+	addReadingList?(title: string, url: string, hasBeenRead?: boolean): Promise<ReadingListAddResult>;
 	/** Removes a reading-list entry by URL, returning the previous entry (Chrome-only optional permission: `readingList`). */
 	removeReadingList?(url: string): Promise<ReadingListItem | undefined>;
 	/** Searches raw browsing history entries before quantization (optional permission: `history`). */
-	searchHistory?(options: { query?: string; startTime: number; limit?: number }): Promise<RawHistoryItem[]>;
+	searchHistory?(options: { query?: string; startTime: number; limit?: number; origin?: string }): Promise<RawHistoryItem[]>;
 	/** Reads one value from the customization's isolated KV store. */
 	storageGet?(key: string): Promise<{ key: string; value: unknown; found: boolean }>;
 	/** Saves one JSON value into the customization's isolated KV store. */
@@ -738,7 +743,7 @@ async function run(tabs: Tabs, capability: Capability, input: Record<string, unk
 
 /** Capability calls as browser functions. `now` is the clock `unusedForDays` / `history.search` counts to. */
 export function tabsPerform(tabs: Tabs, now: () => number = Date.now): Perform {
-	const perform: Perform = async (_name, capability, input, signal) => {
+	const perform: Perform = async (_name, capability, input, signal, meta) => {
 		let body: unknown;
 		try {
 			body = await run(tabs, capability, isObject(input) ? input : {}, now(), signal);
@@ -748,6 +753,23 @@ export function tabsPerform(tabs: Tabs, now: () => number = Date.now): Perform {
 		const { output, problems } = checkOutput(capability, body);
 		if (problems.length > 0) {
 			throw new CallError('graft_drift', `The browser's answer does not match the surface (${problems.slice(0, 3).join('; ')}).`, problems);
+		}
+		if (tabsBinding(capability).api === 'reading-list.add' && isObject(body) && 'previous' in body && body.previous !== undefined) {
+			const prev = body.previous;
+			if (
+				isObject(prev) &&
+				typeof prev.title === 'string' &&
+				prev.title.trim().length > 0 &&
+				typeof prev.url === 'string' &&
+				typeof prev.hasBeenRead === 'boolean'
+			) {
+				meta?.setUndo?.({
+					capability: 'reading-list.add',
+					input: { title: prev.title, url: prev.url, hasBeenRead: prev.hasBeenRead },
+				});
+			} else {
+				meta?.setUndo?.(null);
+			}
 		}
 		return output;
 	};
@@ -1033,6 +1055,7 @@ export function originScopedTabs(inner: Tabs, origin: string, options: OriginSco
 			const all = await inner.searchHistory({
 				...(searchOptions.query !== undefined ? { query: searchOptions.query } : {}),
 				startTime: searchOptions.startTime,
+				origin,
 			});
 			const scoped = all.filter((item) => sameOrigin(item.url, origin));
 			return searchOptions.limit !== undefined ? scoped.slice(0, searchOptions.limit) : scoped;

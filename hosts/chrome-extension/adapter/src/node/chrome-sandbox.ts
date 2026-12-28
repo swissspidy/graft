@@ -19,6 +19,7 @@ import {
 	type NotificationResult,
 	type PageContextData,
 	type RawHistoryItem,
+	type ReadingListAddResult,
 	type ReadingListItem,
 	type Tab,
 	type TabGroup,
@@ -27,7 +28,7 @@ import {
 } from '../browser/tabs.ts';
 import { createCan } from '../host/can.ts';
 import { CallError } from '../host/http.ts';
-import { isSafeRecordKey } from '../host/offers.ts';
+import { isSafeRecordKey, sameOrigin } from '../host/offers.ts';
 import { runInstalledTrigger, type TriggerState } from '../host/runner.ts';
 import type { Installed } from '../host/gateway.ts';
 import type { VerifyTarget } from './sandbox.ts';
@@ -567,15 +568,16 @@ export class FakeTabs implements Tabs {
 		return options?.limit !== undefined ? copy.slice(0, options.limit) : copy;
 	}
 
-	async addReadingList(title: string, url: string, hasBeenRead = false): Promise<ReadingListItem> {
+	async addReadingList(title: string, url: string, hasBeenRead = false): Promise<ReadingListAddResult> {
 		const existingIndex = this.readingList.findIndex((item) => item.url === url);
+		const previous = existingIndex >= 0 ? { ...this.readingList[existingIndex]! } : undefined;
 		const entry: ReadingListItem = { title, url, hasBeenRead };
 		if (existingIndex >= 0) {
 			this.readingList[existingIndex] = entry;
 		} else {
 			this.readingList.push(entry);
 		}
-		return { ...entry };
+		return previous ? { ...entry, previous } : { ...entry };
 	}
 
 	async removeReadingList(url: string): Promise<ReadingListItem | undefined> {
@@ -587,18 +589,27 @@ export class FakeTabs implements Tabs {
 		return { ...removed! };
 	}
 
-	async searchHistory(options: { query?: string; startTime: number; limit?: number }): Promise<RawHistoryItem[]> {
+	async searchHistory(options: { query?: string; startTime: number; limit?: number; origin?: string }): Promise<RawHistoryItem[]> {
 		const q = options.query?.toLowerCase();
-		const filtered = this.history.filter((item) => {
-			if (typeof item.lastVisitTime === 'number' && item.lastVisitTime < options.startTime) {
-				return false;
-			}
-			if (q && !(item.title ?? '').toLowerCase().includes(q) && !item.url.toLowerCase().includes(q)) {
-				return false;
-			}
-			return true;
-		});
-		return options.limit !== undefined ? filtered.slice(0, options.limit) : [...filtered];
+		const filtered = this.history
+			.filter((item) => {
+				if (options.origin && !sameOrigin(item.url, options.origin)) {
+					return false;
+				}
+				if (typeof item.lastVisitTime === 'number' && item.lastVisitTime < options.startTime) {
+					return false;
+				}
+				if (q && !(item.title ?? '').toLowerCase().includes(q) && !item.url.toLowerCase().includes(q)) {
+					return false;
+				}
+				return true;
+			})
+			.sort((a, b) => {
+				const ta = typeof a.lastVisitTime === 'number' && Number.isFinite(a.lastVisitTime) ? a.lastVisitTime : 0;
+				const tb = typeof b.lastVisitTime === 'number' && Number.isFinite(b.lastVisitTime) ? b.lastVisitTime : 0;
+				return tb - ta;
+			});
+		return options.limit !== undefined ? filtered.slice(0, options.limit) : filtered;
 	}
 
 	async storageGet(key: string): Promise<{ key: string; value: unknown; found: boolean }> {
@@ -836,7 +847,7 @@ export async function startChromeSandbox(): Promise<ChromeSandbox> {
 			if (kind === 'storage' && typeof expected === 'object' && expected !== null && !Array.isArray(expected)) {
 				const actual = tabs.allStorage();
 				const ok = Object.entries(expected as Record<string, unknown>).every(
-					([k, v]) => canonicalJson(Object.hasOwn(actual, k) ? (actual[k] ?? null) : null) === canonicalJson(v ?? null),
+					([k, v]) => Object.hasOwn(actual, k) && canonicalJson(actual[k] ?? null) === canonicalJson(v ?? null),
 				);
 				return { ok, actual };
 			}

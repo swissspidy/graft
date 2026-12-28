@@ -234,7 +234,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 				return result();
 			}
 			const { instance, input } = target;
-			const entered = { ...instance.entered, [input.group]: { ...instance.entered[input.group], [input.id]: step.value } };
+			const entered = { ...instance.entered, [input.group]: putEntered(instance.entered[input.group], input.id, step.value) };
 			view = view.map((item) => (item === instance ? snap({ slot: item.slot, data: item.data, entered }) : item));
 			continue;
 		}
@@ -262,8 +262,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		if (action.event) {
 			// A local action: what it sets is kept with what the viewer entered (latest last), and the snapshot draws it.
 			const { group, name, payload } = action.event;
-			const { [name]: _previous, ...rest } = instance.entered[group] ?? {};
-			const entered = { ...instance.entered, [group]: { ...rest, [name]: payload } };
+			const entered = { ...instance.entered, [group]: putEntered(instance.entered[group], name, payload) };
 			view = view.map((item) => (item === instance ? snap({ slot: item.slot, data: item.data, entered }) : item));
 			continue;
 		}
@@ -307,8 +306,7 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 		if (stored.length > 0) {
 			let nextSurface: Record<string, unknown> = { ...(instance.entered.surface ?? {}) };
 			for (const [pointer, value] of stored) {
-				const { [pointer]: _previous, ...rest } = nextSurface;
-				nextSurface = { ...rest, [pointer]: value };
+				nextSurface = putEntered(nextSurface, pointer, value);
 			}
 			nextEntered = { ...instance.entered, surface: nextSurface };
 		}
@@ -687,6 +685,11 @@ export function matchesRecord(matcher: Record<string, unknown>, record: unknown)
 
 function sameSet(a: string[], b: string[]): boolean {
 	return canonicalJson([...a].sort()) === canonicalJson([...b].sort());
+}
+
+function putEntered(group: Record<string, unknown> | undefined, key: string, value: unknown): Record<string, unknown> {
+	const { [key]: _previous, ...rest } = group ?? {};
+	return { ...rest, [key]: value };
 }
 
 function list(items: string[]): string {

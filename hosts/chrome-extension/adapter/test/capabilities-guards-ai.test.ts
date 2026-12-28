@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	buildHash,
 	createGuardTracker,
+	describeCheck,
 	enforceCeilings,
 	extractRefs,
 	hashSpec,
@@ -35,12 +36,13 @@ import {
 	utcDateKey,
 	wrapUntrustedText,
 } from '../src/extension/ai.ts';
-import { createBrowserModel, normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
+import { createBrowserModel, listProviderModels, normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
 import { extensionManifest } from '../src/extension/manifest.ts';
 import type { Listed, RenderReply, Reply } from '../src/extension/messages.ts';
 import { checkOptionalPermission, chromeTabs, collectPageContext } from '../src/extension/tabs.ts';
 import { chromeA2UIFormat } from '../src/host/a2ui.ts';
 import { activityFrom, changedNothing } from '../src/host/activity.ts';
+import { chromeDescribers } from '../src/host/describe.ts';
 import { act, fromBundle, gatewayCall, previewGrant, renderMount, type CallRecord, type Context, type Installed } from '../src/host/gateway.ts';
 import { CallError } from '../src/host/http.ts';
 import { FakeBrowser, verifyInChrome } from '../src/node/chrome-sandbox.ts';
@@ -937,6 +939,9 @@ interface SwDebugApi {
 	whenReady(): Promise<void>;
 	handle(message: unknown, sender: chrome.runtime.MessageSender): Promise<Reply<unknown>>;
 	store(customizations: Record<string, Installed>): Promise<void>;
+	guardTracker: {
+		reset(key?: string): Promise<void> | void;
+	};
 }
 
 async function loadSwHarness(options: {
@@ -1266,7 +1271,7 @@ describe('Service worker (background.ts) guards, incognito isolation, daily AI b
 			byOrigin: { [siteOrigin]: 1 },
 		});
 
-		// Normal tab succeeds immediately (+0ms) proving guardKeyPrefix isolates incognito:${id} from ${id}.
+		// Normal tab succeeds immediately (+0ms) proving guardKeyPrefix isolates incognito:${id} from normal:${id}.
 		const normRender = (await harness.graft.handle({ type: 'panel-render', id: siteId, tabId: 1, state: {} }, harness.panelSender)) as Reply<RenderReply>;
 		const normKey = findActionKey(normRender.ok ? normRender.value.view : []);
 		const normAct = (await harness.graft.handle(
@@ -1448,5 +1453,754 @@ describe('Service worker (background.ts) guards, incognito isolation, daily AI b
 		const entry = listed.ok ? listed.value.find((item) => item.id === cust.id) : undefined;
 		expect(entry?.optionalPermissions).toEqual(['notifications']);
 		expect(entry?.missingOptionalPermissions).toEqual(['notifications']);
+	});
+
+	it('M1: preserves existing reading-list entries on Undo (FakeBrowser and chromeTabs) without changing chrome.json hash', async () => {
+		const url = 'https://docs.example/guide';
+		const newUrl = 'https://docs.example/new';
+		const installed = await makeSimpleInstalled({
+			id: 'rl-undo',
+			from: 'user',
+			permissions: ['reading_list:write'],
+			eventName: 'save',
+			call: 'reading-list.add',
+			input: { title: 'Updated', url, hasBeenRead: false },
+		});
+
+		// 1. FakeBrowser: update existing read entry -> Undo restores previous title + hasBeenRead; brand-new -> Undo removes; malformed previous title -> no destructive remove.
+		const fake = new FakeBrowser();
+		fake.seedReadingList([{ title: 'Original Read', url, hasBeenRead: true }]);
+		await fake.addReadingList('', 'https://docs.example/empty-title', true);
+		const records: CallRecord[] = [];
+		const call = gatewayCall(installed, surface, tabsPerform(fake), { onCall: (r) => records.push(r) }, { userActivated: true });
+		await call('reading-list.add', { title: 'Updated', url, hasBeenRead: false });
+		expect(await fake.listReadingList()).toContainEqual({ title: 'Updated', url, hasBeenRead: false });
+
+		const updateAct = activityFrom(records.pop()!, {
+			customization: installed.id,
+			title: installed.title,
+			source: { kind: 'view' },
+			surface,
+		});
+		expect(updateAct.undo).toEqual({
+			capability: 'reading-list.add',
+			input: { title: 'Original Read', url, hasBeenRead: true },
+		});
+		// Execute Undo via tabsPerform: restores prior entry in place.
+		const reverseCap = surface.capabilities[updateAct.undo!.capability]!;
+		await tabsPerform(fake)(updateAct.undo!.capability, reverseCap, updateAct.undo!.input);
+		expect(await fake.listReadingList()).toContainEqual({ title: 'Original Read', url, hasBeenRead: true });
+
+		// Brand-new entry -> static reading-list.remove undo.
+		await call('reading-list.add', { title: 'Brand New', url: newUrl, hasBeenRead: false });
+		const createAct = activityFrom(records.pop()!, {
+			customization: installed.id,
+			title: installed.title,
+			source: { kind: 'view' },
+			surface,
+		});
+		expect(createAct.undo).toEqual({ capability: 'reading-list.remove', input: { url: newUrl } });
+		await tabsPerform(fake)(createAct.undo!.capability, surface.capabilities[createAct.undo!.capability]!, createAct.undo!.input);
+		expect((await fake.listReadingList()).some((item) => item.url === newUrl)).toBe(false);
+
+		// Malformed pre-existing title ('') fails reverse input schema -> undo is suppressed (never destructive reading-list.remove).
+		await call('reading-list.add', { title: 'Fixed', url: 'https://docs.example/empty-title', hasBeenRead: false });
+		const malformedAct = activityFrom(records.pop()!, {
+			customization: installed.id,
+			title: installed.title,
+			source: { kind: 'view' },
+			surface,
+		});
+		expect(malformedAct.undo).toBeUndefined();
+
+		// Whitespace-only pre-existing title ('   ') is suppressed too (never a broken Undo button and never reading-list.remove).
+		fake.seedReadingList([{ title: '   ', url: 'https://docs.example/ws-title', hasBeenRead: true }]);
+		await call('reading-list.add', { title: 'Clean Title', url: 'https://docs.example/ws-title', hasBeenRead: false });
+		const wsAct = activityFrom(records.pop()!, {
+			customization: installed.id,
+			title: installed.title,
+			source: { kind: 'view' },
+			surface,
+		});
+		expect(wsAct.undo).toBeUndefined();
+
+		// 2. Mocked chromeTabs (`browser.readingList`).
+		const originalBrowser = (globalThis as { browser?: unknown }).browser;
+		try {
+			const store = new Map<string, { title: string; url: string; hasBeenRead: boolean }>([
+				[url, { title: 'Chrome Old', url, hasBeenRead: true }],
+			]);
+			const updateCalls: unknown[] = [];
+			const addCalls: unknown[] = [];
+			const removeCalls: unknown[] = [];
+			(globalThis as { browser?: unknown }).browser = {
+				runtime: { getManifest: () => ({ optional_permissions: ['readingList'] }) },
+				permissions: { contains: async () => true },
+				readingList: {
+					query: async (q: { url?: string }) => (q.url ? (store.has(q.url) ? [store.get(q.url)!] : []) : [...store.values()]),
+					updateEntry: async (entry: { url: string; title: string; hasBeenRead: boolean }) => {
+						updateCalls.push(entry);
+						store.set(entry.url, { ...entry });
+					},
+					addEntry: async (entry: { url: string; title: string; hasBeenRead: boolean }) => {
+						addCalls.push(entry);
+						store.set(entry.url, { ...entry });
+					},
+					removeEntry: async (entry: { url: string }) => {
+						removeCalls.push(entry);
+						store.delete(entry.url);
+					},
+				},
+			};
+			const ct = chromeTabs();
+			const ctRecords: CallRecord[] = [];
+			const ctCall = gatewayCall(installed, surface, tabsPerform(ct), { onCall: (r) => ctRecords.push(r) }, { userActivated: true });
+			await ctCall('reading-list.add', { title: 'Chrome New', url, hasBeenRead: false });
+			const ctUpdateAct = activityFrom(ctRecords.pop()!, {
+				customization: installed.id,
+				title: installed.title,
+				source: { kind: 'view' },
+				surface,
+			});
+			expect(ctUpdateAct.undo).toEqual({
+				capability: 'reading-list.add',
+				input: { title: 'Chrome Old', url, hasBeenRead: true },
+			});
+			await tabsPerform(ct)(ctUpdateAct.undo!.capability, surface.capabilities[ctUpdateAct.undo!.capability]!, ctUpdateAct.undo!.input);
+			expect(store.get(url)).toEqual({ title: 'Chrome Old', url, hasBeenRead: true });
+			expect(updateCalls).toHaveLength(2);
+			expect(removeCalls).toHaveLength(0);
+
+			await ctCall('reading-list.add', { title: 'Fresh', url: newUrl, hasBeenRead: false });
+			const ctCreateAct = activityFrom(ctRecords.pop()!, {
+				customization: installed.id,
+				title: installed.title,
+				source: { kind: 'view' },
+				surface,
+			});
+			expect(ctCreateAct.undo).toEqual({ capability: 'reading-list.remove', input: { url: newUrl } });
+			expect(addCalls).toHaveLength(1);
+			await tabsPerform(ct)(ctCreateAct.undo!.capability, surface.capabilities[ctCreateAct.undo!.capability]!, ctCreateAct.undo!.input);
+			expect(store.has(newUrl)).toBe(false);
+			expect(removeCalls).toHaveLength(1);
+		} finally {
+			(globalThis as { browser?: unknown }).browser = originalBrowser;
+		}
+	});
+
+	it('M2: preserves separate private installation storage and guard state when removing normal install with same site ID', async () => {
+		const siteOrigin = 'https://shared-site.example';
+		const siteId = `site:${siteOrigin}#digest`;
+		const normalSite = await makeSimpleInstalled({
+			id: siteId,
+			from: `site:${siteOrigin}`,
+			origin: siteOrigin,
+			permissions: ['storage:write'],
+			eventName: 'save',
+			call: 'storage.set',
+			input: { key: 'k', value: 'normal' },
+		});
+		const incognitoSite = await makeSimpleInstalled({
+			id: siteId,
+			from: `site:${siteOrigin}`,
+			origin: siteOrigin,
+			incognito: true,
+			permissions: ['storage:write'],
+			eventName: 'save',
+			call: 'storage.set',
+			input: { key: 'k', value: 'private' },
+		});
+		const userOnly = await makeSimpleInstalled({
+			id: 'user-normal-only',
+			from: 'user',
+			permissions: ['storage:write'],
+			eventName: 'save',
+			call: 'storage.set',
+			input: { key: 'k', value: 'v' },
+		});
+
+		const harness = await loadSwHarness({
+			tabs: [{ id: 1, url: `${siteOrigin}/`, title: 'Home', active: true, windowId: 1 }],
+			initialLocal: {
+				customizations: { [siteId]: normalSite, [userOnly.id]: userOnly },
+				customizationState: { [siteId]: { k: 'normal' }, [userOnly.id]: { k: 'v' } },
+				guardState: { [`normal:${siteId}:ai.summarize`]: { lastCall: 1000, timestamps: [1000] } },
+			},
+			initialSession: {
+				incognitoCustomizations: { [siteId]: incognitoSite },
+				incognitoCustomizationState: {
+					[siteId]: { k: 'private-kept' },
+					[userOnly.id]: { k: 'user-incognito-cleaned' },
+				},
+				incognitoGuardState: {
+					[`incognito:${siteId}:ai.summarize`]: { lastCall: 2000, timestamps: [2000] },
+					[`incognito:${userOnly.id}:ai.summarize`]: { lastCall: 3000, timestamps: [3000] },
+				},
+			},
+		});
+
+		// Removing normal site install must NOT wipe the separate private installation's state or guard entries.
+		const removedSite = await harness.graft.handle({ type: 'remove', id: siteId, incognito: false }, harness.optionsSender);
+		expect(removedSite.ok).toBe(true);
+		expect(harness.data.customizationState).toEqual({ [userOnly.id]: { k: 'v' } });
+		expect(harness.data.guardState).toEqual({});
+		expect(Object.hasOwn(harness.sessionData.incognitoCustomizations as Record<string, unknown>, siteId)).toBe(true);
+		expect((harness.sessionData.incognitoCustomizationState as Record<string, unknown>)[siteId]).toEqual({ k: 'private-kept' });
+		expect((harness.sessionData.incognitoGuardState as Record<string, unknown>)[`incognito:${siteId}:ai.summarize`]).toEqual({
+			lastCall: 2000,
+			timestamps: [2000],
+		});
+
+		// Removing a normal install WITHOUT a separate private installation STILL cleans up its incognito state & guard entries.
+		const removedUser = await harness.graft.handle({ type: 'remove', id: userOnly.id, incognito: false }, harness.optionsSender);
+		expect(removedUser.ok).toBe(true);
+		expect(Object.hasOwn(harness.sessionData.incognitoCustomizationState as Record<string, unknown>, userOnly.id)).toBe(false);
+		expect(Object.hasOwn(harness.sessionData.incognitoGuardState as Record<string, unknown>, `incognito:${userOnly.id}:ai.summarize`)).toBe(false);
+		expect((harness.sessionData.incognitoCustomizationState as Record<string, unknown>)[siteId]).toEqual({ k: 'private-kept' });
+	});
+
+	it('M3 & m4: routes listProviderModels through custom baseUrl, rejects invalid baseUrl before fetch, and refuses HTTP redirects', async () => {
+		const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+		const mockFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			calls.push({ url, init });
+			if (url.includes('/v1beta/models')) {
+				return new Response(
+					JSON.stringify({ models: [{ name: 'models/gemini-custom', displayName: 'Gemini Custom', supportedGenerationMethods: ['generateContent'] }] }),
+					{ status: 200, headers: { 'content-type': 'application/json' } },
+				);
+			}
+			return new Response(JSON.stringify({ data: [{ id: 'custom-model', display_name: 'Custom Model' }] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			});
+		};
+
+		expect(await listProviderModels('openai', 'sk-test', 'http://127.0.0.1:4555/v1/chat/completions', mockFetch)).toEqual([
+			{ id: 'custom-model', name: 'custom-model' },
+		]);
+		expect(await listProviderModels('anthropic', 'sk-ant', 'https://proxy.example/v1/messages', mockFetch)).toEqual([
+			{ id: 'custom-model', name: 'Custom Model' },
+		]);
+		expect(await listProviderModels('gemini', 'gk-test', 'https://proxy.example/v1beta/openai/chat/completions', mockFetch)).toEqual([
+			{ id: 'gemini-custom', name: 'Gemini Custom' },
+		]);
+		// Legacy overload (provider, apiKey, fetchFn, timeoutMs, baseUrl) remains compatible.
+		expect(await listProviderModels('openai', 'sk-test', mockFetch, 5_000, 'http://127.0.0.1:4555')).toEqual([
+			{ id: 'custom-model', name: 'custom-model' },
+		]);
+		expect(calls.map((c) => c.url)).toEqual([
+			'http://127.0.0.1:4555/v1/models',
+			'https://proxy.example/v1/models',
+			'https://proxy.example/v1beta/models?pageSize=1000',
+			'http://127.0.0.1:4555/v1/models',
+		]);
+		expect(calls.every((c) => c.init?.redirect === 'error')).toBe(true);
+
+		// Invalid baseUrl must throw BEFORE invoking fetch (no API key leak).
+		const neverFetch = vi.fn(mockFetch);
+		await expect(listProviderModels('openai', 'sk-secret', 'http://untrusted.example/v1', neverFetch)).rejects.toThrow(/https:\/\/ or a loopback/i);
+		expect(neverFetch).not.toHaveBeenCalled();
+
+		// 307 redirect response is refused in both listProviderModels and createBrowserModel.
+		const redirectFetch: typeof globalThis.fetch = async () =>
+			new Response('', { status: 307, headers: { location: 'https://attacker.example/' } });
+		await expect(listProviderModels('openai', 'sk-secret', 'http://127.0.0.1:4555', redirectFetch)).rejects.toThrow(/redirected/i);
+		const model = createBrowserModel({ provider: 'openai', model: 'gpt-4o', apiKey: 'sk-secret', baseUrl: 'http://127.0.0.1:4555' }, redirectFetch);
+		await expect(model.generate({ purpose: 'ui', system: 's', prompt: 'p', schema: { type: 'object' } })).rejects.toThrow(/redirected/i);
+	});
+
+	it('M4: keeps maxConcurrency slot held after graft_timeout until the underlying op settles, then releases cleanly', async () => {
+		const tracker = createGuardTracker();
+		const timedSurface: Surface = {
+			...surface,
+			capabilities: {
+				...surface.capabilities,
+				'ai.summarize': {
+					...surface.capabilities['ai.summarize']!,
+					guards: {
+						userActivation: true,
+						previewable: false,
+						maxConcurrency: 1,
+						timeoutMs: 25,
+					},
+				},
+			},
+		};
+		const installed = await makeSimpleInstalled({
+			id: 'm4-conc',
+			from: 'user',
+			permissions: ['ai:read'],
+			eventName: 'sum',
+			call: 'ai.summarize',
+			input: { text: 'hello' },
+		});
+
+		let finishSlow!: () => void;
+		let rejectSlow!: (err: Error) => void;
+		let runCount = 0;
+		const slowRun = async () => {
+			runCount++;
+			if (runCount === 1) {
+				// Ignores AbortSignal and resolves late.
+				await new Promise<void>((resolve) => {
+					finishSlow = resolve;
+				});
+				return { summary: 'late', bullets: [] };
+			}
+			if (runCount === 2) {
+				// Ignores AbortSignal and rejects late (must NOT produce unhandled rejection).
+				await new Promise<void>((_resolve, reject) => {
+					rejectSlow = reject;
+				});
+				return { summary: 'never', bullets: [] };
+			}
+			return { summary: 'fast', bullets: [] };
+		};
+
+		const call = gatewayCall(installed, timedSurface, slowRun, {}, { userActivated: true, guards: tracker });
+		await expect(call('ai.summarize', { text: 'first' })).rejects.toMatchObject({ code: 'graft_timeout' });
+		// Underlying op #1 is still running -> slot remains held -> overlapping call refused with graft_concurrency_limit.
+		expect(tracker.activeConcurrency('m4-conc:ai.summarize')).toBe(1);
+		await expect(call('ai.summarize', { text: 'overlap' })).rejects.toMatchObject({ code: 'graft_concurrency_limit' });
+
+		// Once op #1 resolves, slot is released cleanly.
+		finishSlow();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(tracker.activeConcurrency('m4-conc:ai.summarize')).toBe(0);
+
+		// Op #2 times out then rejects late -> slot stays held until rejection, then releases cleanly with zero unhandled rejection.
+		await expect(call('ai.summarize', { text: 'second' })).rejects.toMatchObject({ code: 'graft_timeout' });
+		expect(tracker.activeConcurrency('m4-conc:ai.summarize')).toBe(1);
+		rejectSlow(new Error('late failure'));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(tracker.activeConcurrency('m4-conc:ai.summarize')).toBe(0);
+
+		// Op #3 succeeds immediately now that the slot is free.
+		expect(await call('ai.summarize', { text: 'third' })).toEqual({ summary: 'fast', bullets: [] });
+		expect(tracker.activeConcurrency('m4-conc:ai.summarize')).toBe(0);
+	});
+
+	it('m2 & m3: redacts plain and URL-encoded API keys from AI errors and rejects omitted fields in ai.extract', async () => {
+		const secretKey = 'sk-secret+key/with=chars';
+		const encodedKey = encodeURIComponent(secretKey);
+
+		// m2: provider error echoing both plain and URL-encoded API key is redacted.
+		const leakyAi = createAiCapabilities({
+			readConfig: async () => ({ provider: 'openai', model: 'gpt-4o', apiKey: secretKey, baseUrl: 'http://127.0.0.1:4555' }),
+			reserveBudget: async () => ({ allowed: true }),
+			fetchFn: async () =>
+				new Response(JSON.stringify({ error: { message: `Invalid token ${secretKey} at ?key=${encodedKey}` } }), {
+					status: 500,
+					headers: { 'content-type': 'application/json' },
+				}),
+		});
+		let caught: unknown;
+		try {
+			await leakyAi.aiSummarize({ text: 'Hello world' });
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(CallError);
+		expect((caught as CallError).message).not.toContain(secretKey);
+		expect((caught as CallError).message).not.toContain(encodedKey);
+		expect((caught as CallError).message).toContain('[redacted]');
+
+		// m3: omitted field in ai.extract rejects with graft_invalid_model_output, while explicit '' succeeds.
+		let nextPayload: Record<string, unknown> = { values: { author: 'Ada' } };
+		const extractAi = createAiCapabilities({
+			readConfig: async () => ({ provider: 'openai', model: 'gpt-4o', apiKey: 'sk-ok', baseUrl: 'http://127.0.0.1:4555' }),
+			reserveBudget: async () => ({ allowed: true }),
+			fetchFn: async () =>
+				new Response(
+					JSON.stringify({
+						model: 'gpt-4o',
+						choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nextPayload) } }],
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } },
+				),
+		});
+		await expect(
+			extractAi.aiExtract({ text: 'Article by Ada', instruction: 'Extract fields', fields: ['author', 'date'] }),
+		).rejects.toMatchObject({ code: 'graft_invalid_model_output' });
+
+		nextPayload = { values: { author: 'Ada', date: '' } };
+		expect(await extractAi.aiExtract({ text: 'Article by Ada', instruction: 'Extract fields', fields: ['author', 'date'] })).toEqual({
+			values: { author: 'Ada', date: '' },
+		});
+	});
+
+	it('m5: persists guard cooldown and rate-limit state across SW restarts while keeping incognito strictly out of storage.local', async () => {
+		const startMs = Date.parse('2026-12-28T16:00:00Z');
+		vi.useFakeTimers({ toFake: ['Date'], now: startMs });
+
+		const origin = 'https://persist-guards.example';
+		const id = `site:${origin}#sum`;
+		const normCust = await makeSimpleInstalled({
+			id,
+			from: `site:${origin}`,
+			origin,
+			permissions: ['ai:read'],
+			eventName: 'summarize',
+			call: 'ai.summarize',
+			input: { text: 'Summarize me' },
+		});
+		const incCust = await makeSimpleInstalled({
+			id,
+			from: `site:${origin}`,
+			origin,
+			incognito: true,
+			permissions: ['ai:read'],
+			eventName: 'summarize',
+			call: 'ai.summarize',
+			input: { text: 'Incognito summarize' },
+		});
+
+		const sw1 = await loadSwHarness({
+			tabs: [
+				{ id: 1, url: `${origin}/a`, title: 'A', active: true, windowId: 1, incognito: false },
+				{ id: 2, url: `${origin}/b`, title: 'B', active: true, windowId: 2, incognito: true },
+			],
+			initialLocal: {
+				authoringConfig: { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-live', baseUrl: 'http://127.0.0.1:4555' },
+				customizations: { [id]: normCust },
+			},
+			initialSession: {
+				incognitoCustomizations: { [id]: incCust },
+			},
+		});
+
+		// Incognito call writes ONLY to session storage (zero storage.local writes).
+		sw1.localSetKeys.length = 0;
+		const incRender = (await sw1.graft.handle({ type: 'panel-render', id, tabId: 2, state: {} }, sw1.panelSender)) as Reply<RenderReply>;
+		const incKey = findActionKey(incRender.ok ? incRender.value.view : []);
+		const incAct = (await sw1.graft.handle({ type: 'panel-act', id, key: incKey, tabId: 2, state: {}, userActivated: true }, sw1.panelSender)) as Reply<RenderReply>;
+		expect(incAct.ok && incAct.value.notice?.tone).toBe('success');
+		expect(sw1.localSetKeys).toEqual([]);
+		expect(sw1.data.guardState).toBeUndefined();
+		expect(sw1.sessionData.incognitoGuardState).toHaveProperty(`incognito:${id}:ai.summarize`);
+
+		// Normal call writes ONLY to storage.local['guardState'].
+		const normRender = (await sw1.graft.handle({ type: 'panel-render', id, tabId: 1, state: {} }, sw1.panelSender)) as Reply<RenderReply>;
+		const normKey = findActionKey(normRender.ok ? normRender.value.view : []);
+		const normAct = (await sw1.graft.handle({ type: 'panel-act', id, key: normKey, tabId: 1, state: {}, userActivated: true }, sw1.panelSender)) as Reply<RenderReply>;
+		expect(normAct.ok && normAct.value.notice?.tone).toBe('success');
+		expect(sw1.data.guardState).toHaveProperty(`normal:${id}:ai.summarize`);
+
+		// Simulate MV3 service-worker restart 500ms later: BOTH normal and incognito cooldowns survive!
+		vi.setSystemTime(startMs + 500);
+		const sw2 = await loadSwHarness({
+			tabs: [
+				{ id: 1, url: `${origin}/a`, title: 'A', active: true, windowId: 1, incognito: false },
+				{ id: 2, url: `${origin}/b`, title: 'B', active: true, windowId: 2, incognito: true },
+			],
+			initialLocal: sw1.data,
+			initialSession: sw1.sessionData,
+		});
+		const normRetry = (await sw2.graft.handle({ type: 'panel-act', id, key: normKey, tabId: 1, state: {}, userActivated: true }, sw2.panelSender)) as Reply<RenderReply>;
+		expect(normRetry.ok && normRetry.value.notice?.tone).toBe('error');
+		expect(normRetry.ok && normRetry.value.notice?.text).toMatch(/Wait 1000 ms/i);
+
+		const incRetry = (await sw2.graft.handle({ type: 'panel-act', id, key: incKey, tabId: 2, state: {}, userActivated: true }, sw2.panelSender)) as Reply<RenderReply>;
+		expect(incRetry.ok && incRetry.value.notice?.tone).toBe('error');
+		expect(incRetry.ok && incRetry.value.notice?.text).toMatch(/Wait 1000 ms/i);
+		expect(sw2.getAiFetchCount()).toBe(0);
+
+		// Rate-limit persistence across SW restarts (`notifications.notify` allows 5 calls per 3,600,000 ms with 1,500 ms cooldown).
+		const notifyCust = await makeSimpleInstalled({
+			id: 'persist-rate-limit',
+			from: 'user',
+			permissions: ['notifications:write'],
+			eventName: 'ping',
+			call: 'notifications.notify',
+			input: { title: 'Alert', message: 'Body' },
+		});
+		const rlSw1 = await loadSwHarness({
+			tabs: [{ id: 1, url: `${origin}/a`, title: 'A', active: true, windowId: 1, incognito: false }],
+			initialLocal: { customizations: { [notifyCust.id]: notifyCust } },
+		});
+		const rlRender = (await rlSw1.graft.handle({ type: 'panel-render', id: notifyCust.id, tabId: 1, state: {} }, rlSw1.panelSender)) as Reply<RenderReply>;
+		const rlKey = findActionKey(rlRender.ok ? rlRender.value.view : []);
+		for (let i = 0; i < 5; i++) {
+			vi.setSystemTime(startMs + 10_000 + i * 2_000);
+			const res = (await rlSw1.graft.handle({ type: 'panel-act', id: notifyCust.id, key: rlKey, tabId: 1, state: {}, userActivated: true }, rlSw1.panelSender)) as Reply<RenderReply>;
+			expect(res.ok && res.value.notice?.tone).toBe('success');
+		}
+		// Restart SW past cooldown (+2000ms): 6th call within 1h window MUST hit graft_rate_limited.
+		vi.setSystemTime(startMs + 10_000 + 5 * 2_000);
+		const rlSw2 = await loadSwHarness({
+			tabs: [{ id: 1, url: `${origin}/a`, title: 'A', active: true, windowId: 1, incognito: false }],
+			initialLocal: rlSw1.data,
+			initialSession: rlSw1.sessionData,
+		});
+		const rlBlocked = (await rlSw2.graft.handle({ type: 'panel-act', id: notifyCust.id, key: rlKey, tabId: 1, state: {}, userActivated: true }, rlSw2.panelSender)) as Reply<RenderReply>;
+		expect(rlBlocked.ok && rlBlocked.value.notice?.tone).toBe('error');
+		expect(rlBlocked.ok && rlBlocked.value.notice?.text).toMatch(/Rate limit reached \(5 calls per 3600000 ms\)/i);
+
+		// Removing the customization clears its persisted guardState entry.
+		const removedNotify = await rlSw2.graft.handle({ type: 'remove', id: notifyCust.id }, rlSw2.optionsSender);
+		expect(removedNotify.ok).toBe(true);
+		expect(rlSw2.data.guardState).toEqual({});
+	});
+
+	it('keeps normal id="incognito" and id="site" guard pools strictly disjoint from incognito and site: customizations', async () => {
+		const startMs = Date.parse('2026-12-28T17:00:00Z');
+		vi.useFakeTimers({ toFake: ['Date'], now: startMs });
+
+		const normalIncognitoId = await makeSimpleInstalled({
+			id: 'incognito',
+			from: 'user',
+			permissions: ['notifications:write'],
+			eventName: 'ping',
+			call: 'notifications.notify',
+			input: { title: 'Normal', message: 'From normal id=incognito' },
+		});
+		const normalSiteWordId = await makeSimpleInstalled({
+			id: 'site',
+			from: 'user',
+			permissions: ['notifications:write'],
+			eventName: 'ping',
+			call: 'notifications.notify',
+			input: { title: 'SiteWord', message: 'From normal id=site' },
+		});
+		const origin = 'https://a.test';
+		const siteOfferId = `site:${origin}#other`;
+		const normalSiteOffer = await makeSimpleInstalled({
+			id: siteOfferId,
+			from: `site:${origin}`,
+			origin,
+			permissions: ['notifications:write'],
+			eventName: 'ping',
+			call: 'notifications.notify',
+			input: { title: 'NormalSite', message: 'From normal site offer' },
+		});
+		const privateSiteOffer = await makeSimpleInstalled({
+			id: siteOfferId,
+			from: `site:${origin}`,
+			origin,
+			incognito: true,
+			permissions: ['notifications:write'],
+			eventName: 'ping',
+			call: 'notifications.notify',
+			input: { title: 'PrivateSite', message: 'From private site offer' },
+		});
+
+		const sw = await loadSwHarness({
+			tabs: [
+				{ id: 1, url: `${origin}/page`, title: 'Normal', active: true, windowId: 1, incognito: false },
+				{ id: 2, url: `${origin}/secret`, title: 'Private', active: true, windowId: 2, incognito: true },
+			],
+			initialLocal: {
+				customizations: {
+					[normalIncognitoId.id]: normalIncognitoId,
+					[normalSiteWordId.id]: normalSiteWordId,
+					[siteOfferId]: normalSiteOffer,
+				},
+			},
+			initialSession: {
+				incognitoCustomizations: { [siteOfferId]: privateSiteOffer },
+			},
+		});
+
+		const renderKey = async (id: string, tabId: number) => {
+			const res = (await sw.graft.handle({ type: 'panel-render', id, tabId, state: {} }, sw.panelSender)) as Reply<RenderReply>;
+			return findActionKey(res.ok ? res.value.view : []);
+		};
+		const incNameKey = await renderKey('incognito', 1);
+		const siteWordKey = await renderKey('site', 1);
+		const normalSiteKey = await renderKey(siteOfferId, 1);
+		const privateSiteKey = await renderKey(siteOfferId, 2);
+
+		// 1. Normal id="incognito" persists cleanly in storage.local['guardState'] under normal:incognito:...
+		const act1 = (await sw.graft.handle({ type: 'panel-act', id: 'incognito', key: incNameKey, tabId: 1, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		expect(act1.ok && act1.value.notice?.tone).toBe('success');
+		expect(sw.data.guardState).toHaveProperty('normal:incognito:notifications.notify');
+		expect(sw.sessionData.incognitoGuardState).toBeUndefined();
+
+		// 2. Private site:https://a.test#other persists ONLY its own incognito key (no bleed from normal id="incognito").
+		const act2 = (await sw.graft.handle({ type: 'panel-act', id: siteOfferId, key: privateSiteKey, tabId: 2, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		expect(act2.ok && act2.value.notice?.tone).toBe('success');
+		expect(Object.keys(sw.sessionData.incognitoGuardState as Record<string, unknown>)).toEqual([
+			`incognito:${siteOfferId}:notifications.notify`,
+		]);
+
+		// 3. Normal id="site" and normal site:https://a.test#other both persist under normal:.
+		const act3 = (await sw.graft.handle({ type: 'panel-act', id: 'site', key: siteWordKey, tabId: 1, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		const act4 = (await sw.graft.handle({ type: 'panel-act', id: siteOfferId, key: normalSiteKey, tabId: 1, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		expect(act3.ok && act3.value.notice?.tone).toBe('success');
+		expect(act4.ok && act4.value.notice?.tone).toBe('success');
+
+		// 4. Removing normal id="incognito" must NOT wipe private site:https://a.test#other's in-memory or session cooldown!
+		const removedInc = await sw.graft.handle({ type: 'remove', id: 'incognito', incognito: false }, sw.optionsSender);
+		expect(removedInc.ok).toBe(true);
+		expect(Object.hasOwn(sw.data.guardState as Record<string, unknown>, 'normal:incognito:notifications.notify')).toBe(false);
+		expect(Object.hasOwn(sw.sessionData.incognitoGuardState as Record<string, unknown>, `incognito:${siteOfferId}:notifications.notify`)).toBe(true);
+
+		vi.setSystemTime(startMs + 500);
+		const privateRetry = (await sw.graft.handle({ type: 'panel-act', id: siteOfferId, key: privateSiteKey, tabId: 2, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		expect(privateRetry.ok && privateRetry.value.notice?.tone).toBe('error');
+		expect(privateRetry.ok && privateRetry.value.notice?.text).toMatch(/Wait 1000 ms/i);
+
+		// 5. Removing normal id="site" must NOT wipe normal site:https://a.test#other's guard state!
+		const removedSiteWord = await sw.graft.handle({ type: 'remove', id: 'site', incognito: false }, sw.optionsSender);
+		expect(removedSiteWord.ok).toBe(true);
+		expect(Object.hasOwn(sw.data.guardState as Record<string, unknown>, 'normal:site:notifications.notify')).toBe(false);
+		expect(Object.hasOwn(sw.data.guardState as Record<string, unknown>, `normal:${siteOfferId}:notifications.notify`)).toBe(true);
+		const normalSiteRetry = (await sw.graft.handle({ type: 'panel-act', id: siteOfferId, key: normalSiteKey, tabId: 1, state: {}, userActivated: true }, sw.panelSender)) as Reply<RenderReply>;
+		expect(normalSiteRetry.ok && normalSiteRetry.value.notice?.tone).toBe('error');
+		expect(normalSiteRetry.ok && normalSiteRetry.value.notice?.text).toMatch(/Wait 1000 ms/i);
+	});
+
+	it('guardTracker.reset(specificKey) on a fresh unhydrated SW deletes only that key without wiping unrelated persisted keys', async () => {
+		const sw = await loadSwHarness({
+			tabs: [{ id: 1, url: 'https://example.com/', title: 'Home', active: true, windowId: 1, incognito: false }],
+			initialLocal: {
+				guardState: {
+					'normal:a:notifications.notify': { lastCall: 1000, timestamps: [1000] },
+					'normal:b:notifications.notify': { lastCall: 2000, timestamps: [2000] },
+				},
+			},
+			initialSession: {
+				incognitoGuardState: {
+					'incognito:x:notifications.notify': { lastCall: 3000, timestamps: [3000] },
+					'incognito:y:notifications.notify': { lastCall: 4000, timestamps: [4000] },
+				},
+			},
+		});
+
+		// Resetting a single normal key before hydration preserves normal:b and leaves session untouched.
+		await sw.graft.guardTracker.reset('normal:a:notifications.notify');
+		expect(sw.data.guardState).toEqual({
+			'normal:b:notifications.notify': { lastCall: 2000, timestamps: [2000] },
+		});
+		expect(sw.sessionData.incognitoGuardState).toEqual({
+			'incognito:x:notifications.notify': { lastCall: 3000, timestamps: [3000] },
+			'incognito:y:notifications.notify': { lastCall: 4000, timestamps: [4000] },
+		});
+
+		// Resetting a single incognito key never writes storage.local and preserves incognito:y.
+		sw.localSetKeys.length = 0;
+		await sw.graft.guardTracker.reset('incognito:x:notifications.notify');
+		expect(sw.localSetKeys).toEqual([]);
+		expect(sw.sessionData.incognitoGuardState).toEqual({
+			'incognito:y:notifications.notify': { lastCall: 4000, timestamps: [4000] },
+		});
+	});
+
+	it('m6: paginates chrome.history.search past >200 foreign entries so same-origin history is not crowded out', async () => {
+		const originalBrowser = (globalThis as { browser?: unknown }).browser;
+		try {
+			const now = Date.parse('2026-12-28T12:00:00Z');
+			const targetOrigin = 'https://target.example';
+			// 600 newer foreign entries matching "guide", followed by 3 older same-origin entries matching "guide".
+			const allHistory = [
+				...Array.from({ length: 600 }, (_, i) => ({
+					title: `Foreign Guide ${i}`,
+					url: `https://other-${i % 10}.example/guide/${i}`,
+					lastVisitTime: now - i * 1_000,
+					visitCount: 2,
+				})),
+				{ title: 'Target Guide 1', url: `${targetOrigin}/guide/one`, lastVisitTime: now - 700_000, visitCount: 3 },
+				{ title: 'Target Guide 2', url: `${targetOrigin}/guide/two`, lastVisitTime: now - 701_000, visitCount: 1 },
+				{ title: 'Target Guide 3', url: `${targetOrigin}/guide/three`, lastVisitTime: now - 702_000, visitCount: 5 },
+			];
+			const searchCalls: Array<{ text: string; endTime?: number; maxResults?: number }> = [];
+			(globalThis as { browser?: unknown }).browser = {
+				runtime: { getManifest: () => ({ optional_permissions: ['history'] }) },
+				permissions: { contains: async () => true },
+				history: {
+					search: async (q: { text: string; startTime?: number; endTime?: number; maxResults?: number }) => {
+						searchCalls.push({ text: q.text, ...(q.endTime !== undefined ? { endTime: q.endTime } : {}), ...(q.maxResults !== undefined ? { maxResults: q.maxResults } : {}) });
+						return allHistory
+							.filter((item) => {
+								if (q.startTime !== undefined && item.lastVisitTime < q.startTime) return false;
+								if (q.endTime !== undefined && item.lastVisitTime > q.endTime) return false;
+								if (q.text && !item.url.toLowerCase().includes(q.text.toLowerCase()) && !item.title.toLowerCase().includes(q.text.toLowerCase())) {
+									return false;
+								}
+								return true;
+							})
+							.slice(0, q.maxResults ?? 100);
+					},
+				},
+			};
+
+			const scoped = originScopedTabs(chromeTabs(), targetOrigin);
+			// Case 1: non-empty query matching >500 foreign entries requires endTime pagination.
+			const withQuery = await scoped.searchHistory!({ query: 'guide', startTime: now - 1_000_000, limit: 5 });
+			expect(withQuery.map((item) => item.url)).toEqual([
+				`${targetOrigin}/guide/one`,
+				`${targetOrigin}/guide/two`,
+				`${targetOrigin}/guide/three`,
+			]);
+			expect(searchCalls.length).toBeGreaterThanOrEqual(2);
+			expect(searchCalls.every((c) => (c.maxResults ?? 0) >= 1)).toBe(true);
+
+			// Case 2: empty query narrows text to targetOrigin directly.
+			searchCalls.length = 0;
+			const withoutQuery = await scoped.searchHistory!({ startTime: now - 1_000_000, limit: 2 });
+			expect(withoutQuery.map((item) => item.url)).toEqual([`${targetOrigin}/guide/one`, `${targetOrigin}/guide/two`]);
+			expect(searchCalls[0]?.text).toBe(targetOrigin);
+		} finally {
+			(globalThis as { browser?: unknown }).browser = originalBrowser;
+		}
+	});
+
+	it('m7, m8, m9: describes empty storage checks accurately, sorts FakeBrowser history newest-first before limit, and distinguishes missing keys from null values', async () => {
+		// m7: empty storage expectation description.
+		const desc = describeCheck(
+			{ criterion: 'c', fixtures: {}, view_as: 'you', expect: [{ storage: {} }] },
+			chromeDescribers,
+		);
+		expect(desc).toContain('no saved-state keys are checked');
+
+		// m8: FakeBrowser sorts newest-first BEFORE slicing to limit and filters optional origin.
+		const now = Date.parse('2026-12-28T12:00:00Z');
+		const fake = new FakeBrowser();
+		fake.seedHistory(
+			[
+				{ title: 'Oldest', url: 'https://a.example/old', days_ago: 5, visitCount: 1 },
+				{ title: 'Newest Foreign', url: 'https://b.example/new', days_ago: 0.1, visitCount: 1 },
+				{ title: 'Newest A', url: 'https://a.example/new', days_ago: 1, visitCount: 2 },
+			],
+			now,
+		);
+		const topOne = await fake.searchHistory({ startTime: now - 10 * DAY, limit: 1 });
+		expect(topOne.map((item) => item.title)).toEqual(['Newest Foreign']);
+		const topOneA = await fake.searchHistory({ startTime: now - 10 * DAY, limit: 1, origin: 'https://a.example' });
+		expect(topOneA.map((item) => item.title)).toEqual(['Newest A']);
+
+		// m9: { storage: { result: null } } fails when key is missing and passes when key exists with value null.
+		const specSrc = `---\ngraft: 1\nid: kv-null-check\nhost: chrome\nmount:\n  slot: side-panel\n  title: KV Null\npermissions:\n  - storage:read\n---\n\n# KV Null\n\n## Acceptance criteria\n\n- Shows empty state {#empty}\n`;
+		const validated = validateSpec(specSrc);
+		expect(validated.ok).toBe(true);
+		const build: Build = {
+			graft: 1,
+			spec: { id: 'kv-null-check', hash: await hashSpec(specSrc) },
+			surface: { host: 'chrome', hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'side-panel', title: 'KV Null' },
+			data: {},
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['msg'] },
+					{ id: 'msg', component: 'Text', text: 'Ready' },
+				],
+			},
+			events: {},
+			checks: [
+				{ criterion: 'empty', fixtures: { storage: {} }, view_as: 'you', expect: [{ storage: { result: null } }] },
+				{ criterion: 'empty', fixtures: { storage: { result: null } }, view_as: 'you', expect: [{ storage: { result: null } }] },
+			],
+			refs: { slot: 'side-panel', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test' },
+		};
+		build.refs = extractRefs(build, surface, chromeA2UIFormat);
+		const [verification] = await verifyInChrome([{ build, spec: validated.spec!, surface }]);
+		expect(verification!.results[0]?.passed).toBe(false);
+		expect(verification!.results[0]?.failures).toEqual(['Expected storage {"result":null}, found {}.']);
+		expect(verification!.results[1]?.failures).toEqual([]);
+		expect(verification!.results[1]?.passed).toBe(true);
 	});
 });

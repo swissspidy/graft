@@ -150,14 +150,42 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 	return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
 }
 
-function classifyModelFailure(error: unknown, signal?: AbortSignal): never {
+function redactApiKey(message: string, apiKey?: string): string {
+	const key = apiKey?.trim();
+	if (!key) {
+		return message;
+	}
+	const secrets = [...new Set([key, encodeURIComponent(key)].filter(Boolean))].sort((a, b) => b.length - a.length);
+	let result = message;
+	for (const secret of secrets) {
+		if (result.includes(secret)) {
+			result = result.split(secret).join('[redacted]');
+		}
+	}
+	return result;
+}
+
+function classifyModelFailure(error: unknown, signal?: AbortSignal, apiKey?: string): never {
 	if (error instanceof CallError) {
+		const redactedMessage = redactApiKey(error.message, apiKey);
+		const redactedDetails = error.details?.map((detail) => redactApiKey(detail, apiKey));
+		if (redactedMessage !== error.message || redactedDetails?.some((d, i) => d !== error.details![i])) {
+			throw new CallError(error.code, redactedMessage, redactedDetails);
+		}
 		throw error;
 	}
+	const rawMessage = error instanceof Error ? error.message : String(error);
+	const message = redactApiKey(rawMessage, apiKey);
 	if (isAbortError(error, signal)) {
-		throw error instanceof Error ? error : new Error(String(error));
+		if (error instanceof Error && message === rawMessage) {
+			throw error;
+		}
+		const err = new Error(message);
+		if (error instanceof Error && error.name) {
+			err.name = error.name;
+		}
+		throw err;
 	}
-	const message = error instanceof Error ? error.message : String(error);
 	if (
 		error instanceof SyntaxError ||
 		/empty response|declined|ran out of output tokens|stopped early|unexpected response|not valid json/i.test(message)
@@ -184,7 +212,8 @@ export function createAiCapabilities(options: AiCapabilitiesOptions): {
 		signal?: AbortSignal,
 	): Promise<unknown> {
 		const config = await options.readConfig();
-		if (!config.apiKey.trim()) {
+		const apiKey = config.apiKey.trim();
+		if (!apiKey) {
 			throw new CallError('graft_ai_not_configured', 'Configure an AI provider API key in Graft Options before using AI capabilities.');
 		}
 		const reservation = await options.reserveBudget(clock());
@@ -196,7 +225,7 @@ export function createAiCapabilities(options: AiCapabilitiesOptions): {
 			const response = await client.generate({ purpose: 'ui', system, prompt, schema });
 			return response.output;
 		} catch (error) {
-			classifyModelFailure(error, signal);
+			classifyModelFailure(error, signal, apiKey);
 		}
 	}
 
@@ -276,7 +305,10 @@ export function createAiCapabilities(options: AiCapabilitiesOptions): {
 			}
 			const values: Record<string, string> = {};
 			for (const field of fields) {
-				const value = Object.hasOwn(raw.values, field) ? raw.values[field] : '';
+				if (!Object.hasOwn(raw.values, field)) {
+					throw new CallError('graft_invalid_model_output', `ai.extract response omitted requested field "${field}".`);
+				}
+				const value = raw.values[field];
 				if (typeof value !== 'string') {
 					throw new CallError('graft_invalid_model_output', `ai.extract field "${field}" must be a string.`);
 				}

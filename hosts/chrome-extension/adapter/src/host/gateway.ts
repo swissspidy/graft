@@ -11,6 +11,7 @@ import {
 	verificationProblem,
 	type Build,
 	type Capability,
+	type CapabilityGuards,
 	type CustomizationBundle,
 	type GuardTracker,
 	type SpecManifest,
@@ -23,6 +24,7 @@ import { CallError, perform, viewerRole, type Fetch } from './http.ts';
 import { isSiteFrom, isTrustworthyOrigin, siteOriginOf } from './offers.ts';
 import { originMatches, slotProps } from './pages.ts';
 import { appModel, type Anchor } from './surface.ts';
+import type { UndoCall } from './undo.ts';
 
 /**
  * The capability gateway of the browser host. It runs in the extension's
@@ -282,8 +284,19 @@ export type Call = (capability: string, input: unknown) => Promise<unknown>;
 /** Pure semantic input validator run at gateway Step 5 before userActivation, preflight, and stateful guards. */
 export type InputValidator = (name: string, declared: Capability, input: unknown) => void;
 
+export interface PerformMeta {
+	/** Overrides static `binding.undo` for this call (`null` suppresses undo completely). */
+	setUndo?: (undo: UndoCall | null) => void;
+}
+
 /** Runs a capability the gateway let through: a request to the app, or a tab function. Rejects with a CallError. */
-export type Perform = ((name: string, capability: Capability, input: unknown, signal?: AbortSignal) => Promise<unknown>) & {
+export type Perform = ((
+	name: string,
+	capability: Capability,
+	input: unknown,
+	signal?: AbortSignal,
+	meta?: PerformMeta,
+) => Promise<unknown>) & {
 	validateInput?: InputValidator;
 };
 
@@ -303,6 +316,8 @@ export interface CallRecord {
 	error?: string;
 	/** The projected answer, when it went through. */
 	output?: unknown;
+	/** Runtime-supplied undo override (`null` suppresses static `binding.undo`). */
+	undo?: UndoCall | null;
 }
 
 export interface GatewayHooks {
@@ -362,9 +377,15 @@ export async function guarded(
 		observe(() => hooks.onCall?.({ capability: name, kind, input, outcome: 'refused', code: error.code, error: error.message }));
 		throw error;
 	}
+	let dynamicUndo: UndoCall | null | undefined;
+	const meta: PerformMeta = {
+		setUndo: (undo) => {
+			dynamicUndo = undo;
+		},
+	};
 	let output: unknown;
 	try {
-		output = await run(name, declared, input);
+		output = await run(name, declared, input, undefined, meta);
 	} catch (error) {
 		const code = error instanceof CallError ? error.code : 'host_error';
 		if (error instanceof CallError && error.code === 'graft_drift') {
@@ -373,7 +394,16 @@ export async function guarded(
 		observe(() => hooks.onCall?.({ capability: name, kind, input, outcome: REFUSALS.has(code) ? 'refused' : 'failed', code, error: errorMessage(error) }));
 		throw error;
 	}
-	observe(() => hooks.onCall?.({ capability: name, kind, input, outcome: 'ok', output }));
+	observe(() =>
+		hooks.onCall?.({
+			capability: name,
+			kind,
+			input,
+			outcome: 'ok',
+			output,
+			...(dynamicUndo !== undefined ? { undo: dynamicUndo } : {}),
+		}),
+	);
 	return output;
 }
 
@@ -382,6 +412,8 @@ export interface GatewayOptions {
 	userActivated?: boolean;
 	guards?: GuardTracker;
 	guardKeyPrefix?: string;
+	beforeGuardCheck?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
+	onGuardAdmitted?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
 	preflight?: (name: string, declared: Capability) => Promise<void>;
 	validateInput?: InputValidator;
 }
@@ -430,13 +462,16 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 		if (!refusal && declared?.guards?.userActivation === true && !options.userActivated) {
 			refusal = new CallError('graft_user_activation_required', `"${capability}" requires a direct user click or gesture.`);
 		}
-		const wrappedRun: Perform = async (name, cap, val) => {
+		const wrappedRun: Perform = async (name, cap, val, _signal, meta) => {
 			if (options.preflight) {
 				await options.preflight(name, cap);
 			}
 			const guardKey = `${options.guardKeyPrefix ?? installed.id}:${name}`;
 			let acquiredConcurrency = false;
 			if (options.guards && cap.guards) {
+				if (options.beforeGuardCheck) {
+					await options.beforeGuardCheck(guardKey, cap.guards);
+				}
 				const blocked = options.guards.checkGuards(guardKey, cap.guards, {
 					userActivated: options.userActivated === true,
 					readOnly: options.readOnly === true,
@@ -446,16 +481,43 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 				}
 				acquiredConcurrency = cap.guards.maxConcurrency !== undefined;
 			}
+			let released = false;
+			const releaseOnce = () => {
+				if (acquiredConcurrency && !released && options.guards) {
+					released = true;
+					options.guards.releaseConcurrency(guardKey);
+				}
+			};
+			let opPromise: Promise<unknown> | undefined;
 			try {
+				if (
+					options.guards &&
+					cap.guards &&
+					options.onGuardAdmitted &&
+					(cap.guards.cooldownMs !== undefined || cap.guards.rateLimit !== undefined)
+				) {
+					await options.onGuardAdmitted(guardKey, cap.guards);
+				}
 				const hasCeilings = cap.guards?.timeoutMs !== undefined || cap.guards?.maxOutputBytes !== undefined;
 				if (!hasCeilings) {
-					return await run(name, cap, val);
+					return await run(name, cap, val, undefined, meta);
 				}
 				try {
-					return await enforceCeilings((signal) => run(name, cap, val, signal), {
-						...(cap.guards?.timeoutMs !== undefined ? { timeoutMs: cap.guards.timeoutMs } : {}),
-						...(cap.guards?.maxOutputBytes !== undefined ? { maxOutputBytes: cap.guards.maxOutputBytes } : {}),
-					});
+					return await enforceCeilings(
+						(signal) => {
+							const promise = Promise.resolve(run(name, cap, val, signal, meta));
+							opPromise = promise;
+							// Use .then(releaseOnce, releaseOnce) — NOT .finally() — so a post-timeout
+							// rejection on `promise` never creates an unhandled rejection, while running
+							// before enforceCeilings settles on normal completion/rejection.
+							promise.then(releaseOnce, releaseOnce);
+							return promise;
+						},
+						{
+							...(cap.guards?.timeoutMs !== undefined ? { timeoutMs: cap.guards.timeoutMs } : {}),
+							...(cap.guards?.maxOutputBytes !== undefined ? { maxOutputBytes: cap.guards.maxOutputBytes } : {}),
+						},
+					);
 				} catch (error) {
 					if (error instanceof GuardError) {
 						throw new CallError(error.code, error.message);
@@ -463,8 +525,10 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 					throw error;
 				}
 			} finally {
-				if (acquiredConcurrency && options.guards) {
-					options.guards.releaseConcurrency(guardKey);
+				// Release immediately when no underlying promise took ownership (no ceilings,
+				// synchronous throw inside `run`, or failure in `onGuardAdmitted`).
+				if (!opPromise) {
+					releaseOnce();
 				}
 			}
 		};
@@ -482,8 +546,12 @@ export interface Context extends GatewayHooks {
 	now?: number;
 	/** Guard tracker enforcing cooldown, rateLimit, and maxConcurrency across calls. */
 	guards?: GuardTracker;
-	/** Optional prefix scoping guardTracker keys (e.g. `incognito:<id>` vs `<id>`). */
+	/** Optional prefix scoping guardTracker keys (e.g. `incognito:<id>` vs `normal:<id>`). */
 	guardKeyPrefix?: string;
+	/** Optional hook run before `guards.checkGuards` (e.g. hydrating persisted guard timestamps). */
+	beforeGuardCheck?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
+	/** Optional hook run after `guards.checkGuards` admits a call (e.g. persisting updated timestamps). */
+	onGuardAdmitted?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
 	/** Host preflight run after schema/userActivation checks and before cooldown/rateLimit mutation. */
 	preflight?: (name: string, declared: Capability) => Promise<void>;
 	/** Optional Step-5 semantic input validator run before userActivation, preflight, and stateful guards. */
@@ -539,6 +607,8 @@ export async function renderMount(where: PageContext | Context, mount: Mount, st
 		userActivated: false,
 		...(ctx.guards ? { guards: ctx.guards } : {}),
 		...(ctx.guardKeyPrefix ? { guardKeyPrefix: ctx.guardKeyPrefix } : {}),
+		...(ctx.beforeGuardCheck ? { beforeGuardCheck: ctx.beforeGuardCheck } : {}),
+		...(ctx.onGuardAdmitted ? { onGuardAdmitted: ctx.onGuardAdmitted } : {}),
 		...(ctx.preflight ? { preflight: ctx.preflight } : {}),
 		...(ctx.validateInput ? { validateInput: ctx.validateInput } : {}),
 	});
@@ -654,6 +724,8 @@ export async function act(where: PageContext | Context, mount: Mount, key: strin
 		userActivated: page.userActivated === true,
 		...(page.guards ? { guards: page.guards } : {}),
 		...(page.guardKeyPrefix ? { guardKeyPrefix: page.guardKeyPrefix } : {}),
+		...(page.beforeGuardCheck ? { beforeGuardCheck: page.beforeGuardCheck } : {}),
+		...(page.onGuardAdmitted ? { onGuardAdmitted: page.onGuardAdmitted } : {}),
 		...(page.preflight ? { preflight: page.preflight } : {}),
 		...(page.validateInput ? { validateInput: page.validateInput } : {}),
 	});

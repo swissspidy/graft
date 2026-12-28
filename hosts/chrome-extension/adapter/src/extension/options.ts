@@ -1215,8 +1215,10 @@ function setupAuthoring(): void {
 	clearKeyBtn.type = 'button';
 
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
-	let loadedModelsForProvider: AuthoringProvider | null = null;
+	let loadedModelsKey: string | null = null;
+	let configLoaded = false;
 	let modelLoadToken = 0;
+	const currentBaseUrl = (): string | undefined => baseUrlInput.value.trim() || undefined;
 
 	const populateModelList = (models: Array<{ id: string; name: string }>) => {
 		modelList.replaceChildren();
@@ -1233,6 +1235,8 @@ function setupAuthoring(): void {
 	const loadModels = async (silent: boolean) => {
 		const provider = providerSelect.value as AuthoringProvider;
 		const apiKey = (keyInput.value || currentConfig.apiKey).trim();
+		const baseUrl = currentBaseUrl();
+		const loadKey = `${provider}|${baseUrl ?? ''}`;
 		if (!apiKey) {
 			if (!silent) {
 				configStatus.textContent = 'Enter an API key first to load models.';
@@ -1245,17 +1249,17 @@ function setupAuthoring(): void {
 			configStatus.textContent = 'Loading models…';
 		}
 		try {
-			const models = await listProviderModels(provider, apiKey);
-			if (token !== modelLoadToken || providerSelect.value !== provider) {
+			const models = await listProviderModels(provider, apiKey, baseUrl);
+			if (token !== modelLoadToken || providerSelect.value !== provider || currentBaseUrl() !== baseUrl) {
 				return;
 			}
 			populateModelList(models);
-			loadedModelsForProvider = provider;
+			loadedModelsKey = loadKey;
 			if (!silent) {
 				configStatus.textContent = models.length > 0 ? `Loaded ${models.length} models.` : 'No models returned.';
 			}
 		} catch (error) {
-			if (token !== modelLoadToken || providerSelect.value !== provider) {
+			if (token !== modelLoadToken || providerSelect.value !== provider || currentBaseUrl() !== baseUrl) {
 				return;
 			}
 			if (!silent) {
@@ -1264,7 +1268,7 @@ function setupAuthoring(): void {
 				showToast(msg, 'error');
 			}
 		} finally {
-			if (token === modelLoadToken && providerSelect.value === provider) {
+			if (token === modelLoadToken && providerSelect.value === provider && currentBaseUrl() === baseUrl) {
 				loadModelsBtn.disabled = false;
 			}
 		}
@@ -1276,6 +1280,11 @@ function setupAuthoring(): void {
 		providerBadge.textContent = hasKey ? `${providerSelect.value} · configured` : 'API key needed for AI drafting';
 	};
 	keyInput.addEventListener('input', refreshProviderBadge);
+	baseUrlInput.addEventListener('input', () => {
+		modelLoadToken++;
+		loadModelsBtn.disabled = false;
+		loadedModelsKey = null;
+	});
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
@@ -1286,8 +1295,8 @@ function setupAuthoring(): void {
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
 		}
-		if (loadedModelsForProvider !== p) {
-			loadedModelsForProvider = null;
+		if (!loadedModelsKey?.startsWith(`${p}|`)) {
+			loadedModelsKey = null;
 			populateModelList([]);
 		}
 		refreshProviderBadge();
@@ -1295,7 +1304,8 @@ function setupAuthoring(): void {
 
 	settings.addEventListener('toggle', () => {
 		const p = providerSelect.value as AuthoringProvider;
-		if (settings.open && loadedModelsForProvider !== p && (keyInput.value || currentConfig.apiKey).trim()) {
+		const loadKey = `${p}|${currentBaseUrl() ?? ''}`;
+		if (settings.open && configLoaded && loadedModelsKey !== loadKey && (keyInput.value || currentConfig.apiKey).trim()) {
 			void loadModels(true);
 		}
 	});
@@ -1313,6 +1323,7 @@ function setupAuthoring(): void {
 					baseUrl: baseUrlInput.value,
 				},
 			});
+			baseUrlInput.value = currentConfig.baseUrl ?? '';
 			configStatus.textContent = currentConfig.apiKey ? 'Saved.' : 'Saved (no API key set).';
 			refreshProviderBadge();
 			if (currentConfig.apiKey) {
@@ -1345,12 +1356,14 @@ function setupAuthoring(): void {
 			modelInput.value = loaded.model;
 			keyInput.value = loaded.apiKey;
 			baseUrlInput.value = loaded.baseUrl ?? '';
+			configLoaded = true;
 			refreshProviderBadge();
 			if (settings.open && loaded.apiKey.trim()) {
 				void loadModels(true);
 			}
 		})
 		.catch(() => {
+			configLoaded = true;
 			refreshProviderBadge();
 		});
 
@@ -1605,10 +1618,12 @@ function setupAuthoring(): void {
 		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
+			const baseUrl = currentBaseUrl();
 			const model = createBrowserModel({
 				provider: providerSelect.value as AuthoringProvider,
 				model: modelInput.value || currentConfig.model,
 				apiKey: keyInput.value || currentConfig.apiKey,
+				...(baseUrl ? { baseUrl } : {}),
 			});
 			const drafted = await draftSpec({
 				request: activeRequest || 'Refine the customization spec based on the clarifying answers.',
@@ -1706,10 +1721,12 @@ function setupAuthoring(): void {
 		syncActionButtons();
 		try {
 			const surface = await getChromeSurface();
+			const baseUrl = currentBaseUrl();
 			const model = createBrowserModel({
 				provider: providerSelect.value as AuthoringProvider,
 				model: modelInput.value || currentConfig.model,
 				apiKey: keyInput.value || currentConfig.apiKey,
+				...(baseUrl ? { baseUrl } : {}),
 			});
 			const result = await compileAndVerifyChromeSpec({
 				source: specInput.value,

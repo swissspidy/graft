@@ -35,12 +35,15 @@ export {
 	enforceCeilings,
 	GUARD_REFUSAL_CODES,
 	GuardError,
+	MAX_TIMEOUT_MS,
 	type CeilingOptions,
 	type GuardCheckOptions,
 	type GuardRefusal,
 	type GuardRefusalCode,
+	type GuardSnapshot,
 	type GuardTracker,
 	type GuardTrackerOptions,
+	type PersistedGuardEntry,
 } from './gateway/guards.ts';
 export { extractRefs } from './build/refs.ts';
 export { validateBuild, type BuildValidation, type ValidateBuildOptions } from './build/validate.ts';

@@ -33,7 +33,7 @@ export interface CapabilityGuards {
 	previewable?: boolean;
 	/** Maximum execution wall-time in milliseconds. */
 	timeoutMs?: number;
-	/** Maximum serialized UTF-8 output size in bytes. */
+	/** Maximum output size in bytes (UTF-8 byte length for strings, byteLength for binary buffers, JSON-serialized UTF-8 bytes for structured values). */
 	maxOutputBytes?: number;
 	/** Maximum concurrent in-flight calls. */
 	maxConcurrency?: number;

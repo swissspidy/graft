@@ -77,6 +77,28 @@ export function undoCall(capability: Capability | undefined, input: unknown, out
 	return { capability: undo.capability, input: fields };
 }
 
+/** Validates a runtime-supplied reverse call against the same write/scope/schema invariants as static `undoCall`. */
+export function validateUndoCall(
+	declared: Capability | undefined,
+	candidate: UndoCall,
+	capabilities?: Record<string, Capability>,
+): UndoCall | undefined {
+	if (!declared || declared.kind !== 'write' || !capabilities || !Object.hasOwn(capabilities, candidate.capability)) {
+		return undefined;
+	}
+	const reverse = capabilities[candidate.capability];
+	if (!reverse || reverse.kind !== 'write') {
+		return undefined;
+	}
+	if (!reverse.scopes.every((scope) => declared.scopes.includes(scope))) {
+		return undefined;
+	}
+	if (!compileSchema(reverse.input as object)(candidate.input)) {
+		return undefined;
+	}
+	return candidate;
+}
+
 /** What is wrong with the undos of a set of capabilities: unknown or read reverses, wider scopes, unknown fields. */
 export function undoProblems(capabilities: Record<string, Capability>): string[] {
 	const problems: string[] = [];

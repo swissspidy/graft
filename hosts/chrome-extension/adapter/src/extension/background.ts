@@ -16,6 +16,7 @@ import {
 	type Build,
 	type Capability,
 	type CustomizationBundle,
+	type GuardSnapshot,
 	type Migration,
 	type Spec,
 	type SpecManifest,
@@ -234,6 +235,82 @@ function withStateLock<T>(step: (tx: StateLockContext) => Promise<T>): Promise<T
 			}),
 		),
 	);
+}
+
+let guardsHydrated: Promise<void> | undefined;
+let guardsHydrating = false;
+let guardHydrationEpoch = 0;
+const pendingResetKeys = new Set<string>();
+
+function filterGuardSnapshot(raw: GuardSnapshot | undefined, predicate: (key: string) => boolean): GuardSnapshot {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		return {};
+	}
+	return Object.fromEntries(Object.entries(raw).filter(([k]) => isSafeRecordKey(k) && predicate(k)));
+}
+
+function matchesGuardKeyPrefix(key: string, prefix: string): boolean {
+	return key.startsWith(prefix) && !key.slice(prefix.length).includes(':');
+}
+
+function ensureGuardsHydrated(): Promise<void> {
+	if (guardsHydrated) {
+		return guardsHydrated;
+	}
+	const epoch = guardHydrationEpoch;
+	guardsHydrating = true;
+	pendingResetKeys.clear();
+	guardsHydrated = withStateLock(async (tx) => {
+		const [localSnap, sessionSnap] = await Promise.all([
+			tx.readLocal<GuardSnapshot>('guardState', {}),
+			tx.readSession<GuardSnapshot>('incognitoGuardState', {}),
+		]);
+		if (epoch !== guardHydrationEpoch) {
+			return;
+		}
+		guardTracker.importState(filterGuardSnapshot(localSnap, (k) => k.startsWith('normal:') && !pendingResetKeys.has(k)));
+		guardTracker.importState(filterGuardSnapshot(sessionSnap, (k) => k.startsWith('incognito:') && !pendingResetKeys.has(k)));
+	})
+		.catch((error) => {
+			if (epoch === guardHydrationEpoch) {
+				guardsHydrated = undefined;
+			}
+			throw error;
+		})
+		.finally(() => {
+			if (epoch === guardHydrationEpoch) {
+				guardsHydrating = false;
+				pendingResetKeys.clear();
+			}
+		});
+	return guardsHydrated;
+}
+
+async function persistGuardState(incognito: boolean): Promise<void> {
+	await withStateLock(async (tx) => {
+		if (incognito) {
+			await tx.writeSession('incognitoGuardState', guardTracker.exportState((k) => k.startsWith('incognito:')));
+		} else {
+			await tx.writeLocal('guardState', guardTracker.exportState((k) => k.startsWith('normal:')));
+		}
+	});
+}
+
+async function removeGuardStateInLock(tx: StateLockContext, prefix: string, incognito: boolean): Promise<void> {
+	for (const key of Object.keys(guardTracker.exportState((k) => matchesGuardKeyPrefix(k, prefix)))) {
+		guardTracker.reset(key);
+	}
+	const current = incognito
+		? await tx.readSession<GuardSnapshot>('incognitoGuardState', {})
+		: await tx.readLocal<GuardSnapshot>('guardState', {});
+	const filtered = Object.fromEntries(Object.entries(current).filter(([k]) => !matchesGuardKeyPrefix(k, prefix)));
+	if (Object.keys(filtered).length !== Object.keys(current).length) {
+		if (incognito) {
+			await tx.writeSession('incognitoGuardState', filtered);
+		} else {
+			await tx.writeLocal('guardState', filtered);
+		}
+	}
 }
 
 function withoutSessionGrant(
@@ -806,7 +883,9 @@ function panelContext(surface: Surface, installed: Installed, tabCtx?: TabContex
 		role: async () => undefined,
 		onCall: recorder(installed, surface, { kind: 'view' }, origin, tabCtx),
 		guards: guardTracker,
-		guardKeyPrefix: isIncognito ? `incognito:${installed.id}` : installed.id,
+		guardKeyPrefix: isIncognito ? `incognito:${installed.id}` : `normal:${installed.id}`,
+		beforeGuardCheck: () => ensureGuardsHydrated(),
+		onGuardAdmitted: () => persistGuardState(isIncognito),
 		preflight: chromePreflight(installed, isIncognito),
 		validateInput: (name, _declared, input) => validateChromeInput(name, input),
 		userActivated,
@@ -2712,6 +2791,7 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 				const { [id]: _kvRemoved, ...kvRest } = kv;
 				await tx.writeSession('incognitoCustomizationState', kvRest);
 			}
+			await removeGuardStateInLock(tx, `incognito:${id}:`, true);
 			await clearPreviewInLock(tx, id, true);
 			return;
 		}
@@ -2730,10 +2810,15 @@ async function removeUserCustomization(id: string, incognito?: boolean): Promise
 			const { [id]: _kvRemoved, ...kvRest } = kv;
 			await tx.writeLocal('customizationState', kvRest);
 		}
-		const incKv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
-		if (Object.hasOwn(incKv, id)) {
-			const { [id]: _incKvRemoved, ...incKvRest } = incKv;
-			await tx.writeSession('incognitoCustomizationState', incKvRest);
+		await removeGuardStateInLock(tx, `normal:${id}:`, false);
+		const incInstalled = await tx.readSession<Record<string, Installed>>('incognitoCustomizations', {});
+		if (!Object.hasOwn(incInstalled, id)) {
+			const incKv = await tx.readSession<Record<string, Record<string, unknown>>>('incognitoCustomizationState', {});
+			if (Object.hasOwn(incKv, id)) {
+				const { [id]: _incKvRemoved, ...incKvRest } = incKv;
+				await tx.writeSession('incognitoCustomizationState', incKvRest);
+			}
+			await removeGuardStateInLock(tx, `incognito:${id}:`, true);
 		}
 		const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 		if (Object.hasOwn(sessionGrants, id)) {
@@ -4442,7 +4527,44 @@ if (typeof browser.sidePanel?.open === 'function') {
 	collectOfferLinks,
 	collectPageContext,
 	fetchOfferInTab,
-	guardTracker,
+	guardTracker: {
+		...guardTracker,
+		reset(key?: string) {
+			guardTracker.reset(key);
+			if (key === undefined) {
+				guardHydrationEpoch++;
+				guardsHydrating = false;
+				pendingResetKeys.clear();
+				guardsHydrated = Promise.resolve();
+				return withStateLock(async (tx) => {
+					await tx.writeLocal('guardState', {});
+					await tx.writeSession('incognitoGuardState', {});
+				}).catch(() => {});
+			}
+			if (guardsHydrating) {
+				pendingResetKeys.add(key);
+			}
+			return withStateLock(async (tx) => {
+				if (!isSafeRecordKey(key)) {
+					return;
+				}
+				if (!key.startsWith('incognito:')) {
+					const localSnap = await tx.readLocal<GuardSnapshot>('guardState', {});
+					if (Object.hasOwn(localSnap, key)) {
+						const { [key]: _removed, ...rest } = localSnap;
+						await tx.writeLocal('guardState', rest);
+					}
+				}
+				if (!key.startsWith('normal:')) {
+					const sessionSnap = await tx.readSession<GuardSnapshot>('incognitoGuardState', {});
+					if (Object.hasOwn(sessionSnap, key)) {
+						const { [key]: _removed, ...rest } = sessionSnap;
+						await tx.writeSession('incognitoGuardState', rest);
+					}
+				}
+			}).catch(() => {});
+		},
+	},
 	tick,
 	fireEvent,
 	runTrigger: async (id: string, trigger: string, options: { now?: number; dryRun?: boolean } = {}) => {

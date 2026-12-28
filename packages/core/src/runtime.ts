@@ -12,12 +12,15 @@ export {
 	enforceCeilings,
 	GUARD_REFUSAL_CODES,
 	GuardError,
+	MAX_TIMEOUT_MS,
 	type CeilingOptions,
 	type GuardCheckOptions,
 	type GuardRefusal,
 	type GuardRefusalCode,
+	type GuardSnapshot,
 	type GuardTracker,
 	type GuardTrackerOptions,
+	type PersistedGuardEntry,
 } from './gateway/guards.ts';
 export { describeCheck, type CheckDescribers } from './verifier/describe.ts';
 export { describeWhen, intervalSeconds, triggerLimit, type TriggerRun } from './build/triggers.ts';

@@ -89,7 +89,7 @@ function describeChromeFixtures(fixtures: Record<string, unknown>): string | und
 function describeChromeAssertion(kind: string, expected: unknown): string | undefined {
 	if (kind === 'storage' && isRecord(expected)) {
 		const entries = Object.entries(expected).map(([k, v]) => `"${k}" = ${JSON.stringify(v)}`);
-		return entries.length === 0 ? 'saved state is unchanged' : `saved state has ${list(entries)}`;
+		return entries.length === 0 ? 'no saved-state keys are checked' : `saved state has ${list(entries)}`;
 	}
 	if (!Array.isArray(expected)) {
 		return undefined;

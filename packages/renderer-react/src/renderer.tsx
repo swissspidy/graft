@@ -174,11 +174,14 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 				}
 				return;
 			}
+			for (const [pointer, storedValue] of stored) {
+				if (!isCurrent()) {
+					return;
+				}
+				onStore?.(pointer, storedValue);
+			}
 			if (!isCurrent()) {
 				return;
-			}
-			for (const [pointer, storedValue] of stored) {
-				onStore?.(pointer, storedValue);
 			}
 			if (action.notice) {
 				onNoticeRef.current?.({ status: 'success', message: action.notice });

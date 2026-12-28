@@ -156,26 +156,82 @@ function orderSeedEntries(values: Record<string, unknown>, loaded: ReadonlySet<s
 		return entries;
 	}
 	const keys = new Set(entries.map(([key]) => key));
-	const byKey = new Map(entries);
-	const ordered: Array<[string, unknown]> = [];
-	const state = new Map<string, 'visiting' | 'done'>();
-	const visit = (key: string) => {
-		if (state.has(key)) {
-			return;
-		}
-		state.set(key, 'visiting');
+	const declOrder = new Map<string, number>();
+	const byKey = new Map<string, unknown>();
+	entries.forEach(([key, value], index) => {
+		declOrder.set(key, index);
+		byKey.set(key, value);
+	});
+
+	const depsOf = (key: string): string[] => {
 		const deps = new Set<string>();
 		collectComputedDeps(byKey.get(key), keys, deps);
-		for (const dep of deps) {
-			if (dep !== key) {
-				visit(dep);
+		deps.delete(key);
+		return [...deps];
+	};
+
+	let nextIndex = 0;
+	const indexMap = new Map<string, number>();
+	const lowlink = new Map<string, number>();
+	const onStack = new Set<string>();
+	const tarjanStack: string[] = [];
+	const ordered: Array<[string, unknown]> = [];
+
+	interface Frame {
+		key: string;
+		deps: string[];
+		depIdx: number;
+	}
+
+	for (const [startKey] of entries) {
+		if (indexMap.has(startKey)) {
+			continue;
+		}
+		const callStack: Frame[] = [];
+		const enter = (key: string) => {
+			const idx = nextIndex++;
+			indexMap.set(key, idx);
+			lowlink.set(key, idx);
+			tarjanStack.push(key);
+			onStack.add(key);
+			callStack.push({ key, deps: depsOf(key), depIdx: 0 });
+		};
+
+		enter(startKey);
+		while (callStack.length > 0) {
+			const frame = callStack[callStack.length - 1]!;
+			if (frame.depIdx < frame.deps.length) {
+				const dep = frame.deps[frame.depIdx++]!;
+				if (!indexMap.has(dep)) {
+					enter(dep);
+				} else if (onStack.has(dep)) {
+					lowlink.set(frame.key, Math.min(lowlink.get(frame.key)!, indexMap.get(dep)!));
+				}
+			} else {
+				callStack.pop();
+				if (callStack.length > 0) {
+					const parent = callStack[callStack.length - 1]!;
+					lowlink.set(parent.key, Math.min(lowlink.get(parent.key)!, lowlink.get(frame.key)!));
+				}
+				if (lowlink.get(frame.key) === indexMap.get(frame.key)) {
+					const component: string[] = [];
+					while (true) {
+						const member = tarjanStack.pop()!;
+						onStack.delete(member);
+						component.push(member);
+						if (member === frame.key) {
+							break;
+						}
+					}
+					if (component.length > 1) {
+						component.sort((a, b) => declOrder.get(a)! - declOrder.get(b)!);
+					}
+					for (const member of component) {
+						ordered.push([member, byKey.get(member)]);
+					}
+				}
 			}
 		}
-		state.set(key, 'done');
-		ordered.push([key, byKey.get(key)]);
-	};
-	for (const [key] of entries) {
-		visit(key);
 	}
 	return ordered;
 }
@@ -288,7 +344,7 @@ export function walkA2UI(build: A2UIBuild, ctx: EvalContext, entered: Record<str
 		if (pointer?.startsWith('/') && writesLoaded(pointer, loaded)) {
 			drawer.problem(`"${pointer}" is loaded by the host, so nothing entered or set can write to it.`);
 		} else if (pointer?.startsWith('/')) {
-			safely(`Setting "${pointer}"`, () => dataModel.set(pointer, value ?? null));
+			safely(`Setting "${pointer}"`, () => dataModel.set(pointer, structuredClone(value ?? null)));
 		} else {
 			drawer.problem(`The input "${id}" has no absolute "value" binding to write to.`);
 		}

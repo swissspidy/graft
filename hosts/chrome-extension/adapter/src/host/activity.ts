@@ -1,7 +1,7 @@
 import type { Surface } from '@swissspidy/graft-core';
 import type { CallRecord } from './gateway.ts';
 import { CallError } from './http.ts';
-import { undoCall, type UndoCall } from './undo.ts';
+import { undoCall, validateUndoCall, type UndoCall } from './undo.ts';
 
 /**
  * The extension's activity log: what customizations did and what the
@@ -74,8 +74,17 @@ export function activityFrom(
 	},
 	now: number = Date.now(),
 ): Activity {
-	const declared = where.surface.capabilities[record.capability];
-	const undo = record.outcome === 'ok' && record.kind === 'write' ? undoCall(declared, record.input, record.output, where.surface.capabilities) : undefined;
+	const declared = Object.hasOwn(where.surface.capabilities, record.capability)
+		? where.surface.capabilities[record.capability]
+		: undefined;
+	const undo =
+		record.outcome === 'ok' && record.kind === 'write'
+			? record.undo === null
+				? undefined
+				: record.undo !== undefined
+					? validateUndoCall(declared, record.undo, where.surface.capabilities)
+					: undoCall(declared, record.input, record.output, where.surface.capabilities)
+			: undefined;
 	const rawInput =
 		record.capability === 'notifications.notify' &&
 		where.origin &&
@@ -129,8 +138,8 @@ export function undoRefusal(entry: Activity | undefined, surface: Surface | unde
 	if (!surface || surface.hash !== entry.surface) {
 		return 'The extension no longer has the version of the app this was done on.';
 	}
-	const original = surface.capabilities[entry.capability];
-	const reverse = surface.capabilities[entry.undo.capability];
+	const original = Object.hasOwn(surface.capabilities, entry.capability) ? surface.capabilities[entry.capability] : undefined;
+	const reverse = Object.hasOwn(surface.capabilities, entry.undo.capability) ? surface.capabilities[entry.undo.capability] : undefined;
 	if (!original || !reverse || reverse.kind !== 'write') {
 		return 'This version of the app has no way to undo it.';
 	}

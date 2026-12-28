@@ -35,6 +35,12 @@ async function startMockAiServer(): Promise<MockAiServer> {
 		const chunks: Buffer[] = [];
 		req.on('data', (chunk: Buffer) => chunks.push(chunk));
 		req.on('end', () => {
+			const pathname = (req.url ?? '/').split('?')[0] ?? '/';
+			if (req.method === 'GET' && pathname.endsWith('/models')) {
+				res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+				res.end(JSON.stringify({ data: [{ id: 'mock-gpt' }] }));
+				return;
+			}
 			const raw = Buffer.concat(chunks).toString('utf8');
 			let parsed: MockAiRequest['body'] = {};
 			try {
@@ -249,29 +255,54 @@ test('Demo 1 (Reading digest): discovers /digest lazily, blocks AI/page.context 
 		expect(mockAi.requests).toHaveLength(0);
 
 		// 9. Reset cooldown after step 7's page.context + idle.state succeeded (before ai.summarize failed preflight),
-		// then click Summarize page in the real side panel UI!
+		// and freeze the service-worker clock around the two Summarize clicks so slow CI cannot outrun the 1500ms cooldown.
 		await worker.evaluate(() => {
-			(globalThis as unknown as { graft: { guardTracker: { reset: () => void } } }).graft.guardTracker.reset();
+			const g = globalThis as unknown as {
+				graft: { guardTracker: { reset: () => void } };
+				__origDateNow?: () => number;
+			};
+			g.graft.guardTracker.reset();
+			if (!g.__origDateNow) {
+				g.__origDateNow = Date.now;
+			}
+			const fixedNow = g.__origDateNow.call(Date);
+			Date.now = () => fixedNow;
 		});
-		await panelBox.getByRole('button', { name: 'Summarize page' }).click();
-		await expect(panelBox.getByText('Graft runs declarative customizations behind guarded browser capabilities.')).toBeVisible();
-		await expect(panelBox.getByText('Zero generated JavaScript')).toBeVisible();
-		await expect(panelBox.getByText('Presence: active')).toBeVisible();
+		try {
+			await panelBox.getByRole('button', { name: 'Summarize page' }).click();
+			await expect(panelBox.getByText('Graft runs declarative customizations behind guarded browser capabilities.')).toBeVisible();
+			await expect(panelBox.getByText('Zero generated JavaScript')).toBeVisible();
+			await expect(panelBox.getByText('Presence: active')).toBeVisible();
 
-		expect(mockAi.requests).toHaveLength(1);
-		const req = mockAi.requests[0]!;
-		expect(req.path).toBe('/v1/chat/completions');
-		expect(req.auth).toBe('Bearer mock-secret-api-key');
-		const userPrompt = req.body.messages?.find((m) => m.role === 'user')?.content ?? '';
-		expect(userPrompt).toMatch(/<untrusted_text_[0-9a-f]{16}>/);
-		expect(userPrompt).toContain('guarded browser capabilities');
-		// Password input on /digest must NEVER be read by page.context or sent to AI.
-		expect(userPrompt).not.toContain('never-read-this-secret');
+			expect(mockAi.requests).toHaveLength(1);
+			const req = mockAi.requests[0]!;
+			expect(req.path).toBe('/v1/chat/completions');
+			expect(req.auth).toBe('Bearer mock-secret-api-key');
+			const userPrompt = req.body.messages?.find((m) => m.role === 'user')?.content ?? '';
+			expect(userPrompt).toMatch(/<untrusted_text_[0-9a-f]{16}>/);
+			expect(userPrompt).toContain('guarded browser capabilities');
+			// Password input on /digest must NEVER be read by page.context or sent to AI.
+			expect(userPrompt).not.toContain('never-read-this-secret');
 
-		// 10. Rapid second click within 1500ms cooldown is refused without making a second AI request.
-		await panelBox.getByRole('button', { name: 'Summarize page' }).click();
-		await expect(panelBox.getByText(/Wait \d+ ms before calling this capability again/i)).toBeVisible();
-		expect(mockAi.requests).toHaveLength(1);
+			// 10. Second click within 1500ms cooldown (deterministic at +500ms) is refused without making a second AI request.
+			await worker.evaluate(() => {
+				const current = Date.now();
+				Date.now = () => current + 500;
+			});
+			await panelBox.getByRole('button', { name: 'Summarize page' }).click();
+			await expect(panelBox.getByText(/Wait 1000 ms before calling this capability again/i)).toBeVisible();
+			expect(mockAi.requests).toHaveLength(1);
+		} finally {
+			await worker
+				.evaluate(() => {
+					const g = globalThis as unknown as { __origDateNow?: () => number };
+					if (g.__origDateNow) {
+						Date.now = g.__origDateNow;
+						delete g.__origDateNow;
+					}
+				})
+				.catch(() => {});
+		}
 
 		// 11. Save to reading list succeeds and can be undone from options.html Activity log!
 		await panelBox.getByRole('button', { name: 'Save to reading list' }).click();

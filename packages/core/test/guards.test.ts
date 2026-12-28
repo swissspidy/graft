@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	createGuardTracker,
 	describeSurface,
@@ -6,6 +6,7 @@ import {
 	GUARD_REFUSAL_CODES,
 	GuardError,
 	hashSurface,
+	MAX_TIMEOUT_MS,
 	resolveStepInput,
 	staticCheck,
 	triggerCallRefusal,
@@ -21,6 +22,7 @@ import {
 	enforceCeilings as runtimeEnforceCeilings,
 	GUARD_REFUSAL_CODES as runtimeCodes,
 	GuardError as RuntimeGuardError,
+	MAX_TIMEOUT_MS as runtimeMaxTimeoutMs,
 	resolveStepInput as runtimeResolveStepInput,
 } from '../src/runtime.ts';
 import { describeTriggers } from '../src/compiler/prompt.ts';
@@ -118,6 +120,18 @@ describe('Capability.guards schema, validation, triggers, and upgrades', () => {
 		const infRes = await validateSurface(infiniteTimeout);
 		expect(infRes.ok).toBe(false);
 		expect(infRes.diagnostics.some((d) => d.code === 'surface-invalid-guard' || d.code === 'surface-schema')).toBe(true);
+
+		const maxTimeoutValid = await makeSurface((s) => {
+			s.capabilities['ai.summarize']!.guards = { timeoutMs: MAX_TIMEOUT_MS };
+		});
+		expect((await validateSurface(maxTimeoutValid)).ok).toBe(true);
+
+		const overflowTimeout = await makeSurface((s) => {
+			s.capabilities['ai.summarize']!.guards = { timeoutMs: MAX_TIMEOUT_MS + 1 };
+		});
+		const overflowRes = await validateSurface(overflowTimeout);
+		expect(overflowRes.ok).toBe(false);
+		expect(overflowRes.diagnostics.some((d) => d.code === 'surface-schema' || d.code === 'surface-invalid-guard')).toBe(true);
 
 		const extraProp = await makeSurface((s) => {
 			(s.capabilities['ai.summarize']!.guards as Record<string, unknown>).unknownGuard = true;
@@ -330,6 +344,7 @@ describe('createGuardTracker and enforceCeilings', () => {
 		expect(RuntimeGuardError).toBe(GuardError);
 		expect(runtimeCreateGuardTracker).toBe(createGuardTracker);
 		expect(runtimeEnforceCeilings).toBe(enforceCeilings);
+		expect(runtimeMaxTimeoutMs).toBe(MAX_TIMEOUT_MS);
 		expect(runtimeResolveStepInput).toBe(resolveStepInput);
 	});
 
@@ -398,5 +413,178 @@ describe('createGuardTracker and enforceCeilings', () => {
 			keep: { $context: 'payload' },
 			id: 'OK',
 		});
+	});
+
+	it('chunks timeoutMs beyond 32-bit timer max and rejects invalid timeoutMs before invoking fn', async () => {
+		// Real timer: > 2_147_483_647 must not overflow to 1ms and fire early.
+		expect(
+			await enforceCeilings(
+				() => new Promise<string>((resolve) => setTimeout(() => resolve('ok'), 15)),
+				{ timeoutMs: MAX_TIMEOUT_MS + 1 },
+			),
+		).toBe('ok');
+
+		// Fake timer: fires at exact deadline (2_147_483_647 + 1 ms), not earlier.
+		vi.useFakeTimers();
+		try {
+			let settled = false;
+			const pending = enforceCeilings(() => new Promise<string>(() => {}), { timeoutMs: MAX_TIMEOUT_MS + 1 });
+			const outcome = pending.then(
+				() => {
+					settled = true;
+					return 'resolved';
+				},
+				(err) => {
+					settled = true;
+					return err;
+				},
+			);
+			await vi.advanceTimersByTimeAsync(MAX_TIMEOUT_MS);
+			expect(settled).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toBe(true);
+			expect(await outcome).toMatchObject({ name: 'GuardError', code: 'graft_timeout' });
+		} finally {
+			vi.useRealTimers();
+		}
+
+		// Invalid timeoutMs throws RangeError before invoking fn or attaching external AbortSignal listeners.
+		const fn = vi.fn(async () => 'never');
+		for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+			await expect(enforceCeilings(fn, { timeoutMs: bad })).rejects.toThrow(RangeError);
+		}
+		expect(fn).not.toHaveBeenCalled();
+	});
+
+	it('measures exact UTF-8 byte boundary for strings and JSON-escaped byte size for structured objects', async () => {
+		expect(await enforceCeilings(async () => 'a'.repeat(1024), { maxOutputBytes: 1024 })).toBe('a'.repeat(1024));
+		await expect(enforceCeilings(async () => 'a'.repeat(1025), { maxOutputBytes: 1024 })).rejects.toMatchObject({
+			name: 'GuardError',
+			code: 'graft_output_too_large',
+		});
+
+		expect(await enforceCeilings(async () => 'é'.repeat(512), { maxOutputBytes: 1024 })).toBe('é'.repeat(512));
+		await expect(enforceCeilings(async () => `${'é'.repeat(512)}a`, { maxOutputBytes: 1024 })).rejects.toMatchObject({
+			name: 'GuardError',
+			code: 'graft_output_too_large',
+		});
+
+		// Structured object JSON-escapes control chars (`{"s":"\u0000\u0000\u0000"}` = 26 bytes).
+		await expect(enforceCeilings(async () => ({ s: '\0'.repeat(3) }), { maxOutputBytes: 16 })).rejects.toMatchObject({
+			name: 'GuardError',
+			code: 'graft_output_too_large',
+		});
+		expect(await enforceCeilings(async () => ({ s: '\0'.repeat(3) }), { maxOutputBytes: 26 })).toEqual({ s: '\0'.repeat(3) });
+	});
+
+	it('exports and imports cooldown and rate-limit state without clobbering live concurrency or prototype keys', () => {
+		let now = 50_000;
+		const tracker = createGuardTracker({ now: () => now });
+		const guards = {
+			maxConcurrency: 1,
+			cooldownMs: 1500,
+			rateLimit: { maxCalls: 2, windowMs: 10_000 },
+		};
+		expect(tracker.checkGuards('normal:op', guards)).toBeUndefined();
+		expect(tracker.checkGuards('incognito:normal:op', guards)).toBeUndefined();
+		expect(tracker.activeConcurrency('normal:op')).toBe(1);
+
+		const normalSnap = tracker.exportState((k) => !k.startsWith('incognito:'));
+		const incSnap = tracker.exportState((k) => k.startsWith('incognito:'));
+		expect(Object.keys(normalSnap)).toEqual(['normal:op']);
+		expect(Object.keys(incSnap)).toEqual(['incognito:normal:op']);
+		expect(normalSnap['normal:op']).toEqual({ lastCall: 50_000, timestamps: [50_000] });
+
+		// Simulate restart with fresh tracker and verify cooldown + rate limit survive while live concurrency resets to 0.
+		const restored = createGuardTracker({ now: () => now });
+		// Pre-acquire an active slot on restored to ensure importState does not clobber live concurrency.
+		expect(restored.checkGuards('normal:op', { maxConcurrency: 2 })).toBeUndefined();
+		restored.importState(normalSnap);
+		restored.importState(
+			JSON.parse('{"__proto__":{"lastCall":1},"constructor":{"lastCall":1},"bad":{"lastCall":"x","timestamps":[null,"y"]}}'),
+		);
+		expect(restored.activeConcurrency('normal:op')).toBe(1);
+		now += 500;
+		expect(restored.checkGuards('normal:op', { cooldownMs: 1500 })).toMatchObject({
+			code: 'graft_cooldown',
+			retryAfterMs: 1000,
+		});
+		now += 1000;
+		expect(restored.checkGuards('normal:op', { cooldownMs: 1500, rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toBeUndefined();
+		now += 2000;
+		expect(restored.checkGuards('normal:op', { cooldownMs: 1500, rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toMatchObject({
+			code: 'graft_rate_limited',
+			retryAfterMs: 6500,
+		});
+	});
+
+	it('importState ignores negative lastCall and negative timestamps', () => {
+		let now = 0;
+		const tracker = createGuardTracker({ now: () => now });
+		tracker.importState({
+			negOnly: { lastCall: -100, timestamps: [-500, -10] },
+			mixed: { lastCall: -1, timestamps: [-25, 0, 10] },
+		});
+		expect(tracker.exportState()).toEqual({
+			mixed: { timestamps: [0, 10] },
+		});
+		// Ignored negative lastCall must not trigger cooldown at now = 0.
+		expect(tracker.checkGuards('negOnly', { cooldownMs: 1000 })).toBeUndefined();
+		now = 500;
+		expect(tracker.checkGuards('negOnly', { cooldownMs: 1000 })).toMatchObject({
+			code: 'graft_cooldown',
+			retryAfterMs: 500,
+		});
+	});
+
+	it('exportState prunes expired cooldown-only, rateLimit-only, and combined entries while retaining active and freshly imported entries', () => {
+		let now = 10_000;
+		const tracker = createGuardTracker({ now: () => now });
+
+		// Freshly imported entry (before any checkGuards establishes cooldown/window) is retained intact.
+		tracker.importState({
+			hydrated: { lastCall: 1000, timestamps: [1000] },
+		});
+
+		// Record cooldown-only, rateLimit-only, combined, and concurrency+cooldown entries.
+		expect(tracker.checkGuards('cd-only', { cooldownMs: 1500 })).toBeUndefined();
+		expect(tracker.checkGuards('rl-only', { rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toBeUndefined();
+		expect(tracker.checkGuards('both', { cooldownMs: 1500, rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toBeUndefined();
+		expect(tracker.checkGuards('with-active', { maxConcurrency: 1, cooldownMs: 1500 })).toBeUndefined();
+
+		// At t = 11_000 (within cooldown and window): everything is exported.
+		now = 11_000;
+		expect(tracker.exportState()).toEqual({
+			hydrated: { lastCall: 1000, timestamps: [1000] },
+			'cd-only': { lastCall: 10_000 },
+			'rl-only': { timestamps: [10_000] },
+			both: { lastCall: 10_000, timestamps: [10_000] },
+			'with-active': { lastCall: 10_000 },
+		});
+
+		// At t = 12_000 (past 1500ms cooldown, inside 10s rateLimit window):
+		// cd-only and with-active drop lastCall (with-active preserves live active=1!),
+		// both drops lastCall while keeping timestamps, rl-only and hydrated remain.
+		now = 12_000;
+		expect(tracker.exportState()).toEqual({
+			hydrated: { lastCall: 1000, timestamps: [1000] },
+			'rl-only': { timestamps: [10_000] },
+			both: { timestamps: [10_000] },
+		});
+		expect(tracker.activeConcurrency('with-active')).toBe(1);
+
+		// At t = 20_000 (past 10s rateLimit window too): rl-only and both are completely pruned;
+		// hydrated (never checked yet) remains until checked; a fresh call at t = 20_000 is exported.
+		now = 20_000;
+		expect(tracker.checkGuards('fresh', { cooldownMs: 1500, rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toBeUndefined();
+		expect(tracker.exportState()).toEqual({
+			hydrated: { lastCall: 1000, timestamps: [1000] },
+			fresh: { lastCall: 20_000, timestamps: [20_000] },
+		});
+
+		// Once hydrated is checked and admitted, its expiry bounds are tracked and pruned cleanly once elapsed.
+		expect(tracker.checkGuards('hydrated', { cooldownMs: 1500, rateLimit: { maxCalls: 2, windowMs: 10_000 } })).toBeUndefined();
+		now = 35_000;
+		expect(tracker.exportState()).toEqual({});
 	});
 });

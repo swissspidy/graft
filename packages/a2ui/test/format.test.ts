@@ -697,4 +697,90 @@ describe('A2UI isolation and validation hardening', () => {
 		// Step 3 received the literal untrusted object from $context, NOT 'TOP_SECRET' from step 1!
 		expect(seenInputs).toEqual([{ id: { $step: 'first.secret' } }]);
 	});
+
+	it('preserves chronological write order across fill and event store and clones stored parent objects', async () => {
+		const build = await a2uiBuild((b) => {
+			b.ui.initial = { form: { title: '', note: '' } };
+			b.ui.components = [
+				{ id: 'root', component: 'Column', children: ['title', 'note_text', 'autofill_btn', 'populate_form_btn'] },
+				{ id: 'title', component: 'TextField', label: 'Title', value: { '@path': '/form/title' } },
+				{ id: 'note_text', component: 'Text', text: { '@call': 'formatString', args: { value: 'note=${/form/note}|title=${/form/title}' } } },
+				{
+					id: 'autofill_btn',
+					component: 'Button',
+					actionId: 'autofill',
+					child: 'autofill_label',
+					action: { event: { name: 'autofill' } },
+				},
+				{ id: 'autofill_label', component: 'Text', text: 'Autofill' },
+				{
+					id: 'populate_form_btn',
+					component: 'Button',
+					actionId: 'populate_form',
+					child: 'populate_form_label',
+					action: { event: { name: 'populate_form' } },
+				},
+				{ id: 'populate_form_label', component: 'Text', text: 'Populate form' },
+			];
+			b.events = {
+				autofill: { call: 'items.list', input: { status: 'autofill' }, store: '/form/title' },
+				populate_form: { call: 'items.close', input: { id: 1 }, store: '/form' },
+			};
+			b.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ fill: 'title', value: 'first' },
+						{ action: 'autofill' },
+						{ fill: 'title', value: 'manual' },
+					],
+					expect: [{ input: 'title', value: 'manual' }, { text: 'note=|title=manual' }],
+				},
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ fill: 'title', value: 'first' },
+						{ action: 'autofill' },
+						{ fill: 'title', value: 'manual' },
+						{ action: 'autofill' },
+					],
+					expect: [{ input: 'title', value: 'automatic' }],
+				},
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ action: 'populate_form' },
+						{ fill: 'title', value: 'manual-override' },
+					],
+					expect: [{ input: 'title', value: 'manual-override' }, { text: 'note=kept|title=manual-override' }],
+				},
+			];
+		});
+
+		const baseSandbox = fakeSandbox();
+		const storedForm = { title: 'auto', note: 'kept' };
+		const deterministicSandbox = {
+			...baseSandbox,
+			call: async (user: string, name: string, input: unknown) => {
+				if (name === 'items.list' && (input as { status?: string } | null)?.status === 'autofill') {
+					return 'automatic';
+				}
+				if (name === 'items.close') {
+					return storedForm;
+				}
+				return baseSandbox.call(user, name, input);
+			},
+		};
+		const verification = await verifyBuild({ build, spec, surface, sandbox: deterministicSandbox, createCan, format });
+		expect(verification.results.flatMap((r) => r.failures)).toEqual([]);
+		expect(verification.results.every((r) => r.passed)).toBe(true);
+		// Replaying entered state with structuredClone must not mutate the stored parent object in place.
+		expect(storedForm).toEqual({ title: 'auto', note: 'kept' });
+	});
 });

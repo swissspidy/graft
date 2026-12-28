@@ -414,7 +414,25 @@ test('confirms AI cost on options.html before compiling a cache-miss spec, suppo
 	const modelRequests: string[] = [];
 
 	await context.route('https://generativelanguage.googleapis.com/**', async (route) => {
-		const postData = route.request().postDataJSON() as { response_format?: { json_schema?: { name?: string } } } | null;
+		const req = route.request();
+		if (req.method() === 'GET' && new URL(req.url()).pathname.endsWith('/models')) {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					models: [
+						{
+							name: 'models/gemini-2.5-pro',
+							displayName: 'Gemini 2.5 Pro',
+							modelStage: 'STABLE',
+							supportedGenerationMethods: ['generateContent'],
+						},
+					],
+				}),
+			});
+			return;
+		}
+		const postData = req.postDataJSON() as { response_format?: { json_schema?: { name?: string } } } | null;
 		const schemaName = postData?.response_format?.json_schema?.name ?? 'unknown';
 		modelRequests.push(schemaName);
 		const output = schemaName === 'graft_checks' ? answers.checks : answers.ui;
@@ -629,7 +647,25 @@ test('preserves ADR 0022 side-panel New customization entry point, reports offer
 	const modelRequests: string[] = [];
 
 	await context.route('https://generativelanguage.googleapis.com/**', async (route) => {
-		const postData = route.request().postDataJSON() as { response_format?: { json_schema?: { name?: string } } } | null;
+		const req = route.request();
+		if (req.method() === 'GET' && new URL(req.url()).pathname.endsWith('/models')) {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					models: [
+						{
+							name: 'models/gemini-2.5-pro',
+							displayName: 'Gemini 2.5 Pro',
+							modelStage: 'STABLE',
+							supportedGenerationMethods: ['generateContent'],
+						},
+					],
+				}),
+			});
+			return;
+		}
+		const postData = req.postDataJSON() as { response_format?: { json_schema?: { name?: string } } } | null;
 		const schemaName = postData?.response_format?.json_schema?.name ?? 'unknown';
 		modelRequests.push(schemaName);
 		const output = schemaName === 'graft_checks' ? answers.checks : answers.ui;
