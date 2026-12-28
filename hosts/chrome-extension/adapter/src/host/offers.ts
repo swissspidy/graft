@@ -720,47 +720,217 @@ export function decodeOfferText(bytes: Uint8Array): string {
 }
 
 /**
+ * Follows declared rename migrations in `surface.migrations` (including multi-hop chains).
+ * Returns `undefined` when the rename graph reachable from `symbol` contains a cycle
+ * (including self-loops) or conflicting/ambiguous rename targets for the same `from`.
+ */
+function resolveRenameChain(symbol: string, migrations: Surface['migrations'], kind: 'slot' | 'scope'): string | undefined {
+	let current = symbol;
+	const visited = new Set<string>([current]);
+	for (;;) {
+		const targets = new Set<string>();
+		for (const migration of migrations ?? []) {
+			if (migration.op === 'rename' && migration.kind === kind && migration.from === current) {
+				targets.add(migration.to);
+			}
+		}
+		if (targets.size === 0) {
+			return current;
+		}
+		if (targets.size > 1) {
+			return undefined;
+		}
+		const next = targets.values().next().value!;
+		if (visited.has(next)) {
+			return undefined;
+		}
+		visited.add(next);
+		current = next;
+	}
+}
+
+function directMigrationProblem(spec: Spec, surface: Surface): string | undefined {
+	if (!surface.migrations?.length) {
+		return undefined;
+	}
+	const directSlot = spec.manifest.mount.slot;
+	if (resolveRenameChain(directSlot, surface.migrations, 'slot') === undefined) {
+		return `Declared surface migrations contain a cyclic or ambiguous slot rename for "${directSlot}".`;
+	}
+	for (const scope of spec.manifest.permissions) {
+		if (resolveRenameChain(scope, surface.migrations, 'scope') === undefined) {
+			return `Declared surface migrations contain a cyclic or ambiguous scope rename for "${scope}".`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Validates `source` against `surface`, falling back to declared slot/scope rename migrations
+ * on `surface` when an installed `host: browser` spec still names a pre-migration slot or scope.
+ * Preserves the original spec manifest/identity (`originalSpec`) alongside the target-mapped `targetSpec`.
+ */
+export function validateBrowserSpecForSurface(
+	source: string,
+	surface: Surface,
+): { ok: true; originalSpec: Spec; targetSpec: Spec } | { ok: false; problems: string[]; invalidMigrations?: boolean } {
+	const direct = validateSpec(source, { surface });
+	if (direct.ok && direct.spec) {
+		const migrationProblem = directMigrationProblem(direct.spec, surface);
+		if (migrationProblem) {
+			return {
+				ok: false,
+				invalidMigrations: true,
+				problems: [migrationProblem],
+			};
+		}
+		return { ok: true, originalSpec: direct.spec, targetSpec: direct.spec };
+	}
+	const base = validateSpec(source);
+	if (!base.ok || !base.spec || !surface.migrations?.length) {
+		return {
+			ok: false,
+			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	const originalSpec = base.spec;
+	const originalSlot = originalSpec.manifest.mount.slot;
+	const resolvedSlot = resolveRenameChain(originalSlot, surface.migrations, 'slot');
+	if (resolvedSlot === undefined) {
+		return {
+			ok: false,
+			invalidMigrations: true,
+			problems: [`Declared surface migrations contain a cyclic or ambiguous slot rename for "${originalSlot}".`],
+		};
+	}
+	const migratedSlot = Object.hasOwn(surface.slots, originalSlot) ? originalSlot : resolvedSlot;
+
+	const migratedPermissions: string[] = [];
+	const aliasedScopes: Record<string, Surface['scopes'][string]> = {};
+	let anyScopeMigrated = false;
+	for (const scope of originalSpec.manifest.permissions) {
+		const targetScope = resolveRenameChain(scope, surface.migrations, 'scope');
+		if (targetScope === undefined) {
+			return {
+				ok: false,
+				invalidMigrations: true,
+				problems: [`Declared surface migrations contain a cyclic or ambiguous scope rename for "${scope}".`],
+			};
+		}
+		if (Object.hasOwn(surface.scopes, scope)) {
+			migratedPermissions.push(scope);
+			continue;
+		}
+		if (isSafeRecordKey(scope) && targetScope !== scope && Object.hasOwn(surface.scopes, targetScope)) {
+			aliasedScopes[scope] = surface.scopes[targetScope]!;
+			migratedPermissions.push(targetScope);
+			anyScopeMigrated = true;
+		} else {
+			migratedPermissions.push(scope);
+		}
+	}
+
+	const slotMigrated = isSafeRecordKey(originalSlot) && migratedSlot !== originalSlot && Object.hasOwn(surface.slots, migratedSlot);
+	if (!slotMigrated && !anyScopeMigrated) {
+		return {
+			ok: false,
+			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	// Validate the original spec against a compatibility view of `surface` where each renamed
+	// symbol points to its target definition so slot options, audience, host, and other scopes stay checked.
+	const validationSurface: Surface = {
+		...surface,
+		slots: slotMigrated ? { ...surface.slots, [originalSlot]: surface.slots[migratedSlot]! } : surface.slots,
+		scopes: anyScopeMigrated ? { ...surface.scopes, ...aliasedScopes } : surface.scopes,
+	};
+	const migratedValidation = validateSpec(source, { surface: validationSurface });
+	if (!migratedValidation.ok || !migratedValidation.spec) {
+		return {
+			ok: false,
+			problems: migratedValidation.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	const targetSpec: Spec = {
+		...migratedValidation.spec,
+		manifest: {
+			...migratedValidation.spec.manifest,
+			mount: slotMigrated ? { ...migratedValidation.spec.manifest.mount, slot: migratedSlot } : migratedValidation.spec.manifest.mount,
+			permissions: anyScopeMigrated ? [...new Set(migratedPermissions)] : migratedValidation.spec.manifest.permissions,
+		},
+	};
+	return { ok: true, originalSpec, targetSpec };
+}
+
+/**
  * Validates a site-offered spec against either the browser surface (`host: chrome`,
  * `side-panel` slot only, no triggers, no audience) or a validated site-declared app
  * surface (`host: browser`, declared `extension` slot only, no triggers, audience allowed).
+ * When `options.allowMigrations` is set for a `host: browser` surface, declared slot/scope
+ * rename migrations are resolved onto the returned target `spec` while preserving `specHash`
+ * computed from the original `source`.
  */
-export async function validateSiteSpec(source: string, surface: Surface): Promise<{ spec: Spec; specHash: string }> {
+export async function validateSiteSpec(
+	source: string,
+	surface: Surface,
+	options: { allowMigrations?: boolean } = {},
+): Promise<{ spec: Spec; specHash: string }> {
 	if (surface.host !== CHROME && surface.host !== HOST) {
 		throw new OfferError('offer-invalid-spec', 'Site-offered customizations must target the browser surface (host: chrome) or a site-declared app surface (host: browser).');
 	}
-	const result = validateSpec(source, { surface });
-	const errors = result.diagnostics.filter((d) => d.severity === 'error');
-	if (!result.ok || !result.spec || errors.length > 0) {
-		const detail = errors.map((d) => d.message).slice(0, 3).join(' ');
-		throw new OfferError('offer-invalid-spec', detail ? `The offered spec is not valid for this surface: ${detail}` : 'The offered spec is not valid for this surface.');
+	let resolvedSpec: Spec;
+	if (options.allowMigrations && surface.host === HOST) {
+		const migrated = validateBrowserSpecForSurface(source, surface);
+		if (!migrated.ok) {
+			const detail = migrated.problems.slice(0, 3).join(' ');
+			throw new OfferError('offer-invalid-spec', detail ? `The offered spec is not valid for this surface: ${detail}` : 'The offered spec is not valid for this surface.');
+		}
+		resolvedSpec = migrated.targetSpec;
+	} else {
+		const result = validateSpec(source, { surface });
+		const errors = result.diagnostics.filter((d) => d.severity === 'error');
+		if (!result.ok || !result.spec || errors.length > 0) {
+			const detail = errors.map((d) => d.message).slice(0, 3).join(' ');
+			throw new OfferError('offer-invalid-spec', detail ? `The offered spec is not valid for this surface: ${detail}` : 'The offered spec is not valid for this surface.');
+		}
+		if (surface.host === HOST && surface.migrations?.length) {
+			const migrationProblem = directMigrationProblem(result.spec, surface);
+			if (migrationProblem) {
+				throw new OfferError('offer-invalid-spec', `The offered spec is not valid for this surface: ${migrationProblem}`);
+			}
+		}
+		resolvedSpec = result.spec;
 	}
 	if (surface.host === CHROME) {
-		if (result.spec.manifest.host !== CHROME) {
+		if (resolvedSpec.manifest.host !== CHROME) {
 			throw new OfferError('offer-invalid-spec', 'Site-offered customizations must declare host: chrome.');
 		}
-		if (result.spec.manifest.mount.slot !== 'side-panel') {
+		if (resolvedSpec.manifest.mount.slot !== 'side-panel') {
 			throw new OfferError('offer-invalid-spec', 'Site-offered customizations may only mount in the side-panel slot.');
 		}
-		if (result.spec.manifest.audience && result.spec.manifest.audience.length > 0) {
+		if (resolvedSpec.manifest.audience && resolvedSpec.manifest.audience.length > 0) {
 			throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare an audience.');
 		}
 	} else {
-		if (result.spec.manifest.host !== HOST) {
+		if (resolvedSpec.manifest.host !== HOST) {
 			throw new OfferError('offer-invalid-spec', 'App-surface customizations must declare host: browser.');
 		}
-		const slot = Object.hasOwn(surface.slots, result.spec.manifest.mount.slot) ? surface.slots[result.spec.manifest.mount.slot] : undefined;
+		const slot = Object.hasOwn(surface.slots, resolvedSpec.manifest.mount.slot) ? surface.slots[resolvedSpec.manifest.mount.slot] : undefined;
 		if (!slot || slot.kind !== 'extension') {
 			throw new OfferError('offer-invalid-spec', 'App-surface customizations may only mount in a declared extension slot.');
 		}
 	}
-	if (result.spec.manifest.triggers && Object.keys(result.spec.manifest.triggers).length > 0) {
+	if (resolvedSpec.manifest.triggers && Object.keys(resolvedSpec.manifest.triggers).length > 0) {
 		throw new OfferError('offer-invalid-spec', 'Site-offered customizations cannot declare triggers.');
 	}
-	const title = cleanOfferText(result.spec.title, MAX_SITE_SPEC_TITLE);
-	if (!title || [...result.spec.title.trim()].length > MAX_SITE_SPEC_TITLE) {
+	const title = cleanOfferText(resolvedSpec.title, MAX_SITE_SPEC_TITLE);
+	if (!title || [...resolvedSpec.title.trim()].length > MAX_SITE_SPEC_TITLE) {
 		throw new OfferError('offer-invalid-spec', `The spec title must be between 1 and ${MAX_SITE_SPEC_TITLE} characters.`);
 	}
-	return { spec: { ...result.spec, title }, specHash: await hashSpec(source) };
+	return { spec: { ...resolvedSpec, title }, specHash: await hashSpec(source) };
 }
 
 /** Iterative JSON depth guard so deeply nested untrusted payloads never overflow the call stack. */

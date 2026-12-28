@@ -22,7 +22,7 @@ import { extensionA2UIFormat, nextState, renderA2UI, type Rendered, type ViewNod
 import { mergeLockedAreas } from './anchor.ts';
 import { createCan, usableScopes } from './can.ts';
 import { CallError, perform, viewerRole, type Fetch } from './http.ts';
-import { appOriginOf, isAppFrom, isSiteFrom, isTrustworthyOrigin, siteOriginOf } from './offers.ts';
+import { appOriginOf, isAppFrom, isSiteFrom, isTrustworthyOrigin, isUntrustedFrom, siteOriginOf } from './offers.ts';
 import { exactOriginMatches, originMatches, pathWithinBasePath, slotProps } from './pages.ts';
 import { appModel, HOST, type Anchor } from './surface.ts';
 import type { UndoCall } from './undo.ts';
@@ -311,12 +311,16 @@ export async function mountsFor(
 	for (const installed of list) {
 		if (isAppFrom(installed.from)) {
 			const installedOrigin = appOriginOf(installed);
-			if (!installedOrigin || installedOrigin !== parsedUrl.origin) {
+			if (
+				!installedOrigin ||
+				options.exactOrigin === undefined ||
+				installedOrigin !== options.exactOrigin ||
+				installedOrigin !== parsedUrl.origin
+			) {
 				continue;
 			}
-			if (options.exactOrigin !== undefined && installedOrigin !== options.exactOrigin) {
-				continue;
-			}
+		} else if (isSiteFrom(installed.from) || isUntrustedFrom(installed.id) || installed.origin !== undefined) {
+			continue;
 		}
 		const slot = installed.build.mount.slot;
 		const rawAnchor = Object.hasOwn(model.anchors, slot) ? model.anchors[slot] : undefined;

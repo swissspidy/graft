@@ -197,4 +197,30 @@ describe('the gateway', () => {
 		const result = (await call('tasks.list', { project: 'launch', status: undefined })) as { tasks: unknown[] };
 		expect(Array.isArray(result.tasks)).toBe(true);
 	});
+
+	it('refuses site-declared app: and untrusted customizations in mountsFor unless exactOrigin matches', async () => {
+		const base = await approved();
+		const url = 'http://127.0.0.1/projects/launch';
+		const appInstalled: Installed = {
+			...base,
+			id: 'app:http://127.0.0.1#site-tasklet-addon',
+			from: 'app:http://127.0.0.1',
+			origin: 'http://127.0.0.1',
+		};
+		// Without `exactOrigin` (packaged-app fallback), `app:` MUST NEVER mount or preview even when surface.hash & origin match!
+		expect(await mountsFor([appInstalled], surface, url)).toEqual([]);
+		expect(await mountsFor([{ ...appInstalled, grant: null }], surface, url, new Set([appInstalled.id]))).toEqual([]);
+		// Mismatched `exactOrigin` MUST also refuse.
+		expect(await mountsFor([appInstalled], surface, url, new Set(), { exactOrigin: 'http://127.0.0.1:4491' })).toEqual([]);
+		// Matching `exactOrigin` permits mounting.
+		expect(await mountsFor([appInstalled], surface, url, new Set(), { exactOrigin: 'http://127.0.0.1' })).toMatchObject([
+			{ installed: { id: appInstalled.id }, slot: 'project.sidebar' },
+		]);
+		// Spoofed/site records with `site:` from, `app:`/`site:` id, or `origin` set are refused without matching `app:` + `exactOrigin`.
+		expect(await mountsFor([{ ...base, from: 'site:http://127.0.0.1', origin: 'http://127.0.0.1' }], surface, url)).toEqual([]);
+		expect(await mountsFor([{ ...base, id: 'app:http://127.0.0.1#spoof' }], surface, url)).toEqual([]);
+		expect(await mountsFor([{ ...base, origin: 'http://127.0.0.1' }], surface, url)).toEqual([]);
+		// Packaged customizations continue mounting cleanly on packaged fallback.
+		expect(await mountsFor([base], surface, url)).toMatchObject([{ installed: { id: base.id }, slot: 'project.sidebar' }]);
+	});
 });

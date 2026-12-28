@@ -462,6 +462,8 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 	let sequenceIndex = new Map<string, number>();
 	let errors = new Map<string, ResponseErrorSpec[]>();
 	let collections = new Map<string, Array<Record<string, unknown>>>();
+	let allocatedIds = new Map<string, Set<string>>();
+	let nextCollectionSeq = new Map<string, number>();
 	let calls: ContractCallEntry[] = [];
 
 	const requireSurface = (): Surface => {
@@ -479,7 +481,31 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 		sequenceIndex = new Map();
 		errors = new Map();
 		collections = new Map();
+		allocatedIds = new Map();
+		nextCollectionSeq = new Map();
 		calls = [];
+	};
+
+	const allocateCollectionId = (colName: string, items: Array<Record<string, unknown>>): string => {
+		const prefix = colName.slice(0, 1) || 'r';
+		let seen = allocatedIds.get(colName);
+		if (!seen) {
+			seen = new Set<string>();
+			allocatedIds.set(colName, seen);
+		}
+		for (const item of items) {
+			if (typeof item.id === 'string') {
+				seen.add(item.id);
+			}
+		}
+		let seq = Math.max(nextCollectionSeq.get(colName) ?? 1, 1);
+		while (seen.has(`${prefix}${seq}`)) {
+			seq += 1;
+		}
+		const id = `${prefix}${seq}`;
+		seen.add(id);
+		nextCollectionSeq.set(colName, seq + 1);
+		return id;
 	};
 
 	const findKeyByAliases = <T>(map: Map<string, T>, kind: 'slot' | 'capability', name: string): { key: string; value: T } | undefined => {
@@ -678,7 +704,11 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			return normalizeRecordForSchema(updated, declared.output);
 		}
 		// Create new record when writing without an explicit id.
-		const created: Record<string, unknown> = { id: `${colName.slice(0, 1) || 'r'}${items.length + 1}`, ...cloneJson(inputObj) };
+		const id = allocateCollectionId(colName, items);
+		const created: Record<string, unknown> = { id, ...cloneJson(inputObj) };
+		if (typeof created.id === 'string') {
+			allocatedIds.get(colName)?.add(created.id);
+		}
 		items.push(created);
 		return normalizeRecordForSchema(created, declared.output);
 	};
@@ -829,14 +859,29 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 				if (!isSafeRecordKey(key) || !Array.isArray(value) || !value.every(isRecord)) {
 					throw new FixtureError(`Unsupported fixture key "${key}". Use users, slots, responses, errors, or an array of domain objects.`);
 				}
-				const prefix = key.slice(0, 1) || 'r';
+				const seen = new Set<string>();
+				for (const entry of value) {
+					if (typeof entry.id === 'string') {
+						seen.add(entry.id);
+					}
+				}
+				allocatedIds.set(key, seen);
+				nextCollectionSeq.set(key, 1);
 				const cloned = value.map((entry, idx) => {
+					if (typeof entry.due_in_days === 'number' && !Number.isFinite(entry.due_in_days) && entry.due === undefined) {
+						throw new FixtureError(`Invalid due_in_days value "${String(entry.due_in_days)}" in fixtures.${key}[${idx}]: must be a finite number.`);
+					}
 					const rec = cloneJson(entry);
 					if (rec.id === undefined) {
-						rec.id = `${prefix}${idx + 1}`;
+						rec.id = allocateCollectionId(key, []);
+					} else if (typeof rec.id === 'string') {
+						seen.add(rec.id);
 					}
-					if (typeof rec.due_in_days === 'number' && Number.isFinite(rec.due_in_days) && rec.due === undefined) {
+					if (typeof rec.due_in_days === 'number' && rec.due === undefined) {
 						const d = new Date(Date.now() + rec.due_in_days * 86_400_000);
+						if (!Number.isFinite(d.getTime())) {
+							throw new FixtureError(`Invalid due_in_days value "${rec.due_in_days}" in fixtures.${key}[${idx}]: date is out of range.`);
+						}
 						rec.due = d.toISOString().slice(0, 10);
 					}
 					return rec;

@@ -8,14 +8,13 @@ import {
 	type CompileEvent,
 	type CustomizationBundle,
 	type ModelClient,
-	type Spec,
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
 import { browserA2UIFormat, chromeA2UIFormat } from '../host/a2ui.ts';
 import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { chromeHostGuide, contractHostGuide } from '../host/guide.ts';
-import { checkSiteBuildBounds, hasUrlCredentials, isTrustworthyOrigin, siteCompilerNotes } from '../host/offers.ts';
+import { checkSiteBuildBounds, hasUrlCredentials, isTrustworthyOrigin, siteCompilerNotes, validateBrowserSpecForSurface } from '../host/offers.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type { AuthoringConfig, AuthoringProvider } from './messages.ts';
 
@@ -541,103 +540,6 @@ function failedBoundsVerification(build: Build, surface: Surface, error: unknown
 	};
 }
 
-/** Follows declared rename migrations in `surface.migrations` (including multi-hop chains) with cycle protection. */
-function resolveRenameChain(symbol: string, migrations: Surface['migrations'], kind: 'slot' | 'scope'): string {
-	let current = symbol;
-	const visited = new Set<string>([current]);
-	let changed = true;
-	while (changed) {
-		changed = false;
-		for (const migration of migrations ?? []) {
-			if (migration.op === 'rename' && migration.kind === kind && migration.from === current && !visited.has(migration.to)) {
-				visited.add(migration.to);
-				current = migration.to;
-				changed = true;
-				break;
-			}
-		}
-	}
-	return current;
-}
-
-/**
- * Validates `source` against `surface`, falling back to declared slot/scope rename migrations
- * on `surface` when the installed spec still names a pre-migration slot or scope.
- * Preserves the original spec manifest/identity (`originalSpec`) alongside the target-mapped `compileSpec`.
- */
-function validateBrowserSpecForSurface(
-	source: string,
-	surface: Surface,
-): { ok: true; originalSpec: Spec; targetSpec: Spec } | { ok: false; problems: string[] } {
-	const direct = validateSpec(source, { surface });
-	if (direct.ok && direct.spec) {
-		return { ok: true, originalSpec: direct.spec, targetSpec: direct.spec };
-	}
-	const base = validateSpec(source);
-	if (!base.ok || !base.spec || !surface.migrations?.length) {
-		return {
-			ok: false,
-			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
-		};
-	}
-
-	const originalSpec = base.spec;
-	const originalSlot = originalSpec.manifest.mount.slot;
-	const migratedSlot = Object.hasOwn(surface.slots, originalSlot)
-		? originalSlot
-		: resolveRenameChain(originalSlot, surface.migrations, 'slot');
-
-	const migratedPermissions: string[] = [];
-	const aliasedScopes: Record<string, Surface['scopes'][string]> = {};
-	let anyScopeMigrated = false;
-	for (const scope of originalSpec.manifest.permissions) {
-		if (Object.hasOwn(surface.scopes, scope)) {
-			migratedPermissions.push(scope);
-			continue;
-		}
-		const targetScope = resolveRenameChain(scope, surface.migrations, 'scope');
-		if (targetScope !== scope && Object.hasOwn(surface.scopes, targetScope)) {
-			aliasedScopes[scope] = surface.scopes[targetScope]!;
-			migratedPermissions.push(targetScope);
-			anyScopeMigrated = true;
-		} else {
-			migratedPermissions.push(scope);
-		}
-	}
-
-	const slotMigrated = migratedSlot !== originalSlot && Object.hasOwn(surface.slots, migratedSlot);
-	if (!slotMigrated && !anyScopeMigrated) {
-		return {
-			ok: false,
-			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
-		};
-	}
-
-	// Validate the original spec against a compatibility view of `surface` where each renamed
-	// symbol points to its target definition so slot options, audience, host, and other scopes stay checked.
-	const validationSurface: Surface = {
-		...surface,
-		slots: slotMigrated ? { ...surface.slots, [originalSlot]: surface.slots[migratedSlot]! } : surface.slots,
-		scopes: anyScopeMigrated ? { ...surface.scopes, ...aliasedScopes } : surface.scopes,
-	};
-	const migratedValidation = validateSpec(source, { surface: validationSurface });
-	if (!migratedValidation.ok || !migratedValidation.spec) {
-		return {
-			ok: false,
-			problems: migratedValidation.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
-		};
-	}
-
-	const targetSpec: Spec = {
-		...migratedValidation.spec,
-		manifest: {
-			...migratedValidation.spec.manifest,
-			mount: slotMigrated ? { ...migratedValidation.spec.manifest.mount, slot: migratedSlot } : migratedValidation.spec.manifest.mount,
-			permissions: anyScopeMigrated ? [...new Set(migratedPermissions)] : migratedValidation.spec.manifest.permissions,
-		},
-	};
-	return { ok: true, originalSpec, targetSpec };
-}
 
 /** Compiles a `host: chrome` spec and verifies it in the in-memory Chrome sandbox. */
 export async function compileAndVerifyChromeSpec(options: {

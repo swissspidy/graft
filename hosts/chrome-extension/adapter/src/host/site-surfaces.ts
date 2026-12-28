@@ -195,6 +195,11 @@ export function siteContentScriptId(origin: string): string {
 	return `graft-site-${fnv1aHex(origin)}`;
 }
 
+/** Deterministic MV3 dynamic content script ID for an origin in private/incognito sessions. */
+export function privateSiteContentScriptId(origin: string): string {
+	return `graft-site-private-${fnv1aHex(origin)}`;
+}
+
 /**
  * Portless MV3 content script match patterns for a site-declared surface,
  * narrowed to `basePath` when the app declares one.

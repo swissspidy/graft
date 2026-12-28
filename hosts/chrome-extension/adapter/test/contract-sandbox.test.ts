@@ -826,4 +826,150 @@ describe('ContractSandbox zero-network verification and v1 -> v2 migration survi
 		expect(upgraded.verification?.passed).toBe(true);
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
+
+	it('generates collision-free record IDs on create after delete and mixed explicit/implicit seeding (#5072177061)', async () => {
+		const base = await makeSurface(1);
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'issues.get': {
+					kind: 'read',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/issues/{id}' },
+				},
+				'issues.delete': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:write'],
+					binding: { method: 'DELETE', path: '/api/issues/{id}' },
+				},
+				'issues.create': {
+					kind: 'write',
+					input: {
+						type: 'object',
+						properties: {
+							board: { type: 'string' },
+							title: { type: 'string' },
+							priority: { type: 'string' },
+							status: { type: 'string' },
+						},
+						required: ['board', 'title', 'priority', 'status'],
+						additionalProperties: false,
+					},
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:write'],
+					binding: { method: 'POST', path: '/api/issues', body: ['board', 'title', 'priority', 'status'] },
+				},
+			},
+		};
+
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			issues: [
+				{ id: 'i1', board: 'core', title: 'First issue', priority: 'high', status: 'open' },
+				{ id: 'i2', board: 'core', title: 'Second issue', priority: 'normal', status: 'open' },
+			],
+		});
+
+		// Delete i1, then create a new issue: allocated ID must never collide with existing i2 or deleted i1.
+		await sandbox.call('alice', 'issues.delete', { id: 'i1' });
+		const created = (await sandbox.call('alice', 'issues.create', {
+			board: 'core',
+			title: 'Third issue',
+			priority: 'low',
+			status: 'open',
+		})) as { id: string; title: string };
+		expect(created.id).toBe('i3');
+		expect(created.id).not.toBe('i2');
+		expect(created.id).not.toBe('i1');
+
+		// Reading i2 returns the original second issue, and reading created.id returns the new third issue.
+		expect(await sandbox.call('alice', 'issues.get', { id: 'i2' })).toMatchObject({ id: 'i2', title: 'Second issue' });
+		expect(await sandbox.call('alice', 'issues.get', { id: created.id })).toMatchObject({ id: 'i3', title: 'Third issue' });
+
+		// Mixed explicit/implicit seeding also avoids colliding with explicit i2.
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			issues: [
+				{ id: 'i2', board: 'core', title: 'Explicit i2', priority: 'normal', status: 'open' },
+				{ board: 'core', title: 'Implicit seed', priority: 'low', status: 'open' },
+			],
+		});
+		const listed = (await sandbox.call('alice', 'issues.list', { board: 'core' })) as { issues: Array<{ id: string; title: string }> };
+		expect(listed.issues.map((item) => item.id)).toEqual(['i2', 'i1']);
+		const nextCreated = (await sandbox.call('alice', 'issues.create', {
+			board: 'core',
+			title: 'Post-mixed create',
+			priority: 'high',
+			status: 'open',
+		})) as { id: string };
+		expect(nextCreated.id).toBe('i3');
+	});
+
+	it('rejects out-of-range due_in_days fixture dates with FixtureError instead of uncaught RangeError (#5072177074)', async () => {
+		const v1 = await makeSurface(1);
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(v1);
+
+		// Valid due_in_days succeeds and computes YYYY-MM-DD.
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			issues: [{ id: 'i1', board: 'core', title: 'Valid due', priority: 'high', status: 'open', due_in_days: 1 }],
+		});
+
+		// Out-of-range positive, negative, and non-finite due_in_days throw FixtureError (never RangeError).
+		for (const badDays of [1_000_000_000, -1_000_000_000, Number.POSITIVE_INFINITY, Number.NaN]) {
+			await expect(
+				sandbox.seed({
+					users: [{ as: 'alice', role: 'maintainer' }],
+					issues: [{ id: 'i1', board: 'core', title: 'Bad due', priority: 'high', status: 'open', due_in_days: badDays }],
+				}),
+			).rejects.toBeInstanceOf(FixtureError);
+		}
+
+		// End-to-end inside verifyInContractSandbox / runCheck: returns failed verification feedback rather than aborting.
+		const specHash = await hashSpec(SPEC);
+		const spec = validateSpec(SPEC, { surface: v1 }).spec!;
+		const badCheckBuild: Build = {
+			graft: 1,
+			spec: { id: spec.manifest.id, hash: specHash },
+			surface: { host: 'browser', hostVersion: '1.0', hash: v1.hash! },
+			mount: { slot: 'board.sidebar', title: 'Triage' },
+			data: { open: { call: 'issues.list', input: { board: { $slot: 'board.id' }, status: 'open' } } },
+			events: {},
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['table'] },
+					{ id: 'table', component: 'Table', rows: { '@path': '/open/issues' }, empty: 'None', fields: [{ id: 'title', label: 'Issue', primary: true }] },
+				],
+			},
+			checks: [
+				{
+					criterion: 'list',
+					fixtures: {
+						users: [{ as: 'alice', role: 'maintainer' }],
+						slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+						issues: [{ id: 'i1', board: 'core', title: 'Overflow date', priority: 'high', status: 'open', due_in_days: 1_000_000_000 }],
+					},
+					view_as: 'alice',
+					expect: [{ rows: ['Overflow date'] }],
+				},
+			],
+			refs: { slot: 'board.sidebar', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
+		};
+		badCheckBuild.refs = extractRefs(badCheckBuild, v1, browserA2UIFormat);
+
+		const [verification] = await verifyInContractSandbox([{ build: badCheckBuild, spec, surface: v1 }]);
+		expect(verification?.passed).toBe(false);
+		expect(verification?.results[0]?.failures.join(' ')).toMatch(/due_in_days|out of range/i);
+	});
 });
