@@ -12,13 +12,32 @@ export const hostGuide: HostGuide = {
 	assertions: `{"task": {"title": "<title>", "status": "open|done"}}: the task with that title exists and has that status after the steps.`,
 };
 
+function derivedGuideRoles(surface: Surface): string[] {
+	if (surface.audiences?.length) {
+		return [...surface.audiences];
+	}
+	const roles: string[] = [];
+	const seen = new Set<string>();
+	for (const scope of Object.values(surface.scopes ?? {})) {
+		const hostRoles = Array.isArray(scope?.host) ? scope.host : typeof scope?.host === 'string' ? [scope.host] : [];
+		for (const role of hostRoles) {
+			if (typeof role === 'string' && role.trim() && !seen.has(role)) {
+				seen.add(role);
+				roles.push(role);
+			}
+		}
+	}
+	return roles;
+}
+
 /** What the compiler needs to know about a site-declared app surface (`host: browser`), verified offline in ContractSandbox. */
 export function contractHostGuide(surface: Surface): HostGuide {
-	const roles = surface.audiences?.length ? surface.audiences.join('|') : 'viewer';
+	const roleList = derivedGuideRoles(surface);
+	const userFixtureExample = roleList.length > 0 ? `{"users": [{"as": "<alias>", "role": "${roleList.join('|')}"}],` : `{"users": [{"as": "<alias>"}],`;
 	return {
 		notes: a2uiNotes,
 		fixtures: `A JSON object for offline contract verification (no live server):
-{"users": [{"as": "<alias>", "role": "${roles}"}],
+${userFixtureExample}
  "slots": {"<slot id>": [{"<prop>": {"id": "<id>"}}]},
  "responses": {"<capability>": <output JSON> | {"output": <output JSON>, "updates": {"<read capability>": <updated output JSON>}} | {"sequence": [<output1>, <output2>]}},
  "errors": {"<capability>": {"code": "host_forbidden|host_error", "role": "<optional role>"}}}

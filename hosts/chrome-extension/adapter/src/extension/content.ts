@@ -49,7 +49,9 @@ if (g.__graftContentActive) {
 	let retryTimer: ReturnType<typeof setInterval> | undefined;
 
 	const infoSignature = (info: MountInfo): string =>
-		JSON.stringify([info.id, info.title, info.slot, info.preview === true, info.anchor]);
+		JSON.stringify([info.id, info.title, info.slot, info.buildHash ?? '', info.preview === true, info.anchor]);
+
+	const anchorReportKey = (info: MountInfo): string => JSON.stringify([info.slot, info.anchor]);
 
 	const mountedView = (info: MountInfo): CustomizationView =>
 		new CustomizationView(info.id, info.title, {
@@ -81,9 +83,10 @@ if (g.__graftContentActive) {
 			return;
 		}
 		const resolved = resolveAnchor(info.anchor, document);
+		const reportKey = anchorReportKey(info);
 		const report = (status: 'moved' | 'broken') => {
-			if (!reported.has(info.slot)) {
-				reported.add(info.slot);
+			if (!reported.has(reportKey)) {
+				reported.add(reportKey);
 				void send({ type: 'anchor', slot: info.slot, status, reason: resolved.reason ?? 'not found' }).catch(() => {});
 			}
 		};
@@ -141,7 +144,7 @@ if (g.__graftContentActive) {
 				return;
 			}
 			placeAll();
-			if (infos.every((info) => mounted.get(info.id)?.view.host.isConnected || reported.has(info.slot))) {
+			if (infos.every((info) => mounted.get(info.id)?.view.host.isConnected || reported.has(anchorReportKey(info)))) {
 				if (retryTimer !== undefined) {
 					clearInterval(retryTimer);
 					retryTimer = undefined;
@@ -164,12 +167,26 @@ if (g.__graftContentActive) {
 		if (gen !== syncGeneration) {
 			return;
 		}
+		const prevById = new Map(infos.map((info) => [info.id, info]));
 		const nextById = new Map(nextInfos.map((info) => [info.id, info]));
+		const activeReportKeys = new Set(nextInfos.map(anchorReportKey));
+		for (const key of [...reported]) {
+			if (!activeReportKeys.has(key)) {
+				reported.delete(key);
+			}
+		}
 		for (const [id, entry] of [...mounted.entries()]) {
 			const next = nextById.get(id);
 			if (!next || infoSignature(entry.info) !== infoSignature(next)) {
 				entry.view.host.remove();
 				mounted.delete(id);
+				waitingSince.delete(id);
+			}
+		}
+		for (const id of [...waitingSince.keys()]) {
+			const prev = prevById.get(id);
+			const next = nextById.get(id);
+			if (!next || !prev || anchorReportKey(prev) !== anchorReportKey(next)) {
 				waitingSince.delete(id);
 			}
 		}

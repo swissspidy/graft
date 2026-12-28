@@ -126,12 +126,13 @@ integrity digests:
 
 ```sh
 pnpm exec tsx hosts/chrome-extension/fixtures/site-surface/server.ts
+# Or bind to localhost to exercise optional host permission approval on the options page:
+pnpm exec tsx hosts/chrome-extension/fixtures/site-surface/server.ts --host localhost
 ```
 
-Open http://127.0.0.1:4493 (or http://localhost:4493 to exercise optional host
-permission approval on the options page), click the Graft toolbar button, click
-**Enable surface**, then click **Verify & add** on **Open issue triage**. Approve
-it on the options page: the customization mounts in IssueDesk's sidebar, closes
+Open http://127.0.0.1:4493 (or http://localhost:4493 when started with
+`--host localhost`), click the Graft toolbar button, click **Enable surface**,
+then click **Verify & add** on **Open issue triage**. Approve it on the options page: the customization mounts in IssueDesk's sidebar, closes
 issues with your session cookie (`alice`, maintainer), records undoable
 activity, hides the **Close** button for `/login?as=bob` (viewer), remounts
 across SPA board navigation (`/boards/core` ↔ `/boards/ops`), and migrates

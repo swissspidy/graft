@@ -5,7 +5,9 @@ import { tasklet } from '../src/apps/tasklet.ts';
 import { chromeSurface } from '../src/browser/surface.ts';
 import { extensionManifest } from '../src/extension/manifest.ts';
 import { DEFAULT_LOCKED_AREAS, mergeLockedAreas, resolveAnchor } from '../src/host/anchor.ts';
-import { buildRequest, perform } from '../src/host/http.ts';
+import { describers } from '../src/host/describe.ts';
+import { contractHostGuide } from '../src/host/guide.ts';
+import { buildRequest, perform, project, viewerRole } from '../src/host/http.ts';
 import { computeIntegrity, normalizeOfferLinks, verifyIntegrity } from '../src/host/offers.ts';
 import { exactOriginMatches, pathWithinBasePath, slotProps } from '../src/host/pages.ts';
 import {
@@ -341,5 +343,205 @@ describe('site-declared app surface boundary validation (Contract 3)', () => {
 		};
 		const out = await perform(cap, {}, ORIGIN, async () => new Response(null, { status: 200 }));
 		expect(out).toBeNull();
+	});
+
+	it('bounds untrusted schema complexity in validateSiteSurface and avoids exponential anyOf work in project() (Finding 19)', async () => {
+		const makeNestedAnyOf = (depth: number): Record<string, unknown> => {
+			let schema: Record<string, unknown> = { type: 'string' };
+			for (let i = 0; i < depth; i++) {
+				schema = { anyOf: [schema] };
+			}
+			return schema;
+		};
+
+		// Untrusted site surface with deeply nested anyOf is rejected with surface-invalid before compilation/projection.
+		const valid = await makeValidSurface();
+		const deepAnyOf = structuredClone(valid);
+		delete deepAnyOf.hash;
+		deepAnyOf.capabilities['issues.list']!.output = makeNestedAnyOf(12);
+		await expect(validateSiteSurface(JSON.stringify(deepAnyOf), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// Excessive combinator branches (>16) and excessive total schema nodes (>200) are also rejected.
+		const wideAnyOf = structuredClone(valid);
+		delete wideAnyOf.hash;
+		wideAnyOf.capabilities['issues.list']!.output = {
+			anyOf: Array.from({ length: 17 }, () => ({ type: 'string' })),
+		};
+		await expect(validateSiteSurface(JSON.stringify(wideAnyOf), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		const manyNodes = structuredClone(valid);
+		delete manyNodes.hash;
+		manyNodes.capabilities['issues.list']!.output = {
+			type: 'object',
+			properties: Object.fromEntries(Array.from({ length: 205 }, (_, i) => [`f${i}`, { type: 'string' }])),
+		};
+		await expect(validateSiteSurface(JSON.stringify(manyNodes), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// Direct project() / perform() on 30 nested single-branch anyOf wrappers runs linearly (no 2^N blowup).
+		const nested30 = makeNestedAnyOf(30);
+		const start = performance.now();
+		expect(project(nested30, 'ok')).toBe('ok');
+		const elapsed = performance.now() - start;
+		expect(elapsed).toBeLessThan(500);
+	});
+
+	it('rejects $ref/$dynamicRef/$recursiveRef schemas and bounds unevaluatedProperties/unevaluatedItems complexity (Defect E)', async () => {
+		const valid = await makeValidSurface();
+
+		// 1. $defs/$ref DAG ("billion laughs") is rejected immediately with surface-invalid.
+		const refDag = structuredClone(valid);
+		delete refDag.hash;
+		const defs: Record<string, unknown> = { d6: { type: 'string' } };
+		for (let i = 5; i >= 0; i--) {
+			defs[`d${i}`] = { anyOf: Array.from({ length: 8 }, () => ({ $ref: `#/$defs/d${i + 1}` })) };
+		}
+		refDag.capabilities['issues.list']!.output = { $defs: defs, anyOf: [{ $ref: '#/$defs/d0' }] };
+		await expect(validateSiteSurface(JSON.stringify(refDag), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// 2. Cyclic $ref is rejected immediately with surface-invalid (never reaches validator stack overflow).
+		const cyclicRef = structuredClone(valid);
+		delete cyclicRef.hash;
+		cyclicRef.capabilities['issues.list']!.output = { $defs: { a: { $ref: '#/$defs/a' } }, $ref: '#/$defs/a' };
+		await expect(validateSiteSurface(JSON.stringify(cyclicRef), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// 3. $dynamicRef and $recursiveRef are rejected too.
+		for (const refKey of ['$dynamicRef', '$recursiveRef'] as const) {
+			const withRef = structuredClone(valid);
+			delete withRef.hash;
+			withRef.capabilities['issues.list']!.output = { [refKey]: '#node' };
+			await expect(validateSiteSurface(JSON.stringify(withRef), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+		}
+
+		// 4. Deep combinator nesting inside unevaluatedProperties and excessive nodes inside unevaluatedItems are rejected.
+		let deepAnyOf: Record<string, unknown> = { type: 'string' };
+		for (let i = 0; i < 8; i++) {
+			deepAnyOf = { anyOf: [deepAnyOf] };
+		}
+		const unevalProps = structuredClone(valid);
+		delete unevalProps.hash;
+		unevalProps.capabilities['issues.list']!.output = { type: 'object', unevaluatedProperties: deepAnyOf };
+		await expect(validateSiteSurface(JSON.stringify(unevalProps), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		const unevalItems = structuredClone(valid);
+		delete unevalItems.hash;
+		unevalItems.capabilities['issues.list']!.output = {
+			type: 'array',
+			unevaluatedItems: {
+				type: 'object',
+				properties: Object.fromEntries(Array.from({ length: 205 }, (_, i) => [`p${i}`, { type: 'string' }])),
+			},
+		};
+		await expect(validateSiteSurface(JSON.stringify(unevalItems), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// 5. A normal JSON object property literally named "$ref" under `properties` is NOT a schema reference and stays valid.
+		const literalRefProp = structuredClone(valid);
+		delete literalRefProp.hash;
+		literalRefProp.capabilities['issues.list']!.output = {
+			type: 'object',
+			properties: { $ref: { type: 'string' } },
+			additionalProperties: false,
+		};
+		const validated = await validateSiteSurface(JSON.stringify(literalRefProp), ORIGIN);
+		expect(validated.hash).toMatch(/^sha256:/);
+	});
+
+	it('counts boolean subschemas against schema complexity and nesting limits while allowing normal boolean schemas', async () => {
+		const valid = await makeValidSurface();
+
+		// >200 boolean subschemas in patternProperties is rejected with surface-invalid.
+		const manyBoolPatterns = structuredClone(valid);
+		delete manyBoolPatterns.hash;
+		manyBoolPatterns.capabilities['issues.list']!.output = {
+			type: 'array',
+			items: {
+				type: 'object',
+				patternProperties: Object.fromEntries(Array.from({ length: 205 }, (_, i) => [`^p${i}$`, true])),
+			},
+		};
+		await expect(validateSiteSurface(JSON.stringify(manyBoolPatterns), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// >200 boolean subschemas in properties is also rejected with surface-invalid.
+		const manyBoolProps = structuredClone(valid);
+		delete manyBoolProps.hash;
+		manyBoolProps.capabilities['issues.list']!.output = {
+			type: 'object',
+			properties: Object.fromEntries(Array.from({ length: 205 }, (_, i) => [`k${i}`, false])),
+		};
+		await expect(validateSiteSurface(JSON.stringify(manyBoolProps), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// Deeply nested boolean subschema (> MAX_SCHEMA_DEPTH = 12) is rejected with surface-invalid.
+		let deepBool: unknown = true;
+		for (let i = 0; i < 13; i++) {
+			deepBool = { not: deepBool };
+		}
+		const nestedBool = structuredClone(valid);
+		delete nestedBool.hash;
+		nestedBool.capabilities['issues.list']!.output = deepBool as Record<string, unknown>;
+		await expect(validateSiteSurface(JSON.stringify(nestedBool), ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid' });
+
+		// Normal schemas using `additionalProperties: false`, small boolean `patternProperties`, and top-level `true` still pass.
+		const normalBool = structuredClone(valid);
+		delete normalBool.hash;
+		normalBool.capabilities['issues.list']!.output = {
+			type: 'object',
+			properties: { issues: { type: 'array', items: { type: 'object', additionalProperties: false } } },
+			patternProperties: { '^x-': true },
+			additionalProperties: false,
+		};
+		expect((await validateSiteSurface(JSON.stringify(normalBool), ORIGIN)).hash).toMatch(/^sha256:/);
+
+		const topLevelTrue = structuredClone(valid);
+		delete topLevelTrue.hash;
+		(topLevelTrue.capabilities['issues.list'] as unknown as { output: unknown }).output = true;
+		expect((await validateSiteSurface(JSON.stringify(topLevelTrue), ORIGIN)).hash).toMatch(/^sha256:/);
+	});
+
+	it('resolves RFC 6901 JSON Pointers (including ~1, ~0, ~01 order, and root "") consistently in viewerRole() (Finding 20)', async () => {
+		const respond = (body: unknown) => async () =>
+			new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+		const binding = { method: 'GET' as const, path: '/api/me' };
+
+		expect(await viewerRole({ binding, role: '/role' }, ORIGIN, respond({ role: 'member' }))).toBe('member');
+		expect(await viewerRole({ binding, role: '/a~1b' }, ORIGIN, respond({ 'a/b': 'member' }))).toBe('member');
+		expect(await viewerRole({ binding, role: '/a~0b' }, ORIGIN, respond({ 'a~b': 'member' }))).toBe('member');
+		expect(await viewerRole({ binding, role: '/a~01b' }, ORIGIN, respond({ 'a~1b': 'member' }))).toBe('member');
+		expect(await viewerRole({ binding, role: '' }, ORIGIN, respond('member'))).toBe('member');
+		expect(await viewerRole({ binding, role: '/roles/0' }, ORIGIN, respond({ roles: ['member'] }))).toBe('member');
+		expect(await viewerRole({ binding, role: 'role' }, ORIGIN, respond({ role: 'member' }))).toBeUndefined();
+
+		// Both escaped and root pointers are also accepted by validateSiteSurface().
+		for (const pointer of ['/a~1b', '']) {
+			const surface = await makeValidSurface();
+			delete surface.hash;
+			((surface.model as Record<string, unknown>).viewer as { role: string }).role = pointer;
+			const validated = await validateSiteSurface(JSON.stringify(surface), ORIGIN);
+			expect((validated.surface.model as { viewer: { role: string } }).viewer.role).toBe(pointer);
+		}
+	});
+
+	it('includes expected call count (including 0) in describe.ts and derives roles from scope mappings in guide.ts (Findings 16 & 17)', async () => {
+		expect(describers.assertion?.('called', { capability: 'ping', count: 0 })).toBe('"ping" was called 0 times');
+		expect(describers.assertion?.('called', { capability: 'ping', count: 1 })).toBe('"ping" was called 1 time');
+		expect(describers.assertion?.('called', { capability: 'ping', count: 3 })).toBe('"ping" was called 3 times');
+		expect(describers.assertion?.('called', { capability: 'ping' })).toBe('"ping" was called');
+
+		// When surface.audiences is omitted, contractHostGuide derives roles from scope.host mappings instead of inventing 'viewer'.
+		const noAudience = await makeValidSurface();
+		delete noAudience.audiences;
+		noAudience.scopes = {
+			'items:read': { title: 'Read items', host: ['member'] },
+			'items:write': { title: 'Write items', host: ['member', 'admin'] },
+		};
+		const guideWithScopeRoles = contractHostGuide(noAudience);
+		expect(guideWithScopeRoles.fixtures).toContain('"role": "member|admin"');
+		expect(guideWithScopeRoles.fixtures).not.toContain('"viewer"');
+
+		// When neither audiences nor scope.host declares roles, do not invent 'viewer'.
+		const unrestricted = await makeValidSurface();
+		delete unrestricted.audiences;
+		unrestricted.scopes = { 'items:read': { title: 'Read items' } };
+		const guideUnrestricted = contractHostGuide(unrestricted);
+		expect(guideUnrestricted.fixtures).not.toContain('"role": "viewer"');
+		expect(guideUnrestricted.fixtures).toContain('{"users": [{"as": "<alias>"}],');
 	});
 });

@@ -181,6 +181,9 @@ function describeContractAssertion(kind: string, expected: unknown): string | un
 			return `"${expected}" was called`;
 		}
 		if (isRecord(expected) && typeof expected.capability === 'string') {
+			if (typeof expected.count === 'number' && Number.isFinite(expected.count)) {
+				return `"${expected.capability}" was called ${expected.count} ${expected.count === 1 ? 'time' : 'times'}`;
+			}
 			return `"${expected.capability}" was called`;
 		}
 	}

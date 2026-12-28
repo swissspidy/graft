@@ -90,6 +90,8 @@ export interface ListedSiteSurface {
 		url: string;
 		integrity: string;
 		detectedAt: string;
+		/** Number of installed app: customizations on this origin that must be migrated or removed before applying directly. */
+		blockingCustomizations?: number;
 	};
 }
 
@@ -168,6 +170,8 @@ export interface MountInfo {
 	title: string;
 	slot: string;
 	anchor: Anchor;
+	/** Content hash of the verified build currently mounted, so views refresh on upgrade or rollback. */
+	buildHash?: string;
 	/** A preview: read-only until it is approved. */
 	preview?: boolean;
 }

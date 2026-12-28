@@ -679,21 +679,32 @@ function drawSiteSurfaces(loaded: ListedSiteSurface[] | Error): void {
 		}
 		if (item.pendingUpdate) {
 			const pendingBox = el('div', undefined, 'staged-update');
-			pendingBox.append(
-				el('p', `Updated surface available: ${item.pendingUpdate.title} (v${item.pendingUpdate.hostVersion}).`, 'status'),
-				button(
-					'Apply update',
-					`${domKey}/apply-update`,
-					() =>
-						send({
-							type: 'apply-site-surface-update',
-							origin: item.origin,
-							expectedHash: item.pendingUpdate!.hash,
-							incognito: Boolean(item.incognito),
-						}),
-					{ describedBy: heading.id },
-				),
-			);
+			const blocking = item.pendingUpdate.blockingCustomizations ?? 0;
+			if (blocking > 0) {
+				pendingBox.append(
+					el(
+						'p',
+						`Updated surface available: ${item.pendingUpdate.title} (v${item.pendingUpdate.hostVersion}). Approve or remove the ${blocking} affected customization${blocking === 1 ? '' : 's'} below before applying this surface update.`,
+						'status',
+					),
+				);
+			} else {
+				pendingBox.append(
+					el('p', `Updated surface available: ${item.pendingUpdate.title} (v${item.pendingUpdate.hostVersion}).`, 'status'),
+					button(
+						'Apply update',
+						`${domKey}/apply-update`,
+						() =>
+							send({
+								type: 'apply-site-surface-update',
+								origin: item.origin,
+								expectedHash: item.pendingUpdate!.hash,
+								incognito: Boolean(item.incognito),
+							}),
+						{ describedBy: heading.id },
+					),
+				);
+			}
 			card.append(pendingBox);
 		}
 		const row = el('div', undefined, 'row');

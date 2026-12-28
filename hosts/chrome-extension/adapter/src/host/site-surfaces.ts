@@ -62,6 +62,10 @@ export const MAX_LOCKED_AREAS = 20;
 export const MAX_PATH_LEN = 1_024;
 export const MAX_BASEPATH_LEN = 256;
 export const MAX_BINDING_FIELDS = 30;
+export const MAX_SCHEMA_DEPTH = 12;
+export const MAX_SCHEMA_NODES = 200;
+export const MAX_SCHEMA_COMBINATOR_DEPTH = 4;
+export const MAX_SCHEMA_COMBINATOR_BRANCHES = 16;
 
 const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const PRINTABLE_ASCII_RE = /^[\u0020-\u007e]+$/;
@@ -306,6 +310,105 @@ function validateFieldList(fields: unknown, context: string): void {
 	}
 }
 
+const DISALLOWED_SCHEMA_REF_KEYS = ['$ref', '$dynamicRef', '$recursiveRef'] as const;
+const COMBINATOR_KEYS = ['anyOf', 'oneOf', 'allOf'] as const;
+const SCHEMA_MAP_KEYS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies'] as const;
+const SINGLE_SUBSCHEMA_KEYS = [
+	'items',
+	'additionalItems',
+	'additionalProperties',
+	'unevaluatedProperties',
+	'unevaluatedItems',
+	'contains',
+	'propertyNames',
+	'contentSchema',
+	'not',
+	'if',
+	'then',
+	'else',
+] as const;
+
+function validateSchemaComplexity(schema: unknown, context: string): void {
+	let nodes = 0;
+	const walk = (node: unknown, depth: number, combinatorDepth: number): void => {
+		if (typeof node === 'boolean') {
+			if (depth > MAX_SCHEMA_DEPTH) {
+				throw new SiteSurfaceError('surface-invalid', `${context} exceeds the maximum schema nesting depth (${MAX_SCHEMA_DEPTH}).`);
+			}
+			nodes += 1;
+			if (nodes > MAX_SCHEMA_NODES) {
+				throw new SiteSurfaceError('surface-invalid', `${context} exceeds the ${MAX_SCHEMA_NODES}-node schema complexity limit.`);
+			}
+			return;
+		}
+		if (!isPlainObject(node)) {
+			return;
+		}
+		for (const refKey of DISALLOWED_SCHEMA_REF_KEYS) {
+			if (Object.hasOwn(node, refKey)) {
+				throw new SiteSurfaceError('surface-invalid', `${context} must not use "${refKey}" references.`);
+			}
+		}
+		nodes += 1;
+		if (nodes > MAX_SCHEMA_NODES) {
+			throw new SiteSurfaceError('surface-invalid', `${context} exceeds the ${MAX_SCHEMA_NODES}-node schema complexity limit.`);
+		}
+		if (depth > MAX_SCHEMA_DEPTH) {
+			throw new SiteSurfaceError('surface-invalid', `${context} exceeds the maximum schema nesting depth (${MAX_SCHEMA_DEPTH}).`);
+		}
+		for (const key of COMBINATOR_KEYS) {
+			const branches = node[key];
+			if (Array.isArray(branches)) {
+				if (branches.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
+					throw new SiteSurfaceError(
+						'surface-invalid',
+						`${context} "${key}" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-branch limit.`,
+					);
+				}
+				if (combinatorDepth + 1 > MAX_SCHEMA_COMBINATOR_DEPTH) {
+					throw new SiteSurfaceError(
+						'surface-invalid',
+						`${context} exceeds the maximum schema combinator nesting depth (${MAX_SCHEMA_COMBINATOR_DEPTH}).`,
+					);
+				}
+				for (const branch of branches) {
+					walk(branch, depth + 1, combinatorDepth + 1);
+				}
+			}
+		}
+		for (const key of SCHEMA_MAP_KEYS) {
+			const map = node[key];
+			if (isPlainObject(map)) {
+				for (const sub of Object.values(map)) {
+					walk(sub, depth + 1, combinatorDepth);
+				}
+			}
+		}
+		for (const key of SINGLE_SUBSCHEMA_KEYS) {
+			const sub = node[key];
+			if (isPlainObject(sub) || typeof sub === 'boolean') {
+				walk(sub, depth + 1, combinatorDepth);
+			} else if (Array.isArray(sub)) {
+				if (sub.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
+					throw new SiteSurfaceError('surface-invalid', `${context} "${key}" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-item limit.`);
+				}
+				for (const item of sub) {
+					walk(item, depth + 1, combinatorDepth);
+				}
+			}
+		}
+		if (Array.isArray(node.prefixItems)) {
+			if (node.prefixItems.length > MAX_SCHEMA_COMBINATOR_BRANCHES) {
+				throw new SiteSurfaceError('surface-invalid', `${context} "prefixItems" exceeds the ${MAX_SCHEMA_COMBINATOR_BRANCHES}-item limit.`);
+			}
+			for (const item of node.prefixItems) {
+				walk(item, depth + 1, combinatorDepth);
+			}
+		}
+	};
+	walk(schema, 0, 0);
+}
+
 function validateBindingUndoShape(rawUndo: unknown, capName: string): void {
 	if (rawUndo === undefined) {
 		return;
@@ -517,6 +620,26 @@ export async function validateSiteSurface(
 				'surface-invalid-slot',
 				`Slot "${slotId}" has kind "${kind}"; site-declared app surfaces may only declare "extension" slots.`,
 			);
+		}
+		if (rawSlot.provides !== undefined) {
+			validateSchemaComplexity(rawSlot.provides, `Slot "${slotId}" provides schema`);
+		}
+		if (rawSlot.options !== undefined) {
+			validateSchemaComplexity(rawSlot.options, `Slot "${slotId}" options schema`);
+		}
+	}
+
+	// Enforce schema complexity bounds on capability input/output schemas before compilation or projection.
+	const rawCaps = parsed.capabilities as Record<string, unknown>;
+	for (const [capName, rawCap] of Object.entries(rawCaps)) {
+		if (!isPlainObject(rawCap)) {
+			continue;
+		}
+		if (rawCap.input !== undefined) {
+			validateSchemaComplexity(rawCap.input, `Capability "${capName}" input schema`);
+		}
+		if (rawCap.output !== undefined) {
+			validateSchemaComplexity(rawCap.output, `Capability "${capName}" output schema`);
 		}
 	}
 

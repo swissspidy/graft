@@ -79,35 +79,295 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const cloneJson = <T>(value: T): T => (value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T));
 
 const usableScopesForRoles = (current: Surface, roles: string[], scopeNames: string[]): Record<string, boolean> => {
-	if (roles.length === 0) {
-		return usableScopes(current, undefined, scopeNames, scopeNames);
+	if (roles.length > 1) {
+		throw new FixtureError(`Browser host viewers have at most one role (got: ${roles.join(', ')}).`);
 	}
-	const combined: Record<string, boolean> = Object.fromEntries(scopeNames.map((scope) => [scope, false]));
-	for (const role of roles) {
-		const forRole = usableScopes(current, role, scopeNames, scopeNames);
-		for (const scope of scopeNames) {
-			if (forRole[scope] === true) {
-				combined[scope] = true;
-			}
-		}
-	}
-	return combined;
+	return usableScopes(current, roles[0], scopeNames, scopeNames);
 };
 
 const RESERVED_FIXTURE_KEYS = new Set(['users', 'slots', 'slot', 'instances', 'responses', 'errors', 'mutations']);
+const ENVELOPE_KEYS = new Set(['output', 'error', 'updates', 'after', 'sequence', 'rules']);
+const RESPONSE_ENVELOPE_PRIMARY_KEYS = ['output', 'error', 'sequence', 'rules'] as const;
+const RESPONSE_RULE_KEYS = new Set(['when', 'role', 'afterCall', 'output', 'error', 'updates', 'after']);
 
-function isResponseEnvelope(value: unknown): value is ResponseEnvelope {
+function isSchemaDeclaringProperty(schema: unknown, prop: string): boolean {
+	if (!isRecord(schema)) {
+		return false;
+	}
+	if (isRecord(schema.properties) && Object.hasOwn(schema.properties, prop)) {
+		return true;
+	}
+	if (Array.isArray(schema.required) && schema.required.includes(prop)) {
+		return true;
+	}
+	if (isRecord(schema.patternProperties)) {
+		for (const pattern of Object.keys(schema.patternProperties)) {
+			try {
+				if (new RegExp(pattern, 'u').test(prop)) {
+					return true;
+				}
+			} catch {
+				// Ignore invalid regexes (validated elsewhere).
+			}
+		}
+	}
+	for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+		const branches = schema[key];
+		if (Array.isArray(branches) && branches.some((branch) => isSchemaDeclaringProperty(branch, prop))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function schemaAcceptsProperty(schema: unknown, prop: string): boolean {
+	if (!isRecord(schema)) {
+		return false;
+	}
+	if (isSchemaDeclaringProperty(schema, prop)) {
+		return true;
+	}
+	if (!isRecord(schema.properties) && isRecord(schema.additionalProperties)) {
+		return true;
+	}
+	for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+		const branches = schema[key];
+		if (Array.isArray(branches) && branches.some((branch) => schemaAcceptsProperty(branch, prop))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function schemaPropertyAcceptsNestedKey(schema: unknown, prop: string, nestedKey: string): boolean {
+	if (!isRecord(schema)) {
+		return false;
+	}
+	if (isRecord(schema.properties) && Object.hasOwn(schema.properties, prop)) {
+		if (schemaAcceptsProperty(schema.properties[prop], nestedKey)) {
+			return true;
+		}
+	}
+	if (isRecord(schema.patternProperties)) {
+		for (const [pattern, propSchema] of Object.entries(schema.patternProperties)) {
+			try {
+				if (new RegExp(pattern, 'u').test(prop) && schemaAcceptsProperty(propSchema, nestedKey)) {
+					return true;
+				}
+			} catch {
+				// Ignore invalid regexes (validated elsewhere).
+			}
+		}
+	}
+	if (!isRecord(schema.properties) && isRecord(schema.additionalProperties) && schemaAcceptsProperty(schema.additionalProperties, nestedKey)) {
+		return true;
+	}
+	for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+		const branches = schema[key];
+		if (Array.isArray(branches) && branches.some((branch) => schemaPropertyAcceptsNestedKey(branch, prop, nestedKey))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isFreeformObjectSchema(schema: unknown): boolean {
+	if (!isRecord(schema)) {
+		return false;
+	}
+	if (!isRecord(schema.properties) && schema.additionalProperties !== false) {
+		if (schema.type === 'object' || (Array.isArray(schema.type) && schema.type.includes('object'))) {
+			return true;
+		}
+		if (schema.additionalProperties === true || isRecord(schema.additionalProperties)) {
+			return true;
+		}
+	}
+	for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+		const branches = schema[key];
+		if (Array.isArray(branches) && branches.some((branch) => isFreeformObjectSchema(branch))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isStrictErrorPayload(err: unknown): err is { code: string; message?: string } {
+	if (!isRecord(err) || typeof err.code !== 'string' || err.code.length === 0) {
+		return false;
+	}
+	if (err.message !== undefined && typeof err.message !== 'string') {
+		return false;
+	}
+	return Object.keys(err).every((k) => k === 'code' || k === 'message');
+}
+
+function isStrictResponseRule(rule: unknown): rule is ResponseRule {
+	if (!isRecord(rule)) {
+		return false;
+	}
+	const keys = Object.keys(rule);
+	if (keys.some((k) => !RESPONSE_RULE_KEYS.has(k))) {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'when') && !isRecord(rule.when)) {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'role') && typeof rule.role !== 'string') {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'afterCall') && typeof rule.afterCall !== 'string') {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'error') && !isStrictErrorPayload(rule.error)) {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'updates') && !isRecord(rule.updates)) {
+		return false;
+	}
+	if (Object.hasOwn(rule, 'after') && !isRecord(rule.after)) {
+		return false;
+	}
+	return true;
+}
+
+function isStrictEnvelopeShape(value: unknown): value is ResponseEnvelope {
 	if (!isRecord(value)) {
 		return false;
 	}
-	return (
-		Object.hasOwn(value, 'output') ||
-		Object.hasOwn(value, 'error') ||
-		Object.hasOwn(value, 'updates') ||
-		Object.hasOwn(value, 'after') ||
-		Array.isArray(value.sequence) ||
-		Array.isArray(value.rules)
-	);
+	const keys = Object.keys(value);
+	if (keys.length === 0 || keys.some((k) => !ENVELOPE_KEYS.has(k))) {
+		return false;
+	}
+	if (!RESPONSE_ENVELOPE_PRIMARY_KEYS.some((k) => Object.hasOwn(value, k))) {
+		return false;
+	}
+	if (Object.hasOwn(value, 'error') && !isStrictErrorPayload(value.error)) {
+		return false;
+	}
+	if (Object.hasOwn(value, 'updates') && !isRecord(value.updates)) {
+		return false;
+	}
+	if (Object.hasOwn(value, 'after') && !isRecord(value.after)) {
+		return false;
+	}
+	if (Object.hasOwn(value, 'sequence') && !Array.isArray(value.sequence)) {
+		return false;
+	}
+	if (Object.hasOwn(value, 'rules') && (!Array.isArray(value.rules) || !value.rules.every(isStrictResponseRule))) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Checks whether `value` satisfies `declared.output` under Graft's normal output projection
+ * (`checkOutput`), while requiring every specified root key to survive projection so stripped
+ * envelope keys are never mistaken for a valid empty raw body.
+ */
+function matchesRawObjectWithKeys(declared: Capability, value: unknown, keys: string[]): boolean {
+	const checked = checkOutput(declared, value);
+	if (checked.problems.length > 0 || !isRecord(checked.output)) {
+		return false;
+	}
+	return keys.every((k) => Object.hasOwn(checked.output as Record<string, unknown>, k));
+}
+
+/**
+ * Checks whether `payload` is a valid unwrapped envelope payload under `declared.output`
+ * without collapsing a non-empty object down to `{}` during projection (preventing broken
+ * raw `{ output: ... }` fixtures on optional-`output` schemas from silently returning `{}`).
+ */
+function isMeaningfulEnvelopePayload(declared: Capability, payload: unknown): boolean {
+	if (payload === undefined) {
+		return false;
+	}
+	const checked = checkOutput(declared, payload);
+	if (checked.problems.length > 0) {
+		return false;
+	}
+	if (isRecord(payload) && Object.keys(payload).length > 0 && isRecord(checked.output) && Object.keys(checked.output).length === 0) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Distinguishes fixture envelopes (`{ output, updates?, after? }`, `{ error: { code } }`,
+ * `{ sequence }`, `{ rules }`) from schema-valid raw response bodies (e.g. `{ output: "ready" }`
+ * or `{ error: "ready" }`).
+ */
+function isResponseEnvelopeFor(value: unknown, declared: Capability): value is ResponseEnvelope {
+	if (!isStrictEnvelopeShape(value)) {
+		return false;
+	}
+	const keys = Object.keys(value);
+
+	if (keys.length === 1 && keys[0] === 'output') {
+		if (schemaAcceptsProperty(declared.output, 'output')) {
+			if (matchesRawObjectWithKeys(declared, value, keys)) {
+				// If the caller explicitly double-wrapped `{ output: { output: ... } }` and the
+				// declared `output` property does not itself accept a nested `output` key while
+				// `value.output` is a valid payload for `declared.output`, unwrap as an envelope.
+				if (
+					isRecord(value.output) &&
+					Object.hasOwn(value.output, 'output') &&
+					!schemaPropertyAcceptsNestedKey(declared.output, 'output', 'output') &&
+					isMeaningfulEnvelopePayload(declared, value.output)
+				) {
+					return true;
+				}
+				return false;
+			}
+			return isMeaningfulEnvelopePayload(declared, value.output);
+		}
+		// On a free-form `{ type: 'object' }` schema (no `properties` declared), if raw `{ output: inner }`
+		// validates while `inner` does not (e.g. `{ output: 'ready' }`), keep it as a raw body.
+		if (isFreeformObjectSchema(declared.output) && matchesRawObjectWithKeys(declared, value, keys) && !isMeaningfulEnvelopePayload(declared, value.output)) {
+			return false;
+		}
+		return true;
+	}
+
+	if (keys.every((k) => isSchemaDeclaringProperty(declared.output, k))) {
+		return !matchesRawObjectWithKeys(declared, value, keys);
+	}
+
+	if (
+		keys.length === 1 &&
+		keys[0] === 'sequence' &&
+		(schemaAcceptsProperty(declared.output, 'sequence') || isFreeformObjectSchema(declared.output)) &&
+		matchesRawObjectWithKeys(declared, value, keys)
+	) {
+		const seq = value.sequence as unknown[];
+		if (seq.length === 0) {
+			return !schemaAcceptsProperty(declared.output, 'sequence');
+		}
+		return seq.every((step) => isStrictEnvelopeShape(step) || isMeaningfulEnvelopePayload(declared, step));
+	}
+
+	if (
+		keys.length === 1 &&
+		keys[0] === 'rules' &&
+		schemaAcceptsProperty(declared.output, 'rules') &&
+		matchesRawObjectWithKeys(declared, value, keys)
+	) {
+		const rules = value.rules as ResponseRule[];
+		return (
+			rules.length > 0 &&
+			rules.every(
+				(r) =>
+					Object.keys(r).length > 0 &&
+					(Object.hasOwn(r, 'output') ||
+						Object.hasOwn(r, 'error') ||
+						Object.hasOwn(r, 'when') ||
+						Object.hasOwn(r, 'role') ||
+						Object.hasOwn(r, 'afterCall')),
+			)
+		);
+	}
+
+	return true;
 }
 
 /** Collects `name` plus any historical names renamed to `name` via `surface.migrations`. */
@@ -254,7 +514,71 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 		}
 	};
 
-	const readFromCollections = (declared: Capability, user: string, inputObj: Record<string, unknown>): unknown => {
+	const findCollectionEntry = (kind: string): [string, Array<Record<string, unknown>>] | undefined => {
+		const candidates = [kind, `${kind}s`, `${kind}es`, ...(kind.endsWith('y') ? [`${kind.slice(0, -1)}ies`] : [])];
+		for (const candidate of candidates) {
+			if (collections.has(candidate)) {
+				return [candidate, collections.get(candidate)!];
+			}
+		}
+		return undefined;
+	};
+
+	const findCollection = (kind: string): Array<Record<string, unknown>> | undefined => findCollectionEntry(kind)?.[1];
+
+	const resolveTargetCollection = (
+		capabilityName: string,
+		declared: Capability,
+	): [string, Array<Record<string, unknown>>] | undefined => {
+		if (collections.size === 0) {
+			return undefined;
+		}
+		const current = requireSurface();
+		const byCap = new Map<string, Array<Record<string, unknown>>>();
+		for (const alias of aliasesFor(current, 'capability', capabilityName)) {
+			const parts = alias.split(/[./:]/).filter(Boolean);
+			if (parts.length > 0) {
+				const hit = findCollectionEntry(parts[0]!.toLowerCase());
+				if (hit) {
+					byCap.set(hit[0], hit[1]);
+				}
+			}
+		}
+		if (byCap.size === 1) {
+			return [...byCap.entries()][0];
+		}
+
+		const byPath = new Map<string, Array<Record<string, unknown>>>();
+		try {
+			const segments = httpBinding(declared)
+				.path.split('/')
+				.filter((seg) => seg.length > 0 && !seg.startsWith('{'));
+			for (const seg of segments) {
+				const hit = findCollectionEntry(seg.toLowerCase());
+				if (hit) {
+					byPath.set(hit[0], hit[1]);
+				}
+			}
+		} catch {
+			// Ignore if capability has no HTTP binding.
+		}
+		if (byPath.size === 1) {
+			return [...byPath.entries()][0];
+		}
+		if (byCap.size > 1 && byPath.size > 0) {
+			const intersection = [...byCap.entries()].filter(([name]) => byPath.has(name));
+			if (intersection.length === 1) {
+				return intersection[0];
+			}
+		}
+
+		if (collections.size === 1) {
+			return [...collections.entries()][0];
+		}
+		return undefined;
+	};
+
+	const readFromCollections = (capabilityName: string, declared: Capability, user: string, inputObj: Record<string, unknown>): unknown => {
 		const schema = declared.output;
 		if (isRecord(schema) && isRecord(schema.properties)) {
 			for (const [prop, propSchema] of Object.entries(schema.properties)) {
@@ -292,11 +616,19 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			}
 		}
 		if (typeof inputObj.id === 'string') {
-			for (const items of collections.values()) {
-				const found = items.find((item) => item.id === inputObj.id);
-				if (found) {
-					return normalizeRecordForSchema(found, schema);
+			const target = resolveTargetCollection(capabilityName, declared);
+			if (!target) {
+				if (collections.size > 1) {
+					throw new SandboxCallError(
+						'graft_ambiguous_collection',
+						`Ambiguous target collection for "${capabilityName}" across seeded collections (${[...collections.keys()].join(', ')}). Supply an explicit fixtures.responses["${capabilityName}"] entry.`,
+					);
 				}
+				return undefined;
+			}
+			const found = target[1].find((item) => item.id === inputObj.id);
+			if (found) {
+				return normalizeRecordForSchema(found, schema);
 			}
 		}
 		return undefined;
@@ -305,60 +637,50 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 	const writeToCollections = (capabilityName: string, declared: Capability, inputObj: Record<string, unknown>): unknown => {
 		const targetId = typeof inputObj.id === 'string' ? inputObj.id : undefined;
 		const suffix = capabilityName.split(/[./_-]/).pop()?.toLowerCase() ?? '';
-		if (targetId !== undefined) {
-			for (const [colName, items] of collections.entries()) {
-				const idx = items.findIndex((item) => item.id === targetId);
-				if (idx === -1) {
-					continue;
-				}
-				const existing = items[idx]!;
-				if (suffix === 'delete' || suffix === 'remove') {
-					items.splice(idx, 1);
-					collections.set(colName, items);
-					return normalizeRecordForSchema(existing, declared.output);
-				}
-				const updated: Record<string, unknown> = { ...existing };
-				for (const [k, v] of Object.entries(inputObj)) {
-					if (k !== 'id' && isSafeRecordKey(k) && v !== undefined) {
-						updated[k] = cloneJson(v);
-					}
-				}
-				if (!Object.hasOwn(inputObj, 'status')) {
-					const inferred = inferWriteStatus(capabilityName, declared.output);
-					if (inferred !== undefined) {
-						updated.status = inferred;
-					}
-				}
-				items[idx] = updated;
-				return normalizeRecordForSchema(updated, declared.output);
+		const target = resolveTargetCollection(capabilityName, declared);
+		if (!target) {
+			if (collections.size > 1) {
+				throw new SandboxCallError(
+					'graft_ambiguous_collection',
+					`Ambiguous target collection for "${capabilityName}" across seeded collections (${[...collections.keys()].join(', ')}). Supply an explicit fixtures.responses["${capabilityName}"] entry.`,
+				);
 			}
-			throw new SandboxCallError('host_not_found', `No record found with id "${targetId}".`);
+			if (targetId !== undefined) {
+				throw new SandboxCallError('host_not_found', `No record found with id "${targetId}".`);
+			}
+			return null;
+		}
+		const [colName, items] = target;
+		if (targetId !== undefined) {
+			const idx = items.findIndex((item) => item.id === targetId);
+			if (idx === -1) {
+				throw new SandboxCallError('host_not_found', `No record found with id "${targetId}".`);
+			}
+			const existing = items[idx]!;
+			if (suffix === 'delete' || suffix === 'remove') {
+				items.splice(idx, 1);
+				collections.set(colName, items);
+				return normalizeRecordForSchema(existing, declared.output);
+			}
+			const updated: Record<string, unknown> = { ...existing };
+			for (const [k, v] of Object.entries(inputObj)) {
+				if (k !== 'id' && isSafeRecordKey(k) && v !== undefined) {
+					updated[k] = cloneJson(v);
+				}
+			}
+			if (!Object.hasOwn(inputObj, 'status')) {
+				const inferred = inferWriteStatus(capabilityName, declared.output);
+				if (inferred !== undefined) {
+					updated.status = inferred;
+				}
+			}
+			items[idx] = updated;
+			return normalizeRecordForSchema(updated, declared.output);
 		}
 		// Create new record when writing without an explicit id.
-		const firstCol = collections.entries().next().value as [string, Array<Record<string, unknown>>] | undefined;
-		if (firstCol) {
-			const [colName, items] = firstCol;
-			const created: Record<string, unknown> = { id: `${colName.slice(0, 1) || 'r'}${items.length + 1}`, ...cloneJson(inputObj) };
-			items.push(created);
-			return normalizeRecordForSchema(created, declared.output);
-		}
-		return null;
-	};
-
-	const findCollection = (kind: string): Array<Record<string, unknown>> | undefined => {
-		if (collections.has(kind)) {
-			return collections.get(kind);
-		}
-		if (collections.has(`${kind}s`)) {
-			return collections.get(`${kind}s`);
-		}
-		if (collections.has(`${kind}es`)) {
-			return collections.get(`${kind}es`);
-		}
-		if (kind.endsWith('y') && collections.has(`${kind.slice(0, -1)}ies`)) {
-			return collections.get(`${kind.slice(0, -1)}ies`);
-		}
-		return undefined;
+		const created: Record<string, unknown> = { id: `${colName.slice(0, 1) || 'r'}${items.length + 1}`, ...cloneJson(inputObj) };
+		items.push(created);
+		return normalizeRecordForSchema(created, declared.output);
 	};
 
 	return {
@@ -388,17 +710,32 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 						throw new FixtureError('Every entry in fixtures.users must have a non-empty string "as".');
 					}
 					const roleList: string[] = [];
-					if (typeof rawUser.role === 'string' && rawUser.role.trim()) {
+					const hasRole = rawUser.role !== undefined;
+					const hasRoles = rawUser.roles !== undefined;
+					if (hasRole) {
+						if (typeof rawUser.role !== 'string' || !rawUser.role.trim()) {
+							throw new FixtureError(`User "${rawUser.as}" has an invalid role.`);
+						}
 						roleList.push(rawUser.role.trim());
-					} else if (Array.isArray(rawUser.roles)) {
+					}
+					if (hasRoles) {
+						if (!Array.isArray(rawUser.roles)) {
+							throw new FixtureError(`User "${rawUser.as}" must specify roles as an array.`);
+						}
 						for (const r of rawUser.roles) {
 							if (typeof r !== 'string' || !r.trim()) {
 								throw new FixtureError(`User "${rawUser.as}" has an invalid role.`);
 							}
 							roleList.push(r.trim());
 						}
-					} else if (allowedRoles && allowedRoles.size > 0) {
+					}
+					if (!hasRole && !hasRoles && allowedRoles && allowedRoles.size > 0) {
 						throw new FixtureError(`User "${rawUser.as}" must specify a role.`);
+					}
+					if (roleList.length > 1) {
+						throw new FixtureError(
+							`User "${rawUser.as}" specifies multiple roles (${roleList.join(', ')}); browser host viewers have at most one role.`,
+						);
 					}
 					if (allowedRoles) {
 						for (const r of roleList) {
@@ -625,7 +962,7 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 			if (respMatch) {
 				handledByFixture = true;
 				const spec = respMatch.value;
-				if (isResponseEnvelope(spec)) {
+				if (isResponseEnvelopeFor(spec, declared)) {
 					if (Array.isArray(spec.rules)) {
 						const rule = spec.rules.find(
 							(r) =>
@@ -642,10 +979,13 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 						rawOutput = cloneJson(rule.output);
 						pendingUpdates = rule.updates ?? rule.after;
 					} else if (Array.isArray(spec.sequence)) {
+						if (spec.sequence.length === 0) {
+							throw new SandboxCallError('graft_drift', `ContractSandbox fixture sequence for "${capability}" is empty.`);
+						}
 						const idx = sequenceIndex.get(respMatch.key) ?? 0;
-						const step = spec.sequence[Math.min(idx, Math.max(0, spec.sequence.length - 1))];
+						const step = spec.sequence[Math.min(idx, spec.sequence.length - 1)];
 						sequenceIndex.set(respMatch.key, idx + 1);
-						if (isResponseEnvelope(step)) {
+						if (isResponseEnvelopeFor(step, declared)) {
 							if (step.error) {
 								throw new SandboxCallError(step.error.code, step.error.message ?? `Fixture error on "${capability}".`);
 							}
@@ -665,16 +1005,18 @@ export function createContractSandbox(initialSurface?: Surface): ContractSandbox
 					rawOutput = cloneJson(spec);
 				}
 			} else if (declared.kind === 'read') {
-				rawOutput = binding.method === 'HEAD' ? undefined : readFromCollections(declared, user, inputObj);
+				rawOutput = binding.method === 'HEAD' ? undefined : readFromCollections(capability, declared, user, inputObj);
 			} else {
 				rawOutput = writeToCollections(capability, declared, inputObj);
 			}
 
 			let checked: { output: unknown; problems: string[] };
-			if (binding.method === 'HEAD' && rawOutput === undefined) {
+			if (binding.method === 'HEAD') {
 				checked = checkEmptyOutput(declared);
 			} else if (!handledByFixture && rawOutput === undefined) {
 				checked = checkEmptyOutput(declared);
+			} else if (rawOutput === undefined) {
+				throw new SandboxCallError('graft_drift', `ContractSandbox fixture for "${capability}" did not produce an output value.`);
 			} else {
 				checked = checkOutput(declared, rawOutput);
 			}

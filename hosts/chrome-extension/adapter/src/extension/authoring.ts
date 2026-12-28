@@ -8,6 +8,7 @@ import {
 	type CompileEvent,
 	type CustomizationBundle,
 	type ModelClient,
+	type Spec,
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
@@ -528,6 +529,116 @@ export interface CompileInBrowserResult {
 	problems: string[];
 }
 
+function failedBoundsVerification(build: Build, surface: Surface, error: unknown): Verification {
+	const message = error instanceof Error ? error.message : String(error);
+	return {
+		passed: false,
+		spec: { id: build.spec.id, hash: build.spec.hash },
+		surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash ?? build.surface.hash },
+		results: [{ criterion: 'build-bounds', check: 0, passed: false, failures: [message] }],
+		unchecked: [],
+		verifiedAt: new Date().toISOString(),
+	};
+}
+
+/** Follows declared rename migrations in `surface.migrations` (including multi-hop chains) with cycle protection. */
+function resolveRenameChain(symbol: string, migrations: Surface['migrations'], kind: 'slot' | 'scope'): string {
+	let current = symbol;
+	const visited = new Set<string>([current]);
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const migration of migrations ?? []) {
+			if (migration.op === 'rename' && migration.kind === kind && migration.from === current && !visited.has(migration.to)) {
+				visited.add(migration.to);
+				current = migration.to;
+				changed = true;
+				break;
+			}
+		}
+	}
+	return current;
+}
+
+/**
+ * Validates `source` against `surface`, falling back to declared slot/scope rename migrations
+ * on `surface` when the installed spec still names a pre-migration slot or scope.
+ * Preserves the original spec manifest/identity (`originalSpec`) alongside the target-mapped `compileSpec`.
+ */
+function validateBrowserSpecForSurface(
+	source: string,
+	surface: Surface,
+): { ok: true; originalSpec: Spec; targetSpec: Spec } | { ok: false; problems: string[] } {
+	const direct = validateSpec(source, { surface });
+	if (direct.ok && direct.spec) {
+		return { ok: true, originalSpec: direct.spec, targetSpec: direct.spec };
+	}
+	const base = validateSpec(source);
+	if (!base.ok || !base.spec || !surface.migrations?.length) {
+		return {
+			ok: false,
+			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	const originalSpec = base.spec;
+	const originalSlot = originalSpec.manifest.mount.slot;
+	const migratedSlot = Object.hasOwn(surface.slots, originalSlot)
+		? originalSlot
+		: resolveRenameChain(originalSlot, surface.migrations, 'slot');
+
+	const migratedPermissions: string[] = [];
+	const aliasedScopes: Record<string, Surface['scopes'][string]> = {};
+	let anyScopeMigrated = false;
+	for (const scope of originalSpec.manifest.permissions) {
+		if (Object.hasOwn(surface.scopes, scope)) {
+			migratedPermissions.push(scope);
+			continue;
+		}
+		const targetScope = resolveRenameChain(scope, surface.migrations, 'scope');
+		if (targetScope !== scope && Object.hasOwn(surface.scopes, targetScope)) {
+			aliasedScopes[scope] = surface.scopes[targetScope]!;
+			migratedPermissions.push(targetScope);
+			anyScopeMigrated = true;
+		} else {
+			migratedPermissions.push(scope);
+		}
+	}
+
+	const slotMigrated = migratedSlot !== originalSlot && Object.hasOwn(surface.slots, migratedSlot);
+	if (!slotMigrated && !anyScopeMigrated) {
+		return {
+			ok: false,
+			problems: direct.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	// Validate the original spec against a compatibility view of `surface` where each renamed
+	// symbol points to its target definition so slot options, audience, host, and other scopes stay checked.
+	const validationSurface: Surface = {
+		...surface,
+		slots: slotMigrated ? { ...surface.slots, [originalSlot]: surface.slots[migratedSlot]! } : surface.slots,
+		scopes: anyScopeMigrated ? { ...surface.scopes, ...aliasedScopes } : surface.scopes,
+	};
+	const migratedValidation = validateSpec(source, { surface: validationSurface });
+	if (!migratedValidation.ok || !migratedValidation.spec) {
+		return {
+			ok: false,
+			problems: migratedValidation.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
+		};
+	}
+
+	const targetSpec: Spec = {
+		...migratedValidation.spec,
+		manifest: {
+			...migratedValidation.spec.manifest,
+			mount: slotMigrated ? { ...migratedValidation.spec.manifest.mount, slot: migratedSlot } : migratedValidation.spec.manifest.mount,
+			permissions: anyScopeMigrated ? [...new Set(migratedPermissions)] : migratedValidation.spec.manifest.permissions,
+		},
+	};
+	return { ok: true, originalSpec, targetSpec };
+}
+
 /** Compiles a `host: chrome` spec and verifies it in the in-memory Chrome sandbox. */
 export async function compileAndVerifyChromeSpec(options: {
 	source: string;
@@ -579,10 +690,16 @@ export async function compileAndVerifyChromeSpec(options: {
 		},
 		verify: async (build) => {
 			if (untrusted) {
-				if (build.mount?.slot !== 'side-panel') {
-					throw new Error('Site-offered builds must mount in the side-panel slot.');
+				try {
+					if (build.mount?.slot !== 'side-panel') {
+						throw new Error('Site-offered builds must mount in the side-panel slot.');
+					}
+					checkSiteBuildBounds(build);
+				} catch (error) {
+					const failed = failedBoundsVerification(build, surface, error);
+					lastVerification = failed;
+					return failed;
 				}
-				checkSiteBuildBounds(build);
 			}
 			const [verification] = await verifyInChrome([{ build, spec, surface }]);
 			lastVerification = verification!;
@@ -619,14 +736,11 @@ export async function compileAndVerifyBrowserSpec(options: {
 	onEvent?: (event: CompileEvent) => void;
 }): Promise<CompileInBrowserResult> {
 	const { source, surface, model, untrusted, checks, previous, onEvent } = options;
-	const validation = validateSpec(source, { surface });
-	if (!validation.ok || !validation.spec) {
-		return {
-			ok: false,
-			problems: validation.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message),
-		};
+	const validated = validateBrowserSpecForSurface(source, surface);
+	if (!validated.ok) {
+		return { ok: false, problems: validated.problems };
 	}
-	const spec = validation.spec;
+	const { originalSpec, targetSpec: spec } = validated;
 	const specHash = await hashSpec(source);
 	const problems: string[] = [];
 	let lastVerification: Verification | undefined;
@@ -657,12 +771,18 @@ export async function compileAndVerifyBrowserSpec(options: {
 		},
 		verify: async (build) => {
 			if (untrusted) {
-				const slot = build.mount?.slot;
-				const declaredSlot = typeof slot === 'string' && Object.hasOwn(surface.slots, slot) ? surface.slots[slot] : undefined;
-				if (!declaredSlot || declaredSlot.kind !== 'extension') {
-					throw new Error('App-surface builds must mount in a declared extension slot.');
+				try {
+					const slot = build.mount?.slot;
+					const declaredSlot = typeof slot === 'string' && Object.hasOwn(surface.slots, slot) ? surface.slots[slot] : undefined;
+					if (!declaredSlot || declaredSlot.kind !== 'extension') {
+						throw new Error('App-surface builds must mount in a declared extension slot.');
+					}
+					checkSiteBuildBounds(build);
+				} catch (error) {
+					const failed = failedBoundsVerification(build, surface, error);
+					lastVerification = failed;
+					return failed;
 				}
-				checkSiteBuildBounds(build);
 			}
 			const [verification] = await verifyInContractSandbox([{ build, spec, surface }]);
 			lastVerification = verification!;
@@ -684,6 +804,6 @@ export async function compileAndVerifyBrowserSpec(options: {
 		};
 	}
 
-	const bundle = await createBundle(source, spec, [{ build: result.build, verification: lastVerification }]);
+	const bundle = await createBundle(source, originalSpec, [{ build: result.build, verification: lastVerification }]);
 	return { ok: true, bundle, verification: lastVerification, problems: [] };
 }

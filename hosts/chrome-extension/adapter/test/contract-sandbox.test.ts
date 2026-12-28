@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	extractRefs,
+	FixtureError,
 	hashSpec,
 	hashSurface,
 	upgradeBuild,
@@ -193,22 +194,528 @@ describe('ContractSandbox zero-network verification and v1 -> v2 migration survi
 		await expect(sandbox.call('alice', 'issues.list', { board: 'core' })).rejects.toMatchObject({ code: 'graft_drift' });
 	});
 
-	it('strips undefined input properties before schema validation and unions scopes across multi-role users', async () => {
+	it('strips undefined input properties before schema validation and rejects multi-role browser fixtures (Finding 12)', async () => {
 		const surface = await makeSurface(1);
 		const sandbox = createContractSandbox();
 		await sandbox.prepare!(surface);
+
+		// Multi-role users are rejected so fixtures cannot union scopes across roles unavailable to single-role live viewerRole().
+		await expect(
+			sandbox.seed({
+				users: [{ as: 'combo', roles: ['viewer', 'maintainer'] }],
+			}),
+		).rejects.toBeInstanceOf(FixtureError);
+
+		await expect(
+			sandbox.seed({
+				users: [{ as: 'both', role: 'viewer', roles: ['maintainer'] }],
+			}),
+		).rejects.toBeInstanceOf(FixtureError);
+
+		// Single-role user still strips undefined input properties before schema validation.
 		await sandbox.seed({
-			users: [{ as: 'combo', roles: ['viewer', 'maintainer'] }],
+			users: [{ as: 'alice', role: 'maintainer' }],
 			issues: [{ id: 'i1', board: 'core', title: 'Landing bug', priority: 'high', status: 'open' }],
 		});
-
-		expect(await sandbox.scopes('combo', ['issues:read', 'issues:write'])).toEqual({
+		expect(await sandbox.scopes('alice', ['issues:read', 'issues:write'])).toEqual({
 			'issues:read': true,
 			'issues:write': true,
 		});
-		const listed = (await sandbox.call('combo', 'issues.list', { board: undefined, status: 'open' })) as { issues: Array<{ title: string }> };
+		const listed = (await sandbox.call('alice', 'issues.list', { board: undefined, status: 'open' })) as { issues: Array<{ title: string }> };
 		expect(listed.issues.map((i) => i.title)).toEqual(['Landing bug']);
-		await expect(sandbox.call('combo', 'issues.close', { id: 'i1' })).resolves.toMatchObject({ id: 'i1', status: 'closed' });
+		await expect(sandbox.call('alice', 'issues.close', { id: 'i1' })).resolves.toMatchObject({ id: 'i1', status: 'closed' });
+	});
+
+	it('distinguishes schema-valid raw { output } and { error } bodies from fixture envelopes (Finding 13)', async () => {
+		const base = await makeSurface(1);
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'status.output': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { output: { type: 'string' } },
+						required: ['output'],
+						additionalProperties: false,
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/status-output' },
+				},
+				'status.error': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { error: { type: 'string' } },
+						required: ['error'],
+						additionalProperties: false,
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/status-error' },
+				},
+				'status.fail': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { error: { type: 'string' } },
+						required: ['error'],
+						additionalProperties: false,
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/status-fail' },
+				},
+				'status.wrapped': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: { output: { type: 'string' } },
+						required: ['output'],
+						additionalProperties: false,
+					},
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/status-wrapped' },
+				},
+			},
+		};
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'status.output': { output: 'ready' },
+				'status.error': { error: 'ready' },
+				'status.fail': { error: { code: 'host_error', message: 'simulated failure' } },
+				'status.wrapped': { output: { output: 'wrapped-ready' } },
+			},
+		});
+
+		expect(await sandbox.call('alice', 'status.output', {})).toEqual({ output: 'ready' });
+		expect(await sandbox.call('alice', 'status.error', {})).toEqual({ error: 'ready' });
+		expect(await sandbox.call('alice', 'status.wrapped', {})).toEqual({ output: 'wrapped-ready' });
+		await expect(sandbox.call('alice', 'status.fail', {})).rejects.toMatchObject({ code: 'host_error', message: 'simulated failure' });
+	});
+
+	it('preserves optional object output properties and free-form additionalProperties raw bodies while unwrapping envelopes (Defect F)', async () => {
+		const base = await makeSurface(1);
+		const optionalOutputObjSchema = {
+			type: 'object',
+			properties: {
+				output: {
+					type: 'object',
+					properties: { status: { type: 'string' } },
+					required: ['status'],
+				},
+			},
+			additionalProperties: false,
+		};
+		const optionalOutputOpenSchema = {
+			type: 'object',
+			properties: {
+				output: {
+					type: 'object',
+					properties: { status: { type: 'string' } },
+				},
+			},
+		};
+		const stringMapSchema = {
+			type: 'object',
+			additionalProperties: { type: 'string' },
+		};
+		const normalOptionalSchema = {
+			type: 'object',
+			properties: { ok: { type: 'boolean' } },
+		};
+
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'raw.optObj': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: optionalOutputObjSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-opt-obj' },
+				},
+				'raw.optObjWrapped': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: optionalOutputObjSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-opt-obj-wrapped' },
+				},
+				'raw.optObjOpenSeq': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: optionalOutputOpenSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-opt-obj-open-seq' },
+				},
+				'raw.mapOutput': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: stringMapSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-map-output' },
+				},
+				'raw.mapError': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: stringMapSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-map-error' },
+				},
+				'raw.mapEnvelope': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: stringMapSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-map-envelope' },
+				},
+				'raw.mapErrEnvelope': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: stringMapSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/raw-map-err-envelope' },
+				},
+				'normal.optOk': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: normalOptionalSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/normal-opt-ok' },
+				},
+				'normal.optBadEnvelope': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: normalOptionalSchema,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/normal-opt-bad' },
+				},
+			},
+		};
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'raw.optObj': { output: { status: 'ready' } },
+				'raw.optObjWrapped': { output: { output: { status: 'ready' } } },
+				'raw.optObjOpenSeq': {
+					sequence: [
+						{ output: { status: 'step1' } },
+						{ output: { output: { status: 'step2' } } },
+					],
+				},
+				'raw.mapOutput': { output: 'ready' },
+				'raw.mapError': { error: 'ready' },
+				'raw.mapEnvelope': { output: { a: '1' } },
+				'raw.mapErrEnvelope': { error: { code: 'host_error', message: 'map failed' } },
+				'normal.optOk': { output: { ok: true } },
+				'normal.optBadEnvelope': { output: 'not-an-object' },
+			},
+		});
+
+		// Bug 13A: raw optional object `output` is preserved (NOT stripped to `{}`), while explicit envelope unwraps cleanly.
+		expect(await sandbox.call('alice', 'raw.optObj', {})).toEqual({ output: { status: 'ready' } });
+		expect(await sandbox.call('alice', 'raw.optObjWrapped', {})).toEqual({ output: { status: 'ready' } });
+		expect(await sandbox.call('alice', 'raw.optObjOpenSeq', {})).toEqual({ output: { status: 'step1' } });
+		expect(await sandbox.call('alice', 'raw.optObjOpenSeq', {})).toEqual({ output: { status: 'step2' } });
+
+		// Bug 13B: `additionalProperties: { type: 'string' }` treats raw `{ output: 'ready' }` / `{ error: 'ready' }` as raw bodies,
+		// while `{ output: { a: '1' } }` and `{ error: { code, message } }` unwrap as envelopes.
+		expect(await sandbox.call('alice', 'raw.mapOutput', {})).toEqual({ output: 'ready' });
+		expect(await sandbox.call('alice', 'raw.mapError', {})).toEqual({ error: 'ready' });
+		expect(await sandbox.call('alice', 'raw.mapEnvelope', {})).toEqual({ a: '1' });
+		await expect(sandbox.call('alice', 'raw.mapErrEnvelope', {})).rejects.toMatchObject({ code: 'host_error', message: 'map failed' });
+
+		// Normal optional-property schemas (not declaring `output`) still unwrap `{ output: { ok: true } }` as an envelope
+		// and reject invalid unwrapped payloads with graft_drift.
+		expect(await sandbox.call('alice', 'normal.optOk', {})).toEqual({ ok: true });
+		await expect(sandbox.call('alice', 'normal.optBadEnvelope', {})).rejects.toMatchObject({ code: 'graft_drift' });
+	});
+
+	it('maintains projection parity, avoids uncaught crashes on output-less envelopes, and handles edge-case raw bodies (Defect F bugs F-1, F-2, F-3)', async () => {
+		const base = await makeSurface(1);
+		const optObjStrictSchema = {
+			type: 'object',
+			properties: {
+				output: {
+					type: 'object',
+					properties: { status: { type: 'string' } },
+					required: ['status'],
+					additionalProperties: false,
+				},
+			},
+			additionalProperties: false,
+		};
+		const reqObjStrictSchema = {
+			...optObjStrictSchema,
+			required: ['output'],
+		};
+		const reqErrStrictSchema = {
+			type: 'object',
+			properties: {
+				error: {
+					type: 'object',
+					properties: { code: { type: 'string' } },
+					required: ['code'],
+					additionalProperties: false,
+				},
+			},
+			required: ['error'],
+			additionalProperties: false,
+		};
+		const optStrOutputSchema = {
+			type: 'object',
+			properties: { output: { type: 'string' } },
+			additionalProperties: false,
+		};
+		const freeformSchema = { type: 'object' };
+		const objectMapSchema = {
+			type: 'object',
+			additionalProperties: {
+				type: 'object',
+				properties: { a: { type: 'string' } },
+				required: ['a'],
+			},
+		};
+		const stringArrayMapSchema = {
+			type: 'object',
+			additionalProperties: { type: 'array', items: { type: 'string' } },
+		};
+		const patternNestedOutputSchema = {
+			type: 'object',
+			patternProperties: {
+				'^out': {
+					type: 'object',
+					properties: { output: { type: ['object', 'string'] } },
+				},
+			},
+		};
+
+		const readCap = (path: string, output: Record<string, unknown>) => ({
+			kind: 'read' as const,
+			input: { type: 'object', additionalProperties: false },
+			output,
+			scopes: ['issues:read'],
+			binding: { method: 'GET' as const, path },
+		});
+
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				// Bug F-1
+				'f1.optDirect': readCap('/api/f1-opt-direct', optObjStrictSchema),
+				'f1.optSeq': readCap('/api/f1-opt-seq', optObjStrictSchema),
+				'f1.reqObj': readCap('/api/f1-req-obj', reqObjStrictSchema),
+				'f1.reqErr': readCap('/api/f1-req-err', reqErrStrictSchema),
+				'f1.reqErrMsg': readCap('/api/f1-req-err-msg', reqErrStrictSchema),
+				// Bug F-2
+				'f2.freeUpdates': readCap('/api/f2-free-updates', freeformSchema),
+				'f2.freeAfter': readCap('/api/f2-free-after', freeformSchema),
+				'f2.mapUpdates': readCap('/api/f2-map-updates', objectMapSchema),
+				'f2.mapAfter': readCap('/api/f2-map-after', objectMapSchema),
+				'f2.emptySeqFree': readCap('/api/f2-empty-seq-free', freeformSchema),
+				'f2.emptySeqStrict': readCap('/api/f2-empty-seq-strict', reqObjStrictSchema),
+				'f2.outputlessRule': readCap('/api/f2-outputless-rule', freeformSchema),
+				'f2.envelopeUpdates': readCap('/api/f2-envelope-updates', freeformSchema),
+				'f2.updatedTarget': readCap('/api/f2-updated-target', freeformSchema),
+				// Bug F-3
+				'f3.brokenOptStatus': readCap('/api/f3-broken-opt-status', optObjStrictSchema),
+				'f3.brokenOptWrong': readCap('/api/f3-broken-opt-wrong', optObjStrictSchema),
+				'f3.brokenOptStrObj': readCap('/api/f3-broken-opt-str-obj', optStrOutputSchema),
+				'f3.brokenOptStrNum': readCap('/api/f3-broken-opt-str-num', optStrOutputSchema),
+				'f3.explicitEmptyEnv': readCap('/api/f3-explicit-empty-env', optObjStrictSchema),
+				'f3.seqRawMap': readCap('/api/f3-seq-raw-map', stringArrayMapSchema),
+				'f3.seqEnvMap': readCap('/api/f3-seq-env-map', stringArrayMapSchema),
+				'f3.patternNested': readCap('/api/f3-pattern-nested', patternNestedOutputSchema),
+			},
+		};
+
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				// Bug F-1: extra undeclared fields inside nested `output`/`error` with additionalProperties: false
+				'f1.optDirect': { output: { status: 'ready', secret_extra: 'drop' } },
+				'f1.optSeq': {
+					sequence: [
+						{ output: { status: 'step1', secret_extra: 'drop' } },
+						{ output: { output: { status: 'step2', secret_extra: 'drop' } } },
+					],
+				},
+				'f1.reqObj': { output: { status: 'ready', secret_extra: 'drop' } },
+				'f1.reqErr': { error: { code: 'E1', secret_extra: 'drop' } },
+				'f1.reqErrMsg': { error: { code: 'E1', message: 'drop' } },
+				// Bug F-2: `{ updates }` / `{ after }` alone are raw bodies; empty sequence / output-less rule throw graft_drift
+				'f2.freeUpdates': { updates: { a: 1 } },
+				'f2.freeAfter': { after: { a: 1 } },
+				'f2.mapUpdates': { updates: { a: '1' } },
+				'f2.mapAfter': { after: { a: '1' } },
+				'f2.emptySeqFree': { sequence: [] },
+				'f2.emptySeqStrict': { sequence: [] },
+				'f2.outputlessRule': { rules: [{ updates: { 'f2.updatedTarget': { ok: true } } }] },
+				'f2.envelopeUpdates': { output: { a: 1 }, updates: { 'f2.updatedTarget': { updated: true } } },
+				'f2.updatedTarget': { updated: false },
+				// Bug F-3: broken raw optional output fails with graft_drift; array map raw `{ sequence }`; patternProperties nested output
+				'f3.brokenOptStatus': { output: { status: 123 } },
+				'f3.brokenOptWrong': { output: { wrong: 1 } },
+				'f3.brokenOptStrObj': { output: { wrong: 1 } },
+				'f3.brokenOptStrNum': { output: 123 },
+				'f3.explicitEmptyEnv': { output: {} },
+				'f3.seqRawMap': { sequence: ['a', 'b'] },
+				'f3.seqEnvMap': { sequence: [{ k1: ['a'] }, { k2: ['b'] }] },
+				'f3.patternNested': { output: { output: { a: 1 } } },
+			},
+		});
+
+		// Bug F-1 assertions
+		expect(await sandbox.call('alice', 'f1.optDirect', {})).toEqual({ output: { status: 'ready' } });
+		expect(await sandbox.call('alice', 'f1.optSeq', {})).toEqual({ output: { status: 'step1' } });
+		expect(await sandbox.call('alice', 'f1.optSeq', {})).toEqual({ output: { status: 'step2' } });
+		expect(await sandbox.call('alice', 'f1.reqObj', {})).toEqual({ output: { status: 'ready' } });
+		expect(await sandbox.call('alice', 'f1.reqErr', {})).toEqual({ error: { code: 'E1' } });
+		expect(await sandbox.call('alice', 'f1.reqErrMsg', {})).toEqual({ error: { code: 'E1' } });
+
+		// Bug F-2 assertions
+		expect(await sandbox.call('alice', 'f2.freeUpdates', {})).toEqual({ updates: { a: 1 } });
+		expect(await sandbox.call('alice', 'f2.freeAfter', {})).toEqual({ after: { a: 1 } });
+		expect(await sandbox.call('alice', 'f2.mapUpdates', {})).toEqual({ updates: { a: '1' } });
+		expect(await sandbox.call('alice', 'f2.mapAfter', {})).toEqual({ after: { a: '1' } });
+		await expect(sandbox.call('alice', 'f2.emptySeqFree', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(sandbox.call('alice', 'f2.emptySeqStrict', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(sandbox.call('alice', 'f2.outputlessRule', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		expect(await sandbox.call('alice', 'f2.envelopeUpdates', {})).toEqual({ a: 1 });
+		expect(await sandbox.call('alice', 'f2.updatedTarget', {})).toEqual({ updated: true });
+
+		// Bug F-3 assertions
+		await expect(sandbox.call('alice', 'f3.brokenOptStatus', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(sandbox.call('alice', 'f3.brokenOptWrong', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(sandbox.call('alice', 'f3.brokenOptStrObj', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		await expect(sandbox.call('alice', 'f3.brokenOptStrNum', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		expect(await sandbox.call('alice', 'f3.explicitEmptyEnv', {})).toEqual({});
+		expect(await sandbox.call('alice', 'f3.seqRawMap', {})).toEqual({ sequence: ['a', 'b'] });
+		expect(await sandbox.call('alice', 'f3.seqEnvMap', {})).toEqual({ k1: ['a'] });
+		expect(await sandbox.call('alice', 'f3.seqEnvMap', {})).toEqual({ k2: ['b'] });
+		expect(await sandbox.call('alice', 'f3.patternNested', {})).toEqual({ output: { output: { a: 1 } } });
+	});
+
+	it('resolves target collection explicitly independent of fixture key order and rejects ambiguous routing (Finding 14)', async () => {
+		const base = await makeSurface(1);
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'issues.get': {
+					kind: 'read',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:read'],
+					binding: { method: 'GET', path: '/api/issues/{id}' },
+				},
+				'issues.create': {
+					kind: 'write',
+					input: {
+						type: 'object',
+						properties: {
+							board: { type: 'string' },
+							title: { type: 'string' },
+							priority: { type: 'string' },
+							status: { type: 'string' },
+						},
+						required: ['board', 'title', 'priority', 'status'],
+						additionalProperties: false,
+					},
+					output: ISSUE_SCHEMA,
+					scopes: ['issues:write'],
+					binding: { method: 'POST', path: '/api/issues', body: ['board', 'title', 'priority', 'status'] },
+				},
+				'generic.touch': {
+					kind: 'write',
+					input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+					output: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+					scopes: ['issues:write'],
+					binding: { method: 'POST', path: '/api/touch/{id}' },
+				},
+			},
+		};
+
+		// Test BOTH fixture key orders: boards before issues AND issues before boards.
+		for (const boardsFirst of [true, false]) {
+			const sandbox = createContractSandbox();
+			await sandbox.prepare!(surface);
+			const fixtures: Record<string, unknown> = { users: [{ as: 'alice', role: 'maintainer' }] };
+			if (boardsFirst) {
+				fixtures.boards = [{ id: '1', name: 'Core', status: 'open' }];
+				fixtures.issues = [{ id: '1', board: 'core', title: 'Fix bug', priority: 'high', status: 'open' }];
+			} else {
+				fixtures.issues = [{ id: '1', board: 'core', title: 'Fix bug', priority: 'high', status: 'open' }];
+				fixtures.boards = [{ id: '1', name: 'Core', status: 'open' }];
+			}
+			await sandbox.seed(fixtures);
+
+			// Single-record read targets issues, not boards.
+			expect(await sandbox.call('alice', 'issues.get', { id: '1' })).toMatchObject({ id: '1', title: 'Fix bug', status: 'open' });
+
+			// Single-record mutation closes the issue and leaves the board untouched.
+			expect(await sandbox.call('alice', 'issues.close', { id: '1' })).toMatchObject({ id: '1', title: 'Fix bug', status: 'closed' });
+			expect(await sandbox.assert('issue', { id: '1', status: 'closed' })).toMatchObject({ ok: true });
+			expect(await sandbox.assert('board', { id: '1', status: 'open' })).toMatchObject({ ok: true });
+
+			// Create targets issues, not boards.
+			expect(await sandbox.call('alice', 'issues.create', { board: 'core', title: 'New issue', priority: 'low', status: 'open' })).toMatchObject({
+				title: 'New issue',
+			});
+			expect(await sandbox.assert('issue', { title: 'New issue', status: 'open' })).toMatchObject({ ok: true });
+
+			// Ambiguous capability matching neither collection fails explicitly instead of picking by key order.
+			await expect(sandbox.call('alice', 'generic.touch', { id: '1' })).rejects.toMatchObject({ code: 'graft_ambiguous_collection' });
+		}
+	});
+
+	it('applies empty-output validation to every HEAD response even when a fixture supplies a body (Finding 15)', async () => {
+		const base = await makeSurface(1);
+		const surface: Surface = {
+			...base,
+			capabilities: {
+				...base.capabilities,
+				'health.headNonEmpty': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+					scopes: ['issues:read'],
+					binding: { method: 'HEAD', path: '/api/health' },
+				},
+				'health.headNull': {
+					kind: 'read',
+					input: { type: 'object', additionalProperties: false },
+					output: { type: 'null' },
+					scopes: ['issues:read'],
+					binding: { method: 'HEAD', path: '/api/health' },
+				},
+			},
+		};
+		const sandbox = createContractSandbox();
+		await sandbox.prepare!(surface);
+		await sandbox.seed({
+			users: [{ as: 'alice', role: 'maintainer' }],
+			responses: {
+				'health.headNonEmpty': { ok: true },
+				'health.headNull': { ignored: 'body' },
+			},
+		});
+
+		await expect(sandbox.call('alice', 'health.headNonEmpty', {})).rejects.toMatchObject({ code: 'graft_drift' });
+		expect(await sandbox.call('alice', 'health.headNull', {})).toBeNull();
 	});
 
 	it('verifies a full A2UI build offline and migrates v1 -> v2 with unchanged frozen checks via upgradeBuild()', async () => {

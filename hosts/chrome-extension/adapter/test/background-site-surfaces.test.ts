@@ -1,7 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Surface } from '@swissspidy/graft-core';
+import { createBundle, extractRefs, hashSpec, validateSpec, type Build, type Surface } from '@swissspidy/graft-core';
+import { PROTOCOL } from '@swissspidy/graft-a2ui';
+import { browserA2UIFormat } from '../src/host/a2ui.ts';
+import { verifyInContractSandbox } from '../src/host/contract-sandbox.ts';
 import { computeIntegrity, type RawOfferLink } from '../src/host/offers.ts';
 import { DEFAULT_LOCKED_AREAS, siteContentScriptId } from '../src/host/site-surfaces.ts';
 import { startSiteSurfaceServer, type SiteSurfaceServer } from '../../fixtures/site-surface/server.ts';
@@ -25,6 +29,9 @@ async function createBackgroundHarness(options: {
 	permittedOrigins?: Set<string>;
 	realFetchOrigins?: string[];
 	files?: Record<string, string | Uint8Array>;
+	onLocalSet?: (items: Record<string, unknown>) => void;
+	onTabSendMessage?: (tabId: number, message: unknown) => Promise<void> | void;
+	onFetch?: (url: string, init?: RequestInit) => Promise<Response> | undefined;
 }) {
 	vi.resetModules();
 
@@ -36,10 +43,12 @@ async function createBackgroundHarness(options: {
 	const registeredScripts = new Map<string, chrome.scripting.RegisteredContentScript>();
 	const permRemovedListeners: Array<() => void> = [];
 	const storageChangedListeners: Array<(changes: Record<string, unknown>, area: string) => void> = [];
+	const tabUpdatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }, tab: TabStub) => void> = [];
 	const permitted = options.permittedOrigins ?? new Set<string>(['http://127.0.0.1/*']);
 	const realFetch = globalThis.fetch.bind(globalThis);
 	const files = options.files ?? {};
 	const tabMessages: Array<{ tabId: number; message: unknown }> = [];
+	const executedScriptFiles: Array<{ tabId: number; files: string[] }> = [];
 
 	const fakeBrowser = {
 		runtime: {
@@ -59,6 +68,7 @@ async function createBackgroundHarness(options: {
 					return structuredClone(localData);
 				}),
 				set: vi.fn(async (items: Record<string, unknown>) => {
+					options.onLocalSet?.(items);
 					for (const [k, v] of Object.entries(items)) {
 						localData[k] = structuredClone(v);
 					}
@@ -110,7 +120,10 @@ async function createBackgroundHarness(options: {
 			executeScript: vi.fn(async (opts: { target: { tabId: number }; func?: (...args: unknown[]) => unknown; args?: unknown[]; files?: string[] }) => {
 				const tab = options.tabs.find((t) => t.id === opts.target.tabId);
 				if (!tab) throw new Error('No tab');
-				if (opts.files) return [{ result: null }];
+				if (opts.files) {
+					executedScriptFiles.push({ tabId: opts.target.tabId, files: [...opts.files] });
+					return [{ result: null }];
+				}
 				if (opts.func?.name === 'collectOfferLinks') {
 					return [{ documentId: `doc-${tab.id}`, result: { origin: new URL(tab.url).origin, href: tab.url, links: tab.links ?? [] } }];
 				}
@@ -147,12 +160,20 @@ async function createBackgroundHarness(options: {
 				return { ...found };
 			}),
 			query: vi.fn(async () => options.tabs.map((t) => ({ ...t }))),
+			create: vi.fn(async () => ({ id: 999 })),
 			sendMessage: vi.fn(async (tabId: number, message: unknown) => {
 				tabMessages.push({ tabId, message });
+				if (options.onTabSendMessage) {
+					await options.onTabSendMessage(tabId, message);
+				}
 				return undefined;
 			}),
 			onCreated: { addListener: vi.fn() },
-			onUpdated: { addListener: vi.fn() },
+			onUpdated: {
+				addListener: vi.fn((fn: (tabId: number, changeInfo: { url?: string; status?: string }, tab: TabStub) => void) =>
+					tabUpdatedListeners.push(fn),
+				),
+			},
 		},
 		alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => undefined), onAlarm: { addListener: vi.fn() } },
 		sidePanel: { open: vi.fn(), setPanelBehavior: vi.fn() },
@@ -166,6 +187,12 @@ async function createBackgroundHarness(options: {
 		}
 		if (url === `chrome-extension://${EXT_ID}/graft/customizations.json`) {
 			return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+		}
+		if (options.onFetch) {
+			const custom = options.onFetch(url, init);
+			if (custom !== undefined) {
+				return custom;
+			}
 		}
 		if (Object.hasOwn(files, url)) {
 			const body = files[url]!;
@@ -199,11 +226,15 @@ async function createBackgroundHarness(options: {
 		managedData,
 		registeredScripts,
 		tabMessages,
+		executedScriptFiles,
 		triggerPermissionRemoved: () => {
 			for (const fn of permRemovedListeners) fn();
 		},
 		emitManagedChanged: (changes: Record<string, unknown> = {}) => {
 			for (const fn of storageChangedListeners) fn(changes, 'managed');
+		},
+		emitTabUpdated: (tabId: number, changeInfo: { url?: string; status?: string }, tab: TabStub) => {
+			for (const fn of tabUpdatedListeners) fn(tabId, changeInfo, tab);
 		},
 		panelSender: (incognito = false) => ({ id: EXT_ID, url: `chrome-extension://${EXT_ID}/sidepanel.html`, frameId: 0, tab: { id: 99, incognito, windowId: 1 } }),
 		optionsSender: () => ({ id: EXT_ID, url: `chrome-extension://${EXT_ID}/options.html`, frameId: 0 }),
@@ -344,11 +375,13 @@ describe('background site-declared app surfaces lifecycle (ADR 0024)', () => {
 		const mounts = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{
 			id: string;
 			slot: string;
+			buildHash?: string;
 			anchor: { locked?: string[] };
 		}>;
 		expect(mounts).toHaveLength(1);
 		expect(mounts[0]!.id).toBe(appId);
 		expect(mounts[0]!.slot).toBe('board.sidebar');
+		expect(mounts[0]!.buildHash).toBe(entry.buildHash);
 		expect(mounts[0]!.anchor.locked).toEqual(expect.arrayContaining(['.payment-form', ...DEFAULT_LOCKED_AREAS]));
 
 		// Different port on 127.0.0.1 does NOT receive IssueDesk's customization (port-exact routing!).
@@ -557,17 +590,21 @@ describe('background site-declared app surfaces lifecycle (ADR 0024)', () => {
 		});
 
 		// Enable managed enterprise policy `disableSiteOffers: true`.
+		// The managed-storage listener automatically reconciles dynamic scripts AND notifies tabs (Finding 4).
+		h.tabMessages.length = 0;
 		h.managedData.disableSiteOffers = true;
 		h.emitManagedChanged({ disableSiteOffers: { newValue: true } });
-		h.tabMessages.length = 0;
+		await vi.waitFor(() => {
+			expect(h.registeredScripts.size).toBe(0);
+			expect(h.tabMessages).toEqual(
+				expect.arrayContaining([expect.objectContaining({ tabId: 1, message: { type: 'graft-mounts-changed' } })]),
+			);
+		});
 
+		h.tabMessages.length = 0;
 		const blocked = await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin }, h.optionsSender());
 		expect(blocked).toMatchObject({ ok: false, code: 'offer-policy-disabled' });
 		expect(h.tabMessages).toEqual([]);
-
-		// Dynamic content scripts are unregistered when managed policy disables site offers.
-		await h.graft.syncDynamicContentScripts();
-		expect(h.registeredScripts.size).toBe(0);
 	});
 
 	it('isolates multi-tenant basePath (/app1 vs /app2 and /app10) for mounts, landing render, offer addition, and update discovery', async () => {
@@ -648,5 +685,1008 @@ describe('background site-declared app surfaces lifecycle (ADR 0024)', () => {
 			tab: { id: 1, url: `${s.origin}/app1/boards/core`, incognito: false, windowId: 1 },
 		};
 		expect(((await h.graft.handle({ type: 'mounts' }, spaSender)).value as unknown[]).length).toBe(1);
+	});
+
+	it('keeps private (incognito) surface history strictly in storage.session across enable, update, approve, and rollback (Finding 5)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			incognito: true,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+			],
+		};
+
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			tabs: [tab],
+		});
+
+		const assertNoPrivateInLocalHistory = () => {
+			const localHistory = (h.localData.surfaceHistory ?? {}) as Record<string, Surface>;
+			expect(Object.keys(localHistory)).not.toContain(s.surfaceV1.hash);
+			expect(Object.keys(localHistory)).not.toContain(s.surfaceV2.hash);
+			expect(JSON.stringify(h.localData)).not.toContain(s.origin);
+		};
+
+		// 1. Enable v1 in incognito, add and approve bundle -> zero private traces in storage.local.
+		expect(
+			await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender(true)),
+		).toMatchObject({ ok: true, value: { status: 'enabled' } });
+		assertNoPrivateInLocalHistory();
+		expect(Object.keys((h.sessionData.incognitoSurfaceHistory ?? {}) as Record<string, Surface>)).toContain(s.surfaceV1.hash);
+
+		const appId = `app:${s.origin}#urgent-triage`;
+		expect(
+			await h.graft.handle(
+				{ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity },
+				h.panelSender(true),
+			),
+		).toMatchObject({ ok: true });
+		const listed1 = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string; incognito?: boolean }>;
+		const item1 = listed1.find((x) => x.id === appId && x.incognito)!;
+		expect(
+			await h.graft.handle({ type: 'approve', id: appId, specHash: item1.specHash, buildHash: item1.buildHash, incognito: true }, h.optionsSender()),
+		).toMatchObject({ ok: true });
+		assertNoPrivateInLocalHistory();
+
+		// 2. Discover v2 update in incognito, approve staged v2, then roll back to v1 -> storage.local remains completely clean!
+		s.setVersion(2);
+		tab.links = [
+			{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' },
+			{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV2Integrity, title: 'Open issue triage' },
+		];
+		expect(await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin, incognito: true }, h.optionsSender())).toMatchObject({
+			ok: true,
+			value: { status: 'updated', hostVersion: '2.0' },
+		});
+		assertNoPrivateInLocalHistory();
+		expect(Object.keys((h.sessionData.incognitoSurfaceHistory ?? {}) as Record<string, Surface>)).toEqual(
+			expect.arrayContaining([s.surfaceV1.hash, s.surfaceV2.hash]),
+		);
+
+		const listed2 = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{
+			id: string;
+			incognito?: boolean;
+			staged?: { specHash: string; buildHash: string };
+		}>;
+		const staged = listed2.find((x) => x.id === appId && x.incognito)!.staged!;
+		expect(
+			await h.graft.handle({ type: 'approve-staged', id: appId, specHash: staged.specHash, buildHash: staged.buildHash, incognito: true }, h.optionsSender()),
+		).toMatchObject({ ok: true });
+		assertNoPrivateInLocalHistory();
+
+		expect(await h.graft.handle({ type: 'rollback', id: appId, incognito: true }, h.optionsSender())).toMatchObject({ ok: true });
+		assertNoPrivateInLocalHistory();
+	});
+
+	it('coordinates shared-surface promotion and rollback across two approved customizations on the same origin without breaking either (Finding 6)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+
+		// Build a second distinct v1 customization (`urgent-triage-2`) for the same IssueDesk origin.
+		const spec2Source = `---
+graft: 1
+id: urgent-triage-2
+host: browser
+mount:
+  slot: board.sidebar
+  title: Secondary triage
+permissions:
+  - issues:read
+  - issues:write
+audience:
+  - viewer
+  - maintainer
+---
+
+# Secondary triage
+
+Second customization on IssueDesk.
+
+## Acceptance criteria
+
+- Lists open issues {#open-2}
+`;
+		const spec2 = validateSpec(spec2Source, { surface: s.surfaceV1 }).spec!;
+		const spec2Hash = await hashSpec(spec2Source);
+		const build2: Build = {
+			graft: 1,
+			spec: { id: spec2.manifest.id, hash: spec2Hash },
+			surface: { host: 'browser', hostVersion: '1.0', hash: s.surfaceV1.hash! },
+			mount: { slot: 'board.sidebar', title: 'Secondary triage' },
+			data: { open: { call: 'issues.list', input: { board: { $slot: 'board.id' }, status: 'open' } } },
+			events: { close_issue: { call: 'issues.close', input: { id: { $context: 'id' } }, then: ['remove-row:open'] } },
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['table'] },
+					{
+						id: 'table',
+						component: 'Table',
+						rows: { '@path': '/open/issues' },
+						empty: 'No issues.',
+						fields: [{ id: 'title', label: 'Issue', primary: true }],
+						rowActions: [
+							{
+								id: 'close',
+								label: 'Close2',
+								variant: 'primary',
+								visible: { '@call': 'can', args: { scope: 'issues:write' } },
+								action: { event: { name: 'close_issue', context: { id: { '@path': 'id' } } } },
+							},
+						],
+					},
+				],
+			},
+			checks: [
+				{
+					criterion: 'open-2',
+					fixtures: {
+						users: [{ as: 'alice', role: 'maintainer' }],
+						slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+						issues: [{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' }],
+					},
+					view_as: 'alice',
+					expect: [{ rows: ['Fix auth redirect loop'] }],
+				},
+			],
+			refs: { slot: 'board.sidebar', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
+		};
+		build2.refs = extractRefs(build2, s.surfaceV1, browserA2UIFormat);
+		const [ver2] = await verifyInContractSandbox([{ build: build2, spec: spec2, surface: s.surfaceV1 }]);
+		expect(ver2?.passed).toBe(true);
+		const bundle2Json = JSON.stringify(await createBundle(spec2Source, spec2, [{ build: build2, verification: ver2! }]));
+		const bundle2Url = `${s.origin}/graft/triage-2.bundle.json`;
+		const bundle2Sri = await computeIntegrity(encode(bundle2Json));
+
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+				{ kind: 'bundle', href: '/graft/triage-2.bundle.json', integrity: bundle2Sri, title: 'Secondary triage' },
+			],
+		};
+
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			files: { [bundle2Url]: bundle2Json },
+			tabs: [tab],
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: bundle2Url, integrity: bundle2Sri }, h.panelSender());
+
+		const c1 = `app:${s.origin}#urgent-triage`;
+		const c2 = `app:${s.origin}#urgent-triage-2`;
+		const initialList = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>;
+		for (const cid of [c1, c2]) {
+			const row = initialList.find((x) => x.id === cid)!;
+			expect(
+				await h.graft.handle({ type: 'approve', id: cid, specHash: row.specHash, buildHash: row.buildHash }, h.optionsSender()),
+			).toMatchObject({ ok: true });
+		}
+
+		// Discover v2 update -> stages v2 migrations for BOTH c1 and c2.
+		s.setVersion(2);
+		tab.links = [{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' }];
+		const upd = await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+		expect(upd).toMatchObject({ ok: true, value: { status: 'updated', stagedIds: expect.arrayContaining([c1, c2]) } });
+
+		// 1. Approve ONLY c1 -> c1 runs on v2 (`board.panel`) AND c2 CONTINUES to run on v1 (`board.sidebar`)!
+		const stagedList = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{
+			id: string;
+			staged?: { specHash: string; buildHash: string };
+		}>;
+		const s1 = stagedList.find((x) => x.id === c1)!.staged!;
+		const s2 = stagedList.find((x) => x.id === c2)!.staged!;
+		expect(
+			await h.graft.handle({ type: 'approve-staged', id: c1, specHash: s1.specHash, buildHash: s1.buildHash }, h.optionsSender()),
+		).toMatchObject({ ok: true });
+
+		const mixedMounts = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ id: string; slot: string }>;
+		expect(mixedMounts).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: c1, slot: 'board.panel' }),
+				expect.objectContaining({ id: c2, slot: 'board.sidebar' }),
+			]),
+		);
+		// Both render cleanly during mixed-version review!
+		expect((await h.graft.handle({ type: 'render', id: c1 }, h.contentSender(`${s.origin}/boards/core`))).ok).toBe(true);
+		expect((await h.graft.handle({ type: 'render', id: c2 }, h.contentSender(`${s.origin}/boards/core`))).ok).toBe(true);
+		// Shared site surface keeps pendingUpdate until c2 is also migrated!
+		const sitesDuringMixed = (await h.graft.handle({ type: 'site-surfaces' }, h.optionsSender())).value as Array<{
+			origin: string;
+			hostVersion: string;
+			pendingUpdate?: { hostVersion: string; blockingCustomizations?: number };
+		}>;
+		expect(sitesDuringMixed[0]?.hostVersion).toBe('1.0');
+		expect(sitesDuringMixed[0]?.pendingUpdate?.blockingCustomizations).toBe(1);
+
+		// 2. Approve c2 -> now BOTH are on v2 and siteSurfaces[origin] promotes to v2 cleanly!
+		expect(
+			await h.graft.handle({ type: 'approve-staged', id: c2, specHash: s2.specHash, buildHash: s2.buildHash }, h.optionsSender()),
+		).toMatchObject({ ok: true });
+		const bothV2 = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ id: string; slot: string }>;
+		expect(bothV2).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: c1, slot: 'board.panel' }),
+				expect.objectContaining({ id: c2, slot: 'board.panel' }),
+			]),
+		);
+		const sitesPromoted = (await h.graft.handle({ type: 'site-surfaces' }, h.optionsSender())).value as Array<{
+			hostVersion: string;
+			pendingUpdate?: unknown;
+		}>;
+		expect(sitesPromoted[0]?.hostVersion).toBe('2.0');
+		expect(sitesPromoted[0]?.pendingUpdate).toBeUndefined();
+
+		// 3. Roll back ONLY c1 -> c1 returns to v1 (`board.sidebar`) while c2 CONTINUES working on v2 (`board.panel`)!
+		expect(await h.graft.handle({ type: 'rollback', id: c1 }, h.optionsSender())).toMatchObject({ ok: true });
+		const reverseMixed = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ id: string; slot: string }>;
+		expect(reverseMixed).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: c1, slot: 'board.sidebar' }),
+				expect.objectContaining({ id: c2, slot: 'board.panel' }),
+			]),
+		);
+		expect((await h.graft.handle({ type: 'render', id: c1 }, h.contentSender(`${s.origin}/boards/core`))).ok).toBe(true);
+		expect((await h.graft.handle({ type: 'render', id: c2 }, h.contentSender(`${s.origin}/boards/core`))).ok).toBe(true);
+
+		// 4. Roll back c2 -> both return to v1 and siteSurfaces[origin] rolls back to v1!
+		expect(await h.graft.handle({ type: 'rollback', id: c2 }, h.optionsSender())).toMatchObject({ ok: true });
+		const bothV1 = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ id: string; slot: string }>;
+		expect(bothV1).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: c1, slot: 'board.sidebar' }),
+				expect.objectContaining({ id: c2, slot: 'board.sidebar' }),
+			]),
+		);
+	});
+
+	it('commits customization and site surface atomically in one storage transaction for both approveStaged and rollback (Finding 7)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+			],
+		};
+
+		let failNextCombinedCommit = false;
+		const combinedCommitKeys: string[][] = [];
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			tabs: [tab],
+			onLocalSet: (items) => {
+				if ('customizations' in items && 'siteSurfaces' in items) {
+					combinedCommitKeys.push(Object.keys(items).sort());
+					if (failNextCombinedCommit) {
+						failNextCombinedCommit = false;
+						throw new Error('Simulated storage write failure');
+					}
+				}
+			},
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		const appId = `app:${s.origin}#urgent-triage`;
+		const list1 = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>;
+		const item1 = list1.find((x) => x.id === appId)!;
+		await h.graft.handle({ type: 'approve', id: appId, specHash: item1.specHash, buildHash: item1.buildHash }, h.optionsSender());
+
+		s.setVersion(2);
+		tab.links = [{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' }];
+		await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+		const staged = ((await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; staged?: { specHash: string; buildHash: string } }>).find(
+			(x) => x.id === appId,
+		)!.staged!;
+
+		// 1. Fail the single atomic write during approve-staged -> NEITHER customization NOR siteSurfaces mutates!
+		failNextCombinedCommit = true;
+		const failedApprove = await h.graft.handle(
+			{ type: 'approve-staged', id: appId, specHash: staged.specHash, buildHash: staged.buildHash },
+			h.optionsSender(),
+		);
+		expect(failedApprove.ok).toBe(false);
+		const mountsAfterFailedApprove = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ slot: string }>;
+		expect(mountsAfterFailedApprove).toHaveLength(1);
+		expect(mountsAfterFailedApprove[0]!.slot).toBe('board.sidebar');
+		expect(((h.localData.siteSurfaces as Record<string, { surface: Surface }>)[s.origin]!).surface.hash).toBe(s.surfaceV1.hash);
+
+		// 2. Retry approve-staged -> succeeds atomically in ONE storage.local.set call!
+		expect(
+			await h.graft.handle({ type: 'approve-staged', id: appId, specHash: staged.specHash, buildHash: staged.buildHash }, h.optionsSender()),
+		).toMatchObject({ ok: true });
+		expect(combinedCommitKeys.length).toBeGreaterThanOrEqual(2);
+		expect(((await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ slot: string }>)[0]!.slot).toBe('board.panel');
+
+		// 3. Fail the single atomic write during rollback -> NEITHER customization NOR siteSurfaces mutates!
+		failNextCombinedCommit = true;
+		const failedRollback = await h.graft.handle({ type: 'rollback', id: appId }, h.optionsSender());
+		expect(failedRollback.ok).toBe(false);
+		const mountsAfterFailedRollback = (await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ slot: string }>;
+		expect(mountsAfterFailedRollback).toHaveLength(1);
+		expect(mountsAfterFailedRollback[0]!.slot).toBe('board.panel');
+		expect(((h.localData.siteSurfaces as Record<string, { surface: Surface }>)[s.origin]!).surface.hash).toBe(s.surfaceV2.hash);
+	});
+
+	it('rejects direct apply-site-surface-update while affected customizations await migration approval, and allows it once none depend on the previous surface (Finding 9)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+			],
+		};
+
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			tabs: [tab],
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		const appId = `app:${s.origin}#urgent-triage`;
+		const item = ((await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>).find((x) => x.id === appId)!;
+		await h.graft.handle({ type: 'approve', id: appId, specHash: item.specHash, buildHash: item.buildHash }, h.optionsSender());
+
+		s.setVersion(2);
+		tab.links = [{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' }];
+		await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+
+		// Direct apply MUST be rejected while v1 customization still awaits migration approval!
+		const rejected = await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin, expectedHash: s.surfaceV2.hash }, h.optionsSender());
+		expect(rejected.ok).toBe(false);
+		expect(rejected.error).toMatch(/migration approval/i);
+		// Approved v1 customization remains mounted and active!
+		expect(((await h.graft.handle({ type: 'mounts' }, h.contentSender(`${s.origin}/boards/core`))).value as Array<{ slot: string }>)[0]!.slot).toBe('board.sidebar');
+
+		// Once the dependent customization is removed, direct apply succeeds!
+		expect(await h.graft.handle({ type: 'remove', id: appId }, h.optionsSender())).toMatchObject({ ok: true });
+		const applied = await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin, expectedHash: s.surfaceV2.hash }, h.optionsSender());
+		expect(applied).toMatchObject({ ok: true, value: { hostVersion: '2.0', hash: s.surfaceV2.hash } });
+	});
+
+	it('notifies all origin tabs when a surface update narrows basePath (Finding 3), does not report failed update checks as up-to-date (Finding 8), injects on SPA basePath entry (Finding 18), and supports fresh v2 installs (Finding 23)', async () => {
+		activeServer = await startSiteSurfaceServer({ version: 2 });
+		const s = activeServer;
+
+		// Finding 23: Fresh install on IssueDesk v2 succeeds directly with board.panel + issues.resolve!
+		const v2Tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleIntegrity, title: 'Open issue triage' },
+				{ kind: 'spec', href: '/graft/urgent-triage.md', integrity: s.specIntegrity, title: 'Open issue triage spec' },
+			],
+		};
+		const outsideTab: TabStub = {
+			id: 2,
+			url: `${s.origin}/other-page`,
+			links: [],
+		};
+		const app1Tab: TabStub = {
+			id: 3,
+			url: `${s.origin}/app1/boards/core`,
+			links: [{ kind: 'surface', href: '/app1/graft/surface.json', integrity: s.app1SurfaceIntegrity, title: 'App 1 surface' }],
+		};
+
+		let failPageFetch = false;
+		let rejectSendMessageOnTab = -1;
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			tabs: [v2Tab, outsideTab, app1Tab],
+			onFetch: (url) => {
+				if (failPageFetch && (url === `${s.origin}/boards/core` || url === `${s.origin}/`)) {
+					return Promise.resolve(new Response('Server Error', { status: 500 }));
+				}
+				return undefined;
+			},
+			onTabSendMessage: async (tabId) => {
+				if (tabId === rejectSendMessageOnTab) {
+					throw new Error('Could not establish connection. Receiving end does not exist.');
+				}
+			},
+		});
+
+		expect(
+			await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV2Integrity }, h.panelSender()),
+		).toMatchObject({ ok: true, value: { status: 'enabled', hostVersion: '2.0' } });
+		expect(
+			await h.graft.handle(
+				{ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleIntegrity },
+				h.panelSender(),
+			),
+		).toMatchObject({ ok: true, value: { id: `app:${s.origin}#urgent-triage`, status: 'pending' } });
+		// Spec link on v2 also validates cleanly (stages compile intent instead of failing unknown slot)!
+		h.localData.authoringConfig = { provider: 'gemini', model: 'gemini-2.5-pro', apiKey: 'test-key' };
+		expect(
+			await h.graft.handle(
+				{ type: 'panel-offer-add', tabId: 1, kind: 'spec', url: `${s.origin}/graft/urgent-triage.md`, integrity: s.specIntegrity },
+				h.panelSender(),
+			),
+		).toMatchObject({ ok: true, value: { status: 'needs-compile' } });
+
+		// Remove customization so we can test direct apply narrowing basePath -> `/app1` (Finding 3).
+		await h.graft.handle({ type: 'remove', id: `app:${s.origin}#urgent-triage` }, h.optionsSender());
+
+		// Finding 8: With no matching open tab returning surface links and fetch returning HTTP 500, check-site-surface-update returns `needs-visit` (NOT `up-to-date`)!
+		v2Tab.links = [];
+		app1Tab.links = [];
+		failPageFetch = true;
+		const failedCheck = await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+		expect(failedCheck).toMatchObject({ ok: true, value: { status: 'needs-visit' } });
+		failPageFetch = false;
+
+		// Finding 3: Promote a surface update narrowing basePath to `/app1` -> notifies ALL origin tabs (including tab 2 outside `/app1`)!
+		app1Tab.links = [{ kind: 'surface', href: '/app1/graft/surface.json', integrity: s.app1SurfaceIntegrity, title: 'App 1 surface' }];
+		expect(await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender())).toMatchObject({
+			ok: true,
+			value: { status: 'updated' },
+		});
+		h.tabMessages.length = 0;
+		h.executedScriptFiles.length = 0;
+		rejectSendMessageOnTab = 2; // Even if tab 2 has no receiver, tab 2 gets notified (NOT injected), and tab 1/2/3 all get mount-change notifications!
+		const appliedNarrow = await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin }, h.optionsSender());
+		expect(appliedNarrow).toMatchObject({ ok: true, value: { basePath: '/app1' } });
+		expect(h.tabMessages.map((m) => m.tabId)).toEqual(expect.arrayContaining([1, 2, 3]));
+		// Tab 2 (outside `/app1`) MUST NOT have `content.js` injected!
+		expect(h.executedScriptFiles.some((e) => e.tabId === 2)).toBe(false);
+
+		// Finding 18: When SPA navigation enters `/app1` on a tab that originally loaded outside `/app1` (no receiver for graft-route-change), inject `content.js` ONLY inside `/app1`!
+		h.executedScriptFiles.length = 0;
+		rejectSendMessageOnTab = 2;
+		outsideTab.url = `${s.origin}/app2/boards/core`;
+		h.emitTabUpdated(2, { url: outsideTab.url }, outsideTab);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(h.executedScriptFiles).toEqual([]);
+
+		outsideTab.url = `${s.origin}/app1/boards/core`;
+		h.emitTabUpdated(2, { url: outsideTab.url }, outsideTab);
+		await vi.waitFor(() => {
+			expect(h.executedScriptFiles).toEqual([{ tabId: 2, files: ['content.js'] }]);
+		});
+	});
+
+	it('discards stale IssueDesk async board fetches if the user navigates to /about before the fetch resolves (Finding 22)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+		const scriptText = await (await fetch(`${s.origin}/static/app.js`)).text();
+
+		type FakeEl = {
+			tag: string;
+			className: string;
+			dataset: Record<string, string>;
+			attrs: Record<string, string>;
+			textContent: string;
+			children: FakeEl[];
+			innerHTML: string;
+			setAttribute(k: string, v: string): void;
+			getAttribute(k: string): string | null;
+			append(...nodes: FakeEl[]): void;
+			replaceChildren(...nodes: FakeEl[]): void;
+			closest(sel: string): FakeEl | null;
+		};
+		const makeEl = (tag: string, attrs: Record<string, string> = {}): FakeEl => {
+			const el: FakeEl = {
+				tag,
+				className: '',
+				dataset: {},
+				attrs: { ...attrs },
+				textContent: '',
+				children: [],
+				get innerHTML() {
+					return '';
+				},
+				set innerHTML(_v: string) {
+					el.children = [];
+					el.textContent = '';
+				},
+				setAttribute(k, v) {
+					el.attrs[k] = v;
+				},
+				getAttribute(k) {
+					return Object.hasOwn(el.attrs, k) ? el.attrs[k]! : null;
+				},
+				append(...nodes) {
+					el.children.push(...nodes);
+				},
+				replaceChildren(...nodes) {
+					el.children = [...nodes];
+				},
+				closest(sel) {
+					return sel === 'a[data-spa]' && el.tag === 'a' && el.attrs['data-spa'] ? el : null;
+				},
+			};
+			return el;
+		};
+		const flattenText = (node: FakeEl): string => [node.textContent, ...node.children.map(flattenText)].filter(Boolean).join(' ');
+
+		const root = makeEl('div');
+		const aboutLink = makeEl('a', { href: '/about', 'data-spa': '1' });
+		const locationStub = { pathname: '/boards/core' };
+		let clickHandler: ((event: { target: FakeEl; preventDefault: () => void }) => void) | undefined;
+		let resolveIssuesFetch!: (res: Response) => void;
+
+		runInNewContext(scriptText, {
+			location: locationStub,
+			history: {
+				pushState(_state: unknown, _title: string, url: string) {
+					locationStub.pathname = url;
+				},
+			},
+			window: { addEventListener: () => {} },
+			document: {
+				getElementById: (id: string) => (id === 'app-root' ? root : null),
+				createElement: (tag: string) => makeEl(tag),
+				addEventListener: (type: string, fn: (event: { target: FakeEl; preventDefault: () => void }) => void) => {
+					if (type === 'click') clickHandler = fn;
+				},
+			},
+			fetch: () =>
+				new Promise<Response>((resolve) => {
+					resolveIssuesFetch = resolve;
+				}),
+			encodeURIComponent,
+		});
+
+		expect(clickHandler).toBeTypeOf('function');
+		expect(resolveIssuesFetch).toBeTypeOf('function');
+
+		// User clicks About while the /api/issues fetch is still pending.
+		clickHandler!({ target: aboutLink, preventDefault: () => {} });
+		expect(locationStub.pathname).toBe('/about');
+		expect(flattenText(root)).toContain('About IssueDesk');
+
+		// Now the stale /api/issues response finishes -> MUST NOT overwrite About!
+		resolveIssuesFetch(
+			new Response(JSON.stringify({ issues: [{ id: 'iss-1', title: 'Stale issue', priority: 'high', status: 'open' }] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			}),
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(locationStub.pathname).toBe('/about');
+		expect(flattenText(root)).toContain('About IssueDesk');
+		expect(flattenText(root)).not.toContain('Core platform board');
+	});
+
+	it('does not widen SPA basePath injection from an unapproved pendingUpdate and re-verifies live tab URL before injecting (Defect A)', async () => {
+		activeServer = await startSiteSurfaceServer({ version: 1 });
+		const s = activeServer;
+
+		// Tenant `/app1` serves an unapproved v2 surface under `/app1/graft/surface-v2.json` whose JSON omits `basePath` (widening `/app1` -> `/`).
+		const wideV2 = structuredClone(s.surfaceV2);
+		delete wideV2.hash;
+		const wideV2Json = JSON.stringify(wideV2);
+		const wideV2Url = `${s.origin}/app1/graft/surface-v2.json`;
+		const wideV2Sri = await computeIntegrity(encode(wideV2Json));
+
+		const app1Tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/app1/boards/core`,
+			links: [{ kind: 'surface', href: '/app1/graft/surface.json', integrity: s.app1SurfaceIntegrity, title: 'App 1 surface' }],
+		};
+		const otherTab: TabStub = {
+			id: 2,
+			url: `${s.origin}/login`,
+			links: [],
+		};
+
+		let rejectSendMessageOnTab = 2;
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			files: { [wideV2Url]: wideV2Json },
+			tabs: [app1Tab, otherTab],
+			onTabSendMessage: async (tabId) => {
+				if (tabId === rejectSendMessageOnTab) {
+					throw new Error('Could not establish connection. Receiving end does not exist.');
+				}
+			},
+		});
+
+		// Enable `/app1`-scoped surface on the origin.
+		expect(
+			await h.graft.handle(
+				{ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/app1/graft/surface.json`, integrity: s.app1SurfaceIntegrity },
+				h.panelSender(),
+			),
+		).toMatchObject({ ok: true, value: { status: 'enabled' } });
+
+		// Discover an UNAPPROVED pendingUpdate whose surface drops `basePath` (widening `/app1` -> `/`).
+		app1Tab.links = [{ kind: 'surface', href: '/app1/graft/surface-v2.json', integrity: wideV2Sri, title: 'IssueDesk wide v2' }];
+		expect(await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender())).toMatchObject({
+			ok: true,
+			value: { status: 'updated' },
+		});
+
+		// 1. SPA navigation to `/other-tenant/secret` (outside active `/app1`, covered only by unapproved pendingUpdate) MUST NOT inject `content.js`.
+		h.executedScriptFiles.length = 0;
+		otherTab.url = `${s.origin}/other-tenant/secret`;
+		h.emitTabUpdated(2, { url: otherTab.url }, otherTab);
+		await new Promise((r) => setTimeout(r, 40));
+		expect(h.executedScriptFiles).toEqual([]);
+
+		// 2. TOCTOU re-check: if the tab navigates away (outside basePath, cross-origin, or closes) before `tabs.get` resolves, MUST NOT inject.
+		const origTabsGet = h.fakeBrowser.tabs.get;
+		for (const simulated of [
+			async () => ({ ...otherTab, url: `${s.origin}/other-tenant/secret` }),
+			async () => ({ ...otherTab, url: 'https://evil.example/app1/boards/core' }),
+			async () => {
+				throw new Error('Tab closed');
+			},
+		]) {
+			h.executedScriptFiles.length = 0;
+			h.fakeBrowser.tabs.get = vi.fn(simulated) as unknown as typeof origTabsGet;
+			otherTab.url = `${s.origin}/app1/boards/core`;
+			h.emitTabUpdated(2, { url: otherTab.url }, otherTab);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(h.executedScriptFiles).toEqual([]);
+		}
+
+		// 3. When the live tab remains within active `/app1`, injection succeeds cleanly.
+		h.fakeBrowser.tabs.get = origTabsGet;
+		h.executedScriptFiles.length = 0;
+		otherTab.url = `${s.origin}/app1/boards/core`;
+		h.emitTabUpdated(2, { url: otherTab.url }, otherTab);
+		await vi.waitFor(() => {
+			expect(h.executedScriptFiles).toEqual([{ tabId: 2, files: ['content.js'] }]);
+		});
+		rejectSendMessageOnTab = -1;
+	});
+
+	it('keeps checkSiteUpdate atomic and mixed-version safe without bogus self-migration on an already-v2 customization (Defect B)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+
+		const spec2Source = `---
+graft: 1
+id: urgent-triage-2
+host: browser
+mount:
+  slot: board.sidebar
+  title: Secondary triage
+permissions:
+  - issues:read
+  - issues:write
+audience:
+  - viewer
+  - maintainer
+---
+
+# Secondary triage
+
+Second customization on IssueDesk.
+
+## Acceptance criteria
+
+- Lists open issues {#open-2}
+`;
+		const spec2 = validateSpec(spec2Source, { surface: s.surfaceV1 }).spec!;
+		const spec2Hash = await hashSpec(spec2Source);
+		const build2: Build = {
+			graft: 1,
+			spec: { id: spec2.manifest.id, hash: spec2Hash },
+			surface: { host: 'browser', hostVersion: '1.0', hash: s.surfaceV1.hash! },
+			mount: { slot: 'board.sidebar', title: 'Secondary triage' },
+			data: { open: { call: 'issues.list', input: { board: { $slot: 'board.id' }, status: 'open' } } },
+			events: { close_issue: { call: 'issues.close', input: { id: { $context: 'id' } }, then: ['remove-row:open'] } },
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['table'] },
+					{
+						id: 'table',
+						component: 'Table',
+						rows: { '@path': '/open/issues' },
+						empty: 'No issues.',
+						fields: [{ id: 'title', label: 'Issue', primary: true }],
+						rowActions: [
+							{
+								id: 'close',
+								label: 'Close2',
+								variant: 'primary',
+								visible: { '@call': 'can', args: { scope: 'issues:write' } },
+								action: { event: { name: 'close_issue', context: { id: { '@path': 'id' } } } },
+							},
+						],
+					},
+				],
+			},
+			checks: [
+				{
+					criterion: 'open-2',
+					fixtures: {
+						users: [{ as: 'alice', role: 'maintainer' }],
+						slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+						issues: [{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' }],
+					},
+					view_as: 'alice',
+					expect: [{ rows: ['Fix auth redirect loop'] }],
+				},
+			],
+			refs: { slot: 'board.sidebar', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
+		};
+		build2.refs = extractRefs(build2, s.surfaceV1, browserA2UIFormat);
+		const [ver2] = await verifyInContractSandbox([{ build: build2, spec: spec2, surface: s.surfaceV1 }]);
+		expect(ver2?.passed).toBe(true);
+		const bundle2Json = JSON.stringify(await createBundle(spec2Source, spec2, [{ build: build2, verification: ver2! }]));
+		const bundle2Url = `${s.origin}/graft/triage-2.bundle.json`;
+		const bundle2Sri = await computeIntegrity(encode(bundle2Json));
+
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+				{ kind: 'bundle', href: '/graft/triage-2.bundle.json', integrity: bundle2Sri, title: 'Secondary triage' },
+			],
+		};
+
+		let recordWrites = false;
+		const recordedWriteKeys: string[][] = [];
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			files: { [bundle2Url]: bundle2Json },
+			tabs: [tab],
+			onLocalSet: (items) => {
+				if (recordWrites) {
+					recordedWriteKeys.push(Object.keys(items).sort());
+				}
+			},
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: bundle2Url, integrity: bundle2Sri }, h.panelSender());
+
+		const c1 = `app:${s.origin}#urgent-triage`;
+		const c2 = `app:${s.origin}#urgent-triage-2`;
+		const initialList = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>;
+		for (const cid of [c1, c2]) {
+			const row = initialList.find((x) => x.id === cid)!;
+			await h.graft.handle({ type: 'approve', id: cid, specHash: row.specHash, buildHash: row.buildHash }, h.optionsSender());
+		}
+
+		// Discover v2 and approve ONLY c1 -> mixed-version state (c1 on v2, c2 on v1, siteSurfaces[origin] stays v1 with pendingUpdate v2).
+		s.setVersion(2);
+		tab.links = [
+			{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' },
+			{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV2Integrity, title: 'Open issue triage v2' },
+		];
+		await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+		const s1 = ((await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; staged?: { specHash: string; buildHash: string } }>).find(
+			(x) => x.id === c1,
+		)!.staged!;
+		await h.graft.handle({ type: 'approve-staged', id: c1, specHash: s1.specHash, buildHash: s1.buildHash }, h.optionsSender());
+
+		// Run check-site-update on already-v2 c1:
+		// 1. Must commit siteSurfaces + surfaceHistory atomically in ONE storage.local.set call (no split surfaceHistory write).
+		// 2. Must NOT stage a bogus surface-upgrade self-migration onto c1.
+		// 3. Must validate the v2 bundle offer link against v2 (not v1!).
+		recordWrites = true;
+		const res = await h.graft.handle({ type: 'check-site-update', id: c1 }, h.optionsSender());
+		recordWrites = false;
+		expect(res.ok).toBe(true);
+		expect(recordedWriteKeys.some((keys) => keys.includes('siteSurfaces') && keys.includes('surfaceHistory'))).toBe(true);
+		expect(recordedWriteKeys.some((keys) => keys.length === 1 && keys[0] === 'surfaceHistory')).toBe(false);
+
+		// c1's staged record (if any) must be offer-update (never a bogus surface-upgrade self-migration),
+		// and removing c2 must allow apply-site-surface-update to succeed cleanly!
+		const c1Row = ((await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; staged?: { reason?: string } }>).find(
+			(x) => x.id === c1,
+		)!;
+		expect(c1Row.staged?.reason).not.toBe('surface-upgrade');
+		expect(await h.graft.handle({ type: 'remove', id: c2 }, h.optionsSender())).toMatchObject({ ok: true });
+		expect(
+			await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin, expectedHash: s.surfaceV2.hash }, h.optionsSender()),
+		).toMatchObject({ ok: true, value: { hostVersion: '2.0', hash: s.surfaceV2.hash } });
+	});
+
+	it('strips superseded staged surface-upgrade on direct-apply upgrade-customization so apply-site-surface-update is not blocked (Defect C)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+
+		const spec2Source = `---
+graft: 1
+id: urgent-triage-2
+host: browser
+mount:
+  slot: board.sidebar
+  title: Secondary triage
+permissions:
+  - issues:read
+  - issues:write
+audience:
+  - viewer
+  - maintainer
+---
+
+# Secondary triage
+
+Second customization on IssueDesk.
+
+## Acceptance criteria
+
+- Lists open issues {#open-2}
+`;
+		const spec2 = validateSpec(spec2Source, { surface: s.surfaceV1 }).spec!;
+		const spec2Hash = await hashSpec(spec2Source);
+		const build2: Build = {
+			graft: 1,
+			spec: { id: spec2.manifest.id, hash: spec2Hash },
+			surface: { host: 'browser', hostVersion: '1.0', hash: s.surfaceV1.hash! },
+			mount: { slot: 'board.sidebar', title: 'Secondary triage' },
+			data: { open: { call: 'issues.list', input: { board: { $slot: 'board.id' }, status: 'open' } } },
+			events: { close_issue: { call: 'issues.close', input: { id: { $context: 'id' } }, then: ['remove-row:open'] } },
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:browser',
+				components: [
+					{ id: 'root', component: 'Column', children: ['table'] },
+					{
+						id: 'table',
+						component: 'Table',
+						rows: { '@path': '/open/issues' },
+						empty: 'No issues.',
+						fields: [{ id: 'title', label: 'Issue', primary: true }],
+						rowActions: [
+							{
+								id: 'close',
+								label: 'Close2',
+								variant: 'primary',
+								visible: { '@call': 'can', args: { scope: 'issues:write' } },
+								action: { event: { name: 'close_issue', context: { id: { '@path': 'id' } } } },
+							},
+						],
+					},
+				],
+			},
+			checks: [
+				{
+					criterion: 'open-2',
+					fixtures: {
+						users: [{ as: 'alice', role: 'maintainer' }],
+						slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+						issues: [{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' }],
+					},
+					view_as: 'alice',
+					expect: [{ rows: ['Fix auth redirect loop'] }],
+				},
+			],
+			refs: { slot: 'board.sidebar', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
+		};
+		build2.refs = extractRefs(build2, s.surfaceV1, browserA2UIFormat);
+		const [ver2] = await verifyInContractSandbox([{ build: build2, spec: spec2, surface: s.surfaceV1 }]);
+		expect(ver2?.passed).toBe(true);
+		const bundle2Json = JSON.stringify(await createBundle(spec2Source, spec2, [{ build: build2, verification: ver2! }]));
+		const bundle2Url = `${s.origin}/graft/triage-2.bundle.json`;
+		const bundle2Sri = await computeIntegrity(encode(bundle2Json));
+
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+				{ kind: 'bundle', href: '/graft/triage-2.bundle.json', integrity: bundle2Sri, title: 'Secondary triage' },
+			],
+		};
+
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			files: { [bundle2Url]: bundle2Json },
+			tabs: [tab],
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: bundle2Url, integrity: bundle2Sri }, h.panelSender());
+
+		const c1 = `app:${s.origin}#urgent-triage`;
+		const c2 = `app:${s.origin}#urgent-triage-2`;
+		const initialList = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>;
+		for (const cid of [c1, c2]) {
+			const row = initialList.find((x) => x.id === cid)!;
+			await h.graft.handle({ type: 'approve', id: cid, specHash: row.specHash, buildHash: row.buildHash }, h.optionsSender());
+		}
+
+		// Discover v2 -> stages `surface-upgrade` on both c1 and c2.
+		s.setVersion(2);
+		tab.links = [{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV2Integrity, title: 'IssueDesk v2' }];
+		await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+
+		// Direct-apply `upgrade-customization` on c1 (deterministic migration -> `!shouldStage` direct-apply branch).
+		const upg = await h.graft.handle({ type: 'upgrade-customization', id: c1 }, h.optionsSender());
+		expect(upg).toMatchObject({ ok: true, value: { outcome: 'migrated', grantPreserved: true } });
+
+		// Superseded `staged` record on c1 MUST be stripped so it no longer shows a stale approval prompt or blocks apply!
+		const listAfterUpgrade = (await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; staged?: unknown }>;
+		expect(listAfterUpgrade.find((x) => x.id === c1)?.staged).toBeUndefined();
+
+		// Removing c2 leaves zero blocking customizations -> apply-site-surface-update succeeds!
+		expect(await h.graft.handle({ type: 'remove', id: c2 }, h.optionsSender())).toMatchObject({ ok: true });
+		const sites = (await h.graft.handle({ type: 'site-surfaces' }, h.optionsSender())).value as Array<{
+			pendingUpdate?: { blockingCustomizations?: number };
+		}>;
+		expect(sites[0]?.pendingUpdate?.blockingCustomizations).toBeUndefined();
+		expect(
+			await h.graft.handle({ type: 'apply-site-surface-update', origin: s.origin, expectedHash: s.surfaceV2.hash }, h.optionsSender()),
+		).toMatchObject({ ok: true, value: { hostVersion: '2.0', hash: s.surfaceV2.hash } });
+	});
+
+	it('returns an accurate blocking message from check-site-surface-update when deterministic migration fails and customizations still depend on the old surface (Defect D)', async () => {
+		activeServer = await startSiteSurfaceServer();
+		const s = activeServer;
+
+		// Build a breaking v2 surface without migrations so deterministic migration of v1 `board.sidebar` fails.
+		const breakingV2 = structuredClone(s.surfaceV2);
+		delete breakingV2.hash;
+		delete breakingV2.migrations;
+		const breakingV2Json = JSON.stringify(breakingV2);
+		const breakingV2Url = `${s.origin}/graft/surface-breaking.json`;
+		const breakingV2Sri = await computeIntegrity(encode(breakingV2Json));
+
+		const tab: TabStub = {
+			id: 1,
+			url: `${s.origin}/boards/core`,
+			links: [
+				{ kind: 'surface', href: '/graft/surface.json', integrity: s.surfaceV1Integrity, title: 'IssueDesk v1' },
+				{ kind: 'bundle', href: '/graft/urgent-triage.bundle.json', integrity: s.bundleV1Integrity, title: 'Open issue triage' },
+			],
+		};
+
+		const h = await createBackgroundHarness({
+			realFetchOrigins: [s.origin],
+			permittedOrigins: new Set(['http://127.0.0.1/*']),
+			files: { [breakingV2Url]: breakingV2Json },
+			tabs: [tab],
+		});
+
+		await h.graft.handle({ type: 'panel-surface-enable', tabId: 1, url: `${s.origin}/graft/surface.json`, integrity: s.surfaceV1Integrity }, h.panelSender());
+		await h.graft.handle({ type: 'panel-offer-add', tabId: 1, kind: 'bundle', url: `${s.origin}/graft/urgent-triage.bundle.json`, integrity: s.bundleV1Integrity }, h.panelSender());
+		const appId = `app:${s.origin}#urgent-triage`;
+		const item = ((await h.graft.handle({ type: 'list' }, h.optionsSender())).value as Array<{ id: string; specHash: string; buildHash: string }>).find(
+			(x) => x.id === appId,
+		)!;
+		await h.graft.handle({ type: 'approve', id: appId, specHash: item.specHash, buildHash: item.buildHash }, h.optionsSender());
+
+		// Point the tab at the breaking v2 surface -> stagedIds is empty, but 1 customization still blocks direct apply.
+		tab.links = [{ kind: 'surface', href: '/graft/surface-breaking.json', integrity: breakingV2Sri, title: 'IssueDesk breaking v2' }];
+		const check = await h.graft.handle({ type: 'check-site-surface-update', origin: s.origin }, h.optionsSender());
+		expect(check).toMatchObject({ ok: true, value: { status: 'updated', stagedIds: [] } });
+		const message = (check.value as { message: string }).message;
+		expect(message).toMatch(/depend on the previous surface/i);
+		expect(message).toMatch(/regenerate, approve, or remove/i);
+		expect(message).not.toMatch(/Click Apply update to activate it/i);
 	});
 });

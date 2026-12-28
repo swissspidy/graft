@@ -95,8 +95,13 @@ export function project(schema: unknown, value: unknown): unknown {
 	for (const key of ['anyOf', 'oneOf'] as const) {
 		const branches = schema[key];
 		if (Array.isArray(branches)) {
-			const fitting = branches.find((branch) => compileSchema(branch as object)(project(branch, value)));
-			return fitting === undefined ? value : project(fitting, value);
+			for (const branch of branches) {
+				const projected = project(branch, value);
+				if (compileSchema(branch as object)(projected)) {
+					return projected;
+				}
+			}
+			return value;
 		}
 	}
 	if (Array.isArray(value)) {
@@ -185,6 +190,30 @@ export function checkEmptyOutput(capability: Capability): { output: unknown; pro
 	return asEmpty.problems.length === 0 ? asEmpty : asNull;
 }
 
+/** Resolves an RFC 6901 JSON Pointer (`""` for root, or `/seg/...` with `~1` -> `/` and `~0` -> `~`). */
+function resolveJsonPointer(root: unknown, pointer: string): unknown {
+	if (pointer === '') {
+		return root;
+	}
+	if (!pointer.startsWith('/')) {
+		return undefined;
+	}
+	return pointer
+		.slice(1)
+		.split('/')
+		.reduce<unknown>((value, rawSegment) => {
+			const key = rawSegment.replace(/~1/g, '/').replace(/~0/g, '~');
+			if (Array.isArray(value)) {
+				if (!/^(?:0|[1-9][0-9]*)$/.test(key)) {
+					return undefined;
+				}
+				const idx = Number(key);
+				return idx < value.length ? value[idx] : undefined;
+			}
+			return isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+		}, root);
+}
+
 /** The viewer's role from the app's "who am I" endpoint. */
 export async function viewerRole(viewer: { binding: HttpBinding; role: string }, origin: string, fetch: Fetch, basePath?: string): Promise<string | undefined> {
 	const { url, init } = buildRequest(viewer.binding, {}, origin, basePath);
@@ -198,9 +227,6 @@ export async function viewerRole(viewer: { binding: HttpBinding; role: string },
 	} catch {
 		return undefined;
 	}
-	const role = viewer.role
-		.replace(/^\//, '')
-		.split('/')
-		.reduce<unknown>((value, key) => (isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined), body);
+	const role = resolveJsonPointer(body, viewer.role);
 	return typeof role === 'string' ? role : undefined;
 }

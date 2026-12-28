@@ -74,6 +74,10 @@ export interface SiteSurfaceServer {
 	surfaceV2Integrity: string;
 	bundleIntegrity: string;
 	specIntegrity: string;
+	bundleV1Integrity: string;
+	bundleV2Integrity: string;
+	specV1Integrity: string;
+	specV2Integrity: string;
 	app1SurfaceIntegrity: string;
 	app1BundleIntegrity: string;
 	resetState(): void;
@@ -265,12 +269,13 @@ async function buildIssueDeskSurface(origin: string, version: IssueDeskVersion, 
 	return { ...base, hash: await hashSurface(base) };
 }
 
-const URGENT_TRIAGE_SPEC = `---
+function urgentTriageSpec(slotId: string): string {
+	return `---
 graft: 1
 id: urgent-triage
 host: browser
 mount:
-  slot: board.sidebar
+  slot: ${slotId}
   title: Open issue triage
 permissions:
   - issues:read
@@ -290,9 +295,12 @@ Shows open issues on the current IssueDesk board so maintainers can close resolv
 - Maintainers can close an open issue and it is marked closed {#close-issue}
 - Viewers see the open issues without a Close button {#viewer-read-only}
 `;
+}
 
 async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: CustomizationBundle; specSource: string }> {
-	const specSource = URGENT_TRIAGE_SPEC;
+	const slotId = Object.hasOwn(surface.slots, 'board.panel') ? 'board.panel' : 'board.sidebar';
+	const closeCap = Object.hasOwn(surface.capabilities, 'issues.resolve') ? 'issues.resolve' : 'issues.close';
+	const specSource = urgentTriageSpec(slotId);
 	const specHash = await hashSpec(specSource);
 	const validation = validateSpec(specSource, { surface });
 	if (!validation.ok || !validation.spec) {
@@ -304,7 +312,7 @@ async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: Cust
 		graft: 1,
 		spec: { id: spec.manifest.id, hash: specHash },
 		surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
-		mount: { slot: 'board.sidebar', title: 'Open issue triage' },
+		mount: { slot: slotId, title: 'Open issue triage' },
 		data: {
 			open: {
 				call: 'issues.list',
@@ -313,7 +321,7 @@ async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: Cust
 		},
 		events: {
 			close_issue: {
-				call: 'issues.close',
+				call: closeCap,
 				input: { id: { $context: 'id' } },
 				then: ['remove-row:open'],
 				notice: 'Issue closed.',
@@ -359,7 +367,7 @@ async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: Cust
 				criterion: 'open-issues',
 				fixtures: {
 					users: [{ as: 'alice', role: 'maintainer' }],
-					slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+					slots: { [slotId]: [{ board: { id: 'core' } }] },
 					issues: [
 						{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' },
 						{ id: 'iss-4', board: 'core', title: 'Archive legacy audit job', priority: 'low', status: 'closed', assignee: 'alice' },
@@ -372,7 +380,7 @@ async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: Cust
 				criterion: 'close-issue',
 				fixtures: {
 					users: [{ as: 'alice', role: 'maintainer' }],
-					slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+					slots: { [slotId]: [{ board: { id: 'core' } }] },
 					issues: [{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' }],
 				},
 				view_as: 'alice',
@@ -380,21 +388,21 @@ async function buildUrgentTriageBundle(surface: Surface): Promise<{ bundle: Cust
 				expect: [
 					{ rows: [] },
 					{ issue: { title: 'Fix auth redirect loop', status: 'closed' } },
-					{ called: { capability: 'issues.close', input: { id: 'iss-1' } } },
+					{ called: { capability: closeCap, input: { id: 'iss-1' } } },
 				],
 			},
 			{
 				criterion: 'viewer-read-only',
 				fixtures: {
 					users: [{ as: 'bob', role: 'viewer' }],
-					slots: { 'board.sidebar': [{ board: { id: 'core' } }] },
+					slots: { [slotId]: [{ board: { id: 'core' } }] },
 					issues: [{ id: 'iss-1', board: 'core', title: 'Fix auth redirect loop', priority: 'high', status: 'open', assignee: 'alice' }],
 				},
 				view_as: 'bob',
 				expect: [{ rows: ['Fix auth redirect loop'] }, { action: 'close', available: false }],
 			},
 		],
-		refs: { slot: 'board.sidebar', capabilities: [], scopes: [], catalog: {} },
+		refs: { slot: slotId, capabilities: [], scopes: [], catalog: {} },
 		provenance: { compiler: 'graft-compiler/0.1.0', strategy: 'handwritten' },
 	};
 	rawBuild.refs = extractRefs(rawBuild, surface, browserA2UIFormat);
@@ -470,8 +478,11 @@ function appScript(version: IssueDeskVersion, prefix: string): string {
 		return { kind: 'board', board: 'core' };
 	}
 
+	let renderGen = 0;
+
 	async function render() {
 		if (!root) return;
+		const gen = ++renderGen;
 		const route = currentRoute();
 		if (route.kind === 'about') {
 			root.innerHTML = '';
@@ -487,6 +498,7 @@ function appScript(version: IssueDeskVersion, prefix: string): string {
 		const board = route.board || 'core';
 		const resp = await fetch(prefix + '/api/issues?board=' + encodeURIComponent(board), { credentials: 'include' });
 		const data = resp.ok ? await resp.json() : { issues: [] };
+		if (gen !== renderGen) return;
 
 		const layout = document.createElement('div');
 		layout.className = 'layout';
@@ -520,6 +532,7 @@ function appScript(version: IssueDeskVersion, prefix: string): string {
 		aside.append(asideTitle);
 
 		layout.append(main, aside);
+		if (gen !== renderGen) return;
 		root.replaceChildren(layout);
 	}
 
@@ -598,10 +611,14 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 	let surfaceV2Bytes!: Uint8Array;
 	let surfaceV1Integrity = '';
 	let surfaceV2Integrity = '';
-	let bundleBytes!: Uint8Array;
-	let bundleIntegrity = '';
-	let specBytes!: Uint8Array;
-	let specIntegrity = '';
+	let bundleV1Bytes!: Uint8Array;
+	let bundleV2Bytes!: Uint8Array;
+	let bundleV1Integrity = '';
+	let bundleV2Integrity = '';
+	let specV1Bytes!: Uint8Array;
+	let specV2Bytes!: Uint8Array;
+	let specV1Integrity = '';
+	let specV2Integrity = '';
 	let app1SurfaceBytes!: Uint8Array;
 	let app1SurfaceIntegrity = '';
 	let app1BundleBytes!: Uint8Array;
@@ -622,12 +639,16 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 
 	const activeSurfaceBytes = () => (currentVersion === 2 ? surfaceV2Bytes : surfaceV1Bytes);
 	const activeSurfaceIntegrity = () => (currentVersion === 2 ? surfaceV2Integrity : surfaceV1Integrity);
+	const activeBundleBytes = () => (currentVersion === 2 ? bundleV2Bytes : bundleV1Bytes);
+	const activeBundleIntegrity = () => (currentVersion === 2 ? bundleV2Integrity : bundleV1Integrity);
+	const activeSpecBytes = () => (currentVersion === 2 ? specV2Bytes : specV1Bytes);
+	const activeSpecIntegrity = () => (currentVersion === 2 ? specV2Integrity : specV1Integrity);
 
 	const mainHeadLinks = () =>
 		[
 			`<link rel="graft-surface" href="/graft/surface.json" integrity="${activeSurfaceIntegrity()}" title="IssueDesk surface (v${currentVersion})">`,
-			`<link rel="graft-bundle" href="/graft/urgent-triage.bundle.json" integrity="${bundleIntegrity}" title="Open issue triage (pre-built)">`,
-			`<link rel="graft-spec" href="/graft/urgent-triage.md" integrity="${specIntegrity}" title="Open issue triage (from spec)">`,
+			`<link rel="graft-bundle" href="/graft/urgent-triage.bundle.json" integrity="${activeBundleIntegrity()}" title="Open issue triage (pre-built)">`,
+			`<link rel="graft-spec" href="/graft/urgent-triage.md" integrity="${activeSpecIntegrity()}" title="Open issue triage (from spec)">`,
 		].join('\n');
 
 	const app1HeadLinks = () =>
@@ -728,11 +749,11 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 			return;
 		}
 		if (req.method === 'GET' && pathname === '/graft/urgent-triage.bundle.json') {
-			send(res, 200, 'application/json; charset=utf-8', bundleBytes);
+			send(res, 200, 'application/json; charset=utf-8', activeBundleBytes());
 			return;
 		}
 		if (req.method === 'GET' && pathname === '/graft/urgent-triage.md') {
-			send(res, 200, 'text/markdown; charset=utf-8', specBytes);
+			send(res, 200, 'text/markdown; charset=utf-8', activeSpecBytes());
 			return;
 		}
 		if (req.method === 'GET' && pathname === '/app1/graft/surface.json') {
@@ -867,11 +888,17 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 	surfaceV1Integrity = sri384(surfaceV1Bytes);
 	surfaceV2Integrity = sri384(surfaceV2Bytes);
 
-	const built = await buildUrgentTriageBundle(surfaceV1);
-	bundleBytes = Buffer.from(JSON.stringify(built.bundle, null, 2), 'utf8');
-	specBytes = Buffer.from(built.specSource, 'utf8');
-	bundleIntegrity = sri384(bundleBytes);
-	specIntegrity = sri384(specBytes);
+	const builtV1 = await buildUrgentTriageBundle(surfaceV1);
+	bundleV1Bytes = Buffer.from(JSON.stringify(builtV1.bundle, null, 2), 'utf8');
+	specV1Bytes = Buffer.from(builtV1.specSource, 'utf8');
+	bundleV1Integrity = sri384(bundleV1Bytes);
+	specV1Integrity = sri384(specV1Bytes);
+
+	const builtV2 = await buildUrgentTriageBundle(surfaceV2);
+	bundleV2Bytes = Buffer.from(JSON.stringify(builtV2.bundle, null, 2), 'utf8');
+	specV2Bytes = Buffer.from(builtV2.specSource, 'utf8');
+	bundleV2Integrity = sri384(bundleV2Bytes);
+	specV2Integrity = sri384(specV2Bytes);
 
 	const app1Surface = await buildIssueDeskSurface(origin, 1, { basePath: '/app1' });
 	app1SurfaceBytes = Buffer.from(JSON.stringify(app1Surface, null, 2), 'utf8');
@@ -894,8 +921,16 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 		surfaceV2,
 		surfaceV1Integrity,
 		surfaceV2Integrity,
-		bundleIntegrity,
-		specIntegrity,
+		get bundleIntegrity() {
+			return activeBundleIntegrity();
+		},
+		get specIntegrity() {
+			return activeSpecIntegrity();
+		},
+		bundleV1Integrity,
+		bundleV2Integrity,
+		specV1Integrity,
+		specV2Integrity,
 		app1SurfaceIntegrity,
 		app1BundleIntegrity,
 		resetState: () => {
