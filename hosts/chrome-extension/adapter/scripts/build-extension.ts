@@ -71,12 +71,17 @@ const results = await Promise.all([
 	build({ ...common, entryPoints: [`${root}src/extension/bridge-main.ts`], outfile: `${out}/bridge-main.js`, format: 'iife' }),
 	build({ ...common, entryPoints: [`${root}src/extension/options.ts`], outfile: `${out}/options.js`, format: 'iife' }),
 	build({ ...common, entryPoints: [`${root}src/extension/sidepanel.ts`], outfile: `${out}/sidepanel.js`, format: 'iife' }),
+	build({ ...common, entryPoints: [`${root}src/extension/fence-worker.ts`], outfile: `${out}/fence-worker.js`, format: 'iife' }),
+	...(target === 'chrome'
+		? [build({ ...common, entryPoints: [`${root}src/extension/fence-offscreen.ts`], outfile: `${out}/fence-offscreen.js`, format: 'iife' })]
+		: []),
 ]);
 await copyFile(`${root}src/extension/options.html`, `${out}/options.html`);
 await copyFile(`${root}src/extension/sidepanel.html`, `${out}/sidepanel.html`);
 await copyFile(`${root}src/extension/options.css`, `${out}/options.css`);
 if (target === 'chrome') {
 	await copyFile(`${root}src/extension/managed_schema.json`, `${out}/managed_schema.json`);
+	await copyFile(`${root}src/extension/fence-offscreen.html`, `${out}/fence-offscreen.html`);
 }
 
 const loaded = await Promise.all(surfaces.map(async (file) => JSON.parse(await readFile(file, 'utf8')) as Surface));
@@ -96,10 +101,25 @@ await mkdir(`${root}dist`, { recursive: true });
 await writeFile(`${root}dist/.gitignore`, '*\n');
 
 // Manifest V3 refuses generated code: make sure none slipped into a bundle through a dependency.
-for (const file of ['background.js', 'content.js', 'bridge-main.js', 'options.js', 'sidepanel.js']) {
+const jsOutputs = [
+	'background.js',
+	'content.js',
+	'bridge-main.js',
+	'options.js',
+	'sidepanel.js',
+	'fence-worker.js',
+	...(target === 'chrome' ? ['fence-offscreen.js'] : []),
+];
+for (const file of jsOutputs) {
 	const code = await readFile(`${out}/${file}`, 'utf8');
-	if (/\bnew Function\s*\(|\beval\s*\(/.test(code)) {
+	if (/\bnew\s+Function\s*\(|\beval\s*\(/.test(code)) {
 		throw new Error(`${file} contains generated code (eval or new Function), which Manifest V3 refuses.`);
+	}
+	if (
+		file === 'fence-worker.js' &&
+		/\bfetch\s*\(|\bnew\s+XMLHttpRequest\b|\bnew\s+WebSocket\b|\bnew\s+EventSource\b|\bimportScripts\s*\(/.test(code)
+	) {
+		throw new Error(`${file} contains a forbidden network or dynamic import call.`);
 	}
 }
 

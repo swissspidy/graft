@@ -61,7 +61,7 @@ describe('Chrome surface capabilities, optional_permissions, and Firefox parity'
 		expect(await chromeSurface()).toEqual(surface);
 
 		const chromeManifest = extensionManifest([tasklet, surface], '0.1.0');
-		expect(chromeManifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
+		expect(chromeManifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'offscreen', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
 		expect(chromeManifest.optional_permissions).toEqual(['history', 'idle', 'nativeMessaging', 'notifications', 'readingList']);
 		expect(chromeManifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(chromeManifest).not.toHaveProperty('externally_connectable');

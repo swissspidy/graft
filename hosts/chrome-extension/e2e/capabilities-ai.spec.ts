@@ -112,7 +112,7 @@ test('Demo 1 (Reading digest): discovers /digest lazily, blocks AI/page.context 
 	try {
 		// 1. Live manifest invariants in Chromium: minimal install permissions + optional_permissions.
 		const manifest = await worker.evaluate(() => chrome.runtime.getManifest());
-		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
+		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'offscreen', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
 		expect(manifest.optional_permissions).toEqual(['history', 'idle', 'nativeMessaging', 'notifications', 'readingList']);
 		expect(manifest).not.toHaveProperty('externally_connectable');
 		expect(manifest).not.toHaveProperty('web_accessible_resources');

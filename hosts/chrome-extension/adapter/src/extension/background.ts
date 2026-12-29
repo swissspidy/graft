@@ -16,12 +16,17 @@ import {
 	validateBuild,
 	validateSpec,
 	verificationProblem,
+	checkBoundaryAdmission,
+	type BoundaryReport,
 	type BridgeBuild,
 	type Build,
 	type Capability,
 	type CustomizationBundle,
+	type EnvironmentCeilings,
+	type EnvironmentKind,
 	type GuardSnapshot,
 	type Migration,
+	type RequiredBoundaryLevel,
 	type Spec,
 	type SpecManifest,
 	type Surface,
@@ -34,6 +39,24 @@ import { activityFrom, appendActivity, changedNothing, describeActivity, shownIn
 import { containsUndefinedOrCycle } from '../host/bridge-keys.ts';
 import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { describersFor } from '../host/describe.ts';
+import {
+	assertBoundaryAdmitted,
+	callHttpEnvironment,
+	effectiveCeilings,
+	EnvironmentError,
+	environmentIdForUrl,
+	normalizeEnvironmentUrl,
+	pairHttpEnvironment,
+	probeHttpEnvironment,
+	toBoundarySummary,
+	validateCeilingRequest,
+	verifyEnvironmentChallenge,
+	type CallableHttpEnvironment,
+	type EnvDescriptor,
+	type EnvHandleMetadata,
+	type ListedEnvironment,
+	type StoredEnvironment,
+} from '../host/environments.ts';
 import {
 	act,
 	asPreview,
@@ -159,6 +182,7 @@ import type {
 } from './messages.ts';
 import { checkDailyAiBudget, createAiCapabilities, redactApiKey, reserveDailyAiBudget, type AiCapabilityUsage } from './ai.ts';
 import { normalizeProviderBaseUrl } from './authoring.ts';
+import { buildListedEnvironments, runFenceOperation, toEnvDescriptor } from './environments.ts';
 import { createQueue, type Storage } from './queue.ts';
 import { checkOptionalPermission, chromeTabs, collectPageContext, cookieStoreIdOf, toTab, type ChromeTabsAiHooks, type ChromeTabsStorageHooks } from './tabs.ts';
 
@@ -1112,6 +1136,18 @@ async function injectBridgeIntoOriginTabs(origin: string, incognito?: boolean): 
 }
 
 async function notifyOriginTabsBridgeRevoked(origin: string, namespace?: string, incognito?: boolean): Promise<void> {
+	for (const [sessionId, session] of envSessions) {
+		if (session.origin !== origin) {
+			continue;
+		}
+		if (namespace && session.namespace !== namespace) {
+			continue;
+		}
+		if (incognito !== undefined && session.incognito !== incognito) {
+			continue;
+		}
+		envSessions.delete(sessionId);
+	}
 	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
 		return;
 	}
@@ -1136,12 +1172,58 @@ async function notifyOriginTabsBridgeRevoked(origin: string, namespace?: string,
 	}
 }
 
+async function notifyTabsEnvRevoked(filter?: { envId?: string; namespace?: string; origin?: string }): Promise<void> {
+	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
+		return;
+	}
+	try {
+		const tabs = await browser.tabs.query({});
+		for (const tab of tabs) {
+			if (typeof tab.id !== 'number' || !isWebUrl(tab.url)) {
+				continue;
+			}
+			if (filter?.origin && parseWebOrigin(tab.url) !== filter.origin) {
+				continue;
+			}
+			void Promise.resolve(
+				browser.tabs.sendMessage(tab.id, {
+					type: 'graft-env-revoked',
+					...(filter?.envId ? { envId: filter.envId } : {}),
+					...(filter?.namespace ? { namespace: filter.namespace } : {}),
+				}),
+			).catch(() => {});
+		}
+	} catch {
+		// Ignore query errors.
+	}
+}
+
+async function notifyAllTabsBridgeAndEnvRevoked(): Promise<void> {
+	envSessions.clear();
+	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
+		return;
+	}
+	try {
+		const tabs = await browser.tabs.query({});
+		for (const tab of tabs) {
+			if (typeof tab.id !== 'number' || !isWebUrl(tab.url)) {
+				continue;
+			}
+			void Promise.resolve(browser.tabs.sendMessage(tab.id, { type: 'graft-bridge-revoked' })).catch(() => {});
+			void Promise.resolve(browser.tabs.sendMessage(tab.id, { type: 'graft-env-revoked' })).catch(() => {});
+		}
+	} catch {
+		// Ignore query errors.
+	}
+}
+
 async function isOriginPatternInUse(pattern: string): Promise<boolean> {
-	const [localMap, incMap, localPool, incPool] = await Promise.all([
+	const [localMap, incMap, localPool, incPool, envs] = await Promise.all([
 		localSiteSurfaces(),
 		incognitoSiteSurfaces(),
 		localStored(),
 		incognitoStored(),
+		localEnvironments(),
 	]);
 	for (const s of [...Object.values(localMap), ...Object.values(incMap)]) {
 		try {
@@ -1162,6 +1244,18 @@ async function isOriginPatternInUse(pattern: string): Promise<boolean> {
 		}
 		try {
 			if (originPermissionPattern(origin) === pattern) {
+				return true;
+			}
+		} catch {
+			// Ignore malformed origins.
+		}
+	}
+	for (const env of Object.values(envs)) {
+		if (!env || typeof env.origin !== 'string') {
+			continue;
+		}
+		try {
+			if (originPermissionPattern(env.origin) === pattern) {
 				return true;
 			}
 		} catch {
@@ -1902,8 +1996,63 @@ async function panelMounts(incognito = false): Promise<{ surface: Surface; mount
 	return { surface, mounts };
 }
 
-const CONTENT_MESSAGES = new Set(['mounts', 'render', 'act', 'anchor', 'bridge-list', 'bridge-connect', 'bridge-call']);
+const CONTENT_MESSAGES = new Set([
+	'mounts',
+	'render',
+	'act',
+	'anchor',
+	'bridge-list',
+	'bridge-connect',
+	'bridge-call',
+	'env-list',
+	'env-get',
+	'env-request',
+	'env-call',
+]);
 const MAX_BRIDGE_OUTPUT_BYTES = 65_536;
+const ENV_METHOD_RE = /^[a-z][a-zA-Z0-9_.-]{0,63}$/;
+
+interface EnvSession {
+	sessionId: string;
+	id: string;
+	kind: EnvironmentKind;
+	label: string;
+	origin: string;
+	incognito: boolean;
+	namespace: string;
+	ceilings: EnvironmentCeilings;
+	fingerprint?: string;
+	boundary: BoundaryReport;
+	endpointEnv?: CallableHttpEnvironment;
+}
+
+const envSessions = new Map<string, EnvSession>();
+const sameOriginPinnedKeys = new Map<string, string>();
+const envGuardTracker = createGuardTracker();
+
+async function localEnvironments(): Promise<Record<string, StoredEnvironment>> {
+	const raw = await read<Record<string, StoredEnvironment>>('environments', {});
+	return Object.fromEntries(Object.entries(raw).filter(([id]) => Object.hasOwn(raw, id) && isSafeRecordKey(id)));
+}
+
+function storedToListedEnvironment(env: StoredEnvironment): ListedEnvironment {
+	return {
+		id: env.id,
+		label: env.label,
+		kind: env.kind,
+		placement: env.kind,
+		builtIn: false,
+		url: env.url,
+		origin: env.origin,
+		...(env.fingerprint ? { fingerprint: env.fingerprint } : {}),
+		boundary: env.boundary,
+		ceilings: env.ceilings,
+		...(env.tierXConfirmed !== undefined ? { tierXConfirmed: env.tierXConfirmed } : {}),
+		...(env.loopback !== undefined ? { loopback: env.loopback } : {}),
+		pairedAt: env.pairedAt,
+		updatedAt: env.updatedAt,
+	};
+}
 
 class BridgeError extends Error {
 	constructor(
@@ -1924,15 +2073,30 @@ function bridgeErrorNameForCode(code: string): string {
 		case 'graft_user_activation_required':
 		case 'graft_not_granted':
 		case 'host_permission_missing':
+		case 'environment-key-mismatch':
+		case 'boundary-not-earned':
+		case 'boundary-unmeasured':
+		case 'environment-insecure-origin':
+		case 'environment-cross-origin':
+		case 'tier-x-unconfirmed':
 			return 'NotAllowedError';
 		case 'graft_invalid_input':
 		case 'graft_unknown_method':
+		case 'boundary-invalid':
+		case 'environment-invalid-url':
+		case 'environment-invalid-surface':
+		case 'environment-invalid-response':
 			return 'DataError';
+		case 'environment-not-found':
+			return 'NotFoundError';
+		case 'environment-unreachable':
+			return 'NetworkError';
 		case 'graft_cooldown':
 		case 'graft_rate_limited':
 		case 'graft_concurrency_limit':
 		case 'graft_ai_budget_exceeded':
 		case 'graft_output_too_large':
+		case 'unbounded-executor':
 			return 'QuotaExceededError';
 		case 'graft_timeout':
 			return 'TimeoutError';
@@ -2317,6 +2481,362 @@ async function bridgeCall(
 	return output;
 }
 
+function toEnvHandleMetadata(session: EnvSession): EnvHandleMetadata {
+	return {
+		sessionId: session.sessionId,
+		id: session.id,
+		kind: session.kind,
+		placement: session.kind,
+		label: session.label,
+		...(session.fingerprint ? { fingerprint: session.fingerprint } : {}),
+		boundary: toBoundarySummary(session.boundary),
+		ceilings: { ...session.ceilings },
+		namespace: session.namespace,
+	};
+}
+
+async function envList(origin: string, incognito: boolean): Promise<EnvDescriptor[]> {
+	if (!isTrustworthyOrigin(origin)) {
+		return [];
+	}
+	const policy = await readManagedPolicy();
+	if (policy.disableSiteOffers || policy.safeMode || (await read('safeMode', false))) {
+		return [];
+	}
+	const { entries } = await resolveApprovedBridges(origin, incognito);
+	if (entries.length === 0) {
+		return [];
+	}
+	const listed = await buildListedEnvironments(await localEnvironments());
+	return listed.map(toEnvDescriptor);
+}
+
+async function envGet(origin: string, incognito: boolean, rawEnvId: unknown, rawNamespace: unknown): Promise<EnvHandleMetadata> {
+	if (typeof rawEnvId !== 'string' || rawEnvId.length === 0 || rawEnvId.length > 128 || !isSafeRecordKey(rawEnvId)) {
+		throw new EnvironmentError('graft_invalid_input', 'Invalid environment id.', 'DataError');
+	}
+	if (typeof rawNamespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(rawNamespace) || !isSafeRecordKey(rawNamespace)) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Invalid namespace.');
+	}
+	const { entries } = await resolveApprovedBridges(origin, incognito);
+	if (!entries.some((entry) => entry.namespace === rawNamespace)) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${rawNamespace}" is not approved for this origin.`);
+	}
+	const listed = await buildListedEnvironments(await localEnvironments());
+	const match = listed.find((env) => env.id === rawEnvId);
+	if (!match) {
+		throw new EnvironmentError('environment-not-found', `Environment "${rawEnvId}" was not found.`, 'NotFoundError');
+	}
+	const session: EnvSession = {
+		sessionId: globalThis.crypto.randomUUID(),
+		id: match.id,
+		kind: match.kind,
+		label: match.label,
+		origin,
+		incognito,
+		namespace: rawNamespace,
+		ceilings: { ...match.ceilings },
+		...(match.fingerprint ? { fingerprint: match.fingerprint } : {}),
+		boundary: match.boundary,
+	};
+	envSessions.set(session.sessionId, session);
+	return toEnvHandleMetadata(session);
+}
+
+async function envRequest(
+	origin: string,
+	incognito: boolean,
+	rawOptions: unknown,
+	userActivated: boolean,
+): Promise<EnvHandleMetadata> {
+	// 1. Safe Mode / origin approval check.
+	const { entries } = await resolveApprovedBridges(origin, incognito);
+	if (entries.length === 0) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'No approved Graft bridge is available for this origin.');
+	}
+
+	const opts =
+		rawOptions === undefined
+			? {}
+			: typeof rawOptions === 'object' && rawOptions !== null && !Array.isArray(rawOptions)
+				? (rawOptions as Record<string, unknown>)
+				: (() => {
+						throw new EnvironmentError('graft_invalid_input', 'Environment request options must be a plain object.', 'DataError');
+					})();
+
+	// 2. Validate requested ceiling bounds BEFORE userActivation and BEFORE minBoundary.
+	const requestedCeilings = validateCeilingRequest({
+		...(Object.hasOwn(opts, 'maxWallTimeMs') ? { maxWallTimeMs: opts.maxWallTimeMs as number } : {}),
+		...(Object.hasOwn(opts, 'timeoutMs') ? { timeoutMs: opts.timeoutMs as number } : {}),
+		...(Object.hasOwn(opts, 'maxOutputBytes') ? { maxOutputBytes: opts.maxOutputBytes as number } : {}),
+		...(Object.hasOwn(opts, 'maxConcurrency') ? { maxConcurrency: opts.maxConcurrency as number } : {}),
+	});
+
+	// 3. Validate isolated-world user activation.
+	if (userActivated !== true) {
+		throw new EnvironmentError(
+			'graft_user_activation_required',
+			'Requesting an environment requires transient user activation.',
+			'NotAllowedError',
+		);
+	}
+
+	let namespace: string;
+	if (opts.namespace !== undefined) {
+		if (typeof opts.namespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(opts.namespace) || !isSafeRecordKey(opts.namespace)) {
+			throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Invalid namespace.');
+		}
+		if (!entries.some((entry) => entry.namespace === opts.namespace)) {
+			throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${opts.namespace}" is not approved for this origin.`);
+		}
+		namespace = opts.namespace;
+	} else {
+		namespace = (entries.find((entry) => entry.namespace === 'workbench') ?? entries[0]!).namespace;
+	}
+
+	let minBoundary: RequiredBoundaryLevel | undefined;
+	if (opts.minBoundary !== undefined) {
+		if (opts.minBoundary !== 'L1' && opts.minBoundary !== 'L1.5') {
+			throw new EnvironmentError('boundary-invalid', 'minBoundary must be "L1" or "L1.5".', 'DataError');
+		}
+		minBoundary = opts.minBoundary;
+	}
+
+	// 4. Optional same-origin endpoint (strictly rejects cross-origin; pins first-seen Ed25519 key).
+	if (opts.endpoint !== undefined) {
+		if (typeof opts.endpoint !== 'string' || opts.endpoint.trim().length === 0) {
+			throw new EnvironmentError('environment-invalid-url', 'Environment endpoint must be a non-empty string.', 'DataError');
+		}
+		let resolved: URL;
+		try {
+			resolved = new URL(opts.endpoint, origin);
+		} catch {
+			throw new EnvironmentError('environment-invalid-url', 'Environment endpoint is not a valid URL.', 'DataError');
+		}
+		if (resolved.origin !== origin) {
+			throw new EnvironmentError(
+				'environment-cross-origin',
+				'Cross-origin endpoint is not allowed in navigator.environments.request(); pair it on the options page first.',
+				'NotAllowedError',
+			);
+		}
+		const normalized = normalizeEnvironmentUrl(resolved.href);
+		const pinKey = `${origin}\0${normalized.baseUrl}`;
+		const pinnedKey = sameOriginPinnedKeys.get(pinKey);
+		const paired = await pairHttpEnvironment(normalized.baseUrl, {
+			...(pinnedKey ? { expectedPublicKey: pinnedKey } : {}),
+		});
+		if (!pinnedKey && paired.publicKey) {
+			sameOriginPinnedKeys.set(pinKey, paired.publicKey);
+		}
+		// 5. Boundary admission.
+		if (minBoundary) {
+			assertBoundaryAdmitted(paired.boundary, minBoundary);
+		}
+		const ceilings = effectiveCeilings(paired.ceilings, requestedCeilings);
+		const session: EnvSession = {
+			sessionId: globalThis.crypto.randomUUID(),
+			id: paired.id,
+			kind: paired.kind,
+			label: paired.label,
+			origin,
+			incognito,
+			namespace,
+			ceilings,
+			...(paired.fingerprint ? { fingerprint: paired.fingerprint } : {}),
+			boundary: paired.boundary,
+			endpointEnv: {
+				id: paired.id,
+				url: paired.url,
+				origin: paired.origin,
+				surfaceHash: paired.surfaceHash,
+				...(paired.publicKey ? { publicKey: paired.publicKey } : {}),
+				ceilings,
+			},
+		};
+		envSessions.set(session.sessionId, session);
+		return toEnvHandleMetadata(session);
+	}
+
+	const listed = await buildListedEnvironments(await localEnvironments());
+	let candidates = listed;
+	if (opts.placements !== undefined) {
+		if (!Array.isArray(opts.placements) || opts.placements.some((p) => typeof p !== 'string')) {
+			throw new EnvironmentError('graft_invalid_input', 'placements must be an array of environment kinds.', 'DataError');
+		}
+		const allowed = new Set<string>(opts.placements as string[]);
+		candidates = listed.filter((env) => allowed.has(env.kind));
+	}
+	if (candidates.length === 0) {
+		throw new EnvironmentError('environment-not-found', 'No matching environment is available.', 'NotFoundError');
+	}
+
+	let chosen = candidates[0]!;
+	if (minBoundary) {
+		const admitted = candidates.find((candidate) => checkBoundaryAdmission(candidate.boundary, { minBoundary }).ok);
+		if (!admitted) {
+			assertBoundaryAdmitted(candidates[0]!.boundary, minBoundary);
+		}
+		chosen = admitted!;
+	}
+
+	const ceilings = effectiveCeilings(chosen.ceilings, requestedCeilings);
+	const session: EnvSession = {
+		sessionId: globalThis.crypto.randomUUID(),
+		id: chosen.id,
+		kind: chosen.kind,
+		label: chosen.label,
+		origin,
+		incognito,
+		namespace,
+		ceilings,
+		...(chosen.fingerprint ? { fingerprint: chosen.fingerprint } : {}),
+		boundary: chosen.boundary,
+	};
+	envSessions.set(session.sessionId, session);
+	return toEnvHandleMetadata(session);
+}
+
+async function envCall(
+	origin: string,
+	tabCtx: TabContext,
+	rawSessionId: unknown,
+	rawEnvId: unknown,
+	rawNamespace: unknown,
+	rawMethod: unknown,
+	rawInput: unknown,
+	userActivated: boolean,
+): Promise<unknown> {
+	const isIncognito = Boolean(tabCtx.incognito);
+	const session = typeof rawSessionId === 'string' ? envSessions.get(rawSessionId) : undefined;
+	if (
+		!session ||
+		session.origin !== origin ||
+		session.incognito !== isIncognito ||
+		(typeof rawEnvId === 'string' && rawEnvId !== session.id) ||
+		(typeof rawNamespace === 'string' && rawNamespace !== session.namespace)
+	) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment handle is closed or has been revoked.');
+	}
+
+	// Re-check live approval + Safe Mode on every call.
+	const { surface, entries } = await resolveApprovedBridges(origin, isIncognito);
+	const bridgeMatch = entries.find((entry) => entry.namespace === session.namespace);
+	if (!bridgeMatch) {
+		envSessions.delete(session.sessionId);
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${session.namespace}" is no longer approved for this origin.`);
+	}
+
+	if (typeof rawMethod !== 'string' || !ENV_METHOD_RE.test(rawMethod) || !isSafeRecordKey(rawMethod)) {
+		throw new EnvironmentError('graft_invalid_input', 'Invalid environment method name.', 'DataError');
+	}
+	const normalizedInput = rawInput === undefined ? {} : rawInput;
+	if (containsUndefinedOrCycle(normalizedInput) || hasForbiddenProtoKey(normalizedInput)) {
+		throw new EnvironmentError('graft_invalid_input', 'Invalid environment input.', 'DataError');
+	}
+
+	const logEnvActivity = (outcome: 'ok' | 'refused' | 'failed', error?: unknown) => {
+		const code =
+			error instanceof EnvironmentError || error instanceof BridgeError ? error.code : undefined;
+		const message = error instanceof Error ? error.message.slice(0, 300) : error !== undefined ? String(error).slice(0, 300) : undefined;
+		const safeInput =
+			typeof normalizedInput === 'object' && normalizedInput !== null && !Array.isArray(normalizedInput)
+				? shownInput(normalizedInput as Record<string, unknown>)
+				: {};
+		void recordActivity({
+			id: globalThis.crypto.randomUUID(),
+			at: new Date().toISOString(),
+			customization: bridgeMatch.installed.id,
+			title: bridgeMatch.installed.title,
+			source: { kind: 'bridge', namespace: session.namespace, method: rawMethod },
+			surface: surface.hash ?? '',
+			origin,
+			...(isIncognito ? { incognito: true } : {}),
+			...(tabCtx.cookieStoreId ? { cookieStoreId: tabCtx.cookieStoreId } : {}),
+			...(typeof tabCtx.windowId === 'number' ? { windowId: tabCtx.windowId } : {}),
+			capability: `env:${session.id}.${rawMethod}`,
+			kind: 'read',
+			description: `Environment call on ${session.label}: ${rawMethod}`,
+			input: safeInput,
+			outcome,
+			...(code ? { code } : {}),
+			...(message ? { error: message } : {}),
+		}).catch(() => {});
+	};
+
+	try {
+		let result: unknown;
+		if (session.endpointEnv) {
+			result = await callHttpEnvironment(
+				session.endpointEnv,
+				{
+					method: rawMethod,
+					namespace: session.namespace,
+					input: normalizedInput,
+					ceilings: session.ceilings,
+				},
+				{
+					guardTracker: envGuardTracker,
+					concurrencyKey: `env-ep:${origin}:${session.endpointEnv.url}`,
+				},
+			);
+		} else if (session.id === 'fence') {
+			const concurrencyKey = 'env:fence';
+			const refusal = envGuardTracker.acquireConcurrency(concurrencyKey, session.ceilings.maxConcurrency);
+			if (refusal) {
+				throw new EnvironmentError(
+					'graft_concurrency_limit',
+					`Fence environment exceeded its concurrency ceiling of ${session.ceilings.maxConcurrency}.`,
+					'QuotaExceededError',
+				);
+			}
+			try {
+				result = await runFenceOperation({ op: 'call', method: rawMethod, input: normalizedInput }, session.ceilings);
+			} finally {
+				envGuardTracker.releaseConcurrency(concurrencyKey);
+			}
+		} else if (session.id === 'browser') {
+			result = await bridgeCall(origin, tabCtx, session.namespace, rawMethod, normalizedInput, userActivated);
+			return result;
+		} else {
+			const envs = await localEnvironments();
+			const stored = Object.hasOwn(envs, session.id) ? envs[session.id] : undefined;
+			if (!stored) {
+				envSessions.delete(session.sessionId);
+				throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment is no longer paired.');
+			}
+			if (stored.kind === 'client-native' && stored.tierXConfirmed !== true) {
+				throw new EnvironmentError(
+					'tier-x-unconfirmed',
+					'This client-native environment requires Tier X confirmation on the options page before running.',
+					'NotAllowedError',
+				);
+			}
+			result = await callHttpEnvironment(
+				stored,
+				{
+					method: rawMethod,
+					namespace: session.namespace,
+					input: normalizedInput,
+					ceilings: session.ceilings,
+				},
+				{
+					guardTracker: envGuardTracker,
+					concurrencyKey: `env:${stored.id}`,
+				},
+			);
+		}
+		logEnvActivity('ok');
+		return result;
+	} catch (error) {
+		const isRefusal =
+			(error instanceof EnvironmentError && (error.errorName === 'NotAllowedError' || error.errorName === 'QuotaExceededError')) ||
+			(error instanceof BridgeError && (error.errorName === 'NotAllowedError' || error.errorName === 'QuotaExceededError'));
+		logEnvActivity(isRefusal ? 'refused' : 'failed', error);
+		throw error;
+	}
+}
+
 const stateOf = (state: unknown) => (typeof state === 'object' && state !== null && !Array.isArray(state) ? (state as Record<string, unknown>) : {});
 
 async function fromContent(rawType: unknown, message: ContentMessage, url: string, senderTab: chrome.tabs.Tab): Promise<unknown> {
@@ -2345,6 +2865,45 @@ async function fromContent(rawType: unknown, message: ContentMessage, url: strin
 		return bridgeCall(
 			origin,
 			tabCtx,
+			(message as { namespace?: unknown }).namespace,
+			(message as { method?: unknown }).method,
+			(message as { input?: unknown }).input,
+			(message as { userActivated?: unknown }).userActivated === true,
+		);
+	}
+	if (type === 'env-list' || type === 'env-get' || type === 'env-request' || type === 'env-call') {
+		const origin = parseWebOrigin(url);
+		if (!origin) {
+			if (type === 'env-list') {
+				return [];
+			}
+			throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environments require a trustworthy web origin.');
+		}
+		if (type === 'env-list') {
+			return envList(origin, senderIncognito);
+		}
+		if (type === 'env-get') {
+			return envGet(origin, senderIncognito, (message as { envId?: unknown }).envId, (message as { namespace?: unknown }).namespace);
+		}
+		if (type === 'env-request') {
+			return envRequest(
+				origin,
+				senderIncognito,
+				(message as { options?: unknown }).options,
+				(message as { userActivated?: unknown }).userActivated === true,
+			);
+		}
+		const tabCtx: TabContext = {
+			...(typeof senderTab.id === 'number' ? { tabId: senderTab.id } : {}),
+			...(typeof senderTab.windowId === 'number' ? { windowId: senderTab.windowId } : {}),
+			incognito: senderIncognito,
+			...(cookieStoreIdOf(senderTab) ? { cookieStoreId: cookieStoreIdOf(senderTab) } : {}),
+		};
+		return envCall(
+			origin,
+			tabCtx,
+			(message as { sessionId?: unknown }).sessionId,
+			(message as { envId?: unknown }).envId,
 			(message as { namespace?: unknown }).namespace,
 			(message as { method?: unknown }).method,
 			(message as { input?: unknown }).input,
@@ -8045,6 +8604,9 @@ const optionsHandlers: OptionsHandlers = {
 			await localStorageBackend.set({ safeMode: on });
 		});
 		void notifyOriginTabsMountsChanged().catch(() => {});
+		if (on) {
+			void notifyAllTabsBridgeAndEnvRevoked().catch(() => {});
+		}
 		return null;
 	},
 	'pause-all': async (message) => {
@@ -8296,6 +8858,111 @@ const optionsHandlers: OptionsHandlers = {
 		});
 		return { cleared };
 	},
+	environments: async (): Promise<ListedEnvironment[]> => {
+		return buildListedEnvironments(await localEnvironments());
+	},
+	'pair-environment': async (message): Promise<ListedEnvironment> => {
+		const rawUrl = (message as { url?: unknown }).url;
+		if (typeof rawUrl !== 'string') {
+			throw new EnvironmentError('environment-invalid-url', 'Environment URL is required.', 'DataError');
+		}
+		const normalized = normalizeEnvironmentUrl(rawUrl);
+		const existingMap = await localEnvironments();
+		const existingId = environmentIdForUrl(normalized.baseUrl);
+		const existing = Object.hasOwn(existingMap, existingId) ? existingMap[existingId] : undefined;
+		const paired = await pairHttpEnvironment(rawUrl, {
+			...(existing ? { existingId: existing.id } : {}),
+			...(existing?.publicKey ? { expectedPublicKey: existing.publicKey } : {}),
+		});
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
+			...current,
+			[paired.id]: paired,
+		}));
+		return storedToListedEnvironment(paired);
+	},
+	'unpair-environment': async (message) => {
+		const id = (message as { id?: unknown }).id;
+		if (typeof id !== 'string' || !isSafeRecordKey(id)) {
+			throw new EnvironmentError('environment-not-found', 'Invalid environment id.', 'DataError');
+		}
+		let removedOrigin: string | undefined;
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => {
+			if (!Object.hasOwn(current, id)) {
+				return current;
+			}
+			removedOrigin = current[id]?.origin;
+			const next = { ...current };
+			delete next[id];
+			return next;
+		});
+		for (const [sessionId, session] of envSessions) {
+			if (session.id === id) {
+				envSessions.delete(sessionId);
+			}
+		}
+		await notifyTabsEnvRevoked({ envId: id });
+		if (removedOrigin) {
+			void maybeRevokeUnusedOriginPermission(removedOrigin).catch(() => {});
+		}
+		return null;
+	},
+	'probe-environment': async (message): Promise<ListedEnvironment> => {
+		const id = (message as { id?: unknown }).id;
+		if (typeof id !== 'string' || !isSafeRecordKey(id)) {
+			throw new EnvironmentError('environment-not-found', 'Invalid environment id.', 'DataError');
+		}
+		if (id === 'fence') {
+			const list = await buildListedEnvironments(await localEnvironments(), true);
+			return list[0]!;
+		}
+		if (id === 'browser') {
+			const list = await buildListedEnvironments(await localEnvironments());
+			return list[1]!;
+		}
+		const envs = await localEnvironments();
+		const stored = Object.hasOwn(envs, id) ? envs[id] : undefined;
+		if (!stored) {
+			throw new EnvironmentError('environment-not-found', `Environment "${id}" is not paired.`, 'NotFoundError');
+		}
+		if (stored.publicKey) {
+			await verifyEnvironmentChallenge(stored.url, stored.origin, stored.surfaceHash, stored.publicKey);
+		}
+		const boundary = await probeHttpEnvironment(stored.url);
+		const updated: StoredEnvironment = {
+			...stored,
+			boundary,
+			updatedAt: new Date().toISOString(),
+			...(stored.kind === 'client-native' || boundary.level === 'not-earned'
+				? { tierXConfirmed: stored.tierXConfirmed === true }
+				: {}),
+		};
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
+			...current,
+			[updated.id]: updated,
+		}));
+		return storedToListedEnvironment(updated);
+	},
+	'confirm-environment-tierx': async (message): Promise<ListedEnvironment> => {
+		const id = (message as { id?: unknown }).id;
+		if (typeof id !== 'string' || !isSafeRecordKey(id)) {
+			throw new EnvironmentError('environment-not-found', 'Invalid environment id.', 'DataError');
+		}
+		const envs = await localEnvironments();
+		const stored = Object.hasOwn(envs, id) ? envs[id] : undefined;
+		if (!stored) {
+			throw new EnvironmentError('environment-not-found', `Environment "${id}" is not paired.`, 'NotFoundError');
+		}
+		const updated: StoredEnvironment = {
+			...stored,
+			tierXConfirmed: true,
+			updatedAt: new Date().toISOString(),
+		};
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
+			...current,
+			[updated.id]: updated,
+		}));
+		return storedToListedEnvironment(updated);
+	},
 };
 
 async function fromOptions<M extends OptionsMessage>(
@@ -8385,7 +9052,7 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 		}
 		// A content script in a top-level page; the URL is the browser's, not something the page says.
 		const rawContentType = (message as { type?: unknown }).type;
-		if (typeof rawContentType === 'string' && rawContentType.startsWith('bridge-') && senderFrameId !== 0) {
+		if (typeof rawContentType === 'string' && (rawContentType.startsWith('bridge-') || rawContentType.startsWith('env-')) && senderFrameId !== 0) {
 			throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Page bridge is only available in top-level frames.');
 		}
 		if (!rawSenderTab || senderFrameId !== 0 || !senderUrl) {
@@ -8409,9 +9076,11 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 			error: error instanceof Error ? error.message : String(error),
 			...(error instanceof BridgeError
 				? { code: error.code, errorName: error.errorName }
-				: error instanceof OfferError
-					? { code: error.code }
-					: {}),
+				: error instanceof EnvironmentError
+					? { code: error.code, errorName: error.errorName ?? bridgeErrorNameForCode(error.code) }
+					: error instanceof OfferError
+						? { code: error.code }
+						: {}),
 		};
 	}
 }

@@ -12,7 +12,7 @@ button+button{margin-left:6px}
 .activity li,.runs li{margin:4px 0}.muted{color:var(--muted);font-size:13px}
 body.panel{max-width:none;margin:8px;padding:0}
 .preview{border-left:3px solid var(--accent);padding-left:10px;margin:12px 0}
-textarea,input[type="text"],input[type="password"],select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;box-sizing:border-box}
+textarea,input[type="text"],input[type="password"],input[type="url"],select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;box-sizing:border-box}
 textarea{width:100%;font-size:14px;line-height:1.5;resize:vertical}
 #bundle-json{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 .field{margin:10px 0}.field label{display:block;font-weight:600;margin-bottom:4px;font-size:13px}

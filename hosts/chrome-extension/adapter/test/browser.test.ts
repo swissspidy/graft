@@ -108,7 +108,7 @@ describe('the stale-tabs example', () => {
 describe('the extension manifest with the browser surface', () => {
 	it('asks for the tabs, tabGroups, bookmarks, side panel, activeTab, scripting and alarms permissions its surface needs, and the newer Chrome', () => {
 		const manifest = extensionManifest([tasklet, surface], '0.0.1');
-		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
+		expect(manifest.permissions).toEqual(['activeTab', 'alarms', 'bookmarks', 'offscreen', 'scripting', 'sidePanel', 'storage', 'tabGroups', 'tabs']);
 		expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*']);
 		expect(manifest.side_panel).toEqual({ default_path: 'sidepanel.html' });
 		expect(manifest.background).toEqual({ service_worker: 'background.js', type: 'module' });
