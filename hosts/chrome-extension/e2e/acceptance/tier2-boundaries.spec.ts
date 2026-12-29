@@ -563,6 +563,8 @@ test.describe('[@tier2] Gap 2 — Quantized Capabilities & Bounded AI Refusals',
 	});
 
 	test('T2-E2E-G2-2: organic daily UTC AI budget exhaustion refuses with graft_ai_budget_exceeded and makes 0 provider HTTP requests', async () => {
+		// Organically installs, sandbox-verifies, and approves up to 30 distinct workers to exhaust the daily UTC origin budget.
+		test.slow();
 		await withResources(async (cleanup) => {
 			const site = cleanup.use(await startHostileOfferSurfaceServer({ name: 'BudgetLab' }));
 			const ext = cleanup.use(await launchExtension());
@@ -622,6 +624,10 @@ test.describe('[@tier2] Gap 2 — Quantized Capabilities & Bounded AI Refusals',
 					if (entries.some((e) => e.code === 'graft_ai_budget_exceeded')) {
 						budgetExhausted = true;
 					}
+				}
+				if (!budgetExhausted) {
+					await panel.close();
+					await page.close();
 				}
 			}
 			expect(budgetExhausted, 'Expected per-origin daily UTC AI budget to trip graft_ai_budget_exceeded organically').toBe(true);

@@ -4,6 +4,7 @@ import {
 	attachOfflineAiInterceptor,
 	configureMockProvider,
 	confirmCompileOfferCard,
+	enableSiteSurfaceInOptions,
 	launchExtension,
 	openOptions,
 	openSidePanel,
@@ -150,10 +151,12 @@ test.describe('[@tier4] Real-World Multi-Feature User Workflows', { tag: ['@tier
 
 	test('T4-E2E-02: IssueDesk zero-adapter cooperating app (graft-surface -> ContractSandbox -> dynamic mount -> SPA nav -> v1->v2 upgrade -> revoke & undo)', async () => {
 		await withResources(async (cleanup) => {
-			const issueDesk = cleanup.use(await loadDemoServer('site-surface'));
+			const issueDesk = cleanup.use(await loadDemoServer('site-surface', { host: 'localhost' }));
 			const ext = cleanup.use(await launchExtension());
 
 			const page = await openTab(ext.context, `${issueDesk.localhostOrigin}/`);
+			await expect(page.locator('#board-issues')).toBeVisible();
+			await page.waitForLoadState('networkidle');
 			issueDesk.clearLog?.();
 
 			// 1. Lazy discovery via real activeTab toolbar click on localhost.
@@ -175,6 +178,7 @@ test.describe('[@tier4] Real-World Multi-Feature User Workflows', { tag: ['@tier
 
 			// 2. Approve on options.html -> dynamic optional_host_permissions + content script mount.
 			const options = await openOptions(ext.context, ext.extensionId);
+			await enableSiteSurfaceInOptions(options, issueDesk.localhostOrigin);
 			const section = options.locator(`section[data-id^="app:${issueDesk.localhostOrigin}#"]`).first();
 			const appId = (await section.getAttribute('data-id'))!;
 			await approveCustomization(options, appId);

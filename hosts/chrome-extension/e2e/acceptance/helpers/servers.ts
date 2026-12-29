@@ -376,7 +376,7 @@ Shows issues in the ${slot} slot.
 					users: [{ as: 'member', role: 'member' }],
 					slots: { [slot]: [{}] },
 					responses: {
-						'issues.list': [{ output: { issues: [{ id: 'iss-1', title: 'Sample issue', status: 'open' }] } }],
+						'issues.list': { output: { issues: [{ id: 'iss-1', title: 'Sample issue', status: 'open' }] } },
 					},
 					issues: [{ id: 'iss-1', title: 'Sample issue', status: 'open' }],
 				},

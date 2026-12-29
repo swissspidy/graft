@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, expect, type BrowserContext, type CDPSession, type Locator, type Page, type Route, type Worker } from '@playwright/test';
 import { hashSurface, modelAnswers, type Build, type CustomizationBundle, type Surface } from '../../../../../packages/core/src/index.ts';
 import { chromeA2UIFormat } from '../../../adapter/src/host/index.ts';
+import { closePersistentContext, warmUpExtensionWorker } from '../../fixtures.ts';
 
 /**
  * Playwright Chromium extension driver & offline AI network interceptor for
@@ -270,26 +272,101 @@ export async function seedOptionalPermissionGrants(
 	return true;
 }
 
+async function closeContextSafely(context: BrowserContext, userDataDir: string, timeoutMs = 10_000): Promise<void> {
+	let timedOut = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			closePersistentContext(context).catch(() => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(() => {
+					timedOut = true;
+					resolve();
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer) {
+			clearTimeout(timer);
+		}
+	}
+	if (timedOut) {
+		// Chromium 1255 intermittently hangs on Browser.close with MV3 extensions + tracing.
+		// Terminate only the browser processes belonging to this exact temporary userDataDir.
+		const pattern = `--user-data-dir=${userDataDir}`;
+		await new Promise<void>((resolve) => {
+			execFile('pkill', ['-TERM', '-f', pattern], () => resolve());
+		});
+		await new Promise<void>((resolve) => setTimeout(resolve, 300));
+		await new Promise<void>((resolve) => {
+			execFile('pkill', ['-KILL', '-f', pattern], () => resolve());
+		});
+	}
+}
+
+async function waitForServiceWorker(context: BrowserContext, extensionId: string): Promise<Worker> {
+	const existing = context.serviceWorkers()[0];
+	if (existing) {
+		return existing;
+	}
+	try {
+		return await context.waitForEvent('serviceworker', { timeout: 10_000 });
+	} catch {
+		// Wake an idle/unattached MV3 service worker in Chromium 1255 by navigating to an extension page.
+		const wakePage = await context.newPage();
+		try {
+			const pending = context.waitForEvent('serviceworker', { timeout: 10_000 });
+			await wakePage.goto(`chrome-extension://${extensionId}/options.html`, { timeout: 10_000 }).catch(() => undefined);
+			const live = context.serviceWorkers()[0];
+			if (live) {
+				pending.catch(() => undefined);
+				return live;
+			}
+			return await pending;
+		} finally {
+			await wakePage.close().catch(() => undefined);
+		}
+	}
+}
+
 export async function launchExtension(options: LaunchExtensionOptions = {}): Promise<LaunchedExtension> {
 	const dir = options.extensionDir ?? chromeExtensionDir;
 	const ownedProfileDir = !options.userDataDir;
 	const userDataDir = options.userDataDir || (await mkdtemp(join(tmpdir(), 'graft-e2e-profile-')));
 	try {
+		const expectedExtensionId = computeUnpackedExtensionId(await realpath(dir));
 		const pregrant = options.pregrantOptionalPermissions ?? true;
 		if (pregrant !== false) {
 			await seedOptionalPermissionGrants(userDataDir, dir, pregrant === true ? {} : pregrant);
 		}
-		const context = await chromium.launchPersistentContext(userDataDir, {
-			headless: true,
-			...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : { channel: 'chromium' }),
-			args: [
-				'--enable-unsafe-extension-debugging',
-				`--disable-extensions-except=${dir}`,
-				`--load-extension=${dir}`,
-				...(options.extraArgs ?? []),
-			],
-		});
-		let activeWorker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+		const launchOnce = async (): Promise<{ context: BrowserContext; worker: Worker }> => {
+			const ctx = await chromium.launchPersistentContext(userDataDir, {
+				headless: true,
+				...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : { channel: 'chromium' }),
+				args: [
+					'--enable-unsafe-extension-debugging',
+					`--disable-extensions-except=${dir}`,
+					`--load-extension=${dir}`,
+					...(options.extraArgs ?? []),
+				],
+			});
+			try {
+				const worker = await waitForServiceWorker(ctx, expectedExtensionId);
+				await warmUpExtensionWorker(worker);
+				return { context: ctx, worker };
+			} catch (err) {
+				await closeContextSafely(ctx, userDataDir, 5_000);
+				throw err;
+			}
+		};
+		let launched: { context: BrowserContext; worker: Worker };
+		try {
+			launched = await launchOnce();
+		} catch {
+			launched = await launchOnce();
+		}
+		const { context } = launched;
+		let activeWorker = launched.worker;
 		context.on('serviceworker', (sw) => {
 			activeWorker = sw;
 		});
@@ -302,17 +379,12 @@ export async function launchExtension(options: LaunchExtensionOptions = {}): Pro
 			extensionId,
 			userDataDir,
 			async currentWorker() {
-				const live = context.serviceWorkers()[0];
-				if (live) {
-					activeWorker = live;
-					return live;
-				}
-				activeWorker = await context.waitForEvent('serviceworker');
+				activeWorker = await waitForServiceWorker(context, extensionId);
 				return activeWorker;
 			},
 			close: async () => {
 				try {
-					await context.close();
+					await closeContextSafely(context, userDataDir, 10_000);
 				} finally {
 					if (ownedProfileDir) {
 						await rm(userDataDir, { recursive: true, force: true });
@@ -581,6 +653,17 @@ export async function triggerToolbarAction(context: BrowserContext, extensionId:
 export async function runUnactivated<T = unknown>(page: Page, expression: string): Promise<T> {
 	const cdp = await page.context().newCDPSession(page);
 	try {
+		// Playwright tracing DOM snapshots can inject a 5s transient user activation on navigation/reload.
+		// Poll with userGesture: false until transient activation decays before evaluating the test expression.
+		await cdp.send('Runtime.evaluate', {
+			expression: `(async () => {
+				for (let i = 0; i < 70 && navigator.userActivation?.isActive === true; i++) {
+					await new Promise((r) => setTimeout(r, 100));
+				}
+			})()`,
+			userGesture: false,
+			awaitPromise: true,
+		});
 		const res = (await cdp.send('Runtime.evaluate', {
 			expression,
 			userGesture: false,
@@ -934,7 +1017,27 @@ async function loadChromeSurface(surfacePath?: string): Promise<SchemaObject | u
  * `idle.state` and `ai.classify`, preserving dynamic `{ $input: 'text' }` bindings
  * and falling back cleanly on baseline `520f4fd`.
  */
-export async function defaultBridgeMethods(surfacePath?: string): Promise<Record<string, unknown>> {
+function parseRequestedPermissions(promptText: string): Set<string> | undefined {
+	const match = /Permissions requested:\s*([^\n]+)/i.exec(promptText);
+	if (!match) {
+		return undefined;
+	}
+	const perms = match[1]!
+		.split(',')
+		.map((s) => s.trim())
+		.filter(Boolean);
+	return perms.length > 0 ? new Set(perms) : undefined;
+}
+
+function shouldUseTabsForPresence(promptText: string): boolean {
+	const perms = parseRequestedPermissions(promptText);
+	return Boolean(perms && !perms.has('presence:read') && perms.has('tabs:read'));
+}
+
+export async function defaultBridgeMethods(
+	surfacePath?: string,
+	options?: { useTabsPresence?: boolean },
+): Promise<Record<string, unknown>> {
 	const surface = await loadChromeSurface(surfacePath);
 	const caps = asSchemaObject(surface?.capabilities);
 	const idleCap = asSchemaObject(caps?.['idle.state']);
@@ -1005,25 +1108,58 @@ export async function defaultBridgeMethods(surfacePath?: string): Promise<Record
 		}
 	}
 
-	return {
-		presence: {
-			description: 'Returns quantized presence bucket without raw timings.',
-			input: { type: 'object', properties: {}, additionalProperties: false },
-			output: {
-				type: 'object',
-				properties: {
-					bucket: { type: 'string' },
-					state: { type: 'string' },
+	const presenceMethod = options?.useTabsPresence
+		? {
+				description: 'Returns quantized presence bucket derived from active same-origin tabs without raw URLs.',
+				input: { type: 'object', properties: {}, additionalProperties: false },
+				output: {
+					type: 'object',
+					properties: {
+						bucket: { type: 'string' },
+						state: { type: 'string' },
+					},
+					required: ['bucket', 'state'],
+					additionalProperties: false,
 				},
-				required: ['bucket', 'state'],
-				additionalProperties: false,
-			},
-			calls: [{ as: 'idle', call: 'idle.state', input: idleInput }],
-			return: {
-				bucket: { $coalesce: [{ $call: `idle.${idleOutputKey}` }, 'active'] },
-				state: { $coalesce: [{ $call: `idle.${idleOutputKey}` }, 'active'] },
-			},
-		},
+				calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+				return: {
+					bucket: {
+						$if: [
+							{ $gt: [{ $count: { $filter: [{ $call: 'tabs.tabs' }, { $eq: [{ $item: 'active' }, true] }] } }, 0] },
+							'active',
+							'1-5m',
+						],
+					},
+					state: {
+						$if: [
+							{ $gt: [{ $count: { $filter: [{ $call: 'tabs.tabs' }, { $eq: [{ $item: 'active' }, true] }] } }, 0] },
+							'active',
+							'idle',
+						],
+					},
+				},
+			}
+		: {
+				description: 'Returns quantized presence bucket without raw timings.',
+				input: { type: 'object', properties: {}, additionalProperties: false },
+				output: {
+					type: 'object',
+					properties: {
+						bucket: { type: 'string' },
+						state: { type: 'string' },
+					},
+					required: ['bucket', 'state'],
+					additionalProperties: false,
+				},
+				calls: [{ as: 'idle', call: 'idle.state', input: idleInput }],
+				return: {
+					bucket: { $coalesce: [{ $call: `idle.${idleOutputKey}` }, 'active'] },
+					state: { $coalesce: [{ $call: `idle.${idleOutputKey}` }, 'active'] },
+				},
+			};
+
+	return {
+		presence: presenceMethod,
 		classifyNote: {
 			description: 'Classifies a note under real user activation.',
 			input: {
@@ -1134,11 +1270,13 @@ export async function buildOfflineAiResponse(
 		const isBridgeSpec = promptText.includes('page-bridge') || promptText.includes('graft-bridge/1.0');
 
 		if (isBridgeSpec) {
+			const useTabsPresence = shouldUseTabsForPresence(promptText);
+			const presenceFixtures = useTabsPresence ? { tabs: [{ title: 'FocusNote workspace', active: true }] } : {};
 			const bridgeChecks = (criterionEnum.length > 0 ? criterionEnum : ['presence']).map((criterion) => {
 				const isClassify = /classify|activation|gesture/i.test(criterion);
 				return {
 					criterion,
-					fixtures_json: JSON.stringify({}),
+					fixtures_json: JSON.stringify(isClassify ? {} : presenceFixtures),
 					view_as: 'you',
 					advance_days: 0,
 					steps_json: JSON.stringify(
@@ -1212,7 +1350,7 @@ export async function buildOfflineAiResponse(
 
 	// 3. Compiler Phase 2 — graft-bridge/1.0 (`methods` or `methods_json`)
 	if ('methods_json' in props || 'methods' in props || schemaName?.includes('bridge')) {
-		const methods = await defaultBridgeMethods(surfacePath);
+		const methods = await defaultBridgeMethods(surfacePath, { useTabsPresence: shouldUseTabsForPresence(promptText) });
 		const extraTop: Record<string, unknown> = {};
 		if ('protocol' in props) {
 			extraTop.protocol = 'graft-bridge/1.0';
@@ -1698,7 +1836,7 @@ export async function toggleSafeMode(optionsPage: Page, on: boolean): Promise<vo
 	const btnName = on ? 'Turn on safe mode' : 'Turn off safe mode';
 	await optionsPage.getByRole('button', { name: btnName }).click();
 	if (on) {
-		await expect(optionsPage.getByText(/Safe mode is on/i)).toBeVisible();
+		await expect(optionsPage.locator('#safe-mode-status')).toContainText(/Safe mode is on/i);
 	} else {
 		await expect(optionsPage.getByRole('button', { name: 'Turn on safe mode' })).toBeVisible();
 	}
@@ -1955,4 +2093,19 @@ export async function waitForSiteSurfaceEnabled(worker: Worker, origin: string, 
 			},
 		)
 		.toBe(true);
+}
+
+/**
+ * Enables a pending-permission site-declared surface on `options.html` by clicking
+ * its `Enable surface` button inside `#site-surfaces` (which triggers
+ * `browser.permissions.request` in the user gesture and registers dynamic content scripts).
+ */
+export async function enableSiteSurfaceInOptions(optionsPage: Page, origin: string): Promise<void> {
+	const card = optionsPage.locator(`#site-surfaces article.site-surface-card[data-site-surface="${origin}"]`).first();
+	await expect(card).toBeVisible();
+	const enableBtn = card.getByRole('button', { name: 'Enable surface' });
+	if (await enableBtn.isVisible()) {
+		await enableBtn.click();
+	}
+	await expect(card.getByRole('button', { name: 'Disable' })).toBeVisible();
 }

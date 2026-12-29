@@ -629,13 +629,22 @@ describe('[@tier2] Core Boundary & Security Acceptance', () => {
 				},
 				checks: [],
 			});
+			// ADR 0026 §1 step 6: invokeBridge projects (stripping undeclared keys) before validating against output schema.
+			const projected = (await invokeBridgeMethod(format, leakingOutputBuild, 'strictOut', {}, {
+				async call() {
+					return { items: [{ id: '1', title: 'X', apiKey: 'sk-leak' }] };
+				},
+			})) as Record<string, unknown>;
+			expect(projected).toEqual({ id: '1' });
+			expect('secret' in projected).toBe(false);
+
 			await expect(
 				invokeBridgeMethod(format, leakingOutputBuild, 'strictOut', {}, {
 					async call() {
-						return { items: [{ id: '1', title: 'X', apiKey: 'sk-leak' }] };
+						return { items: [{ id: 123, title: 'X', apiKey: 'sk-leak' }] };
 					},
 				}),
-			).rejects.toThrow();
+			).rejects.toMatchObject({ code: 'graft_invalid_output' });
 		});
 
 		it('T2-CORE-B5: rejects closed input schema violation BEFORE calling any capability (0 sandbox calls)', async () => {

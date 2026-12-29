@@ -9,6 +9,7 @@ import {
 	configureMockProvider,
 	confirmCompileOfferCard,
 	createUpgradeableExtensionDir,
+	enableSiteSurfaceInOptions,
 	launchExtension,
 	openOptions,
 	openSidePanel,
@@ -415,7 +416,7 @@ test.describe('[@tier1] Gap 2 — Quantized host: chrome Capabilities & Bounded 
 			// cap-idle is data-only so mount executes idle.state once with zero mount/click cooldown collision.
 			const box = panel.locator(`graft-customization[data-graft="${id}"]`);
 			await expect(box).toBeVisible();
-			await expect(box).toContainText(IDLE_BUCKET_RE);
+			await expect(box.getByText(IDLE_BUCKET_RE)).toBeVisible();
 			await expect(box).not.toContainText(/idleMs|idleSeconds/i);
 			const idleActivity = await readActivityLog(ext.worker);
 			expect(idleActivity.filter((e) => e.customization === id && e.outcome && e.outcome !== 'ok')).toEqual([]);
@@ -718,7 +719,7 @@ test.describe('[@tier1] Gap 1 — Site-Declared App Surfaces (<link rel="graft-s
 
 	test('T1-E2E-G1-3: approving a site-declared surface on localhost registers dynamic content script and mounts shadow DOM under strict CSP', async () => {
 		await withResources(async (cleanup) => {
-			const demo = cleanup.use(await loadDemoServer('site-surface'));
+			const demo = cleanup.use(await loadDemoServer('site-surface', { host: 'localhost' }));
 			const ext = cleanup.use(await launchExtension());
 
 			const page = await openTab(ext.context, `${demo.localhostOrigin}/`);
@@ -735,6 +736,7 @@ test.describe('[@tier1] Gap 1 — Site-Declared App Surfaces (<link rel="graft-s
 			await addBtn.click();
 
 			const options = await openOptions(ext.context, ext.extensionId);
+			await enableSiteSurfaceInOptions(options, demo.localhostOrigin);
 			const appSection = options.locator(`section[data-id^="app:${demo.localhostOrigin}#"]`).first();
 			await expect(appSection).toBeVisible();
 			const appId = (await appSection.getAttribute('data-id'))!;
@@ -926,6 +928,8 @@ test.describe('[@tier1] Gap 3 — Page-Consumable Capabilities (graft-bridge/1.0
 			expect(JSON.stringify(result.out)).not.toContain('http://127.0.0.1');
 
 			// EC-1: fresh page reload invoking connect() directly before list() initializes cleanly without losing the first call.
+			// FocusNote's presence method enforces a 1500ms cooldown across reloads; wait for it to expire first.
+			await new Promise((r) => setTimeout(r, 1_600));
 			await page.reload();
 			const lazyDirect = await page.evaluate(
 				async ({ ns, method }) => {

@@ -433,9 +433,11 @@ test.describe('[@tier3] Cross-Gap Pairwise Combinations, Global Safe Mode & Trus
 			const fpDigest = envServer.fingerprint().replace(/^sha256:/, '');
 			await expect(options.getByText(fpDigest.slice(0, 12))).toBeVisible();
 
+			const page = await openTab(ext.context, `${issueDesk.url}/`);
+			await expect(page.locator('#board-issues')).toBeVisible();
+			await page.waitForLoadState('networkidle');
 			issueDesk.clearLog?.();
 			envServer.clearCounters();
-			const page = await openTab(ext.context, `${issueDesk.url}/`);
 			const tabId = await tabIdFor(ext.worker, page.url());
 			const panel = await openSidePanel(ext.context, ext.extensionId, tabId);
 			await expect(panel.locator('#offers .offer-card').first()).toBeVisible();

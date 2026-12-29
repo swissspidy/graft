@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { expect } from 'vitest';
 import * as core from '../../src/index.ts';
 import * as runtime from '../../src/runtime.ts';
-import type { Build, Capability, Check, Diagnostic, JsonSchema, Sandbox, Spec, Surface, UiFormat, Validator } from '../../src/index.ts';
+import type { BridgeRuntime, Build, BuildFormat, Capability, Check, Diagnostic, JsonSchema, Sandbox, Spec, Surface, UiFormat, Validator } from '../../src/index.ts';
 
 /**
  * Shared opaque-box acceptance helpers for @swissspidy/graft-core.
@@ -115,16 +115,8 @@ export interface BridgeBuildUi {
 	methods: Record<string, BridgeMethod>;
 }
 
-export interface BridgeInvokeRuntime {
-	call(capability: string, input: unknown): Promise<unknown>;
-	now?: () => number;
-	userActivated?: boolean;
-	can?: (scope: string, on?: unknown) => boolean;
-}
-
-export interface BridgeBuildFormat extends UiFormat {
-	invoke?: (build: Build, method: string, input: Record<string, unknown>, rt: BridgeInvokeRuntime) => Promise<unknown>;
-}
+export type BridgeInvokeRuntime = BridgeRuntime;
+export type BridgeBuildFormat = BuildFormat;
 
 export type ExtendedCapability = Capability & { guards?: CapabilityGuards };
 export type ExtendedSurface = Surface & {
