@@ -11,4 +11,5 @@ export async function login(page: Page, user: string): Promise<void> {
 	expect(response.status(), `logging in as ${user}`).toBe(302);
 	// The admin page's DOM is enough: its images and feeds may be slow to finish loading.
 	await page.goto('/wp-admin/', { waitUntil: 'domcontentloaded' });
+	await expect(page).toHaveURL(/\/wp-admin\//);
 }

@@ -1,10 +1,9 @@
-import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { paths } from './playground.ts';
 import { protocolSandbox, type ProtocolSandbox } from './sandbox-protocol.ts';
-import { startWordPressServer } from './wordpress-server.ts';
+import { startWordPressServer, waitUntil } from './wordpress-server.ts';
 
 export interface WordPressSandbox extends ProtocolSandbox {
 	readonly url: string;
@@ -68,7 +67,7 @@ export async function startSandbox({ wp = '7.1', php, verbose = false }: Sandbox
 	};
 
 	try {
-		await waitUntil(async () => (await op<{ ok?: boolean }>({})).ok === true, 240_000, server.process);
+		await waitUntil(async () => (await op<{ ok?: boolean }>({})).ok === true, 240_000, server.process, 'WordPress sandbox');
 	} catch (error) {
 		await server.close();
 		throw error;
@@ -88,21 +87,3 @@ async function freePort(): Promise<number> {
 	});
 }
 
-async function waitUntil(ready: () => Promise<boolean>, timeout: number, child: ChildProcess): Promise<void> {
-	const start = Date.now();
-	let last: unknown;
-	while (Date.now() - start < timeout) {
-		if (child.exitCode !== null) {
-			throw new Error(`WordPress exited with ${child.exitCode} before the sandbox was ready.`);
-		}
-		try {
-			if (await ready()) {
-				return;
-			}
-		} catch (error) {
-			last = error;
-		}
-		await new Promise((r) => setTimeout(r, 100));
-	}
-	throw new Error(`The sandbox did not start within ${timeout / 1000}s: ${last instanceof Error ? last.message : String(last)}`);
-}

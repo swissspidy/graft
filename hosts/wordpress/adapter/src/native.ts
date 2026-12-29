@@ -47,10 +47,15 @@ export interface NativeSite {
 
 const PHP_ARGS = ['-d', 'opcache.enable=1', '-d', 'opcache.revalidate_freq=0', '-d', 'memory_limit=512M', '-d', 'display_errors=stderr', '-d', 'sendmail_path=/bin/true'];
 
-/** The installed PHP's version as major.minor, or undefined without PHP. */
-async function installedPhp(): Promise<string | undefined> {
+/** The installed PHP's version as major.minor and any missing SQLite extensions, or undefined without PHP. */
+async function installedPhp(): Promise<{ version: string; missing: string[] } | undefined> {
 	try {
-		return (await run('php', ['-r', 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;'])).stdout;
+		const { stdout } = await run('php', [
+			'-r',
+			'echo json_encode([PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION, array_values(array_filter(["pdo_sqlite", "sqlite3"], fn($e) => !extension_loaded($e)))]);',
+		]);
+		const [version, missing] = JSON.parse(stdout) as [string, string[]];
+		return { version, missing };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 			return undefined;
@@ -66,12 +71,19 @@ async function installedPhp(): Promise<string | undefined> {
  * machine. Other versions (PHP 7.4) and unreleased WordPress run in Playground.
  */
 export async function useNativePhp(wp: string, php: string = NATIVE_PHP): Promise<boolean> {
-	if (process.env.GRAFT_PHP !== 'native' || php !== NATIVE_PHP || !/^(latest|\d+\.\d+(\.\d+)?)$/.test(wp)) {
+	const mode = process.env.GRAFT_PHP;
+	if (mode && mode !== 'native' && mode !== 'playground') {
+		throw new Error(`Unknown GRAFT_PHP="${mode}". Use "native", "playground", or leave it unset.`);
+	}
+	if (mode !== 'native' || php !== NATIVE_PHP || !/^(latest|\d+\.\d+(\.\d+)?)$/.test(wp)) {
 		return false;
 	}
 	const installed = await installedPhp();
-	if (installed !== php) {
-		throw new Error(`GRAFT_PHP=native needs PHP ${php}, and ${installed ? `PHP ${installed}` : 'no PHP'} is installed. Unset it to use Playground.`);
+	if (!installed || installed.version !== php) {
+		throw new Error(`GRAFT_PHP=native needs PHP ${php}, and ${installed ? `PHP ${installed.version}` : 'no PHP'} is installed. Unset it to use Playground.`);
+	}
+	if (installed.missing.length > 0) {
+		throw new Error(`GRAFT_PHP=native needs PHP extensions: ${installed.missing.join(', ')}.`);
 	}
 	return true;
 }
@@ -144,7 +156,7 @@ async function runNativePhp(env: NodeJS.ProcessEnv, code: string): Promise<void>
 	}
 }
 
-/** Where templates are kept between runs (and by CI's cache). */
+/** Where templates are kept between runs. */
 const nativeCache = () => process.env.GRAFT_NATIVE_CACHE ?? join(homedir(), '.cache/graft-native');
 
 const templates = new Map<string, Promise<string>>();
@@ -154,7 +166,10 @@ function templateFor(wp: string, cli: string): Promise<string> {
 	const key = `${wp} ${cli}`;
 	let template = templates.get(key);
 	if (!template) {
-		template = nativeTemplate(wp, cli);
+		template = nativeTemplate(wp, cli).catch((error) => {
+			templates.delete(key);
+			throw error;
+		});
 		templates.set(key, template);
 	}
 	return template;
@@ -162,7 +177,7 @@ function templateFor(wp: string, cli: string): Promise<string> {
 
 /** An installed WordPress to copy sites from, made once per WordPress release and SQLite driver. */
 async function nativeTemplate(wp: string, cli: string): Promise<string> {
-	const version = await resolveRelease(wp);
+	const version = /^\d+\.\d+\.\d+$/.test(wp) ? wp : await resolveRelease(wp);
 	const cache = nativeCache();
 	const template = join(cache, `wordpress-${version}-${cli.replace(/^.*@/, 'cli-')}`);
 	if (await exists(template)) {
@@ -179,13 +194,19 @@ async function nativeTemplate(wp: string, cli: string): Promise<string> {
 				await run('unzip', ['-q', join(build, 'wordpress.zip'), '-d', build]);
 			})(),
 			(async () => {
-				await run('npm', ['pack', cli, '--silent', '--pack-destination', build]);
-				const tarball = (await readdir(build)).find((file) => file.endsWith('.tgz'))!;
+				const tarball = (await run('npm', ['pack', cli, '--silent', '--pack-destination', build])).stdout.trim().split('\n').pop();
+				if (!tarball) {
+					throw new Error(`npm pack ${cli} did not output a tarball name.`);
+				}
 				await run('tar', ['-xzf', join(build, tarball), '-C', build, 'package/sqlite-database-integration.zip']);
 				await run('unzip', ['-q', join(build, 'package/sqlite-database-integration.zip'), '-d', join(build, 'sqlite')]);
 			})(),
 		]);
-		await rename(join(build, 'sqlite', (await readdir(join(build, 'sqlite')))[0]!), plugin);
+		const [sqliteDir] = await readdir(join(build, 'sqlite'));
+		if (!sqliteDir) {
+			throw new Error(`sqlite-database-integration.zip in ${cli} was empty.`);
+		}
+		await rename(join(build, 'sqlite', sqliteDir), plugin);
 		// The driver finds its files relative to the site, so that copies of the template use their own.
 		const dropIn = await readFile(join(plugin, 'db.copy'), 'utf8');
 		await writeFile(
@@ -219,6 +240,9 @@ async function resolveRelease(wp: string): Promise<string> {
 	const matches = (version: string) => wp === 'latest' || version === wp || version.startsWith(`${wp}.`);
 	try {
 		const response = await fetch('https://api.wordpress.org/core/version-check/1.7/', { signal: AbortSignal.timeout(20_000) });
+		if (!response.ok) {
+			throw new Error(`version-check API answered ${response.status}`);
+		}
 		const { offers } = (await response.json()) as { offers: Array<{ version: string }> };
 		const offer = offers.find((o) => matches(o.version));
 		if (offer) {
@@ -241,7 +265,7 @@ async function resolveRelease(wp: string): Promise<string> {
 }
 
 async function download(url: string, file: string): Promise<void> {
-	const response = await fetch(url);
+	const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
 	if (!response.ok) {
 		throw new Error(`${url} answered ${response.status}`);
 	}
@@ -258,18 +282,30 @@ const phpString = (value: string) => `'${value.replace(/[\\']/g, '\\$&')}'`;
 
 /** Constants come from graft-config.json, which each copy of the template has its own of. */
 const WP_CONFIG = `<?php
-foreach ( json_decode( file_get_contents( __DIR__ . '/graft-config.json' ), true ) as $name => $value ) {
-	define( $name, $value );
+$graft_config = json_decode( (string) file_get_contents( __DIR__ . '/graft-config.json' ), true );
+if ( is_array( $graft_config ) ) {
+	foreach ( $graft_config as $name => $value ) {
+		define( $name, $value );
+	}
 }
-define( 'DB_NAME', 'wordpress' );
-define( 'DB_USER', '' );
-define( 'DB_PASSWORD', '' );
-define( 'DB_HOST', '' );
-define( 'DB_CHARSET', 'utf8mb4' );
-define( 'DB_COLLATE', '' );
-define( 'WP_SQLITE_AST_DRIVER', true );
+$graft_defaults = array(
+	'DB_NAME'              => 'wordpress',
+	'DB_USER'              => '',
+	'DB_PASSWORD'          => '',
+	'DB_HOST'              => '',
+	'DB_CHARSET'           => 'utf8mb4',
+	'DB_COLLATE'           => '',
+	'WP_SQLITE_AST_DRIVER' => true,
+);
+foreach ( $graft_defaults as $name => $value ) {
+	if ( ! defined( $name ) ) {
+		define( $name, $value );
+	}
+}
 foreach ( array( 'AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY', 'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT' ) as $name ) {
-	define( $name, 'test-only-' . $name );
+	if ( ! defined( $name ) ) {
+		define( $name, 'test-only-' . $name );
+	}
 }
 $table_prefix = 'wp_';
 if ( ! defined( 'ABSPATH' ) ) {

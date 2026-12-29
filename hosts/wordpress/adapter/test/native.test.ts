@@ -8,6 +8,13 @@ describe('useNativePhp', () => {
 	it('is off unless asked for', async () => {
 		vi.stubEnv('GRAFT_PHP', '');
 		expect(await useNativePhp('7.1')).toBe(false);
+		vi.stubEnv('GRAFT_PHP', 'playground');
+		expect(await useNativePhp('7.1')).toBe(false);
+	});
+
+	it('rejects unknown GRAFT_PHP values', async () => {
+		vi.stubEnv('GRAFT_PHP', '1');
+		await expect(useNativePhp('7.1')).rejects.toThrow('Unknown GRAFT_PHP="1"');
 	});
 
 	it('leaves other PHP versions and unreleased WordPress to Playground', async () => {

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { test as base } from '@playwright/test';
+import { waitUntil } from '../adapter/src/wordpress-server.ts';
 import { siteFiles, startSite } from './site.ts';
 
 /**
@@ -29,16 +30,7 @@ export const test = base.extend<object, { site: Site }>({
 			}
 			const server = await startSite(port);
 			try {
-				for (let ready = false; !ready; ) {
-					ready = await answers(`${url}/wp-login.php`);
-					// Also when something answers: it would not be this server.
-					if (server.process.exitCode !== null || server.process.signalCode !== null) {
-						throw new Error(`WordPress exited with ${server.process.exitCode ?? server.process.signalCode}. Set GRAFT_E2E_VERBOSE=1 for its output.`);
-					}
-					if (!ready) {
-						await new Promise((resolve) => setTimeout(resolve, 100));
-					}
-				}
+				await waitUntil(() => answers(`${url}/wp-login.php`), 240_000, server.process, 'WordPress (set GRAFT_E2E_VERBOSE=1 for its output)');
 				await use({ url, appPassword: (await readFile(join(siteFiles(port), 'app-password.txt'), 'utf8')).trim() });
 			} finally {
 				await server.close();

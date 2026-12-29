@@ -13,6 +13,9 @@ const browserVerify = process.env.GRAFT_E2E_BROWSER_VERIFY === '1';
 
 // The seed leaves waiting-posts for site-admin.spec.ts to approve.
 test.beforeAll(async ({ browser }) => {
+	if (!browserVerify) {
+		return;
+	}
 	const page = await browser.newPage();
 	await login(page, 'admin');
 	const specs = (await page.evaluate(() => window.wp.apiFetch({ path: '/graft/v1/specs' }))) as Array<{ spec_id: string; versions: Array<{ state: string }> }>;
