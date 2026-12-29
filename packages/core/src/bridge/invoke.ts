@@ -234,6 +234,29 @@ function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState
 	}
 }
 
+// Memoize stripped schema clones per source object so compileSchema's WeakMap cache
+// stays effective across repeated element projections (matching schema.ts's immutability contract).
+const strippedAllOfCache = new WeakMap<object, Record<string, unknown> | null>();
+const strippedCombinatorCache: Record<'anyOf' | 'oneOf', WeakMap<object, Record<string, unknown> | null>> = {
+	anyOf: new WeakMap(),
+	oneOf: new WeakMap(),
+};
+
+function stripSchemaKey(
+	schema: Record<string, unknown>,
+	key: 'allOf' | 'anyOf' | 'oneOf',
+	cache: WeakMap<object, Record<string, unknown> | null>,
+): Record<string, unknown> | null {
+	const cached = cache.get(schema);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const { [key]: _removed, ...rest } = schema;
+	const stripped = Object.keys(rest).length > 0 ? rest : null;
+	cache.set(schema, stripped);
+	return stripped;
+}
+
 function flattenAllOfSchemas(
 	schemas: JsonSchema[],
 	state: WalkState,
@@ -262,8 +285,9 @@ function flattenAllOfSchemas(
 		seen.add(schema);
 		state.remaining--;
 		if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-			const { allOf, ...rest } = schema;
-			if (Object.keys(rest).length > 0) {
+			const allOf = schema.allOf;
+			const rest = stripSchemaKey(schema, 'allOf', strippedAllOfCache);
+			if (rest !== null) {
 				objects.push(rest);
 			}
 			for (let i = allOf.length - 1; i >= 0; i--) {
@@ -290,6 +314,7 @@ function projectToSchemasInternal(
 	depth: number,
 	state: WalkState,
 	activeOwners?: ReadonlySet<object>,
+	allowOwnerFallback = false,
 ): unknown {
 	if (state.remaining <= 0) {
 		state.invalid = true;
@@ -343,11 +368,11 @@ function projectToSchemasInternal(
 			state.invalid = true;
 			return isArray ? [] : {};
 		}
-		const { [combinatorKey]: _removed, ...siblingSchema } = ownerSchema;
+		const siblingSchema = stripSchemaKey(ownerSchema, combinatorKey, strippedCombinatorCache[combinatorKey]);
 		const remainingSchemas: JsonSchema[] = [];
 		for (let i = 0; i < objects.length; i++) {
 			if (i === branchOwnerIndex) {
-				if (Object.keys(siblingSchema).length > 0) {
+				if (siblingSchema !== null) {
 					remainingSchemas.push(siblingSchema);
 				}
 			} else {
@@ -375,7 +400,14 @@ function projectToSchemasInternal(
 				remaining: state.remaining - 1,
 				invalid: false,
 			};
-			const candidate = projectToSchemasInternal([...remainingSchemas, branch], value, depth + 1, branchState, nextActiveOwners);
+			const candidate = projectToSchemasInternal(
+				[...remainingSchemas, branch],
+				value,
+				depth + 1,
+				branchState,
+				nextActiveOwners,
+				true,
+			);
 			state.remaining = branchState.remaining;
 			if (branchState.schemaCycle) {
 				state.schemaCycle = true;
@@ -397,7 +429,7 @@ function projectToSchemasInternal(
 			if (matchedCount === schemas.length) {
 				return candidate;
 			}
-			if (schemas.length > 1 && (!ownerFallback || matchedCount > ownerFallback.score)) {
+			if (allowOwnerFallback && (!ownerFallback || matchedCount > ownerFallback.score)) {
 				ownerFallback = { candidate, score: matchedCount };
 			}
 		}

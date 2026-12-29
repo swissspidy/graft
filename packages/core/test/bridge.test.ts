@@ -2643,5 +2643,207 @@ permissions:
 		expect(projectToSchema(multiAnyOfUnevalSchema, { y: 'hello', w: 'world', secret: 'leak' })).toEqual({ y: 'hello', w: 'world' });
 		expect(projectToSchema(multiAnyOfUnevalSchema, { x: 'only-x', secret: 'leak' })).toEqual({});
 	});
-});
 
+	it('memoizes stripped allOf/anyOf/oneOf schemas so 500-item projection hits compileSchema WeakMap cache', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		const largeExamples = [Array.from({ length: 10_000 }, (_, i) => ({ a: i, b: 'x' }))];
+		const items500 = Array.from({ length: 500 }, () => ({ k: 'v1', secret: 'drop' }));
+		const expected500 = Array.from({ length: 500 }, () => ({ k: 'v1' }));
+		const zeros500 = Array.from({ length: 500 }, () => 0);
+
+		const allOfAnyOfOutput = {
+			type: 'array',
+			items: {
+				allOf: [{ type: 'object' }],
+				anyOf: [
+					{ type: 'object', properties: { k: { const: 'v0' } }, required: ['k'] },
+					{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] },
+				],
+				examples: largeExamples,
+			},
+		};
+		const anyOfOneOfOutput = {
+			type: 'array',
+			items: {
+				anyOf: [
+					{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] },
+					{ type: 'object', properties: { k: { const: 'v0' } }, required: ['k'] },
+				],
+				oneOf: [{ type: 'object', properties: { k: { type: 'string' } }, required: ['k'] }],
+				examples: largeExamples,
+			},
+		};
+
+		const tDirectAllOf = performance.now();
+		expect(projectToSchema(allOfAnyOfOutput, items500)).toEqual(expected500);
+		expect(performance.now() - tDirectAllOf).toBeLessThan(1500);
+
+		build.ui.methods.allOfAnyOfPerf = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: allOfAnyOfOutput,
+			calls: [],
+			return: { $map: [zeros500, { k: 'v1', secret: 'drop' }] },
+		};
+		const tInvokeAllOf = performance.now();
+		expect(
+			await bridgeFormat.invoke!(build, 'allOfAnyOfPerf', {}, { call: async () => null, surface, userActivated: false }),
+		).toEqual(expected500);
+		expect(performance.now() - tInvokeAllOf).toBeLessThan(1500);
+
+		const tDirectSibling = performance.now();
+		expect(projectToSchema(anyOfOneOfOutput, items500)).toEqual(expected500);
+		expect(performance.now() - tDirectSibling).toBeLessThan(1500);
+
+		build.ui.methods.anyOfOneOfPerf = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: anyOfOneOfOutput,
+			calls: [],
+			return: { $map: [zeros500, { k: 'v1', secret: 'drop' }] },
+		};
+		const tInvokeSibling = performance.now();
+		expect(
+			await bridgeFormat.invoke!(build, 'anyOfOneOfPerf', {}, { call: async () => null, surface, userActivated: false }),
+		).toEqual(expected500);
+		expect(performance.now() - tInvokeSibling).toBeLessThan(1500);
+
+		// Cyclic allOf + oneOf, wrapper clone sharing branches array, and mutual cycle remain fail-closed
+		const cyclicAllOfOneOf: Record<string, unknown> = { allOf: [{ type: 'object', properties: { a: { type: 'string' } } }] };
+		cyclicAllOfOneOf.oneOf = [cyclicAllOfOneOf];
+		expect(projectToSchema(cyclicAllOfOneOf, { a: 'ok', secret: 'drop' })).toEqual({});
+
+		const wrapperClone = { ...cyclicAllOfOneOf };
+		expect(projectToSchema(wrapperClone, { a: 'ok', secret: 'drop' })).toEqual({});
+
+		const mutualA: Record<string, unknown> = {};
+		const mutualB: Record<string, unknown> = { anyOf: [mutualA] };
+		mutualA.allOf = [mutualB];
+		expect(projectToSchema(mutualA, { a: 'ok', secret: 'drop' })).toEqual({});
+	});
+
+	it('restricts ownerFallback to nested combinator recursion so nested allOf fails closed in projectToSchema and invokeBridge', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+
+		// A1a: nested properties.x with oneOf (additionalProperties: true) + sibling required: ['b']
+		const nestedPropReqSchema = {
+			type: 'object',
+			allOf: [
+				{
+					properties: {
+						x: {
+							oneOf: [{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'], additionalProperties: true }],
+						},
+					},
+				},
+				{ properties: { x: { type: 'object', required: ['b'] } } },
+			],
+		};
+		const invalidPropPayload = { x: { a: 'hi', secret: 'TOP_SECRET', cookie: 'sess=1' } };
+		expect(projectToSchema(nestedPropReqSchema, invalidPropPayload)).toEqual({ x: {} });
+		expect(projectToSchema(nestedPropReqSchema, { x: { a: 'hi', b: 'ok', extra: 1 } })).toEqual({ x: { a: 'hi', b: 'ok', extra: 1 } });
+
+		// A1c: nested properties.x where oneOf declares secret + sibling additionalProperties: false
+		const nestedPropClosedSchema = {
+			type: 'object',
+			allOf: [
+				{
+					properties: {
+						x: {
+							oneOf: [{ type: 'object', properties: { a: { type: 'string' }, secret: { type: 'string' } }, required: ['a'] }],
+						},
+					},
+				},
+				{ properties: { x: { type: 'object', properties: { a: { type: 'string' } }, additionalProperties: false } } },
+			],
+		};
+		expect(projectToSchema(nestedPropClosedSchema, { x: { a: 'hi', secret: 'TOP_SECRET' } })).toEqual({ x: {} });
+
+		// A1e: nested array items anyOf (additionalProperties: true) + sibling type: 'string'
+		const nestedItemsSchema = {
+			type: 'array',
+			allOf: [
+				{
+					items: {
+						anyOf: [{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'], additionalProperties: true }],
+					},
+				},
+				{ items: { type: 'string' } },
+			],
+		};
+		expect(projectToSchema(nestedItemsSchema, [{ a: 'hi', secret: 'TOP_SECRET' }])).toEqual([{}]);
+
+		// A1f: nested additionalProperties anyOf (additionalProperties: true) + sibling required: ['neverPresent']
+		const nestedAdditionalSchema = {
+			type: 'object',
+			allOf: [
+				{
+					additionalProperties: {
+						anyOf: [{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'], additionalProperties: true }],
+					},
+				},
+				{ additionalProperties: { type: 'object', required: ['neverPresent'] } },
+			],
+		};
+		expect(projectToSchema(nestedAdditionalSchema, { k: { a: 'hi', secret: 'TOP_SECRET' } })).toEqual({ k: {} });
+
+		// Nested array-valued allOf combinator failure fails closed with []
+		const nestedArrayPropSchema = {
+			type: 'object',
+			allOf: [
+				{ properties: { tags: { oneOf: [{ type: 'array', items: { type: 'string' } }] } } },
+				{ properties: { tags: { type: 'array', minItems: 5 } } },
+			],
+		};
+		expect(projectToSchema(nestedArrayPropSchema, { tags: ['secret'] })).toEqual({ tags: [] });
+
+		const invalidCases: Array<{ name: string; schema: Record<string, unknown>; payload: unknown }> = [
+			{ name: 'a1a', schema: nestedPropReqSchema, payload: invalidPropPayload },
+			{ name: 'a1c', schema: nestedPropClosedSchema, payload: { x: { a: 'hi', secret: 'TOP_SECRET' } } },
+			{ name: 'a1e', schema: nestedItemsSchema, payload: [{ a: 'hi', secret: 'TOP_SECRET' }] },
+			{ name: 'a1f', schema: nestedAdditionalSchema, payload: { k: { a: 'hi', secret: 'TOP_SECRET' } } },
+			{ name: 'nestedArr', schema: nestedArrayPropSchema, payload: { tags: ['secret'] } },
+		];
+		for (const { name, schema, payload } of invalidCases) {
+			build.ui.methods[name] = {
+				input: { type: 'object', properties: {}, additionalProperties: false },
+				output: schema,
+				calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+				return: { $call: 'res' },
+			};
+			await expect(
+				bridgeFormat.invoke!(build, name, {}, { call: async () => payload, surface, userActivated: true }),
+			).rejects.toMatchObject({ code: 'graft_invalid_output' });
+		}
+
+		// Valid nested multi-anyOf + allOf + unevaluatedProperties: false still succeeds
+		const nestedMultiAnyOfUneval = {
+			type: 'object',
+			properties: {
+				nested: {
+					allOf: [
+						{
+							anyOf: [
+								{ type: 'object', properties: { x: { type: 'string' } } },
+								{ type: 'object', properties: { y: { type: 'string' } } },
+							],
+						},
+						{
+							anyOf: [
+								{ type: 'object', properties: { z: { type: 'string' } } },
+								{ type: 'object', properties: { w: { type: 'string' } } },
+							],
+						},
+						{ type: 'object', required: ['y', 'w'] },
+					],
+					unevaluatedProperties: false,
+				},
+			},
+			required: ['nested'],
+		};
+		expect(projectToSchema(nestedMultiAnyOfUneval, { nested: { y: 'hello', w: 'world', secret: 'leak' } })).toEqual({
+			nested: { y: 'hello', w: 'world' },
+		});
+		expect(projectToSchema(nestedMultiAnyOfUneval, { nested: { x: 'only-x', secret: 'leak' } })).toEqual({ nested: {} });
+	});
+});
