@@ -153,10 +153,10 @@ With Fieldnotes running (either via `pnpm demo:runtime` or standalone on port
 `4491`), open `/digest` (for example `http://127.0.0.1:4491/digest`) to try the
 **Adaptive Reading Digest** (`examples/browser/specs/reading-digest.md`,
 [ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md)).
-It exercises privacy-quantized `host: chrome` capabilities (`idle.state`,
-reading list, history search, user-activated `page.context`), capability guards,
-and bounded user AI (`ai.summarize`, `ai.classify`) against your configured
-provider without reading page inputs such as password fields.
+It exercises `host: chrome` capabilities (`tabs.list`, quantized `idle.state`,
+`reading-list.add`, and user-activated `page.context`), capability guards, and
+bounded user AI (`ai.summarize`) against your configured provider without
+reading page inputs such as password fields.
 
 ### Try site-declared app surfaces (IssueDesk)
 
