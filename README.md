@@ -258,6 +258,24 @@ and a managed customization instead, run:
 pnpm exec tsx hosts/wordpress/e2e/agency-server.ts  # Riverside Arts Centre on :9402
 ```
 
+To try the four browser-extension runtime demos together, build the extension
+and start the unified showcase hub (default `http://127.0.0.1:4492`, override
+with `--port` or `PORT`). Each demo launches on its own ephemeral loopback port;
+see [the browser extension README](hosts/chrome-extension/README.md) for how to
+load the unpacked extension and run demos individually.
+
+```sh
+pnpm build:extension
+pnpm demo:runtime
+```
+
+| Demo | What it shows | ADR |
+| --- | --- | --- |
+| Fieldnotes (`/digest`) | Site-offered `host: chrome` customization, quantized browser capabilities, and bounded user AI | [0021](docs/adr/0021-site-offered-customizations.md), [0023](docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md) |
+| IssueDesk | Site-declared `host: browser` app surface via `<link rel="graft-surface">` and offline `v1`/`v2` migration | [0024](docs/adr/0024-site-declared-app-surfaces.md) |
+| FocusNote | Page-consumable `graft-bridge/1.0` capabilities on `navigator.graft` and Bypass Lab | [0026](docs/adr/0026-page-consumable-declarative-bridge-builds.md) |
+| Environment Workbench | Typed execution environments on `navigator.environments` and 6-Vector Falsification Lab | [0027](docs/adr/0027-typed-environments-and-navigator-environments.md) |
+
 ## Commands
 
 ```sh
@@ -315,7 +333,7 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:e2e:emdash` | Playwright in the EmDash admin: page, widget, and editor panel |
 | `pnpm test:packages` | Published npm packages packed, installed outside the workspace, imported, and typechecked |
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
-| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations (contextual side panel, cost-confirmed `options.html` compile, local bundle rebuild, staged updates, rollback, ADR 0019 upgrades, loopback session grants, cache clear) |
+| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations (contextual side panel, cost-confirmed `options.html` compile, local bundle rebuild, staged updates, rollback, ADR 0019 upgrades, loopback session grants, cache clear), quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), and the unified demo showcase smoke test |
 
 CI runs all of these, plus a weekly canary against WordPress nightly. As of
 WordPress 7.3-alpha the surface is unchanged (same hash as 7.1) and every

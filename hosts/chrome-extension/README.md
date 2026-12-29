@@ -26,10 +26,14 @@ design and its limits are in
 [ADR 0021](../../docs/adr/0021-site-offered-customizations.md),
 [ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md),
 [ADR 0024](../../docs/adr/0024-site-declared-app-surfaces.md),
-and [ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md).
+[ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md),
+and [ADR 0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md).
 Websites can also offer `page-bridge` (`graft-bridge/1.0`) bundles that expose
 redacted, gateway-enforced methods to the offering origin on `navigator.graft`
-over a browser-owned `MessagePort` with zero generated JavaScript.
+over a browser-owned `MessagePort` with zero generated JavaScript, and the
+extension supports typed execution environments (`Surface.environment`, Ed25519
+key-pinned identity, `sandbox-probe/1` boundary reports, and
+`navigator.environments`).
 
 The target app here is **Tasklet** (`fixtures/tasklet`), a small task
 tracker standing in for a third-party app: pages with ARIA landmarks, a
@@ -87,6 +91,28 @@ the customization is still there, found by its landmark. With
 `--version 3` the API renames a field and the customization says its data
 no longer matches, rather than showing anything wrong.
 
+### Try all four runtime demos (showcase)
+
+To run all four runtime demos at once behind a single local landing page, start
+the showcase hub after building and loading the extension:
+
+```sh
+pnpm demo:runtime
+# Default hub: http://127.0.0.1:4492 (--port, --host, or PORT supported)
+```
+
+The hub launches each demo on its own ephemeral `127.0.0.1` port so approvals,
+storage, and capability grants stay isolated by origin. You can also launch any
+demo (or Tasklet) on its own using its standalone default port:
+
+| Demo | Showcase route | Standalone command / default port | ADR |
+| --- | --- | --- | --- |
+| Tasklet (not in hub) | — | `pnpm serve:extension` (`4490`) | [0011](../../docs/adr/0011-browser-extension-host.md) |
+| Fieldnotes | `/digest` | `fixtures/site-offers/server.ts` (`4491`) | [0021](../../docs/adr/0021-site-offered-customizations.md), [0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md) |
+| IssueDesk | `/` | `fixtures/site-surface/server.ts` (`4493`) | [0024](../../docs/adr/0024-site-declared-app-surfaces.md) |
+| FocusNote | `/` | `fixtures/page-bridge/server.ts` (`4494`) | [0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md) |
+| Environment Workbench | `/` | `fixtures/environments/server.ts` (`4495`) | [0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md) |
+
 ### Try site-offered customizations
 
 Start **Fieldnotes**, a small static docs site that offers **Open pages**
@@ -120,6 +146,17 @@ and redirects refused. (Note: Firefox enforces page
 `CSP: connect-src 'none'` inside isolated worlds, so strict-CSP sites
 that want Firefox `activeTab` support without host permissions can serve
 CORS headers on `/graft/*`.)
+
+### Try quantized capabilities and bounded AI (Fieldnotes `/digest`)
+
+With Fieldnotes running (either via `pnpm demo:runtime` or standalone on port
+`4491`), open `/digest` (for example `http://127.0.0.1:4491/digest`) to try the
+**Adaptive Reading Digest** (`examples/browser/specs/reading-digest.md`,
+[ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md)).
+It exercises privacy-quantized `host: chrome` capabilities (`idle.state`,
+reading list, history search, user-activated `page.context`), capability guards,
+and bounded user AI (`ai.summarize`, `ai.classify`) against your configured
+provider without reading page inputs such as password fields.
 
 ### Try site-declared app surfaces (IssueDesk)
 
@@ -164,6 +201,25 @@ exercise the **Bypass Lab** (cooldown spam, raw URL / undeclared capability
 probe, prototype-key probe, `/iframe-probe` subframe isolation, and live
 post-revocation / Safe Mode replay against held handles).
 
+### Try typed environments (Environment Workbench)
+
+Start **Environment Workbench**, a strict-CSP app that offers a `page-bridge`
+bundle (namespace `workbench`) and exposes local test execution environments
+for [ADR 0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md):
+
+```sh
+pnpm exec tsx hosts/chrome-extension/fixtures/environments/server.ts
+# Default: http://127.0.0.1:4495 (--port and --host supported)
+```
+
+Open http://127.0.0.1:4495, click the Graft toolbar button, click **Verify &
+add**, and approve **Environment Workbench bridge** on the options page. On
+`options.html`, you can inspect the built-in static `fence` worker and pair the
+Ed25519 key-pinned `/env/pinned/` environment. Back on the workbench page, use
+`navigator.environments` and the **6-Vector Falsification Lab** to test
+key-swap detection, lying sandbox probes, timeout aborts, oversized chunked
+streams, concurrency caps, and revocation replay.
+
 ## Layout
 
 | Path | What |
@@ -172,14 +228,19 @@ post-revocation / Safe Mode replay against held handles).
 | `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, `reading-digest` at `/digest`, plus `/spec-only` and `/bad-offers` |
 | `fixtures/site-surface/server.ts` | IssueDesk: a cooperating issue tracker declaring its own `host: browser` surface via `<link rel="graft-surface">` (`v1`/`v2` migrations, SPA navigation, `/bad-surfaces`, and multi-tenant `/app1` vs `/app2`) |
 | `fixtures/page-bridge/server.ts` | FocusNote: a strict-CSP app offering a `graft-bridge/1.0` `page-bridge` bundle (`presence`, `classifyNote`, `summarizeNote`), Bypass Lab, and `/iframe-probe` ([ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md)) |
+| `fixtures/environments/server.ts` | Environment Workbench: Ed25519 key-pinned test environments, `workbench` bridge offer, and the 6-Vector Falsification Lab ([ADR 0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md)) |
+| `fixtures/showcase/server.ts` | Unified showcase hub (`pnpm demo:runtime`) that starts Fieldnotes, IssueDesk, FocusNote, and Environment Workbench on separate ephemeral loopback ports |
 | `adapter/src/apps/tasklet.ts` | Tasklet described from the outside: slots as DOM anchors, capabilities as API bindings, scopes as app roles, and where the drift probe looks. A description may also list `locked` areas (a payment form, legal text): an anchor found inside one is broken, never re-anchored there ([ADR 0013](../../docs/adr/0013-operating-and-recovering.md)) |
 | `adapter/src/host` | The browser host: surface model, URL patterns, HTTP bindings and output projection, anchor resolution (including mandatory locked areas), the `graft:browser` catalog and view renderer, the gateway |
 | `adapter/src/host/offers.ts` | Site-offered customizations: origin checks, SRI verification, bounded credential-less fetching, local bundle re-verification, and the shared build cache ([ADR 0021](../../docs/adr/0021-site-offered-customizations.md)) |
 | `adapter/src/host/site-surfaces.ts`, `contract-sandbox.ts` | Site-declared app surface boundary validation (Contract 3), MV3 optional host permission & dynamic script helpers, and browser-safe zero-network `ContractSandbox` ([ADR 0024](../../docs/adr/0024-site-declared-app-surfaces.md)) |
+| `adapter/src/host/environments.ts` | Typed environment validation, Ed25519 key-pinning, `sandbox-probe/1`, `voicebox-transport/1`, and runtime ceiling checks ([ADR 0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md)) |
 | `adapter/src/host/undo.ts`, `activity.ts`, `runner.ts` | Undo declared next to a write's binding, the activity log, and running triggers through the gateway |
 | `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel and page-bridge slots, privacy-quantized browser capabilities, bounded AI bindings, and `originScopedTabs` for site-offered customizations |
-| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, dynamic content scripts, page-bridge gateway, activity, undo, triggers), SPA-aware content script, static `bridge-main.ts` (`navigator.graft`), side panel/sidebar, options page, generated manifest |
+| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, dynamic content scripts, page-bridge gateway, activity, undo, triggers), SPA-aware content script, static `bridge-main.ts` (`navigator.graft`, `navigator.environments`), side panel/sidebar, options page, generated manifest |
+| `adapter/src/extension/environments.ts`, `fence-worker.ts`, `fence-offscreen.*` | Extension-side environment registry/pairing, built-in static `fence` worker, and MV3 offscreen host for fenced execution ([ADR 0027](../../docs/adr/0027-typed-environments-and-navigator-environments.md)) |
 | `adapter/src/node` | The sandbox, the drift probe, upgrading after drift, and the CLI |
+| `adapter/src/node/native-host.ts` | Native Messaging host shim for pairing a `client-native` execution environment |
 | `adapter/surfaces/tasklet.json` | The Tasklet surface, fingerprinted against Tasklet 1 |
 | `adapter/surfaces/chrome.json` | The browser surface, generated from `src/browser` |
 | `e2e` | Playwright with the unpacked extension in Chromium, and the drift tests |
@@ -201,7 +262,11 @@ pnpm verify:extension                      # the example builds' checks: against
 pnpm bundle:extension                      # verify them and write their bundles
 pnpm build:extension [--target chrome|firefox] [--surface <file>]... [--bundle <file>]...
 pnpm build:extension:firefox               # shorthand for --target firefox
+pnpm demo:runtime                          # launch the showcase hub (default :4492) and all 4 runtime demos
+pnpm test                                  # all workspace unit tests
+pnpm exec vitest run hosts/chrome-extension/adapter/test  # extension adapter unit tests only
 pnpm test:e2e:extension                    # build, then Playwright in Chromium
+pnpm test:e2e:extension showcase.spec.ts                  # run a single E2E spec
 ```
 
 `drift` probes the app (a fixture Tasklet unless `--url`), prints which
