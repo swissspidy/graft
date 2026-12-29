@@ -96,6 +96,7 @@ import {
 	decodeOfferText,
 	fetchOfferBytes,
 	hasForbiddenProtoKey,
+	hasUrlCredentials,
 	isAppFrom,
 	isLoopbackOrigin,
 	isSafeRecordKey,
@@ -2607,6 +2608,9 @@ async function envRequest(
 		if (typeof opts.endpoint !== 'string' || opts.endpoint.trim().length === 0) {
 			throw new EnvironmentError('environment-invalid-url', 'Environment endpoint must be a non-empty string.', 'DataError');
 		}
+		if (hasUrlCredentials(opts.endpoint, origin)) {
+			throw new EnvironmentError('environment-invalid-url', 'Environment endpoint must not contain embedded credentials.', 'DataError');
+		}
 		let resolved: URL;
 		try {
 			resolved = new URL(opts.endpoint, origin);
@@ -2621,12 +2625,16 @@ async function envRequest(
 			);
 		}
 		const normalized = normalizeEnvironmentUrl(resolved.href);
-		const pinKey = `${origin}\0${normalized.baseUrl}`;
+		const pinKey = `${incognito ? '1' : '0'}\0${origin}\0${normalized.baseUrl}`;
 		const pinnedKey = sameOriginPinnedKeys.get(pinKey);
 		const paired = await pairHttpEnvironment(normalized.baseUrl, {
 			...(pinnedKey ? { expectedPublicKey: pinnedKey } : {}),
 		});
-		if (!pinnedKey && paired.publicKey) {
+		const existing = sameOriginPinnedKeys.get(pinKey);
+		if (existing !== undefined && existing !== paired.publicKey) {
+			throw new EnvironmentError('environment-key-mismatch', 'Environment public key changed while pinning.', 'NotAllowedError');
+		}
+		if (existing === undefined && paired.publicKey) {
 			sameOriginPinnedKeys.set(pinKey, paired.publicKey);
 		}
 		// 5. Boundary admission.
@@ -2805,10 +2813,10 @@ async function envCall(
 				envSessions.delete(session.sessionId);
 				throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment is no longer paired.');
 			}
-			if (stored.kind === 'client-native' && stored.tierXConfirmed !== true) {
+			if ((stored.kind === 'client-native' || stored.boundary.level === 'not-earned') && stored.tierXConfirmed !== true) {
 				throw new EnvironmentError(
 					'tier-x-unconfirmed',
-					'This client-native environment requires Tier X confirmation on the options page before running.',
+					'This unsandboxed environment requires Tier X confirmation on the options page before running.',
 					'NotAllowedError',
 				);
 			}

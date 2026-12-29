@@ -305,7 +305,11 @@ export async function fetchEnvironmentJson(url: string, options: FetchJsonOption
 	const fetchImpl = options.fetchFn ?? globalThis.fetch;
 	const method = options.method ?? 'GET';
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, options.timeoutMs);
 
 	let response: Response;
 	try {
@@ -331,7 +335,7 @@ export async function fetchEnvironmentJson(url: string, options: FetchJsonOption
 	}
 
 	try {
-		if (response.redirected || (response.status >= 300 && response.status < 400)) {
+		if (response.type === 'opaqueredirect' || response.redirected || (response.status >= 300 && response.status < 400)) {
 			await response.body?.cancel().catch(() => {});
 			throw new EnvironmentError('environment-unreachable', 'Redirects are refused for environment endpoints.', 'NetworkError');
 		}
@@ -353,6 +357,7 @@ export async function fetchEnvironmentJson(url: string, options: FetchJsonOption
 		try {
 			bytes = await readBoundedBytes(response, options.maxBytes);
 		} catch (error) {
+			const abortedBeforeCancel = timedOut || controller.signal.aborted;
 			controller.abort();
 			if (error instanceof OfferError && error.code === 'offer-too-large') {
 				throw new EnvironmentError(
@@ -361,7 +366,7 @@ export async function fetchEnvironmentJson(url: string, options: FetchJsonOption
 					'QuotaExceededError',
 				);
 			}
-			if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+			if (abortedBeforeCancel || (error instanceof Error && error.name === 'AbortError')) {
 				throw new EnvironmentError('graft_timeout', `Environment request timed out after ${options.timeoutMs}ms.`, 'TimeoutError');
 			}
 			throw new EnvironmentError('environment-unreachable', `Failed reading response from ${url}.`, 'NetworkError');

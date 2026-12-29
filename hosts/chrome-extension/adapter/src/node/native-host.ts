@@ -49,15 +49,15 @@ export function createNativeHostHandler(label = 'LocalNativeHost') {
 				input: { type: 'object', additionalProperties: false },
 				output: {
 					type: 'object',
-					properties: { ok: { type: 'boolean' }, pong: { type: 'boolean' }, fingerprint: { type: 'string' } },
+					properties: { ok: { type: 'boolean' }, pong: { type: 'boolean' }, placement: { type: 'string' }, fingerprint: { type: 'string' } },
 					required: ['ok'],
 					additionalProperties: false,
 				},
-				scopes: ['native:ping'],
+				scopes: ['native:read'],
 			},
 		},
 		scopes: {
-			'native:ping': { title: 'Ping local native host' },
+			'native:read': { title: 'Ping local native host' },
 		},
 		model: {
 			label,

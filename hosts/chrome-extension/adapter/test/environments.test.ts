@@ -2,17 +2,29 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { canonicalJson, createGuardTracker, validateBoundaryReport, verifyChallengeSignature, type EnvironmentKind, type Surface } from '@swissspidy/graft-core';
+import {
+	canonicalJson,
+	createGuardTracker,
+	hashSurface,
+	validateBoundaryReport,
+	validateSurface,
+	verifyChallengeSignature,
+	type EnvironmentKind,
+	type Surface,
+} from '@swissspidy/graft-core';
 import { extensionManifest } from '../src/extension/manifest.ts';
 import {
 	callHttpEnvironment,
 	EnvironmentError,
+	fetchEnvironmentJson,
 	MAX_ENV_CONCURRENCY,
 	MAX_ENV_OUTPUT_BYTES,
 	MAX_ENV_TIMEOUT_MS,
+	normalizeEnvironmentUrl,
 	pairHttpEnvironment,
 	validateCeilingRequest,
 } from '../src/host/environments.ts';
+import { hasUrlCredentials } from '../src/host/offers.ts';
 import { createNativeHostHandler } from '../src/node/native-host.ts';
 
 const tasklet = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
@@ -479,5 +491,96 @@ describe('reference native messaging host handler', () => {
 		const pingReply = handle({ id: 4, op: 'call', method: 'ping' }) as { ok: boolean; value: { ok: boolean; pong: boolean } };
 		expect(pingReply.ok).toBe(true);
 		expect(pingReply.value.pong).toBe(true);
+	});
+
+	it('emits a surface that passes validateSurface() and matches native.ping output schema', async () => {
+		const handle = createNativeHostHandler('LocalNativeHost');
+		const surfaceReply = handle({ id: 1, op: 'surface' }) as { ok: boolean; value: Surface };
+		expect(surfaceReply.ok).toBe(true);
+		const surface = surfaceReply.value;
+
+		const validation = await validateSurface(surface);
+		expect(validation.ok, validation.ok ? undefined : JSON.stringify(validation.diagnostics)).toBe(true);
+		expect(surface.hash).toBe(await hashSurface(surface));
+		expect(Object.keys(surface.scopes)).toContain('native:read');
+		expect(Object.keys(surface.scopes)).not.toContain('native:ping');
+		expect(surface.capabilities['native.ping']?.scopes).toEqual(['native:read']);
+
+		const outputSchema = surface.capabilities['native.ping']?.output as {
+			properties?: Record<string, { type?: string }>;
+			additionalProperties?: boolean;
+		};
+		expect(outputSchema.additionalProperties).toBe(false);
+		expect(outputSchema.properties?.placement).toEqual({ type: 'string' });
+
+		const pingReply = handle({ id: 2, op: 'call', method: 'native.ping' }) as { ok: boolean; value: Record<string, unknown> };
+		expect(pingReply.ok).toBe(true);
+		expect(pingReply.value.placement).toBe('client-native');
+		for (const key of Object.keys(pingReply.value)) {
+			expect(Object.hasOwn(outputSchema.properties ?? {}, key), `unexpected ping property "${key}"`).toBe(true);
+		}
+	});
+});
+
+describe('fetchEnvironmentJson transport hardening', () => {
+	it('classifies mid-body stream errors under a long timeout as environment-unreachable, not graft_timeout', async () => {
+		let abortedByClient = false;
+		const fetchFn: typeof fetch = async (_input, init) => {
+			init?.signal?.addEventListener('abort', () => {
+				abortedByClient = true;
+			});
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('{"ok":'));
+					queueMicrotask(() => controller.error(new TypeError('terminated: connection reset')));
+				},
+			});
+			return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+		};
+
+		const err = await expectEnvError(
+			fetchEnvironmentJson('http://127.0.0.1:4495/call', { timeoutMs: 30_000, maxBytes: 4096, fetchFn }),
+			'environment-unreachable',
+		);
+		expect(err.errorName).toBe('NetworkError');
+		expect(abortedByClient).toBe(true);
+	});
+
+	it('rejects synthetic opaqueredirect responses with environment-unreachable and cancels the body', async () => {
+		let cancelled = false;
+		const fetchFn: typeof fetch = async () =>
+			({
+				type: 'opaqueredirect',
+				redirected: false,
+				status: 0,
+				ok: false,
+				body: {
+					cancel: async () => {
+						cancelled = true;
+					},
+				},
+			}) as unknown as Response;
+
+		const err = await expectEnvError(
+			fetchEnvironmentJson('http://127.0.0.1:4495/surface.json', { timeoutMs: 5_000, maxBytes: 4096, fetchFn }),
+			'environment-unreachable',
+		);
+		expect(err.errorName).toBe('NetworkError');
+		expect(cancelled).toBe(true);
+	});
+});
+
+describe('raw endpoint URL credential rejection', () => {
+	it('rejects raw empty-@ credential URLs that new URL() would strip while allowing @ in paths', async () => {
+		const origin = 'http://127.0.0.1:4495';
+		expect(new URL('http://@127.0.0.1:4495/env/pinned', origin).href).toBe('http://127.0.0.1:4495/env/pinned');
+		expect(hasUrlCredentials('http://@127.0.0.1:4495/env/pinned', origin)).toBe(true);
+		expect(hasUrlCredentials('//@127.0.0.1:4495/env/pinned', origin)).toBe(true);
+		expect(hasUrlCredentials('https://:@example.com/env', 'https://example.com')).toBe(true);
+		expect(hasUrlCredentials('/env/pinned', origin)).toBe(false);
+		expect(hasUrlCredentials('http://127.0.0.1:4495/env/@pinned', origin)).toBe(false);
+
+		expect(() => normalizeEnvironmentUrl('http://@127.0.0.1:4495/env/pinned')).toThrow(/environment-invalid-url/);
+		await expectEnvError(pairHttpEnvironment('http://@127.0.0.1:4495/env/pinned'), 'environment-invalid-url');
 	});
 });

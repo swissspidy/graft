@@ -103,9 +103,10 @@ and receiver (`fetchVoicebox` and server endpoints) validate every bundle:
 
 - Schema shape and file count (`<= 100`, else `too-many-files`).
 - Path hygiene: rejects control characters, backslashes, leading `/`, Windows
-  drive prefixes, empty segments, `.` segments, and duplicates
-  (`invalid-transport-path`); rejects `..` traversal (`outside-root`); rejects
-  any path segment starting with `.` (`dotfile-refused`).
+  drive prefixes, empty segments, and `.` segments (`invalid-transport-path`);
+  rejects duplicates (`duplicate-transport-path`); rejects `..` traversal
+  (`outside-root`); rejects any path segment starting with `.`
+  (`dotfile-refused`).
 - Cumulative UTF-8 byte cap (`<= 4 MiB`), declared `bytes` length, and 64-hex
   SHA-256 digest of each file's UTF-8 `content` (`sha256-mismatch`).
 
