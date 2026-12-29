@@ -8,6 +8,7 @@ import {
 	openSidePanel,
 	openTab,
 	readActivityLog,
+	retryOnCooldown,
 	revokeCustomization,
 	runUnactivated,
 	tabIdFor,
@@ -162,11 +163,14 @@ test.describe('[@tier3] Cross-Gap Pairwise Combinations, Global Safe Mode & Trus
 			}
 			await expect(section).toContainText(/This extension built this|staged|Approve update/i);
 
-			// Live v1 handle MUST keep working while staged rebuild awaits approval.
-			const duringStaged = await page.evaluate(async () => {
-				const h = (window as unknown as { __v1Handle: { call(m: string, i?: Record<string, unknown>): Promise<unknown> } }).__v1Handle;
-				return await h.call('presence', {});
-			});
+			// Live v1 handle MUST keep working while staged rebuild awaits approval
+			// (retry strictly on graft_cooldown from the pre-rebuild presence call).
+			const duringStaged = await retryOnCooldown(() =>
+				page.evaluate(async () => {
+					const h = (window as unknown as { __v1Handle: { call(m: string, i?: Record<string, unknown>): Promise<unknown> } }).__v1Handle;
+					return await h.call('presence', {});
+				}),
+			);
 			expect(duringStaged).toBeTruthy();
 
 			const approveUpdate = section.getByRole('button', { name: /Approve update|Approve staged/i });
@@ -713,23 +717,25 @@ test.describe('[@tier3] Cross-Gap Pairwise Combinations, Global Safe Mode & Trus
 			await pIssue.reload();
 			await expect(pIssue.locator('graft-customization')).toBeVisible();
 
-			// Gap 3 recovery:
+			// Gap 3 recovery (retry strictly on graft_cooldown from the pre-Safe-Mode presence call):
 			await pFocus.reload();
-			const recoveredGraft = await pFocus.evaluate(async () => {
-				const nav = navigator as unknown as {
-					graft?: { list(): Promise<Array<{ namespace: string }>>; connect(ns: string): Promise<{ call(m: string, i?: Record<string, unknown>): Promise<unknown>; close(): void }> };
-				};
-				if (!nav.graft) {
-					return { ok: false };
-				}
-				const list = await nav.graft.list();
-				const h = await nav.graft.connect(list[0]!.namespace);
-				try {
-					return { ok: Boolean(await h.call('presence', {})), count: list.length };
-				} finally {
-					h.close();
-				}
-			});
+			const recoveredGraft = await retryOnCooldown(() =>
+				pFocus.evaluate(async () => {
+					const nav = navigator as unknown as {
+						graft?: { list(): Promise<Array<{ namespace: string }>>; connect(ns: string): Promise<{ call(m: string, i?: Record<string, unknown>): Promise<unknown>; close(): void }> };
+					};
+					if (!nav.graft) {
+						return { ok: false };
+					}
+					const list = await nav.graft.list();
+					const h = await nav.graft.connect(list[0]!.namespace);
+					try {
+						return { ok: Boolean(await h.call('presence', {})), count: list.length };
+					} finally {
+						h.close();
+					}
+				}),
+			);
 			expect(recoveredGraft).toMatchObject({ ok: true });
 
 			// Gap 4 recovery:

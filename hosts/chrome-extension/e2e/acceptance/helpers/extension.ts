@@ -2110,3 +2110,45 @@ export async function enableSiteSurfaceInOptions(optionsPage: Page, origin: stri
 	}
 	await expect(card.getByRole('button', { name: 'Disable' })).toBeVisible();
 }
+
+/**
+ * Retries `fn` via `expect.poll` strictly while it rejects with a
+ * `QuotaExceededError` (`graft_cooldown`) refusal from an earlier call in the
+ * same test. Any other error fails immediately on the first attempt without
+ * retrying, and zero fixed sleeps are used.
+ */
+export async function retryOnCooldown<T>(fn: () => Promise<T>, timeoutMs = 5_000): Promise<T> {
+	let outcome: { kind: 'ok'; value: T } | { kind: 'error'; error: unknown } | undefined;
+	let lastCooldownError: unknown;
+	try {
+		await expect
+			.poll(
+				async () => {
+					try {
+						outcome = { kind: 'ok', value: await fn() };
+						return 'done';
+					} catch (error) {
+						const name = error instanceof Error ? error.name : '';
+						const message = error instanceof Error ? error.message : String(error);
+						const isCooldown =
+							(name === 'QuotaExceededError' || message.includes('QuotaExceededError')) &&
+							message.includes('graft_cooldown');
+						if (isCooldown) {
+							lastCooldownError = error;
+							return 'cooldown';
+						}
+						outcome = { kind: 'error', error };
+						return 'done';
+					}
+				},
+				{ timeout: timeoutMs, intervals: [150, 250, 250, 500] },
+			)
+			.toBe('done');
+	} catch (pollError) {
+		throw lastCooldownError ?? pollError;
+	}
+	if (!outcome || outcome.kind === 'error') {
+		throw outcome?.error ?? new Error('retryOnCooldown did not settle.');
+	}
+	return outcome.value;
+}

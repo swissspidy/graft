@@ -10,6 +10,7 @@ import {
 	openSidePanel,
 	openTab,
 	readActivityLog,
+	retryOnCooldown,
 	revokeCustomization,
 	runUnactivated,
 	startPreview,
@@ -482,21 +483,23 @@ test.describe('[@tier4] Real-World Multi-Feature User Workflows', { tag: ['@tier
 			await expect(issueDeskPage.locator(`graft-customization[data-graft="${issueId}"]`)).toBeVisible();
 
 			await focusNotePage.reload();
-			const recoveredFocus = await focusNotePage.evaluate(async () => {
-				const nav = navigator as unknown as {
-					graft?: { list(): Promise<Array<{ namespace: string }>>; connect(ns: string): Promise<{ call(m: string, i?: Record<string, unknown>): Promise<unknown>; close(): void }> };
-				};
-				if (!nav.graft) {
-					return { ok: false };
-				}
-				const [desc] = await nav.graft.list();
-				const h = await nav.graft.connect(desc!.namespace);
-				try {
-					return { ok: Boolean(await h.call('presence', {})) };
-				} finally {
-					h.close();
-				}
-			});
+			const recoveredFocus = await retryOnCooldown(() =>
+				focusNotePage.evaluate(async () => {
+					const nav = navigator as unknown as {
+						graft?: { list(): Promise<Array<{ namespace: string }>>; connect(ns: string): Promise<{ call(m: string, i?: Record<string, unknown>): Promise<unknown>; close(): void }> };
+					};
+					if (!nav.graft) {
+						return { ok: false };
+					}
+					const [desc] = await nav.graft.list();
+					const h = await nav.graft.connect(desc!.namespace);
+					try {
+						return { ok: Boolean(await h.call('presence', {})) };
+					} finally {
+						h.close();
+					}
+				}),
+			);
 			expect(recoveredFocus).toEqual({ ok: true });
 
 			await workbenchPage.reload();
