@@ -1145,12 +1145,7 @@ async function injectBridgeIntoOriginTabs(origin: string, incognito?: boolean): 
 }
 
 async function notifyOriginTabsBridgeRevoked(origin: string, namespace?: string, incognito?: boolean): Promise<void> {
-	await deleteEnvSessions(
-		(session) =>
-			session.origin === origin &&
-			(!namespace || session.namespace === namespace) &&
-			(incognito === undefined || session.incognito === incognito),
-	);
+	await deleteEnvSessions(matchesBridgeSession(origin, namespace, incognito));
 	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
 		return;
 	}
@@ -2195,34 +2190,62 @@ async function setEnvSession(session: EnvSession): Promise<void> {
 	});
 }
 
-async function deleteEnvSessions(predicate: (session: EnvSession) => boolean): Promise<void> {
+function matchesBridgeSession(origin: string, namespace?: string, incognito?: boolean): (session: EnvSession) => boolean {
+	return (session) =>
+		session.origin === origin &&
+		(!namespace || session.namespace === namespace) &&
+		(incognito === undefined || session.incognito === incognito);
+}
+
+function removeEnvSessionsInMemory(predicate: (session: EnvSession) => boolean): void {
 	for (const [sessionId, session] of envSessions) {
 		if (predicate(session)) {
 			envSessions.delete(sessionId);
 			abortEnvSession(sessionId);
 		}
 	}
-	if (envStateHydrating) {
+	if (envStateHydrating && !pendingEnvRevokePredicates.includes(predicate)) {
 		pendingEnvRevokePredicates.push(predicate);
 	}
+}
+
+function filterPersistedEnvSessions(
+	current: Record<string, EnvSession> | undefined,
+	predicate: (session: EnvSession) => boolean,
+): { changed: boolean; next: Record<string, EnvSession> } {
+	if (!current || typeof current !== 'object' || Array.isArray(current)) {
+		return { changed: true, next: {} };
+	}
+	let changed = false;
+	const next: Record<string, EnvSession> = {};
+	for (const [id, raw] of Object.entries(current)) {
+		if (!Object.hasOwn(current, id) || !isSafeRecordKey(id) || !isValidPersistedEnvSession(raw, id)) {
+			changed = true;
+			continue;
+		}
+		if (predicate(raw)) {
+			changed = true;
+			abortEnvSession(id);
+			continue;
+		}
+		next[id] = raw;
+	}
+	return { changed, next };
+}
+
+async function deleteEnvSessionsInLock(tx: StateLockContext, predicate: (session: EnvSession) => boolean): Promise<void> {
+	removeEnvSessionsInMemory(predicate);
+	const current = await tx.readSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {});
+	const { changed, next } = filterPersistedEnvSessions(current, predicate);
+	if (changed) {
+		await tx.writeSession(ENV_SESSIONS_STORAGE_KEY, next);
+	}
+}
+
+async function deleteEnvSessions(predicate: (session: EnvSession) => boolean): Promise<void> {
+	removeEnvSessionsInMemory(predicate);
 	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, (current) => {
-		if (!current || typeof current !== 'object' || Array.isArray(current)) {
-			return {};
-		}
-		let changed = false;
-		const next: Record<string, EnvSession> = {};
-		for (const [id, raw] of Object.entries(current)) {
-			if (!Object.hasOwn(current, id) || !isSafeRecordKey(id) || !isValidPersistedEnvSession(raw, id)) {
-				changed = true;
-				continue;
-			}
-			if (predicate(raw)) {
-				changed = true;
-				abortEnvSession(id);
-				continue;
-			}
-			next[id] = raw;
-		}
+		const { changed, next } = filterPersistedEnvSessions(current, predicate);
 		return changed ? next : current;
 	});
 }
@@ -2519,12 +2542,21 @@ async function bridgeCall(
 	rawMethod: unknown,
 	rawInput: unknown,
 	userActivated: boolean,
+	options?: { signal?: AbortSignal },
 ): Promise<unknown> {
+	const signal = options?.signal;
+	const throwIfAborted = () => {
+		if (signal?.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+		}
+	};
+	throwIfAborted();
 	if (typeof rawNamespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(rawNamespace) || !isSafeRecordKey(rawNamespace)) {
 		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Invalid bridge namespace.');
 	}
 	const isIncognito = Boolean(tabCtx.incognito);
 	const { surface, entries } = await resolveApprovedBridges(origin, isIncognito);
+	throwIfAborted();
 	const match = entries.find((entry) => entry.namespace === rawNamespace);
 	if (!match) {
 		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Bridge "${rawNamespace}" is not approved for this origin.`);
@@ -2567,9 +2599,11 @@ async function bridgeCall(
 
 	let authRefusalRecorded = false;
 	const assertStillAuthorized = async (capability: string) => {
+		throwIfAborted();
 		try {
-			return await withStateLock((tx) =>
-				assertBridgeAuthorizedInLock(
+			const current = await withStateLock(async (tx) => {
+				throwIfAborted();
+				const authed = await assertBridgeAuthorizedInLock(
 					tx,
 					origin,
 					isIncognito,
@@ -2578,8 +2612,12 @@ async function bridgeCall(
 					expectedSpecHash,
 					expectedBuildHash,
 					surface,
-				),
-			);
+				);
+				throwIfAborted();
+				return authed;
+			});
+			throwIfAborted();
+			return current;
 		} catch (error) {
 			if (error instanceof BridgeError && !authRefusalRecorded) {
 				authRefusalRecorded = true;
@@ -2616,18 +2654,23 @@ async function bridgeCall(
 		throw new BridgeError('NotAllowedError', 'graft_user_activation_required', message);
 	}
 	if (methodDef.guards && (methodDef.guards.cooldownMs !== undefined || methodDef.guards.rateLimit !== undefined)) {
+		throwIfAborted();
 		await ensureGuardsHydrated();
+		throwIfAborted();
 		const refusal = guardTracker.checkGuards(`${guardKeyPrefix}:method:${rawMethod}`, methodDef.guards, { userActivated });
 		if (refusal) {
 			onCall({ capability: primaryCapability, kind: 'read', input: {}, outcome: 'refused', code: refusal.code, error: refusal.message });
 			throw new BridgeError(bridgeErrorNameForCode(refusal.code), refusal.code, refusal.message);
 		}
 		await persistGuardState(effectiveIncognito);
+		throwIfAborted();
 	}
 
 	const basePerform = tabsPerform(tabsFor(installed, tabCtx));
-	const livePerform: Perform = async (name, cap, val, signal, meta) => {
+	const livePerform: Perform = async (name, cap, val, runSignal, meta) => {
+		const effectiveSignal = runSignal ?? signal;
 		const dispatched = await withStateLock(async (tx) => {
+			throwIfAborted();
 			await assertBridgeAuthorizedInLock(
 				tx,
 				origin,
@@ -2638,15 +2681,18 @@ async function bridgeCall(
 				expectedBuildHash,
 				surface,
 			);
-			if (signal?.aborted) {
-				throw signal.reason instanceof Error ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+			throwIfAborted();
+			if (effectiveSignal?.aborted) {
+				throw effectiveSignal.reason instanceof Error
+					? effectiveSignal.reason
+					: new DOMException('The operation was aborted.', 'AbortError');
 			}
 			// Start the capability call synchronously inside the state lock (wrapped in a
 			// non-thenable object so the lock releases immediately while preventing revocation
 			// or Safe Mode writes from interleaving between live authorization and dispatch).
 			let op: Promise<unknown>;
 			try {
-				op = Promise.resolve(basePerform(name, cap, val, signal, meta));
+				op = Promise.resolve(basePerform(name, cap, val, effectiveSignal, meta));
 			} catch (syncError) {
 				op = Promise.reject(syncError);
 			}
@@ -2670,6 +2716,7 @@ async function bridgeCall(
 			onGuardAdmitted: () => persistGuardState(effectiveIncognito),
 			preflight: chromePreflight(installed, effectiveIncognito),
 			validateInput: (name, _declared, value) => validateChromeInput(name, value),
+			...(signal ? { signal } : {}),
 		},
 	);
 
@@ -2677,14 +2724,25 @@ async function bridgeCall(
 	try {
 		output = await chromeBridgeFormat.invoke!(build, rawMethod, normalizedInput, {
 			call: async (capability, stepInput) => {
+				throwIfAborted();
 				await assertStillAuthorized(capability);
-				return callGateway(capability, stepInput);
+				throwIfAborted();
+				const stepResult = await callGateway(capability, stepInput);
+				throwIfAborted();
+				return stepResult;
 			},
 			surface,
 			userActivated,
 		});
 	} catch (error) {
 		if (error instanceof BridgeError) {
+			throw error;
+		}
+		if (
+			signal?.aborted &&
+			(error === signal.reason ||
+				(error instanceof DOMException && (error.name === 'AbortError' || error.name === 'NotAllowedError')))
+		) {
 			throw error;
 		}
 		const code =
@@ -2699,8 +2757,10 @@ async function bridgeCall(
 		throw new BridgeError(bridgeErrorNameForCode(code), code, safeMessage);
 	}
 
+	throwIfAborted();
 	// Recheck live authorization right before returning protected results to the page.
 	await assertStillAuthorized(primaryCapability);
+	throwIfAborted();
 
 	if (hasForbiddenProtoKey(output)) {
 		throw new BridgeError('OperationError', 'graft_invalid_output', `Output of bridge method "${rawMethod}" contains a forbidden property.`);
@@ -3040,22 +3100,37 @@ async function envCall(
 			return false;
 		}
 		try {
-			const live = await resolveApprovedBridges(origin, isIncognito);
-			if (!live.entries.some((entry) => entry.namespace === session.namespace)) {
-				await deleteEnvSessionById(session.sessionId);
-				return false;
-			}
+			return await withStateLock(async (tx) => {
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					return false;
+				}
+				try {
+					await assertBridgeAuthorizedInLock(
+						tx,
+						origin,
+						isIncognito,
+						bridgeMatch.installed.id,
+						session.namespace,
+						bridgeMatch.installed.specHash,
+						bridgeMatch.installed.verification.build ?? '',
+						surface,
+					);
+				} catch {
+					await deleteEnvSessionsInLock(tx, (entry) => entry.sessionId === session.sessionId);
+					return false;
+				}
+				if (session.endpointEnv === undefined && session.id !== 'fence' && session.id !== 'browser') {
+					const liveEnvs = await tx.readLocal<Record<string, StoredEnvironment>>('environments', {});
+					if (!isSafeRecordKey(session.id) || !Object.hasOwn(liveEnvs, session.id)) {
+						await deleteEnvSessionsInLock(tx, (entry) => entry.sessionId === session.sessionId);
+						return false;
+					}
+				}
+				return envSessions.has(session.sessionId) && !callController.signal.aborted;
+			});
 		} catch {
 			return false;
 		}
-		if (session.endpointEnv === undefined && session.id !== 'fence' && session.id !== 'browser') {
-			const liveEnvs = await localEnvironments();
-			if (!Object.hasOwn(liveEnvs, session.id)) {
-				await deleteEnvSessionById(session.sessionId);
-				return false;
-			}
-		}
-		return envSessions.has(session.sessionId) && !callController.signal.aborted;
 	};
 
 	try {
@@ -3122,12 +3197,30 @@ async function envCall(
 					'QuotaExceededError',
 				);
 			}
+			let released = false;
+			const releaseOnce = () => {
+				if (!released) {
+					released = true;
+					envGuardTracker.releaseConcurrency(concurrencyKey);
+				}
+			};
+			let underlyingPromise: Promise<unknown> | undefined;
 			try {
 				if (callController.signal.aborted) {
 					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
 				}
 				result = await enforceCeilings(
-					() => bridgeCall(origin, tabCtx, session.namespace, rawMethod, normalizedInput, userActivated),
+					(signal) => {
+						const promise = Promise.resolve(
+							bridgeCall(origin, tabCtx, session.namespace, rawMethod, normalizedInput, userActivated, { signal }),
+						);
+						underlyingPromise = promise;
+						// Use .then(releaseOnce, releaseOnce) — NOT .finally() — so a post-timeout
+						// rejection never creates an unhandled rejection, while retaining the slot
+						// until the underlying bridge call settles.
+						promise.then(releaseOnce, releaseOnce);
+						return promise;
+					},
 					{
 						timeoutMs: session.ceilings.timeoutMs,
 						maxOutputBytes: session.ceilings.maxOutputBytes,
@@ -3141,9 +3234,14 @@ async function envCall(
 				if (error instanceof GuardError) {
 					throw new EnvironmentError(error.code, error.message, bridgeErrorNameForCode(error.code));
 				}
+				if (callController.signal.aborted) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
 				throw error;
 			} finally {
-				envGuardTracker.releaseConcurrency(concurrencyKey);
+				if (!underlyingPromise) {
+					releaseOnce();
+				}
 			}
 			return result;
 		} else {
@@ -6264,12 +6362,22 @@ async function approveOrRevoke(
 				grant: null,
 				...(rest.staged ? { staged: stripStagedReadyToPromote(rest.staged) } : {}),
 			};
+			const revokedSiteOrigin = siteOriginOf(current);
+			const revokedBridgeNs = bridgeNamespaceOf(current);
+			const revokePredicate =
+				revokedSiteOrigin && revokedBridgeNs ? matchesBridgeSession(revokedSiteOrigin, revokedBridgeNs, incognito) : undefined;
+			if (revokePredicate) {
+				removeEnvSessionsInMemory(revokePredicate);
+			}
 			await writePool({ ...latest, [id]: nextRevoked });
 			if (!incognito) {
 				const sessionGrants = await tx.readSession<Record<string, SessionGrantEntry>>('sessionGrants', {});
 				if (Object.hasOwn(sessionGrants, id)) {
 					await tx.writeSession('sessionGrants', withoutSessionGrant(sessionGrants, id, 'all'));
 				}
+			}
+			if (revokePredicate) {
+				await deleteEnvSessionsInLock(tx, revokePredicate);
 			}
 			await clearPreviewInLock(tx, id, incognito);
 			return;

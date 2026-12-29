@@ -515,6 +515,7 @@ export interface GatewayOptions {
 	onGuardAdmitted?: (key: string, guards: CapabilityGuards) => Promise<void> | void;
 	preflight?: (name: string, declared: Capability) => Promise<void>;
 	validateInput?: InputValidator;
+	signal?: AbortSignal;
 }
 
 /**
@@ -577,14 +578,24 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 			refusal = new CallError('graft_user_activation_required', `"${capability}" requires a direct user click or gesture.`);
 		}
 		const wrappedRun: Perform = async (name, cap, val, _signal, meta) => {
+			const throwIfAborted = () => {
+				if (options.signal?.aborted) {
+					throw options.signal.reason instanceof Error
+						? options.signal.reason
+						: new DOMException('The operation was aborted.', 'AbortError');
+				}
+			};
+			throwIfAborted();
 			if (options.preflight) {
 				await options.preflight(name, cap);
+				throwIfAborted();
 			}
 			const guardKey = `${options.guardKeyPrefix ?? installed.id}:${name}`;
 			let acquiredConcurrency = false;
 			if (options.guards && cap.guards) {
 				if (options.beforeGuardCheck) {
 					await options.beforeGuardCheck(guardKey, cap.guards);
+					throwIfAborted();
 				}
 				const blocked = options.guards.checkGuards(guardKey, cap.guards, {
 					userActivated: options.userActivated === true,
@@ -611,10 +622,11 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 					(cap.guards.cooldownMs !== undefined || cap.guards.rateLimit !== undefined)
 				) {
 					await options.onGuardAdmitted(guardKey, cap.guards);
+					throwIfAborted();
 				}
 				const hasCeilings = cap.guards?.timeoutMs !== undefined || cap.guards?.maxOutputBytes !== undefined;
 				if (!hasCeilings) {
-					return await run(name, cap, val, undefined, meta);
+					return await run(name, cap, val, options.signal, meta);
 				}
 				try {
 					return await enforceCeilings(
@@ -630,6 +642,7 @@ export function gatewayCall(installed: Installed, surface: Surface, run: Perform
 						{
 							...(cap.guards?.timeoutMs !== undefined ? { timeoutMs: cap.guards.timeoutMs } : {}),
 							...(cap.guards?.maxOutputBytes !== undefined ? { maxOutputBytes: cap.guards.maxOutputBytes } : {}),
+							...(options.signal ? { signal: options.signal } : {}),
 						},
 					);
 				} catch (error) {
