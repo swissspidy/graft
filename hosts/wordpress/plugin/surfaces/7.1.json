@@ -2,8 +2,8 @@
 	"graft": 1,
 	"host": "wordpress",
 	"hostVersion": "7.1.5",
-	"hash": "sha256:6780265ad8ea3a07f86793e901bd939761c084b57133444663aa8fb2247c2173",
-	"fingerprint": "sha256:7127db8850db026316b9a9643e69caf3736a0b1d97ec2e1e4181cb16f5dc0096",
+	"hash": "sha256:1dda5b454454fd8b395f9b868df9e2f56eab86d3c09e3b19f442a31d1e447cf6",
+	"fingerprint": "sha256:5c77db972aab2f5fb51f365f7a4cb8bc6c2626c3916e889f038267bc88a09ac8",
 	"slots": {
 		"admin.page": {
 			"kind": "owned",
@@ -439,6 +439,14 @@
 					"destructive": false,
 					"idempotent": true
 				}
+			},
+			"guards": {
+				"previewable": false,
+				"rateLimit": {
+					"maxCalls": 200,
+					"windowMs": 86400000
+				},
+				"timeoutMs": 300000
 			}
 		},
 		"ai.extract": {
@@ -503,6 +511,14 @@
 					"destructive": false,
 					"idempotent": true
 				}
+			},
+			"guards": {
+				"previewable": false,
+				"rateLimit": {
+					"maxCalls": 200,
+					"windowMs": 86400000
+				},
+				"timeoutMs": 300000
 			}
 		},
 		"posts.list": {

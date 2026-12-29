@@ -316,17 +316,33 @@ function surface_capability_map(): array {
 		'ai.classify'                => array(
 			'ability' => 'graft/ai-classify',
 			'scopes'  => array( 'ai:read' ),
+			'guards'  => array(
+				'previewable' => false,
+				'rateLimit'   => array(
+					'maxCalls' => AI_CAPABILITY_DAILY_LIMIT,
+					'windowMs' => DAY_IN_SECONDS * 1000,
+				),
+				'timeoutMs'   => 300000,
+			),
 		),
 		'ai.extract'                 => array(
 			'ability' => 'graft/ai-extract',
 			'scopes'  => array( 'ai:read' ),
+			'guards'  => array(
+				'previewable' => false,
+				'rateLimit'   => array(
+					'maxCalls' => AI_CAPABILITY_DAILY_LIMIT,
+					'windowMs' => DAY_IN_SECONDS * 1000,
+				),
+				'timeoutMs'   => 300000,
+			),
 		),
 	);
 
 	/**
 	 * Filters which abilities the Graft surface exposes as capabilities.
 	 *
-	 * @param array<string, array{ability: string, scopes: string[]}> $map Capability name to ability and scopes.
+	 * @param array<string, array{ability: string, scopes: string[], guards?: array<string, mixed>}> $map Capability name to ability, scopes, and optional runtime guards.
 	 */
 	return apply_filters( 'graft_surface_capability_map', $map );
 }
@@ -346,8 +362,8 @@ function host_surface(): array {
 		if ( ! $ability ) {
 			continue;
 		}
-		$annotations           = $ability->get_meta_item( 'annotations', array() );
-		$capabilities[ $name ] = array(
+		$annotations = $ability->get_meta_item( 'annotations', array() );
+		$capability  = array(
 			'kind'        => ! empty( $annotations['readonly'] ) ? 'read' : 'write',
 			'description' => $ability->get_description(),
 			'input'       => $ability->get_input_schema(),
@@ -358,6 +374,10 @@ function host_surface(): array {
 				'annotations' => $annotations,
 			),
 		);
+		if ( ! empty( $entry['guards'] ) && is_array( $entry['guards'] ) ) {
+			$capability['guards'] = $entry['guards'];
+		}
+		$capabilities[ $name ] = $capability;
 	}
 
 	$surface  = array(
