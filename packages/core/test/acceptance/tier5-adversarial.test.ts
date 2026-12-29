@@ -707,4 +707,199 @@ describe('[@tier5] Core Adversarial Hardening', () => {
 		expect(Date.now() - dagStart).toBeLessThan(2_000);
 		expect(dagDiags.map((d) => d.code)).toContain('bridge-expression-too-large');
 	});
+
+	it('T5-CORE-W5: step.input cycle/DAG guard, compatible multi-contains merge, itemForbidden precedence, and merge budget charging', async () => {
+		const surface = makeAcceptanceSurface();
+
+		// F1: Cyclic and depth-30 diamond-DAG step.input must not crash or hang inside checkAgainstSchema -> replaceBindings.
+		const cycInput: Record<string, unknown> = {};
+		cycInput.a = cycInput;
+		const cycInputBuild = makeBridgeBuild({
+			surface,
+			methods: {
+				run: {
+					input: { type: 'object' },
+					output: { type: 'null' },
+					calls: [{ as: 'r', call: 'tabs.list', input: cycInput as unknown as Value }],
+					return: null,
+				},
+			},
+		});
+		const cycStart = Date.now();
+		const cycInputDiags = validateBridge(cycInputBuild, surface);
+		expect(Date.now() - cycStart).toBeLessThan(2_000);
+		expect(cycInputDiags.map((d) => d.code)).toContain('bridge-expression-cycle');
+
+		let dagInput: Record<string, unknown> = { leaf: true };
+		for (let i = 0; i < 30; i++) {
+			dagInput = { a: dagInput, b: dagInput };
+		}
+		const dagInputBuild = makeBridgeBuild({
+			surface,
+			methods: {
+				run: {
+					input: { type: 'object' },
+					output: { type: 'null' },
+					calls: [{ as: 'r', call: 'tabs.list', input: dagInput as unknown as Value }],
+					return: null,
+				},
+			},
+		});
+		const dagInputStart = Date.now();
+		const dagInputDiags = validateBridge(dagInputBuild, surface);
+		expect(Date.now() - dagInputStart).toBeLessThan(2_000);
+		expect(dagInputDiags.map((d) => d.code)).toContain('bridge-expression-too-large');
+
+		// Unwalked subtrees under unknown operators or unsafe keys must also not recurse in checkAgainstSchema.
+		const bogusOpBuild = makeBridgeBuild({
+			surface,
+			methods: {
+				run: {
+					input: { type: 'object' },
+					output: { type: 'null' },
+					calls: [{ as: 'r', call: 'tabs.list', input: { $bogus: cycInput } as unknown as Value }],
+					return: null,
+				},
+			},
+		});
+		expect(validateBridge(bogusOpBuild, surface).map((d) => d.code)).toContain('bridge-unknown-operator');
+
+		const unsafeKeyBuild = makeBridgeBuild({
+			surface,
+			methods: {
+				run: {
+					input: { type: 'object' },
+					output: { type: 'null' },
+					calls: [{ as: 'r', call: 'tabs.list', input: { constructor: cycInput } as unknown as Value }],
+					return: null,
+				},
+			},
+		});
+		expect(validateBridge(unsafeKeyBuild, surface).map((d) => d.code)).toContain('bridge-unsafe-key');
+
+		// F2: Mutually incompatible multi-contains clauses (additionalProperties: false and not: { required })
+		// must not merge secret_a alongside b in either projectToSchema or invokeBridge.
+		const cs1AddProps = {
+			type: 'object',
+			properties: { secret_a: { type: 'string' } },
+			required: ['secret_a'],
+			additionalProperties: false,
+		};
+		const cs1NotB = {
+			type: 'object',
+			properties: { secret_a: { type: 'string' } },
+			required: ['secret_a'],
+			not: { required: ['b'] },
+		};
+		const cs2Open = {
+			type: 'object',
+			properties: { b: { type: 'string' } },
+			required: ['b'],
+		};
+		const f2Input = [{ secret_a: 'LEAK', b: 'ok' }, { secret_a: 'public' }];
+		for (const cs1 of [cs1AddProps, cs1NotB]) {
+			const schemaFirst = { type: 'array', allOf: [{ contains: cs1 }, { contains: cs2Open }], unevaluatedItems: false };
+			expect(projectToSchema(schemaFirst, f2Input)).toEqual([{ secret_a: 'LEAK' }, { secret_a: 'public' }]);
+			const buildFirst = makeBridgeBuild({
+				surface,
+				methods: {
+					run: {
+						input: { type: 'object' },
+						output: schemaFirst,
+						calls: [{ as: 'r', call: 'tabs.list', input: {} }],
+						return: { $call: 'r' },
+					},
+				},
+			});
+			await expect(
+				invokeBridge(buildFirst, 'run', {}, { call: async () => f2Input, surface }),
+			).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+			const schemaSecond = { type: 'array', allOf: [{ contains: cs2Open }, { contains: cs1 }], unevaluatedItems: false };
+			expect(projectToSchema(schemaSecond, f2Input)).toEqual([{ b: 'ok' }, { secret_a: 'public' }]);
+			const buildSecond = makeBridgeBuild({
+				surface,
+				methods: {
+					run: {
+						input: { type: 'object' },
+						output: schemaSecond,
+						calls: [{ as: 'r', call: 'tabs.list', input: {} }],
+						return: { $call: 'r' },
+					},
+				},
+			});
+			await expect(
+				invokeBridge(buildSecond, 'run', {}, { call: async () => f2Input, surface }),
+			).resolves.toEqual([{ b: 'ok' }, { secret_a: 'public' }]);
+		}
+
+		// Standard compatible overlapping contains still merges matching fields and drops undeclared secrets.
+		const compatSchema = {
+			type: 'array',
+			allOf: [
+				{ contains: { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] } },
+				{ contains: { type: 'object', properties: { b: { type: 'string' } }, required: ['b'] } },
+			],
+			unevaluatedItems: false,
+		};
+		expect(projectToSchema(compatSchema, [{ a: 1, b: 'ok', secret: 'x' }])).toEqual([{ a: 1, b: 'ok' }]);
+
+		// F3 / B1: items: false fails closed to [] even when combined with unevaluatedItems: false and multiple contains clauses.
+		expect(
+			projectToSchema(
+				{
+					type: 'array',
+					items: false,
+					unevaluatedItems: false,
+					allOf: [
+						{ contains: { type: 'object', properties: { a: { type: 'string' } } } },
+						{ contains: { type: 'object', properties: { b: { type: 'string' } } } },
+					],
+				},
+				[{ a: 'secret', b: 'leak' }],
+			),
+		).toEqual([]);
+		expect(
+			projectToSchema(
+				{
+					type: 'array',
+					items: false,
+					unevaluatedItems: false,
+					allOf: [{ contains: true }, { contains: true }],
+				},
+				[{ secret: 'TOP_SECRET' }],
+			),
+		).toEqual([]);
+		expect(
+			projectToSchema(
+				{
+					type: 'array',
+					prefixItems: [{ type: 'object', properties: { p: { type: 'string' } } }],
+					items: false,
+					unevaluatedItems: false,
+					allOf: [
+						{ contains: { type: 'object', properties: { p: { type: 'string' } } } },
+						{ contains: { type: 'object', properties: { b: { type: 'string' } } } },
+					],
+				},
+				[{ p: 'ok' }, { b: 'overflow' }],
+			),
+		).toEqual([]);
+
+		// C1: Repeated base-key copies inside mergeProjectedValues charge the shared walk budget and fail closed.
+		const wideProps: Record<string, { type: 'number' }> = {};
+		const wideItem: Record<string, number> = {};
+		for (let i = 0; i < 400; i++) {
+			wideProps[`k${i}`] = { type: 'number' };
+			wideItem[`k${i}`] = i;
+		}
+		const wideAllOf: Array<{ contains: { type: 'object'; properties: Record<string, { type: 'number' }> } }> = [
+			{ contains: { type: 'object', properties: wideProps } },
+		];
+		for (let k = 0; k < 25; k++) {
+			wideAllOf.push({ contains: { type: 'object', properties: { [`k${k}`]: { type: 'number' } } } });
+		}
+		expect(projectToSchema({ type: 'array', allOf: wideAllOf.slice(0, 3), unevaluatedItems: false }, [wideItem])).toEqual([wideItem]);
+		expect(projectToSchema({ type: 'array', allOf: wideAllOf, unevaluatedItems: false }, [wideItem])).toEqual([]);
+	});
 });

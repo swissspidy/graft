@@ -370,20 +370,28 @@ function mergeProjectedValues(base: unknown, extra: unknown, depth: number, stat
 	) {
 		const merged: Record<string, unknown> = {};
 		for (const [key, val] of Object.entries(base as Record<string, unknown>)) {
+			if (state.remaining <= 0) {
+				state.invalid = true;
+				return merged;
+			}
 			if (!UNSAFE_KEYS.has(key)) {
 				merged[key] = val;
+				state.remaining--;
 			}
 		}
 		for (const [key, val] of Object.entries(extra as Record<string, unknown>)) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
-				break;
+				return merged;
 			}
 			if (UNSAFE_KEYS.has(key)) {
 				continue;
 			}
 			if (Object.hasOwn(merged, key)) {
 				merged[key] = mergeProjectedValues(merged[key], val, depth + 1, state);
+				if (state.invalid) {
+					return merged;
+				}
 			} else {
 				merged[key] = val;
 				state.remaining--;
@@ -396,9 +404,12 @@ function mergeProjectedValues(base: unknown, extra: unknown, depth: number, stat
 		for (let i = 0; i < base.length; i++) {
 			if (state.remaining <= 0) {
 				state.invalid = true;
-				break;
+				return merged;
 			}
 			merged.push(mergeProjectedValues(base[i], extra[i], depth + 1, state));
+			if (state.invalid) {
+				return merged;
+			}
 		}
 		return merged;
 	}
@@ -584,7 +595,7 @@ function projectToSchemasInternal(
 						elemSchemas.push(s.items as JsonSchema);
 					}
 				}
-				if (elemSchemas.length === 0 && objects.some((s) => s.unevaluatedItems === false)) {
+				if (!itemForbidden && elemSchemas.length === 0 && objects.some((s) => s.unevaluatedItems === false)) {
 					const containsSchemas: JsonSchema[] = [];
 					for (const s of objects) {
 						if (Object.hasOwn(s, 'contains') && (typeof s.contains === 'boolean' || isPlainRecord(s.contains))) {
@@ -596,10 +607,10 @@ function projectToSchemasInternal(
 					} else if (containsSchemas.length === 1) {
 						elemSchemas.push(containsSchemas[0]!);
 					} else {
-						// Preserve fields contributed by every matching contains projection for this
-						// element (e.g. allOf: [{ contains: A }, { contains: B }] with unevaluatedItems: false)
-						// without requiring every element to satisfy every clause.
-						const matchedCandidates: unknown[] = [];
+						// Preserve fields contributed by every mutually compatible matching contains
+						// projection for this element (e.g. allOf: [{ contains: A }, { contains: B }]
+						// with unevaluatedItems: false) without requiring every element to satisfy every clause.
+						const matchedCandidates: Array<{ schema: JsonSchema; candidate: unknown }> = [];
 						for (const cs of containsSchemas) {
 							if (state.remaining <= 0 || state.remainingChars < 0) {
 								state.invalid = true;
@@ -625,16 +636,45 @@ function projectToSchemasInternal(
 								return [];
 							}
 							if (!branchState.invalid && safeValidateSchema(cs, candidate)) {
-								matchedCandidates.push(candidate);
+								matchedCandidates.push({ schema: cs, candidate });
 							}
 						}
 						if (matchedCandidates.length === 0) {
 							state.invalid = true;
 							return [];
 						}
-						let merged: unknown = matchedCandidates[0];
+						const contributing: JsonSchema[] = [matchedCandidates[0]!.schema];
+						let merged: unknown = matchedCandidates[0]!.candidate;
 						for (let c = 1; c < matchedCandidates.length; c++) {
-							merged = mergeProjectedValues(merged, matchedCandidates[c]!, depth + 1, state);
+							const entry = matchedCandidates[c]!;
+							const nextMerged = mergeProjectedValues(merged, entry.candidate, depth + 1, state);
+							if (state.invalid) {
+								return [];
+							}
+							let compatible = true;
+							for (const s of contributing) {
+								if (state.remaining <= 0) {
+									state.invalid = true;
+									return [];
+								}
+								state.remaining--;
+								if (!safeValidateSchema(s, nextMerged)) {
+									compatible = false;
+									break;
+								}
+							}
+							if (compatible) {
+								if (state.remaining <= 0) {
+									state.invalid = true;
+									return [];
+								}
+								state.remaining--;
+								compatible = safeValidateSchema(entry.schema, nextMerged);
+							}
+							if (compatible) {
+								merged = nextMerged;
+								contributing.push(entry.schema);
+							}
 						}
 						out.push(merged);
 						continue;

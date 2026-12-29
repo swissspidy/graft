@@ -490,11 +490,18 @@ export function validateBridge(build: Build, surface: Surface, _spec?: Spec): Di
 					walk.aborted = false;
 					validateBridgeExpression(rawStep.when, `${stepPath}/when`, exprCtx, false);
 				}
+				let skipInputSchema = false;
 				if (rawStep.input !== undefined) {
+					const beforeInputDiags = diagnostics.length;
 					walk.aborted = false;
 					validateBridgeExpression(rawStep.input, `${stepPath}/input`, exprCtx, false);
+					skipInputSchema =
+						walk.aborted ||
+						diagnostics
+							.slice(beforeInputDiags)
+							.some((d) => d.code === 'bridge-unknown-operator' || d.code === 'bridge-unsafe-key');
 				}
-				if (capability) {
+				if (capability && !skipInputSchema) {
 					checkAgainstSchema(
 						capability.input,
 						rawStep.input ?? null,
