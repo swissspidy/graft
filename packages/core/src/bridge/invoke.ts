@@ -352,6 +352,59 @@ function safeValidateSchema(schema: JsonSchema, value: unknown): boolean {
 	}
 }
 
+function mergeProjectedValues(base: unknown, extra: unknown, depth: number, state: WalkState): unknown {
+	if (state.remaining <= 0 || depth > MAX_WALK_DEPTH) {
+		state.invalid = true;
+		return base;
+	}
+	state.remaining--;
+	if (
+		base !== null &&
+		typeof base === 'object' &&
+		!Array.isArray(base) &&
+		isPlainObject(base) &&
+		extra !== null &&
+		typeof extra === 'object' &&
+		!Array.isArray(extra) &&
+		isPlainObject(extra)
+	) {
+		const merged: Record<string, unknown> = {};
+		for (const [key, val] of Object.entries(base as Record<string, unknown>)) {
+			if (!UNSAFE_KEYS.has(key)) {
+				merged[key] = val;
+			}
+		}
+		for (const [key, val] of Object.entries(extra as Record<string, unknown>)) {
+			if (state.remaining <= 0) {
+				state.invalid = true;
+				break;
+			}
+			if (UNSAFE_KEYS.has(key)) {
+				continue;
+			}
+			if (Object.hasOwn(merged, key)) {
+				merged[key] = mergeProjectedValues(merged[key], val, depth + 1, state);
+			} else {
+				merged[key] = val;
+				state.remaining--;
+			}
+		}
+		return merged;
+	}
+	if (Array.isArray(base) && Array.isArray(extra) && base.length === extra.length) {
+		const merged: unknown[] = [];
+		for (let i = 0; i < base.length; i++) {
+			if (state.remaining <= 0) {
+				state.invalid = true;
+				break;
+			}
+			merged.push(mergeProjectedValues(base[i], extra[i], depth + 1, state));
+		}
+		return merged;
+	}
+	return base;
+}
+
 function projectToSchemasInternal(
 	schemas: JsonSchema[],
 	value: unknown,
@@ -543,7 +596,48 @@ function projectToSchemasInternal(
 					} else if (containsSchemas.length === 1) {
 						elemSchemas.push(containsSchemas[0]!);
 					} else {
-						elemSchemas.push({ anyOf: containsSchemas });
+						// Preserve fields contributed by every matching contains projection for this
+						// element (e.g. allOf: [{ contains: A }, { contains: B }] with unevaluatedItems: false)
+						// without requiring every element to satisfy every clause.
+						const matchedCandidates: unknown[] = [];
+						for (const cs of containsSchemas) {
+							if (state.remaining <= 0 || state.remainingChars < 0) {
+								state.invalid = true;
+								return [];
+							}
+							if (isPlainRecord(cs) && activeOwners?.has(cs)) {
+								state.schemaCycle = true;
+								state.invalid = true;
+								return [];
+							}
+							const branchState: WalkState = {
+								ancestors: state.ancestors,
+								remaining: state.remaining - 1,
+								remainingChars: state.remainingChars,
+								invalid: false,
+							};
+							const candidate = projectToSchemasInternal([cs], element, depth + 1, branchState, activeOwners);
+							state.remaining = branchState.remaining;
+							state.remainingChars = branchState.remainingChars;
+							if (branchState.schemaCycle) {
+								state.schemaCycle = true;
+								state.invalid = true;
+								return [];
+							}
+							if (!branchState.invalid && safeValidateSchema(cs, candidate)) {
+								matchedCandidates.push(candidate);
+							}
+						}
+						if (matchedCandidates.length === 0) {
+							state.invalid = true;
+							return [];
+						}
+						let merged: unknown = matchedCandidates[0];
+						for (let c = 1; c < matchedCandidates.length; c++) {
+							merged = mergeProjectedValues(merged, matchedCandidates[c]!, depth + 1, state);
+						}
+						out.push(merged);
+						continue;
 					}
 				}
 				if (itemForbidden) {

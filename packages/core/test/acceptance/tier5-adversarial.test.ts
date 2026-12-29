@@ -547,4 +547,164 @@ describe('[@tier5] Core Adversarial Hardening', () => {
 		// Sanity: GuardError is still used for ceiling/guard refusals.
 		await expect(enforceCeilings(async () => 'xx', { maxOutputBytes: 1 })).rejects.toBeInstanceOf(GuardError);
 	});
+
+	it('T5-CORE-CR: overlapping contains projection, primitive-leaf depth parity, reference-collection depth alignment, and cyclic/DAG expression bounds', async () => {
+		const surface = makeAcceptanceSurface();
+		const format = createBridgeFormat();
+
+		// T9: Single element satisfying multiple contains clauses with unevaluatedItems: false keeps fields from every matching projection.
+		const multiContainsSchema = {
+			type: 'array',
+			allOf: [
+				{
+					contains: {
+						type: 'object',
+						properties: {
+							a: { type: 'number' },
+							nested: { type: 'object', properties: { x: { type: 'number' } } },
+						},
+						required: ['a'],
+					},
+				},
+				{
+					contains: {
+						type: 'object',
+						properties: {
+							b: { type: 'string' },
+							nested: { type: 'object', properties: { y: { type: 'string' } } },
+						},
+						required: ['b'],
+					},
+				},
+			],
+			unevaluatedItems: false,
+		};
+		const overlappingBuild = makeBridgeBuild({
+			surface,
+			methods: {
+				run: {
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: multiContainsSchema,
+					calls: [{ as: 'r', call: 'tabs.list', input: {} }],
+					return: { $call: 'r' },
+				},
+			},
+		});
+		const overlappingOut = await invokeBridge(overlappingBuild, 'run', {}, {
+			call: async () => [{ a: 1, b: 'ok', nested: { x: 10, y: 'hi', secret: 'drop' }, secret: 'drop' }],
+			surface,
+		});
+		expect(overlappingOut).toEqual([{ a: 1, b: 'ok', nested: { x: 10, y: 'hi' } }]);
+		// Separate-element matches still work and non-matching elements still fail closed.
+		expect(
+			await invokeBridge(overlappingBuild, 'run', {}, {
+				call: async () => [
+					{ a: 1, b: 999, secret: 'drop' },
+					{ b: 'ok', secret: 'drop' },
+				],
+				surface,
+			}),
+		).toEqual([{ a: 1 }, { b: 'ok' }]);
+		await expect(
+			invokeBridge(overlappingBuild, 'run', {}, {
+				call: async () => [{ a: 1, b: 'ok' }, { c: 'unmatched' }],
+				surface,
+			}),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		// T10: 64 nested $not around primitive `true` passes both validateBridge/validateBuild and evaluate; 65 is rejected.
+		const surfaceWithHash: Surface = { ...surface, hash: await hashSurface(surface) };
+		const not64 = nestNot(64, true);
+		const not65 = nestNot(65, true);
+		const build64: BridgeBuild = {
+			...makeBridgeBuild({
+				surface: surfaceWithHash,
+				methods: { run: { input: { type: 'object' }, output: { type: 'boolean' }, calls: [], return: not64 } },
+			}),
+			mount: { slot: 'page-bridge', namespace: 't5Test' },
+		};
+		const build65: BridgeBuild = {
+			...makeBridgeBuild({
+				surface: surfaceWithHash,
+				methods: { run: { input: { type: 'object' }, output: { type: 'boolean' }, calls: [], return: not65 } },
+			}),
+			mount: { slot: 'page-bridge', namespace: 't5Test' },
+		};
+		expect(validateBridge(build64, surfaceWithHash)).toEqual([]);
+		const vb64 = await validateBuild(build64, surfaceWithHash, { format });
+		expect(vb64.ok, JSON.stringify(vb64.diagnostics)).toBe(true);
+		expect(evaluate(not64, { data: {}, slot: {}, can: () => false })).toBe(true);
+
+		expect(validateBridge(build65, surfaceWithHash).map((d) => d.code)).toContain('bridge-expression-too-deep');
+		const vb65 = await validateBuild(build65, surfaceWithHash, { format });
+		expect(vb65.ok, JSON.stringify(vb65.diagnostics)).toBe(false);
+		expect(vb65.diagnostics.map((d) => d.code)).toContain('bridge-expression-too-deep');
+		expect(() => evaluate(not65, { data: {}, slot: {}, can: () => false })).toThrow(RangeError);
+
+		// T11: 33 nested $eq / $coalesce around $can / $slot retain scopes and slot props (no double-counting operand arrays).
+		let eqExpr: Value = { $can: 'items:read' };
+		for (let i = 0; i < 33; i++) {
+			eqExpr = { $eq: [eqExpr, true] };
+		}
+		const eqBuild = makeBridgeBuild({
+			surface,
+			methods: { run: { input: { type: 'object' }, output: { type: 'boolean' }, calls: [], return: eqExpr } },
+		});
+		expect(validateBridge(eqBuild, surface)).toEqual([]);
+		expect(bridgeRefs(eqBuild).scopes).toEqual(['items:read']);
+
+		const surfaceWithSlotProp: Surface = {
+			...surface,
+			slots: {
+				...surface.slots,
+				'page-bridge': {
+					...surface.slots['page-bridge']!,
+					provides: { type: 'object', properties: { topic: { type: 'string' } } },
+				},
+			},
+		};
+		let coalesceExpr: Value = { $slot: 'topic' };
+		for (let i = 0; i < 33; i++) {
+			coalesceExpr = { $coalesce: [coalesceExpr, 'fallback'] };
+		}
+		const coalesceBuild = makeBridgeBuild({
+			surface: surfaceWithSlotProp,
+			methods: { run: { input: { type: 'object' }, output: { type: 'string' }, calls: [], return: coalesceExpr } },
+		});
+		expect(validateBridge(coalesceBuild, surfaceWithSlotProp)).toEqual([]);
+		expect(slotPropsUsedBridge(coalesceBuild)).toEqual(['topic']);
+
+		// T12: Self-referential binary branching object `{ a: self, b: self }` and shared deep DAG terminate immediately.
+		const cyclic: Record<string, unknown> = {};
+		cyclic.a = cyclic;
+		cyclic.b = cyclic;
+		const cyclicBuild = makeBridgeBuild({
+			surface,
+			methods: { run: { input: { type: 'object' }, output: { type: 'object' }, calls: [], return: cyclic as unknown as Value } },
+		});
+		const start = Date.now();
+		const cyclicDiags = validateBridge(cyclicBuild, surface);
+		const cyclicRefs = bridgeRefs(cyclicBuild);
+		const cyclicSlots = slotPropsUsedBridge(cyclicBuild);
+		expect(Date.now() - start).toBeLessThan(2_000);
+		expect(cyclicDiags.map((d) => d.code)).toContain('bridge-expression-cycle');
+		expect(cyclicRefs.scopes).toEqual([]);
+		expect(cyclicSlots).toEqual([]);
+
+		// Shared diamond DAG of depth 30 (2^30 paths without visit budget) hits budget fast instead of hanging.
+		let dag: Record<string, unknown> = { leaf: true };
+		for (let i = 0; i < 30; i++) {
+			dag = { a: dag, b: dag };
+		}
+		const dagBuild = makeBridgeBuild({
+			surface,
+			methods: { run: { input: { type: 'object' }, output: { type: 'object' }, calls: [], return: dag as unknown as Value } },
+		});
+		const dagStart = Date.now();
+		const dagDiags = validateBridge(dagBuild, surface);
+		bridgeRefs(dagBuild);
+		slotPropsUsedBridge(dagBuild);
+		expect(Date.now() - dagStart).toBeLessThan(2_000);
+		expect(dagDiags.map((d) => d.code)).toContain('bridge-expression-too-large');
+	});
 });
