@@ -1,9 +1,13 @@
 # Graft
 
-**Malleable software you can actually trust in production.**
+**Malleable software—and a capability-gated browser runtime—you can actually trust in production.**
 
-Let people customize WordPress (and multi-tenant apps) from the inside—in plain
-English, verified before anyone sees it, and built to survive updates.
+Let people customize WordPress and multi-tenant apps from the inside in plain
+English, and let cooperating web apps safely declare surfaces, consume
+privacy-quantized browser capabilities and user AI (`navigator.graft`), or
+delegate bounded work to verified execution environments
+(`navigator.environments`)—all with **zero generated code**, verified before
+anyone uses it, and built to survive updates.
 
 [![Try in WordPress Playground](https://img.shields.io/badge/Try%20in%20WordPress%20Playground-3F57E1?style=for-the-badge&logo=WordPress&logoColor=ffffff)](https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json)
 
@@ -22,22 +26,29 @@ had three bad options: live with the friction, wait months for a bespoke plugin,
 or vibe-code raw PHP and JavaScript that nobody wants to review and that breaks
 on the next update.
 
-Graft brings **malleable software** to real, multi-tenant apps. Notice a gap on
-your Dashboard, Posts list, or block editor, click **Customize** right there,
-and describe what you want in plain English.
+Graft solves this with one shared architecture—**readable specs, content-hashed
+surfaces, declarative builds, frozen checks, and a capability gateway**—across
+two complementary worlds:
 
-- **Start personal.** Build a small tool just for yourself. Read-only personal
-  customizations go live as soon as their automated checks pass—no waiting on a
-  developer.
-- **Fork and grow with your team.** Like a teammate's customization, or want to
-  improve a site-wide one? Fork it into a draft, tweak it, and propose it back
-  to an administrator with a line diff and highlighted permissions.
-- **Safe enough for production.** Unlike raw AI-generated code, Graft never
-  runs arbitrary scripts. Every customization compiles to declarative UI data
-  ([A2UI](https://a2ui.org/)), runs behind a capability gateway with explicit
-  human-approved permissions, proves itself against frozen checks in a
-  throwaway sandbox, and upgrades along a structured ladder when the host
-  changes.
+- **Malleable apps from the inside (WordPress & EmDash).** Notice a gap on your
+  Dashboard, Posts list, or block editor, click **Customize** right there, and
+  describe what you want in plain English. Start personal (read-only personal
+  customizations activate as soon as checks pass), then fork and propose
+  changes to your team with a line diff and highlighted permissions.
+- **A declarative browser & web-app runtime (Chrome & Firefox MV3).** Websites
+  can offer SRI-pinned side-panel tools, declare their own in-page app surfaces
+  via `<link rel="graft-surface">` (verified offline in `ContractSandbox`),
+  expose redacted browser capabilities and bounded user AI directly to
+  strict-CSP pages over `navigator.graft` (`graft-bridge/1.0`), and delegate
+  bounded compute to Ed25519 key-pinned, empirically probed execution
+  environments over `navigator.environments`—with zero generated JavaScript,
+  zero CSP weakening, and zero `<all_urls>`.
+- **Safe enough for production.** Graft never runs arbitrary generated scripts.
+  Every customization compiles to declarative data ([A2UI](https://a2ui.org/)
+  v1.0 for UI, or `graft-bridge/1.0` for page-consumable capability methods),
+  runs behind a capability gateway with explicit guards and human-approved
+  permissions, proves itself against frozen checks in a sandbox, and upgrades
+  along a structured ladder when the host changes.
 - **Open to agents, governed by humans.** External agents can orient themselves
   in one request (`GET /graft/v1/discover` or `graft site discover`) and author
   through MCP and WebMCP, while site-wide activation and elevated permissions
@@ -182,14 +193,64 @@ See the [WordPress](hosts/wordpress/README.md),
   WordPress Abilities over MCP and WebMCP
   ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)).
 
+## Beyond in-app UI: a declarative browser & web-app runtime
+
+The same core contract—content-hashed surfaces, declarative builds, frozen
+checks, and a capability gateway—powers Graft's Chrome and Firefox MV3
+extension ([hosts/chrome-extension](hosts/chrome-extension/README.md)), turning
+the browser into a zero-generated-JS runtime for cooperating web apps:
+
+- **Privacy-quantized browser capabilities & bounded user AI
+  ([ADR 0023](docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md)):**
+  Six browser capability families behind MV3 `optional_permissions`
+  (`idle.state` buckets, `notifications.notify`, `reading-list.*`,
+  privacy-quantized `history.search`, isolated `storage.*`, and user-activated
+  `page.context`) plus bounded user-LLM calls (`ai.classify`, `ai.extract`,
+  `ai.summarize`) with daily UTC budgets and prompt-injection delimiters—offered
+  by any site via SRI-pinned `<link rel="graft-bundle">` / `<link rel="graft-spec">`
+  (**Fieldnotes `/digest`**).
+- **Site-declared app surfaces
+  ([ADR 0024](docs/adr/0024-site-declared-app-surfaces.md)):** Cooperating web
+  apps can declare their own `host: browser` DOM anchors, API bindings, and
+  roles at runtime via SRI-pinned `<link rel="graft-surface">`—no hardcoded
+  extension adapter needed. Builds re-verify locally with zero network calls in
+  `ContractSandbox` (including offline `v1 → v2` migrations), respect mandatory
+  locked areas (`input[type="password"]`, `[data-graft-locked]`), and survive
+  SPA route changes (**IssueDesk**).
+- **Page-consumable declarative bridges on `navigator.graft`
+  ([ADR 0026](docs/adr/0026-page-consumable-declarative-bridge-builds.md)):**
+  Builds are no longer limited to UI. Strict-CSP (`script-src 'self'`) pages
+  can consume redacted, schema-projected browser capabilities and bounded user
+  AI over a browser-owned `MessagePort` (`navigator.graft.connect(namespace)`)
+  using **`graft-bridge/1.0`** builds, pure projection/redaction expressions,
+  fail-closed `ISOLATED`-world `userActivation`, and live revocation/Safe Mode
+  teardown (**FocusNote** + Bypass Lab).
+- **Typed execution environments on `navigator.environments`
+  ([ADR 0027](docs/adr/0027-typed-environments-and-navigator-environments.md)):**
+  Approved pages can discover, verify, and delegate bounded compute to typed
+  execution environments—a built-in zero-network static `fence` worker earning
+  `L1.5`, the `browser` gateway, or Ed25519 key-pinned `client-native`/`remote`
+  endpoints—with per-call challenge-response, empirical `sandbox-probe/1`
+  boundary admission, `voicebox-transport/1` file-transfer validation, and hard
+  timeout, streaming-byte, and concurrency ceilings (**Environment Workbench** +
+  6-Vector Falsification Lab).
+
+Run `pnpm build:extension && pnpm demo:runtime` to launch all four interactive
+demos together behind one local hub.
+
 ## Under the hood
 
-- **A build is data, not code ([ADR 0009](docs/adr/0009-a2ui.md)).** No
-  generated PHP ever runs on your site. A build is an [A2UI](https://a2ui.org/)
-  v1.0 surface—components from the host's catalog, a data model, events bound
-  to host capabilities, and frozen checks. In wp-admin,
-  [`@swissspidy/a2ui-wp`](https://github.com/swissspidy/a2ui-wp) renders the
-  surface with native `@wordpress/components`. Here is the entire `"approve"`
+- **A build is data, not code ([ADR 0009](docs/adr/0009-a2ui.md),
+  [ADR 0026](docs/adr/0026-page-consumable-declarative-bridge-builds.md)).** No
+  generated PHP or JavaScript ever runs on your site or in your browser. Core's
+  `BuildFormat` supports two declarative formats under the same `graft: 1`
+  envelope: **[A2UI](https://a2ui.org/) v1.0** for rendered UI (components from
+  the host's catalog, a data model, and single- or multi-step declarative
+  events), and **`graft-bridge/1.0`** for page-consumable capability methods
+  with pure projection, redaction, and quantization expressions (`$pick`,
+  `$omit`, `$filter`, `$map`, `$bucket`, `$clamp`, `$truncate`). In wp-admin,
+  [`@swissspidy/a2ui-wp`](https://github.com/swissspidy/a2ui-wp) renders A2UI
+  surfaces with native `@wordpress/components`. Here is the entire `"approve"`
   event from the review queue:
 
   ```json
@@ -203,26 +264,36 @@ See the [WordPress](hosts/wordpress/README.md),
   }
   ```
 
-- **Capability gateway, AI actions, and triggers.** Every read and action goes
-  through a gateway enforcing viewer audience, build refs, human-approved
-  scopes, and host capabilities. Bounded AI capabilities (`ai.classify`,
-  `ai.extract`)—strict JSON schemas, no tool loop, daily call budget, and
-  deterministic sandbox fixtures—and scheduled/event **triggers**
-  ([ADR 0010](docs/adr/0010-scheduled-actions.md)) run under the same explicit
-  grants, caps, and audit logs.
+- **Capability gateway, guards, AI actions, triggers, and environments.** Every
+  read, write, and bridge call goes through a gateway enforcing viewer
+  audience, build refs, human-approved scopes, host capabilities, and core
+  `Capability.guards` (`cooldownMs`, `rateLimit`, `userActivation`,
+  `previewable`, `timeoutMs`, `maxOutputBytes`, `maxConcurrency`;
+  [ADR 0023](docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md)).
+  Bounded AI capabilities (`ai.classify`, `ai.extract`, `ai.summarize`)—strict
+  JSON schemas, no tool loop, daily call budgets, and deterministic sandbox
+  fixtures—scheduled/event **triggers**
+  ([ADR 0010](docs/adr/0010-scheduled-actions.md)), and typed execution
+  **environments** (`Surface.environment`, Ed25519 key-pinning,
+  `sandbox-probe/1`, `voicebox-transport/1`;
+  [ADR 0027](docs/adr/0027-typed-environments-and-navigator-environments.md))
+  run under the same explicit grants, ceilings, and audit logs.
 - **Independent verification.** The model writes checks from the criteria
   before seeing any implementation—so it never grades its own homework.
   Subjective criteria (*"looks clean"*) are sent back to the author, vacuous
   check suites are rejected before freezing, and `graft build --audit` flags
   coverage blind spots (untested roles or write builds missing host-state
   checks) ([ADR 0025](docs/adr/0025-check-strength-diff-oracle-and-extraction.md)).
-  Offline `graft check` verifies spec/surface hashes and verification records in
-  CI in seconds.
+  The same verifier checks UI snapshots, trigger runs, and `graft-bridge/1.0`
+  method invocations (`invoke` steps, `returned`, `returnedMatches`,
+  `returnedExcludesKeys`, `invokeRefused`). Offline `graft check` verifies
+  spec/surface hashes and verification records in CI in seconds.
 - **Upgrade ladder & canary.** Every host version publishes a content-hashed
-  **surface** (slots, capabilities, scopes, trigger bounds). When the surface
-  or UI protocol changes, builds step up the ladder until a candidate passes
-  the frozen checks (with optional semantic snapshot diffing against the
-  incumbent build to surface unasserted visual or behavioral drift):
+  **surface** (slots, capabilities, scopes, trigger bounds, and optional
+  environment contract). When the surface or build format changes, builds step
+  up the ladder until a candidate passes the frozen checks (with optional
+  semantic snapshot diffing against the incumbent build to surface unasserted
+  visual or behavioral drift):
 
 | Rung | When | Outcome |
 | --- | --- | --- |
@@ -314,7 +385,7 @@ pnpm graft site verify --site <url> --token <token>
 
 | Command | What |
 | --- | --- |
-| `pnpm typecheck`, `pnpm test` | Types and unit tests (core, A2UI, renderer, CLI, adapters) |
+| `pnpm typecheck`, `pnpm test` | Types, unit tests (core, A2UI, renderer, CLI, adapters), and core contract/boundary/adversarial acceptance tests (`packages/core/test/acceptance/`) |
 | `pnpm test:wp` | WordPress plugin smoke tests in Playground on PHP 7.4 and 8.4: abilities, store, lifecycle, gateway, host changes, triggers, contextual authoring, proposals, discovery, security regressions |
 | `pnpm check:builds` | Example and canary builds and bundles still match their specs and surfaces (no sandbox, seconds) |
 | `pnpm verify:examples` | Example builds' checks in a WordPress sandbox |
@@ -333,7 +404,7 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:e2e:emdash` | Playwright in the EmDash admin: page, widget, and editor panel |
 | `pnpm test:packages` | Published npm packages packed, installed outside the workspace, imported, and typechecked |
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
-| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations (contextual side panel, cost-confirmed `options.html` compile, local bundle rebuild, staged updates, rollback, ADR 0019 upgrades, loopback session grants, cache clear), quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), and the unified demo showcase smoke test |
+| `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations, quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), 4-tier browser acceptance suites (`e2e/acceptance/`), and the unified demo showcase smoke test |
 
 The WordPress suites boot Playground, whose WebAssembly PHP takes about a
 second per request. With PHP 8.6 (and its SQLite extension) installed, set
@@ -349,10 +420,13 @@ customization re-passes its checks.
 
 ## Design and status
 
-Graft is a working prototype across three host targets—WordPress (primary),
-[EmDash](hosts/emdash/README.md), and an exploratory
-[browser extension](hosts/chrome-extension/README.md)—with shared host-agnostic
-core and A2UI packages.
+Graft is a working prototype across three host targets—**WordPress** (in-app
+malleable CMS), **[EmDash](hosts/emdash/README.md)** (Astro CMS, native and
+`workerd`-sandboxed), and the **[browser extension runtime](hosts/chrome-extension/README.md)**
+(Chrome & Firefox MV3: third-party apps, site-declared app surfaces,
+privacy-quantized browser capabilities & user AI, `navigator.graft` declarative
+bridges, and `navigator.environments` typed execution environments)—all sharing
+the same host-agnostic core and A2UI packages.
 
 **Benchmarks and examples:** Seven WordPress demo customizations are A2UI
 surfaces compiled from specs by Claude and checked in so tests run offline; the
@@ -379,17 +453,17 @@ records an earlier pre-A2UI run against the tree format.
 | [0008](docs/adr/0008-agency-sites.md) | Agency-built sites: custom content models, policies, and managed customizations |
 | [0009](docs/adr/0009-a2ui.md) | A2UI surfaces as a build's UI, replacing trees |
 | [0010](docs/adr/0010-scheduled-actions.md) | Triggers: scheduled and event-driven actions under a scoped automation user (WordPress) |
-| [0011](docs/adr/0011-browser-extension-host.md) | A browser extension host for web apps without a plugin API (exploratory prototype; [README](hosts/chrome-extension/README.md)) |
+| [0011](docs/adr/0011-browser-extension-host.md) | A browser extension host for web apps without a plugin API ([README](hosts/chrome-extension/README.md)) |
 | [0012](docs/adr/0012-drag-and-drop.md) | Dragging a card as another way to press its button (WordPress) |
 | [0013](docs/adr/0013-operating-and-recovering.md) | Safe mode, change log, "not showing" diagnostics, locked areas, personal scope |
 | [0014](docs/adr/0014-customizations-of-ones-own.md) | Non-administrators writing customizations for themselves (WordPress) |
 | [0015](docs/adr/0015-website-host.md) | A website as a host, for experiments that change a site's source (archived with [the lab](https://github.com/swissspidy/lab)) |
 | [0016](docs/adr/0016-experiments.md) | Experiments: a customization for a share of its audience (removed after the lab was archived) |
-| [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | Browser extension activity log and undo, triggers on `chrome.alarms`, and the browser as a surface (exploratory prototype) |
-| [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension (exploratory prototype) |
+| [0017](docs/adr/0017-browser-activity-undo-and-triggers.md) | Browser extension activity log and undo, triggers on `chrome.alarms`, and the browser as a surface |
+| [0018](docs/adr/0018-preview-and-safe-mode-in-the-extension.md) | Previews with your own data before approval, and safe mode, in the browser extension |
 | [0019](docs/adr/0019-ui-format-upgrades.md) | Upgrading builds through the ladder when their UI format moves on |
 | [0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md) | External agent authoring (WordPress Abilities API / MCP Adapter and WebMCP), plain-English spec drafting, bounded AI capabilities (`ai.classify`, `ai.extract`), and nightly builds |
-| [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, contextual side panel, cost-confirmed `options.html` compilation, local bundle rebuild, staged updates and rollback, ADR 0019 upgrades, incognito/container/loopback isolation, and `storage.managed` policy (exploratory prototype) |
+| [0021](docs/adr/0021-site-offered-customizations.md) | Site-offered customizations in the browser extension: SRI-pinned `<link rel="graft-spec">` and `<link rel="graft-bundle">`, contextual side panel, cost-confirmed `options.html` compilation, local bundle rebuild, staged updates and rollback, ADR 0019 upgrades, incognito/container/loopback isolation, and `storage.managed` policy |
 | [0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md) | Contextual in-place authoring entry points, forking and spec proposals, and agent-readable plain-text and JSON discovery |
 | [0023](docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md) | Core `Capability.guards` and runtime ceilings, six privacy-quantized browser capability families behind `optional_permissions`, declarative event `store`/`steps`, and bounded user-LLM capabilities (`ai.classify`, `ai.extract`, `ai.summarize`) |
 | [0024](docs/adr/0024-site-declared-app-surfaces.md) | Site-declared app surfaces (`<link rel="graft-surface">`), Contract 3 boundary validation, optional host permissions and dynamic content scripts, zero-network `ContractSandbox`, mandatory locked areas, and SPA route remounting |
@@ -414,14 +488,14 @@ compares Graft with [Extensible Web Apps](https://extensibleweb.app/).
 | --- | --- |
 | `docs/adr` | Architecture decision records |
 | `schemas/` | JSON Schemas for spec, surface, and build, plus the spec lifecycle table |
-| `packages/core` | Host-agnostic, no I/O: specs, surfaces, builds, discovery formatting, expressions, verifier, compiler, upgrade ladder, canary ([`@swissspidy/graft-core`](packages/core/README.md) on npm) |
+| `packages/core` | Host-agnostic, no I/O: specs, surfaces, builds (`BuildFormat`, `graft-bridge/1.0`), capability guards, typed environments (Ed25519, `sandbox-probe/1`, `voicebox-transport/1`), discovery formatting, expressions, verifier, check auditing & snapshot diffing, compiler & `extractSpec`, upgrade ladder, canary ([`@swissspidy/graft-core`](packages/core/README.md) on npm) |
 | `packages/a2ui` | The A2UI format on `@a2ui/web_core`: Graft catalog, validation, refs, snapshots, migrations, and the compiler's UI phase ([`@swissspidy/graft-a2ui`](packages/a2ui/README.md) on npm) |
 | `packages/renderer-react` | Loads a build's data through the capability gateway and runs its actions; the format's renderer draws it |
 | `packages/cli` | The `graft` CLI |
-| `hosts/wordpress` | WordPress host adapter: plugin, A2UI client, surface generator, sandbox, tests ([README](hosts/wordpress/README.md)) |
+| `hosts/wordpress` | WordPress host adapter: plugin, A2UI client, surface generator, sandbox (Playground + native PHP), tests ([README](hosts/wordpress/README.md)) |
 | `hosts/emdash` | EmDash host adapter: native plugin serving Block Kit, surface, sandbox, tests ([README](hosts/emdash/README.md)) |
-| `hosts/chrome-extension` | Exploratory browser extension host for web apps without a plugin API ([README](hosts/chrome-extension/README.md)) |
-| `examples/` | Example specs and verified A2UI builds for WordPress, the agency client site, EmDash, and the browser extension |
+| `hosts/chrome-extension` | Chrome & Firefox MV3 browser runtime host: third-party apps, site-declared app surfaces (`ContractSandbox`), quantized browser APIs & bounded user AI, `navigator.graft` bridges, `navigator.environments` typed environments, and the 4-demo showcase ([README](hosts/chrome-extension/README.md)) |
+| `examples/` | Example specs and verified builds for WordPress, the agency client site, EmDash, and the browser extension |
 | `fixtures/canary` | Multi-tenant corpus for upgrade canary testing |
 
 ## Packages on npm
