@@ -1,11 +1,14 @@
 import type { MiddlewareHandler } from 'astro';
+import { createFetchHostTransport, setDefaultHostTransport } from 'emdash/internal/egress/testing';
 
 /**
  * Test-only: with GRAFT_TEST_MODEL_URL set (dev mode only), requests the
  * plugin makes to the Claude API go to a local stub instead, so authoring
  * can be tested without a key or network. EmDash checks every plugin
  * request against SSRF rules (resolving hosts over DNS-over-HTTPS), so the
- * DNS answer for api.anthropic.com is stubbed too.
+ * DNS answer for api.anthropic.com is stubbed too. Since 1.8 EmDash connects
+ * to the checked address itself instead of calling fetch (unless Node.js uses
+ * a proxy), so its transport is set to one that goes through fetch.
  */
 
 const target = process.env.GRAFT_TEST_MODEL_URL;
@@ -27,6 +30,7 @@ if (import.meta.env.DEV && target && !(globalThis as { __graftTestModel?: boolea
 		}
 		return real(input, init);
 	};
+	setDefaultHostTransport(createFetchHostTransport());
 }
 
 export const onRequest: MiddlewareHandler = (_context, next) => next();
