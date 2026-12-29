@@ -672,18 +672,23 @@ export function Authoring({
 				...(extractNotes.trim() ? { notes: extractNotes.trim() } : {}),
 			});
 			markAiReady();
-			setExtractGaps(extracted.gaps ?? []);
-			setExtractContracts(extracted.stateContracts ?? []);
 			if (!extracted.ok) {
 				if (extracted.spec) {
 					setSource(extracted.spec);
 					setDebounced(extracted.spec);
 					setHasSpec(true);
 					setSourceVisible(true);
+					setExtractGaps(extracted.gaps ?? []);
+					setExtractContracts(extracted.stateContracts ?? []);
+				} else if (!hasSpec) {
+					setExtractGaps(extracted.gaps ?? []);
+					setExtractContracts(extracted.stateContracts ?? []);
 				}
 				reportError(extracted.errors.join(' ') || 'Could not extract a valid spec from that PHP snippet.');
 				return;
 			}
+			setExtractGaps(extracted.gaps ?? []);
+			setExtractContracts(extracted.stateContracts ?? []);
 			setSource(extracted.spec);
 			setDebounced(extracted.spec);
 			setHasSpec(true);

@@ -8,6 +8,7 @@ mount:
   namespace: focusNote
 permissions:
   - tabs:read
+  - presence:read
   - ai:read
 ---
 

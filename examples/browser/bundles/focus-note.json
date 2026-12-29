@@ -3,7 +3,7 @@
 	"kind": "customization",
 	"title": "FocusNote bridge",
 	"spec": {
-		"source": "---\ngraft: 1\nid: focus-note\nhost: chrome\nmount:\n  slot: page-bridge\n  title: FocusNote bridge\n  namespace: focusNote\npermissions:\n  - tabs:read\n  - ai:read\n---\n\n# FocusNote bridge\n\nExposes quantized browser presence and user-activated note classification and\nsummarization to a web app via `navigator.graft.connect('focusNote')` without\ngenerated JavaScript or raw tab URL exposure.\n\n## Acceptance criteria\n\n- `presence` returns quantized presence status and open-tab count bucket without leaking raw tab URLs {#presence-redacted}\n- `classifyNote` classifies a note when invoked with user activation {#classify-note}\n- `classifyNote` is refused when invoked without user activation {#classify-requires-activation}\n- `summarizeNote` summarizes a note into a summary and bullet points when invoked with user activation {#summarize-note}\n\n## Out of scope\n\n- Returning raw tab URLs, query strings, or tabs from other origins\n- Calling the user's AI provider without direct user activation\n",
+		"source": "---\ngraft: 1\nid: focus-note\nhost: chrome\nmount:\n  slot: page-bridge\n  title: FocusNote bridge\n  namespace: focusNote\npermissions:\n  - tabs:read\n  - presence:read\n  - ai:read\n---\n\n# FocusNote bridge\n\nExposes quantized browser presence and user-activated note classification and\nsummarization to a web app via `navigator.graft.connect('focusNote')` without\ngenerated JavaScript or raw tab URL exposure.\n\n## Acceptance criteria\n\n- `presence` returns quantized presence status and open-tab count bucket without leaking raw tab URLs {#presence-redacted}\n- `classifyNote` classifies a note when invoked with user activation {#classify-note}\n- `classifyNote` is refused when invoked without user activation {#classify-requires-activation}\n- `summarizeNote` summarizes a note into a summary and bullet points when invoked with user activation {#summarize-note}\n\n## Out of scope\n\n- Returning raw tab URLs, query strings, or tabs from other origins\n- Calling the user's AI provider without direct user activation\n",
 		"manifest": {
 			"graft": 1,
 			"id": "focus-note",
@@ -15,10 +15,11 @@
 			},
 			"permissions": [
 				"tabs:read",
+				"presence:read",
 				"ai:read"
 			]
 		},
-		"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+		"hash": "sha256:2ec89f5e8853746757fdab4f0c0638b5c02098537fa3632e5e6a5128a5d5ce69"
 	},
 	"builds": [
 		{
@@ -26,7 +27,7 @@
 				"graft": 1,
 				"spec": {
 					"id": "focus-note",
-					"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+					"hash": "sha256:2ec89f5e8853746757fdab4f0c0638b5c02098537fa3632e5e6a5128a5d5ce69"
 				},
 				"surface": {
 					"host": "chrome",
@@ -56,7 +57,8 @@
 										"type": "string",
 										"enum": [
 											"active",
-											"idle"
+											"idle",
+											"locked"
 										]
 									},
 									"bucket": {
@@ -107,6 +109,11 @@
 							},
 							"calls": [
 								{
+									"as": "idle",
+									"call": "idle.state",
+									"input": {}
+								},
+								{
 									"as": "tabs",
 									"call": "tabs.list",
 									"input": {}
@@ -114,60 +121,10 @@
 							],
 							"return": {
 								"state": {
-									"$if": [
-										{
-											"$gt": [
-												{
-													"$count": {
-														"$filter": [
-															{
-																"$call": "tabs.tabs"
-															},
-															{
-																"$eq": [
-																	{
-																		"$item": "active"
-																	},
-																	true
-																]
-															}
-														]
-													}
-												},
-												0
-											]
-										},
-										"active",
-										"idle"
-									]
+									"$call": "idle.state"
 								},
 								"bucket": {
-									"$if": [
-										{
-											"$gt": [
-												{
-													"$count": {
-														"$filter": [
-															{
-																"$call": "tabs.tabs"
-															},
-															{
-																"$eq": [
-																	{
-																		"$item": "active"
-																	},
-																	true
-																]
-															}
-														]
-													}
-												},
-												0
-											]
-										},
-										"active",
-										"1-5m"
-									]
+									"$call": "idle.bucket"
 								},
 								"tabBucket": {
 									"$bucket": [
@@ -373,6 +330,10 @@
 					{
 						"criterion": "presence-redacted",
 						"fixtures": {
+							"idle": {
+								"state": "idle",
+								"bucket": "5-15m"
+							},
 							"tabs": [
 								{
 									"title": "FocusNote workspace",
@@ -395,8 +356,8 @@
 						"expect": [
 							{
 								"returnedMatches": {
-									"state": "active",
-									"bucket": "active",
+									"state": "idle",
+									"bucket": "5-15m",
 									"tabBucket": "1-3",
 									"openTabCount": 2
 								}
@@ -501,10 +462,12 @@
 					"capabilities": [
 						"ai.classify",
 						"ai.summarize",
+						"idle.state",
 						"tabs.list"
 					],
 					"scopes": [
 						"ai:read",
+						"presence:read",
 						"tabs:read"
 					],
 					"catalog": {}
@@ -516,10 +479,10 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:227830edf41be33fd5506ac02b654a01646136436d62db99f5706e969579279f",
+				"build": "sha256:0e46d7b51a04a90c9bfaa90cd4ba53caca9351b7e47c4053b4c3b1061187beca",
 				"spec": {
 					"id": "focus-note",
-					"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+					"hash": "sha256:2ec89f5e8853746757fdab4f0c0638b5c02098537fa3632e5e6a5128a5d5ce69"
 				},
 				"surface": {
 					"host": "chrome",
@@ -553,7 +516,7 @@
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2026-12-29T21:51:21.360Z"
+				"verifiedAt": "2026-12-29T22:14:09.194Z"
 			}
 		}
 	]

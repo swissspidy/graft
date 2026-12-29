@@ -280,5 +280,20 @@ describe('graft build --fix-refs', () => {
 		const code = await main(['check', '--audit', dir]);
 		expect(code).toBe(0);
 		expect(String(log.mock.calls[0]?.[0])).toContain('[check-vacuous]');
+
+		// Even an all-vacuous build (which auditChecks flags as severity 'error' during compile) stays advisory in graft check --audit.
+		const vacuousDir = copyAgency();
+		editJson(join(vacuousDir, 'builds/family-friendly.json'), (build) => {
+			build.checks = build.checks.map((c: { criterion: string }) => ({
+				criterion: c.criterion,
+				fixtures: {},
+				steps: [],
+				expect: [{ text: '' }],
+			}));
+		});
+		const vacuousAudit = await checkFiles([vacuousDir], { audit: true });
+		expect(vacuousAudit.ok).toBe(true);
+		const familyDiags = vacuousAudit.files.find((f) => f.file.endsWith('builds/family-friendly.json'))?.diagnostics ?? [];
+		expect(familyDiags.some((d) => d.code === 'checks-suite-vacuous' && d.severity === 'warning')).toBe(true);
 	});
 });

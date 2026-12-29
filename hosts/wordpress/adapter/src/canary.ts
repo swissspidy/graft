@@ -117,7 +117,7 @@ export async function runWordPressCanary(options: WordPressCanaryOptions): Promi
 	try {
 		const baselines = new Map<string, Verification>();
 		if (options.diff) {
-			const needsSeparateBaseline = Boolean(!options.scenario && !options.sandbox && fromVersion !== toVersion);
+			const needsSeparateBaseline = Boolean(!options.scenario && fromVersion !== toVersion);
 			if (needsSeparateBaseline) {
 				baselineSandbox = await startSandbox({ wp: fromVersion });
 			}
@@ -199,11 +199,14 @@ export async function runWordPressCanary(options: WordPressCanaryOptions): Promi
 				await sandbox.patch({});
 			}
 		} finally {
-			if (baselineSandbox) {
-				await baselineSandbox.close();
-			}
-			if (!options.sandbox) {
-				await sandbox.close();
+			try {
+				if (baselineSandbox) {
+					await baselineSandbox.close();
+				}
+			} finally {
+				if (!options.sandbox) {
+					await sandbox.close();
+				}
 			}
 		}
 	}

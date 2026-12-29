@@ -446,35 +446,90 @@ function nativeDisconnectReason(port: chrome.runtime.Port): string | undefined {
 	return undefined;
 }
 
-async function sendNativeRequest(
+function disconnectPortQuietly(port: chrome.runtime.Port): void {
+	try {
+		port.disconnect();
+	} catch {
+		// Ignore disconnect errors.
+	}
+}
+
+async function openNativePort(
+	hostName: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<chrome.runtime.Port> {
+	if (signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+		throw createTimeoutError(timeoutMs);
+	}
+	const connectPromise = connectNativeEnvironment(hostName);
+	return new Promise<chrome.runtime.Port>((resolve, reject) => {
+		let settled = false;
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', onAbort);
+		};
+		const onAbort = () => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			reject(createSessionRevokedError());
+		};
+		const timer = setTimeout(() => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			reject(createTimeoutError(timeoutMs));
+		}, timeoutMs);
+
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
+
+		connectPromise.then(
+			(port) => {
+				if (settled) {
+					disconnectPortQuietly(port);
+					return;
+				}
+				settled = true;
+				cleanup();
+				resolve(port);
+			},
+			(error) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cleanup();
+				reject(error);
+			},
+		);
+	});
+}
+
+function sendNativeRequestOnPort(
+	port: chrome.runtime.Port,
 	hostName: string,
 	payload: Record<string, unknown>,
 	options: NativeRequestOptions,
 ): Promise<unknown> {
 	if (options.signal?.aborted) {
-		throw createSessionRevokedError();
+		return Promise.reject(createSessionRevokedError());
 	}
 	if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
-		throw createTimeoutError(options.timeoutMs);
-	}
-	const deadline = Date.now() + options.timeoutMs;
-	const port = await connectNativeEnvironment(hostName);
-	if (options.signal?.aborted) {
-		try {
-			port.disconnect();
-		} catch {
-			// Ignore disconnect errors.
-		}
-		throw createSessionRevokedError();
-	}
-	const remainingMs = deadline - Date.now();
-	if (remainingMs <= 0) {
-		try {
-			port.disconnect();
-		} catch {
-			// Ignore disconnect errors.
-		}
-		throw createTimeoutError(options.timeoutMs);
+		return Promise.reject(createTimeoutError(options.timeoutMs));
 	}
 	const id = nextNativeOpId++;
 
@@ -492,11 +547,6 @@ async function sendNativeRequest(
 				port.onDisconnect.removeListener(onDisconnect);
 			} catch {
 				// Ignore listener cleanup errors.
-			}
-			try {
-				port.disconnect();
-			} catch {
-				// Ignore disconnect errors.
 			}
 		};
 		const finish = (fn: () => void) => {
@@ -568,7 +618,7 @@ async function sendNativeRequest(
 
 		const timer = setTimeout(() => {
 			finish(() => reject(createTimeoutError(options.timeoutMs)));
-		}, remainingMs);
+		}, options.timeoutMs);
 
 		if (options.signal) {
 			if (options.signal.aborted) {
@@ -597,6 +647,30 @@ async function sendNativeRequest(
 	});
 }
 
+async function sendNativeRequest(
+	hostName: string,
+	payload: Record<string, unknown>,
+	options: NativeRequestOptions & { port?: chrome.runtime.Port },
+): Promise<unknown> {
+	if (options.port) {
+		return sendNativeRequestOnPort(options.port, hostName, payload, options);
+	}
+	const deadline = Date.now() + options.timeoutMs;
+	const port = await openNativePort(hostName, options.timeoutMs, options.signal);
+	try {
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			throw createTimeoutError(options.timeoutMs);
+		}
+		return await sendNativeRequestOnPort(port, hostName, payload, {
+			...options,
+			timeoutMs: remainingMs,
+		});
+	} finally {
+		disconnectPortQuietly(port);
+	}
+}
+
 function resolveNativeHostName(rawUrlOrHost: string): string {
 	return parseNativeHostUrl(rawUrlOrHost)?.hostName ?? normalizeNativeEnvironmentUrl(`native://${rawUrlOrHost}`).hostName;
 }
@@ -606,7 +680,7 @@ export async function verifyNativeEnvironmentChallenge(
 	origin: string,
 	surfaceHash: string,
 	expectedPublicKey: string,
-	options: { timeoutMs?: number; signal?: AbortSignal } = {},
+	options: { timeoutMs?: number; signal?: AbortSignal; port?: chrome.runtime.Port } = {},
 ): Promise<ChallengeVerificationResult> {
 	if (options.signal?.aborted) {
 		throw createSessionRevokedError();
@@ -633,12 +707,14 @@ export async function verifyNativeEnvironmentChallenge(
 				timeoutMs,
 				maxOutputBytes: MAX_CONTROL_RESPONSE_BYTES,
 				...(options.signal ? { signal: options.signal } : {}),
+				...(options.port ? { port: options.port } : {}),
 			},
 		);
 	} catch (error) {
 		if (
 			error instanceof DOMException ||
-			(error instanceof EnvironmentError && (error.code === 'graft_timeout' || error.code === 'host_permission_missing'))
+			(error instanceof EnvironmentError &&
+				(error.code === 'graft_timeout' || error.code === 'host_permission_missing' || error.code === 'environment-unreachable'))
 		) {
 			throw error;
 		}
@@ -677,12 +753,20 @@ export async function verifyNativeEnvironmentChallenge(
 
 export async function probeNativeEnvironment(
 	rawUrlOrHost: string,
-	options: { timeoutMs?: number } = {},
+	options: { timeoutMs?: number; port?: chrome.runtime.Port } = {},
 ): Promise<BoundaryReport> {
 	const hostName = resolveNativeHostName(rawUrlOrHost);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
 	try {
-		const raw = await sendNativeRequest(hostName, { op: 'probe' }, { timeoutMs, maxOutputBytes: MAX_CONTROL_RESPONSE_BYTES });
+		const raw = await sendNativeRequest(
+			hostName,
+			{ op: 'probe' },
+			{
+				timeoutMs,
+				maxOutputBytes: MAX_CONTROL_RESPONSE_BYTES,
+				...(options.port ? { port: options.port } : {}),
+			},
+		);
 		const validation = validateBoundaryReport(raw);
 		if (validation.ok && validation.report) {
 			return validation.report;
@@ -706,81 +790,97 @@ export async function pairNativeEnvironment(
 ): Promise<StoredEnvironment> {
 	const normalized = normalizeNativeEnvironmentUrl(rawUrl);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
+	const deadline = Date.now() + timeoutMs;
+	const port = await openNativePort(normalized.hostName, timeoutMs);
 
-	const rawSurface = await sendNativeRequest(
-		normalized.hostName,
-		{ op: 'surface' },
-		{ timeoutMs, maxOutputBytes: MAX_SURFACE_RESPONSE_BYTES },
-	);
+	try {
+		const remaining = () => {
+			const ms = deadline - Date.now();
+			if (ms <= 0) {
+				throw createTimeoutError(timeoutMs);
+			}
+			return ms;
+		};
 
-	const surfaceValidation = await validateSurface(rawSurface);
-	if (!surfaceValidation.ok) {
-		const detail = surfaceValidation.diagnostics[0]?.message ?? 'Invalid surface schema.';
-		throw new EnvironmentError('environment-invalid-surface', `Environment surface is invalid: ${detail}`, 'DataError');
-	}
-
-	const surface = rawSurface as Surface;
-	if (!surface.environment) {
-		throw new EnvironmentError('environment-invalid-surface', 'Environment surface is missing the "environment" block.', 'DataError');
-	}
-	if (surface.environment.kind !== 'client-native') {
-		throw new EnvironmentError(
-			'environment-invalid-surface',
-			`Native messaging environment must declare kind "client-native" (got "${surface.environment.kind}").`,
-			'DataError',
+		const rawSurface = await sendNativeRequestOnPort(
+			port,
+			normalized.hostName,
+			{ op: 'surface' },
+			{ timeoutMs: remaining(), maxOutputBytes: MAX_SURFACE_RESPONSE_BYTES },
 		);
-	}
 
-	const computedHash = await hashSurface(surface);
-	if (surface.hash !== computedHash) {
-		throw new EnvironmentError(
-			'environment-invalid-surface',
-			`Environment surface hash mismatch (expected ${computedHash}).`,
-			'DataError',
-		);
-	}
+		const surfaceValidation = await validateSurface(rawSurface);
+		if (!surfaceValidation.ok) {
+			const detail = surfaceValidation.diagnostics[0]?.message ?? 'Invalid surface schema.';
+			throw new EnvironmentError('environment-invalid-surface', `Environment surface is invalid: ${detail}`, 'DataError');
+		}
 
-	const declaredKey = surface.environment.publicKey;
-	if (options.expectedPublicKey !== undefined && declaredKey !== options.expectedPublicKey) {
-		throw new EnvironmentError('environment-key-mismatch', 'Environment public key does not match the pinned identity.', 'NotAllowedError');
-	}
-	const keyToVerify = options.expectedPublicKey ?? declaredKey;
-	if (typeof keyToVerify !== 'string' || keyToVerify.trim().length === 0) {
-		throw new EnvironmentError(
-			'environment-key-mismatch',
-			'Native environment surface must declare an Ed25519 publicKey.',
-			'NotAllowedError',
-		);
-	}
+		const surface = rawSurface as Surface;
+		if (!surface.environment) {
+			throw new EnvironmentError('environment-invalid-surface', 'Environment surface is missing the "environment" block.', 'DataError');
+		}
+		if (surface.environment.kind !== 'client-native') {
+			throw new EnvironmentError(
+				'environment-invalid-surface',
+				`Native messaging environment must declare kind "client-native" (got "${surface.environment.kind}").`,
+				'DataError',
+			);
+		}
 
-	const verified = await verifyNativeEnvironmentChallenge(normalized.hostName, normalized.origin, surface.hash, keyToVerify, {
-		timeoutMs,
-	});
-	const boundary = await probeNativeEnvironment(normalized.baseUrl, { timeoutMs });
-	const modelLabel =
-		surface.model && typeof surface.model === 'object' && typeof (surface.model as { label?: unknown }).label === 'string'
-			? (surface.model as { label: string }).label.trim()
-			: undefined;
-	const label = (modelLabel && modelLabel.length > 0 ? modelLabel : undefined) ?? verified.label ?? normalized.hostName;
-	const ceilings = effectiveCeilings(surface.environment.ceilings);
-	const nowIso = (options.now ?? new Date()).toISOString();
+		const computedHash = await hashSurface(surface);
+		if (surface.hash !== computedHash) {
+			throw new EnvironmentError(
+				'environment-invalid-surface',
+				`Environment surface hash mismatch (expected ${computedHash}).`,
+				'DataError',
+			);
+		}
 
-	return {
-		id: options.existingId ?? environmentIdForUrl(normalized.baseUrl),
-		url: normalized.baseUrl,
-		origin: normalized.origin,
-		label,
-		kind: 'client-native',
-		publicKey: verified.publicKey,
-		fingerprint: verified.fingerprint,
-		surfaceHash: surface.hash,
-		ceilings,
-		boundary,
-		tierXConfirmed: false,
-		loopback: true,
-		pairedAt: nowIso,
-		updatedAt: nowIso,
-	};
+		const declaredKey = surface.environment.publicKey;
+		if (options.expectedPublicKey !== undefined && declaredKey !== options.expectedPublicKey) {
+			throw new EnvironmentError('environment-key-mismatch', 'Environment public key does not match the pinned identity.', 'NotAllowedError');
+		}
+		const keyToVerify = options.expectedPublicKey ?? declaredKey;
+		if (typeof keyToVerify !== 'string' || keyToVerify.trim().length === 0) {
+			throw new EnvironmentError(
+				'environment-key-mismatch',
+				'Native environment surface must declare an Ed25519 publicKey.',
+				'NotAllowedError',
+			);
+		}
+
+		const verified = await verifyNativeEnvironmentChallenge(normalized.hostName, normalized.origin, surface.hash, keyToVerify, {
+			timeoutMs: remaining(),
+			port,
+		});
+		const boundary = await probeNativeEnvironment(normalized.baseUrl, { timeoutMs: remaining(), port });
+		const modelLabel =
+			surface.model && typeof surface.model === 'object' && typeof (surface.model as { label?: unknown }).label === 'string'
+				? (surface.model as { label: string }).label.trim()
+				: undefined;
+		const label = (modelLabel && modelLabel.length > 0 ? modelLabel : undefined) ?? verified.label ?? normalized.hostName;
+		const ceilings = effectiveCeilings(surface.environment.ceilings);
+		const nowIso = (options.now ?? new Date()).toISOString();
+
+		return {
+			id: options.existingId ?? environmentIdForUrl(normalized.baseUrl),
+			url: normalized.baseUrl,
+			origin: normalized.origin,
+			label,
+			kind: 'client-native',
+			publicKey: verified.publicKey,
+			fingerprint: verified.fingerprint,
+			surfaceHash: surface.hash,
+			ceilings,
+			boundary,
+			tierXConfirmed: false,
+			loopback: true,
+			pairedAt: nowIso,
+			updatedAt: nowIso,
+		};
+	} finally {
+		disconnectPortQuietly(port);
+	}
 }
 
 export async function callNativeEnvironment(
@@ -817,11 +917,18 @@ export async function callNativeEnvironment(
 		);
 	}
 
+	let port: chrome.runtime.Port | undefined;
 	try {
 		const deadline = Date.now() + ceilings.timeoutMs;
 		if (options.signal?.aborted) {
 			throw createSessionRevokedError();
 		}
+		const connectRemaining = deadline - Date.now();
+		if (connectRemaining <= 0) {
+			throw createTimeoutError(ceilings.timeoutMs);
+		}
+		port = await openNativePort(normalized.hostName, connectRemaining, options.signal);
+
 		const challengeRemaining = deadline - Date.now();
 		if (challengeRemaining <= 0) {
 			throw createTimeoutError(ceilings.timeoutMs);
@@ -829,6 +936,7 @@ export async function callNativeEnvironment(
 		await verifyNativeEnvironmentChallenge(normalized.hostName, env.origin, env.surfaceHash, env.publicKey, {
 			timeoutMs: Math.min(challengeRemaining, DEFAULT_CONTROL_TIMEOUT_MS),
 			...(options.signal ? { signal: options.signal } : {}),
+			port,
 		});
 
 		const beforeRemaining = deadline - Date.now();
@@ -846,7 +954,8 @@ export async function callNativeEnvironment(
 		if (remaining <= 0) {
 			throw createTimeoutError(ceilings.timeoutMs);
 		}
-		return await sendNativeRequest(
+		return await sendNativeRequestOnPort(
+			port,
 			normalized.hostName,
 			{
 				op: 'call',
@@ -862,6 +971,9 @@ export async function callNativeEnvironment(
 			},
 		);
 	} finally {
+		if (port) {
+			disconnectPortQuietly(port);
+		}
 		tracker.releaseConcurrency(concurrencyKey);
 	}
 }

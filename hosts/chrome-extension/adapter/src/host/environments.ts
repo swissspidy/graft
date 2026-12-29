@@ -44,7 +44,7 @@ export const MAX_VOICEBOX_RESPONSE_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const NATIVE_SCHEME_RE = /^native:\/\//i;
-const NATIVE_HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const NATIVE_HOST_NAME_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/;
 const SHA256_PREFIX_RE = /^sha256:/i;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -330,7 +330,7 @@ export function parseNativeHostUrl(rawUrl: string): NormalizedNativeEnvironmentU
 		return undefined;
 	}
 	const hostName = trimmed.replace(NATIVE_SCHEME_RE, '');
-	if (!NATIVE_HOST_NAME_RE.test(hostName) || hostName.endsWith('.') || hostName.includes('..')) {
+	if (hostName.length === 0 || hostName.length > 128 || !NATIVE_HOST_NAME_RE.test(hostName)) {
 		return undefined;
 	}
 	const baseUrl = `native://${hostName}`;

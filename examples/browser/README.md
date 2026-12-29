@@ -54,7 +54,7 @@ Like **Open pages**, it is site-offered on the Fieldnotes demo server at
 ## FocusNote bridge
 
 `specs/focus-note.md` is the canonical `graft-bridge/1.0` page-bridge example
-([ADR 0026](../../docs/adr/0026-page-consumable-bridge-builds.md)): instead of
+([ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md)): instead of
 rendering an A2UI component tree, it exposes three declarative typed methods
 under `navigator.graft.connect('focusNote')` — `presence` (quantized presence
 state and open-tab count bucket projected with `$count`, `$bucket`, `$clamp`,

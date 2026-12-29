@@ -250,7 +250,7 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 			const candidate = value as unknown as Build;
 			if (options.audit && spec && validation.refs && Array.isArray(candidate.checks)) {
 				const audit = auditChecks(spec.spec, candidate.checks, { surface: surface.surface, build: candidate });
-				diagnostics.push(...audit.map((d) => ({ ...d, path: base + (d.path ?? '') })));
+				diagnostics.push(...audit.map((d) => ({ ...d, severity: 'warning' as const, path: base + (d.path ?? '') })));
 			}
 		}
 		return { diagnostics, spec: spec?.file };
