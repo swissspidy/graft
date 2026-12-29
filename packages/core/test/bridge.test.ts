@@ -1,3 +1,6 @@
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
 	applyMigrations,
@@ -3203,5 +3206,152 @@ permissions:
 		expect(hungReport.results[1]?.failures[0]).toContain('refusing to reuse tainted sandbox');
 		expect(hungResets).toBe(1);
 		expect(hungReads).toBe(0);
+	});
+
+	it('keeps the Node event loop alive until the pending-call deadline resolves verifyBuild on a hung sandbox', async () => {
+		const rawSurface: Surface = {
+			...testSurfaceBase,
+			capabilities: {
+				...testSurfaceBase.capabilities,
+				'state.write': {
+					kind: 'write',
+					description: 'Slow state write',
+					scopes: ['tabs:read'],
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+					guards: { timeoutMs: 15 },
+				},
+				'state.read': {
+					kind: 'read',
+					description: 'Read state flag',
+					scopes: ['tabs:read'],
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: { type: 'object', properties: { dirty: { type: 'boolean' } }, required: ['dirty'], additionalProperties: false },
+				},
+			},
+		};
+		const surface: Surface = { ...rawSurface, hash: await hashSurface(rawSurface) };
+		const specSource = `---
+graft: 1
+id: hung-deadline-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: Hung deadline test
+  namespace: hungDeadline
+permissions:
+  - tabs:read
+---
+
+# Hung deadline test
+
+## Acceptance criteria
+
+- Check 1 times out cleanly {#c1}
+- Check 2 fails closed instead of letting Node exit early {#c2}
+`;
+		const specHash = await hashSpec(specSource);
+		const build: BridgeBuild = {
+			graft: 1,
+			spec: { id: 'hung-deadline-test', hash: specHash },
+			surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'page-bridge', title: 'Hung deadline test', namespace: 'hungDeadline' },
+			ui: {
+				protocol: BRIDGE_PROTOCOL,
+				catalogId: BRIDGE_CATALOG_ID,
+				methods: {
+					writeSlow: {
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+						calls: [{ as: 'w', call: 'state.write', input: {} }],
+						return: { ok: { $call: 'w.ok' } },
+					},
+					readState: {
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { dirty: { type: 'boolean' } }, required: ['dirty'], additionalProperties: false },
+						calls: [{ as: 'r', call: 'state.read', input: {} }],
+						return: { dirty: { $call: 'r.dirty' } },
+					},
+				},
+			},
+			events: {},
+			data: {},
+			checks: [
+				{
+					criterion: 'c1',
+					steps: [{ invoke: 'writeSlow', input: {} }],
+					expect: [{ invokeRefused: 'writeSlow', code: 'graft_timeout' }],
+				},
+				{
+					criterion: 'c2',
+					steps: [{ invoke: 'readState', input: {} }],
+					expect: [{ returned: { dirty: false } }],
+				},
+			],
+			refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test' },
+		};
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		const rootRequire = createRequire(new URL('../../../package.json', import.meta.url));
+		const tsxLoader = pathToFileURL(rootRequire.resolve('tsx/esm')).href;
+		const coreUrl = new URL('../src/index.ts', import.meta.url).href;
+		const script = `
+			import { bridgeFormat, validateSpec, verifyBuild } from ${JSON.stringify(coreUrl)};
+			const { build, specSource, surface } = JSON.parse(process.argv[1]);
+			const spec = validateSpec(specSource, { surface }).spec;
+			async function main() {
+				let resets = 0;
+				let reads = 0;
+				const report = await verifyBuild({
+					build,
+					spec,
+					surface,
+					format: bridgeFormat,
+					createCan: () => () => true,
+					sandbox: {
+						reset: async () => { resets += 1; },
+						seed: async () => ({ users: { you: ['member'] } }),
+						scopes: async () => ({ 'tabs:read': true }),
+						slotInstances: async () => [{}],
+						call: (_user, capability) => {
+							if (capability === 'state.write') {
+								return new Promise(() => {});
+							}
+							reads += 1;
+							return Promise.resolve({ dirty: false });
+						},
+						assert: async () => ({ ok: true, actual: null }),
+					},
+				});
+				process.stdout.write(JSON.stringify({
+					passed: report.passed,
+					results: report.results.map((r) => ({ passed: r.passed, failures: r.failures })),
+					resets,
+					reads,
+				}));
+			}
+			void main();
+		`;
+		const child = spawnSync(
+			process.execPath,
+			['--import', tsxLoader, '--input-type=module', '-e', script, JSON.stringify({ build, specSource, surface })],
+			{ stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 15_000 },
+		);
+		expect(child.error).toBeUndefined();
+		expect(child.status, child.stderr).toBe(0);
+		expect(child.stdout, `expected verifyBuild to resolve before process exit (stderr: ${child.stderr})`).not.toBe('');
+		const outcome = JSON.parse(child.stdout) as {
+			passed: boolean;
+			results: Array<{ passed: boolean; failures: string[] }>;
+			resets: number;
+			reads: number;
+		};
+		expect(outcome.passed).toBe(false);
+		expect(outcome.results[0]?.passed).toBe(true);
+		expect(outcome.results[1]?.passed).toBe(false);
+		expect(outcome.results[1]?.failures[0]).toContain('refusing to reuse tainted sandbox');
+		expect(outcome.resets).toBe(1);
+		expect(outcome.reads).toBe(0);
 	});
 });

@@ -101,7 +101,6 @@ async function waitForPendingCalls(pending: Set<Promise<unknown>>, timeoutMs: nu
 	try {
 		const deadline = new Promise<void>((resolve) => {
 			timer = setTimeout(resolve, timeoutMs);
-			timer.unref?.();
 		});
 		await Promise.race([Promise.allSettled([...pending]).then(() => undefined), deadline]);
 	} finally {
