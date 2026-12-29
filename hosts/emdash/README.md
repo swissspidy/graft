@@ -89,8 +89,8 @@ site, rebuild it with the canary, and install the result
 
 ```sh
 pnpm graft site pull --site https://example.com --token <token> --out corpus/<tenant>
-pnpm graft canary --corpus corpus --from hosts/emdash/adapter/surfaces/1.7.json \
-  --to hosts/emdash/adapter/surfaces/1.7.json --regenerate --out upgraded
+pnpm graft canary --corpus corpus --from hosts/emdash/adapter/surfaces/1.8.json \
+  --to hosts/emdash/adapter/surfaces/1.8.json --regenerate --out upgraded
 pnpm graft site install corpus/<tenant>/<spec>.md upgraded/<tenant>/<spec>.json --site https://example.com --token <token>
 ```
 
@@ -108,7 +108,7 @@ to sign in. Other roles: `role=20` contributor, `30` author, `50` admin.
 ## Commands
 
 ```sh
-pnpm surface:emdash [--check]   # regenerate or check surfaces/1.7.json
+pnpm surface:emdash [--check]   # regenerate or check surfaces/1.8.json
 pnpm verify:emdash              # verify examples/emdash builds in an EmDash sandbox
 pnpm test:emdash                # plugin smoke test
 pnpm test:emdash:sandboxed      # the same, with the plugin in EmDash's sandbox (workerd)
@@ -118,8 +118,8 @@ pnpm manifest:emdash [--check]  # regenerate or check emdash-plugin.jsonc
 pnpm test:compile:emdash        # compile pipeline with a scripted model
 pnpm test:canary:emdash         # synthetic EmDash changes against fixtures/canary/emdash
 pnpm test:site:emdash           # graft site against a live EmDash
-pnpm graft canary --corpus fixtures/canary/emdash --from hosts/emdash/adapter/surfaces/1.7.json --scenario move-editor-panel
+pnpm graft canary --corpus fixtures/canary/emdash --from hosts/emdash/adapter/surfaces/1.8.json --scenario move-editor-panel
 pnpm test:e2e:emdash            # Playwright in the EmDash admin
-pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.7.json --spec examples/emdash/specs examples/emdash/builds/*.json
-pnpm graft compile examples/emdash/specs/publish-queue.md --surface hosts/emdash/adapter/surfaces/1.7.json --out publish-queue.build.json
+pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.8.json --spec examples/emdash/specs examples/emdash/builds/*.json
+pnpm graft compile examples/emdash/specs/publish-queue.md --surface hosts/emdash/adapter/surfaces/1.8.json --out publish-queue.build.json
 ```

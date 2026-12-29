@@ -7,7 +7,7 @@ import type { SpecRecord, Store } from '../src/plugin/store.ts';
 
 // Tests run from the repository root.
 const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, 'utf8');
-const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.7.json')) as Surface;
+const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.8.json')) as Surface;
 const source = read('examples/emdash/specs/drafts-glance.md');
 const current = JSON.parse(read('examples/emdash/builds/drafts-glance.json')) as Build;
 

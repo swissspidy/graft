@@ -9,11 +9,11 @@
     "graft": "./bin/graft.js"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.18.0",
+    "@anthropic-ai/sdk": "^1.24.0",
     "@graft/chrome-extension": "workspace:*",
     "@graft/emdash": "workspace:*",
     "@graft/wordpress-adapter": "workspace:*",
     "@swissspidy/graft-core": "workspace:*",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.16"
   }
 }

@@ -15,7 +15,7 @@
     "@swissspidy/graft-core": "workspace:*"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
+    "@playwright/test": "1.66.1",
     "@types/chrome": "0.3.10",
     "esbuild": "^0.28.2"
   }
