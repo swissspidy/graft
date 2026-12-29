@@ -62,8 +62,21 @@ if (g.__graftContentActive) {
 		namespace: string;
 		sessionId: string;
 	}
+	interface EnvRevocationFilter {
+		envId?: string;
+		namespace?: string;
+	}
+	interface PendingEnvAcquisition {
+		epoch: number;
+		seq: number;
+		released: boolean;
+	}
 	const envPorts = new Set<TrackedEnvPort>();
+	const MAX_PENDING_ENV_REVOCATIONS = 1024;
 	let envRevocationEpoch = 0;
+	let envRevocationSeq = 0;
+	let activeEnvAcquisitions = 0;
+	let pendingEnvRevocations: Array<{ seq: number; envId?: string; namespace?: string }> = [];
 	const ENV_METHOD_RE = /^[a-z][a-zA-Z0-9_.-]{0,63}$/;
 
 	const postBridgeReady = (): void => {
@@ -108,13 +121,59 @@ if (g.__graftContentActive) {
 		}
 	};
 
-	const revokeEnvPorts = (filter?: { envId?: string; namespace?: string }): void => {
-		envRevocationEpoch++;
-		for (const entry of [...envPorts]) {
-			if (filter?.envId && entry.envId !== filter.envId) {
-				continue;
+	const beginEnvAcquisition = (): PendingEnvAcquisition => {
+		activeEnvAcquisitions += 1;
+		return { epoch: envRevocationEpoch, seq: envRevocationSeq, released: false };
+	};
+
+	const endEnvAcquisition = (acquisition: PendingEnvAcquisition): void => {
+		if (acquisition.released) {
+			return;
+		}
+		acquisition.released = true;
+		activeEnvAcquisitions -= 1;
+		if (activeEnvAcquisitions <= 0) {
+			activeEnvAcquisitions = 0;
+			pendingEnvRevocations = [];
+		}
+	};
+
+	const matchesEnvRevocationFilter = (target: { envId: string; namespace: string }, filter?: EnvRevocationFilter): boolean => {
+		if (filter?.envId && target.envId !== filter.envId) {
+			return false;
+		}
+		if (filter?.namespace && target.namespace !== filter.namespace) {
+			return false;
+		}
+		return true;
+	};
+
+	const isEnvAcquisitionRevoked = (acquisition: PendingEnvAcquisition, meta: EnvHandleMetadata): boolean => {
+		if (acquisition.epoch !== envRevocationEpoch) {
+			return true;
+		}
+		const target = { envId: meta.id, namespace: meta.namespace };
+		return pendingEnvRevocations.some((entry) => entry.seq > acquisition.seq && matchesEnvRevocationFilter(target, entry));
+	};
+
+	const revokeEnvPorts = (filter?: EnvRevocationFilter): void => {
+		const envId = filter?.envId || undefined;
+		const namespace = filter?.namespace || undefined;
+		const normalizedFilter = envId || namespace ? { ...(envId ? { envId } : {}), ...(namespace ? { namespace } : {}) } : undefined;
+		if (!normalizedFilter) {
+			envRevocationEpoch += 1;
+			pendingEnvRevocations = [];
+		} else if (activeEnvAcquisitions > 0) {
+			if (pendingEnvRevocations.length >= MAX_PENDING_ENV_REVOCATIONS) {
+				envRevocationEpoch += 1;
+				pendingEnvRevocations = [];
+			} else {
+				envRevocationSeq += 1;
+				pendingEnvRevocations.push({ seq: envRevocationSeq, ...normalizedFilter });
 			}
-			if (filter?.namespace && entry.namespace !== filter.namespace) {
+		}
+		for (const entry of [...envPorts]) {
+			if (!matchesEnvRevocationFilter(entry, normalizedFilter)) {
 				continue;
 			}
 			try {
@@ -154,8 +213,9 @@ if (g.__graftContentActive) {
 		}
 	};
 
-	const attachEnvPort = (port: MessagePort, meta: EnvHandleMetadata, epochAtStart: number): void => {
-		if (epochAtStart !== envRevocationEpoch) {
+	const attachEnvPort = (port: MessagePort, meta: EnvHandleMetadata, acquisition: PendingEnvAcquisition): void => {
+		if (isEnvAcquisitionRevoked(acquisition, meta)) {
+			void sendRaw<null>({ type: 'env-close', sessionId: meta.sessionId }).catch(() => {});
 			closeEnvPortWithError(port, 'NotAllowedError', 'graft_not_allowed', 'This environment handle has been revoked.');
 			return;
 		}
@@ -336,14 +396,18 @@ if (g.__graftContentActive) {
 						closeEnvPortWithError(port, 'NotAllowedError', 'graft_not_allowed', 'Invalid namespace.');
 						return;
 					}
-					const epochAtStart = envRevocationEpoch;
-					void sendRaw<EnvHandleMetadata>({ type: 'env-get', envId, namespace }).then((reply) => {
-						if (!reply.ok) {
-							closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
-							return;
-						}
-						attachEnvPort(port, reply.value, epochAtStart);
-					});
+					const acquisition = beginEnvAcquisition();
+					void sendRaw<EnvHandleMetadata>({ type: 'env-get', envId, namespace })
+						.then((reply) => {
+							if (!reply.ok) {
+								closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
+								return;
+							}
+							attachEnvPort(port, reply.value, acquisition);
+						})
+						.finally(() => {
+							endEnvAcquisition(acquisition);
+						});
 					return;
 				}
 				if (data.__graftEnv === 'request') {
@@ -354,18 +418,22 @@ if (g.__graftContentActive) {
 						closeEnvPortWithError(port, 'DataError', 'graft_invalid_input', 'Invalid environment request options.');
 						return;
 					}
-					const epochAtStart = envRevocationEpoch;
+					const acquisition = beginEnvAcquisition();
 					void sendRaw<EnvHandleMetadata>({
 						type: 'env-request',
 						...(options !== undefined ? { options: options as EnvRequestOptions } : {}),
 						userActivated,
-					}).then((reply) => {
-						if (!reply.ok) {
-							closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
-							return;
-						}
-						attachEnvPort(port, reply.value, epochAtStart);
-					});
+					})
+						.then((reply) => {
+							if (!reply.ok) {
+								closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
+								return;
+							}
+							attachEnvPort(port, reply.value, acquisition);
+						})
+						.finally(() => {
+							endEnvAcquisition(acquisition);
+						});
 					return;
 				}
 				return;

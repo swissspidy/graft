@@ -39,7 +39,8 @@ export const DEFAULT_ENV_CEILINGS: EnvironmentCeilings = {
 
 const MAX_SURFACE_RESPONSE_BYTES = 512 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
-const MAX_VOICEBOX_RESPONSE_BYTES = 6 * 1024 * 1024;
+// Matches MAX_VOICEBOX_POST_BODY_BYTES for worst-case JSON escaping + metadata; decoded cap stays 4 MiB in validateVoiceboxBundle.
+export const MAX_VOICEBOX_RESPONSE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const SHA256_PREFIX_RE = /^sha256:/i;
@@ -67,6 +68,79 @@ function createSessionRevokedError(): DOMException {
 
 function createTimeoutError(timeoutMs: number): EnvironmentError {
 	return new EnvironmentError('graft_timeout', `Environment request timed out after ${timeoutMs}ms.`, 'TimeoutError');
+}
+
+async function awaitBeforeDispatch(
+	beforeDispatch: () => boolean | void | Promise<boolean | void>,
+	remainingMs: number,
+	totalTimeoutMs: number,
+	signal?: AbortSignal,
+): Promise<boolean | void> {
+	if (signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+	if (remainingMs <= 0) {
+		throw createTimeoutError(totalTimeoutMs);
+	}
+	const task = Promise.resolve(beforeDispatch());
+	// Suppress late unhandled rejections if timeout or abort settles first.
+	task.catch(() => {});
+	if (signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+
+	return new Promise<boolean | void>((resolve, reject) => {
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cleanup = () => {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+			signal?.removeEventListener('abort', onAbort);
+		};
+		const onAbort = () => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			reject(createSessionRevokedError());
+		};
+		timer = setTimeout(() => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			reject(createTimeoutError(totalTimeoutMs));
+		}, remainingMs);
+		if (signal) {
+			signal.addEventListener('abort', onAbort, { once: true });
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+		}
+		task.then(
+			(value) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cleanup();
+				resolve(value);
+			},
+			(error) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cleanup();
+				reject(error);
+			},
+		);
+	});
 }
 
 export interface StoredEnvironment {
@@ -746,8 +820,12 @@ export async function callHttpEnvironment(
 			if (options.signal?.aborted) {
 				throw createSessionRevokedError();
 			}
+			const beforeRemaining = deadline - Date.now();
+			if (beforeRemaining <= 0) {
+				throw createTimeoutError(ceilings.timeoutMs);
+			}
 			if (options.beforeDispatch) {
-				const allowed = await options.beforeDispatch();
+				const allowed = await awaitBeforeDispatch(options.beforeDispatch, beforeRemaining, ceilings.timeoutMs, options.signal);
 				if (allowed === false || options.signal?.aborted) {
 					throw createSessionRevokedError();
 				}
@@ -867,7 +945,29 @@ export async function pushVoicebox(
 		}
 		throw new EnvironmentError(code, detail, 'DataError');
 	}
-	return res.data as { ok: true; receivedFiles: number; totalBytes: number };
+	if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+		throw new EnvironmentError('environment-invalid-response', `Voicebox endpoint on ${baseUrl} returned an invalid receipt.`, 'DataError');
+	}
+	const receipt = res.data as Record<string, unknown>;
+	if (receipt.ok !== true) {
+		const detail =
+			typeof receipt.error === 'string' && receipt.error.trim().length > 0
+				? receipt.error.slice(0, 200)
+				: `Voicebox endpoint on ${baseUrl} did not acknowledge receipt.`;
+		throw new EnvironmentError('environment-invalid-response', detail, 'DataError');
+	}
+	const { receivedFiles, totalBytes } = receipt;
+	if (
+		typeof receivedFiles !== 'number' ||
+		!Number.isSafeInteger(receivedFiles) ||
+		receivedFiles < 0 ||
+		typeof totalBytes !== 'number' ||
+		!Number.isSafeInteger(totalBytes) ||
+		totalBytes < 0
+	) {
+		throw new EnvironmentError('environment-invalid-response', `Voicebox endpoint on ${baseUrl} returned invalid receipt counts.`, 'DataError');
+	}
+	return { ok: true, receivedFiles, totalBytes };
 }
 
 export function assertBoundaryAdmitted(report: BoundaryReport | undefined, minBoundary: RequiredBoundaryLevel): void {

@@ -2045,6 +2045,54 @@ let envStateHydrating = false;
 let envStateGeneration = 0;
 let pendingEnvRevokePredicates: Array<(session: EnvSession) => boolean> = [];
 
+interface EnvAcquisitionToken {
+	generation: number;
+	seq: number;
+	released: boolean;
+}
+const MAX_ACTIVE_ENV_REVOCATION_PREDICATES = 1024;
+let envAcquisitionGeneration = 0;
+let envRevocationSeq = 0;
+let activeEnvAcquisitions = 0;
+let activeEnvRevocationPredicates: Array<{ seq: number; predicate: (session: EnvSession) => boolean }> = [];
+
+function beginEnvAcquisition(): EnvAcquisitionToken {
+	activeEnvAcquisitions += 1;
+	return { generation: envAcquisitionGeneration, seq: envRevocationSeq, released: false };
+}
+
+function endEnvAcquisition(token: EnvAcquisitionToken): void {
+	if (token.released) {
+		return;
+	}
+	token.released = true;
+	activeEnvAcquisitions -= 1;
+	if (activeEnvAcquisitions <= 0) {
+		activeEnvAcquisitions = 0;
+		activeEnvRevocationPredicates = [];
+	}
+}
+
+function isEnvAcquisitionInvalidated(token: EnvAcquisitionToken, session: EnvSession): boolean {
+	if (token.generation !== envAcquisitionGeneration) {
+		return true;
+	}
+	for (const entry of activeEnvRevocationPredicates) {
+		if (entry.seq > token.seq && entry.predicate(session)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function canonicalEnvUrl(rawUrl: string): string {
+	try {
+		return normalizeEnvironmentUrl(rawUrl).baseUrl;
+	} catch {
+		return rawUrl;
+	}
+}
+
 function getOrCreateEnvSessionController(sessionId: string): AbortController {
 	let controller = envSessionControllers.get(sessionId);
 	if (!controller) {
@@ -2179,7 +2227,10 @@ function ensureEnvStateHydrated(): Promise<void> {
 	return envStateHydrated;
 }
 
-async function setEnvSession(session: EnvSession): Promise<void> {
+async function setEnvSession(session: EnvSession, acquisition?: EnvAcquisitionToken): Promise<void> {
+	if (acquisition && isEnvAcquisitionInvalidated(acquisition, session)) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment acquisition was invalidated by revocation.');
+	}
 	envSessions.set(session.sessionId, session);
 	getOrCreateEnvSessionController(session.sessionId);
 	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, (current) => {
@@ -2188,6 +2239,9 @@ async function setEnvSession(session: EnvSession): Promise<void> {
 		}
 		return { ...current, [session.sessionId]: session };
 	});
+	if (!envSessions.has(session.sessionId)) {
+		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment acquisition was invalidated by revocation.');
+	}
 }
 
 function matchesBridgeSession(origin: string, namespace?: string, incognito?: boolean): (session: EnvSession) => boolean {
@@ -2206,6 +2260,15 @@ function removeEnvSessionsInMemory(predicate: (session: EnvSession) => boolean):
 	}
 	if (envStateHydrating && !pendingEnvRevokePredicates.includes(predicate)) {
 		pendingEnvRevokePredicates.push(predicate);
+	}
+	if (activeEnvAcquisitions > 0) {
+		if (activeEnvRevocationPredicates.length >= MAX_ACTIVE_ENV_REVOCATION_PREDICATES) {
+			envAcquisitionGeneration += 1;
+			activeEnvRevocationPredicates = [];
+		} else {
+			envRevocationSeq += 1;
+			activeEnvRevocationPredicates.push({ seq: envRevocationSeq, predicate });
+		}
 	}
 }
 
@@ -2256,8 +2319,10 @@ async function deleteEnvSessionById(sessionId: string): Promise<void> {
 
 async function clearAllEnvSessions(): Promise<void> {
 	envStateGeneration += 1;
+	envAcquisitionGeneration += 1;
 	envStateHydrating = false;
 	pendingEnvRevokePredicates = [];
+	activeEnvRevocationPredicates = [];
 	envSessions.clear();
 	for (const controller of envSessionControllers.values()) {
 		if (!controller.signal.aborted) {
@@ -2809,30 +2874,35 @@ async function envGet(origin: string, incognito: boolean, rawEnvId: unknown, raw
 	if (typeof rawNamespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(rawNamespace) || !isSafeRecordKey(rawNamespace)) {
 		throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Invalid namespace.');
 	}
-	const { entries } = await resolveApprovedBridges(origin, incognito);
-	if (!entries.some((entry) => entry.namespace === rawNamespace)) {
-		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${rawNamespace}" is not approved for this origin.`);
+	const acquisition = beginEnvAcquisition();
+	try {
+		const { entries } = await resolveApprovedBridges(origin, incognito);
+		if (!entries.some((entry) => entry.namespace === rawNamespace)) {
+			throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${rawNamespace}" is not approved for this origin.`);
+		}
+		const listed = await buildListedEnvironments(await localEnvironments());
+		const match = listed.find((env) => env.id === rawEnvId);
+		if (!match) {
+			throw new EnvironmentError('environment-not-found', `Environment "${rawEnvId}" was not found.`, 'NotFoundError');
+		}
+		const session: EnvSession = {
+			sessionId: globalThis.crypto.randomUUID(),
+			id: match.id,
+			kind: match.kind,
+			label: match.label,
+			origin,
+			incognito,
+			namespace: rawNamespace,
+			ceilings: { ...match.ceilings },
+			...(match.fingerprint ? { fingerprint: match.fingerprint } : {}),
+			boundary: match.boundary,
+		};
+		await ensureEnvStateHydrated();
+		await setEnvSession(session, acquisition);
+		return toEnvHandleMetadata(session);
+	} finally {
+		endEnvAcquisition(acquisition);
 	}
-	const listed = await buildListedEnvironments(await localEnvironments());
-	const match = listed.find((env) => env.id === rawEnvId);
-	if (!match) {
-		throw new EnvironmentError('environment-not-found', `Environment "${rawEnvId}" was not found.`, 'NotFoundError');
-	}
-	const session: EnvSession = {
-		sessionId: globalThis.crypto.randomUUID(),
-		id: match.id,
-		kind: match.kind,
-		label: match.label,
-		origin,
-		incognito,
-		namespace: rawNamespace,
-		ceilings: { ...match.ceilings },
-		...(match.fingerprint ? { fingerprint: match.fingerprint } : {}),
-		boundary: match.boundary,
-	};
-	await ensureEnvStateHydrated();
-	await setEnvSession(session);
-	return toEnvHandleMetadata(session);
 }
 
 async function envRequest(
@@ -2840,6 +2910,21 @@ async function envRequest(
 	incognito: boolean,
 	rawOptions: unknown,
 	userActivated: boolean,
+): Promise<EnvHandleMetadata> {
+	const acquisition = beginEnvAcquisition();
+	try {
+		return await envRequestInner(origin, incognito, rawOptions, userActivated, acquisition);
+	} finally {
+		endEnvAcquisition(acquisition);
+	}
+}
+
+async function envRequestInner(
+	origin: string,
+	incognito: boolean,
+	rawOptions: unknown,
+	userActivated: boolean,
+	acquisition: EnvAcquisitionToken,
 ): Promise<EnvHandleMetadata> {
 	// 1. Safe Mode / origin approval check.
 	const { entries } = await resolveApprovedBridges(origin, incognito);
@@ -2955,7 +3040,7 @@ async function envRequest(
 				ceilings,
 			},
 		};
-		await setEnvSession(session);
+		await setEnvSession(session, acquisition);
 		return toEnvHandleMetadata(session);
 	}
 
@@ -2995,7 +3080,7 @@ async function envRequest(
 		boundary: chosen.boundary,
 	};
 	await ensureEnvStateHydrated();
-	await setEnvSession(session);
+	await setEnvSession(session, acquisition);
 	return toEnvHandleMetadata(session);
 }
 
@@ -3136,16 +3221,20 @@ async function envCall(
 	try {
 		let result: unknown;
 		if (session.endpointEnv) {
+			const ep = session.endpointEnv;
+			const envs = await localEnvironments();
+			const epUrl = canonicalEnvUrl(ep.url);
+			const matchedStored = Object.values(envs).find(
+				(stored) => stored.origin === ep.origin && canonicalEnvUrl(stored.url) === epUrl,
+			);
 			if (session.kind === 'client-native' || session.boundary.level === 'not-earned') {
-				const ep = session.endpointEnv;
-				const envs = await localEnvironments();
 				const confirmed =
 					typeof ep.publicKey === 'string' &&
 					ep.publicKey.length > 0 &&
 					Object.values(envs).some(
 						(stored) =>
 							stored.origin === ep.origin &&
-							stored.url === ep.url &&
+							canonicalEnvUrl(stored.url) === epUrl &&
 							stored.publicKey === ep.publicKey &&
 							stored.tierXConfirmed === true,
 					);
@@ -3158,7 +3247,7 @@ async function envCall(
 				}
 			}
 			result = await callHttpEnvironment(
-				session.endpointEnv,
+				ep,
 				{
 					method: rawMethod,
 					namespace: session.namespace,
@@ -3167,7 +3256,7 @@ async function envCall(
 				},
 				{
 					guardTracker: envGuardTracker,
-					concurrencyKey: `env-ep:${origin}:${session.endpointEnv.url}`,
+					concurrencyKey: matchedStored ? `env:${matchedStored.id}` : `env-ep:${origin}:${epUrl}`,
 					signal: callController.signal,
 					beforeDispatch: isAuthorizedBeforeDispatch,
 				},
