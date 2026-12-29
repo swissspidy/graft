@@ -2,7 +2,27 @@ export { appModel, appSurface, HOST, httpBinding, pageProps, type Anchor, type A
 export { exactOriginMatches, matchPage, originMatches, pageMatchPattern, pathWithinBasePath, slotProps } from './pages.ts';
 export { buildRequest, CallError, checkEmptyOutput, checkOutput, perform, project, viewerRole, type Fetch } from './http.ts';
 export { createCan, usableScopes } from './can.ts';
-export { a2uiNotes, browserA2UI, browserA2UIFormat, chromeA2UI, chromeA2UIFormat, chromeA2UINotes, extensionA2UIFormat, nextState, renderA2UI, rowKey, type Rendered, type RenderedAction, type Tone, type ViewButton, type ViewNode } from './a2ui.ts';
+export {
+	a2uiNotes,
+	browserA2UI,
+	browserA2UIFormat,
+	chromeA2UI,
+	chromeA2UIFormat,
+	chromeA2UINotes,
+	chromeBridgeFormat,
+	chromeBridgeNotes,
+	extensionA2UIFormat,
+	extensionFormatForBuild,
+	extensionFormatForSpec,
+	nextState,
+	renderA2UI,
+	rowKey,
+	type Rendered,
+	type RenderedAction,
+	type Tone,
+	type ViewButton,
+	type ViewNode,
+} from './a2ui.ts';
 export {
 	act,
 	asPreview,
@@ -42,14 +62,17 @@ export { undoCall, undoOf, undoProblems, validateUndoCall, type Undo, type UndoC
 export { describeTrigger, dueTriggers, nextRun, PAUSE_AFTER_FAILURES, runInstalledTrigger, stateFor, triggerKey, unrunnable, type RunOptions, type TriggerState } from './runner.ts';
 export { browserModel, CHROME, chromeSurface, MINIMUM_CHROME, tabsBinding, type BrowserModel, type TabsBinding } from '../browser/surface.ts';
 export { listTabs, originScopedTabs, tabJson, tabsPerform, validateChromeInput, type OriginScopeOptions, type ReadingListAddResult, type Tab, type Tabs } from '../browser/tabs.ts';
+export { containsUndefinedOrCycle } from './bridge-keys.ts';
 export {
 	APP_PREFIX,
 	appCustomizationId,
 	appFrom,
 	appOriginOf,
+	BRIDGE_NAMESPACE_RE,
 	BUILD_CACHE_LIMIT,
 	buildCacheKey,
 	checkJsonDepth,
+	checkSchemaComplexity,
 	checkSiteBuildBounds,
 	cleanOfferText,
 	collectBuildLiteralUrls,
@@ -58,6 +81,7 @@ export {
 	decodeOfferText,
 	fetchOfferBytes,
 	fnv1aHex,
+	hasForbiddenProtoKey,
 	hasUrlCredentials,
 	isAppFrom,
 	isLoopbackOrigin,
@@ -76,6 +100,8 @@ export {
 	MAX_OFFER_INTEGRITY,
 	MAX_OFFER_TITLE,
 	MAX_OFFERS_PER_PAGE,
+	MAX_SITE_BRIDGE_CALLS,
+	MAX_SITE_BRIDGE_METHODS,
 	MAX_SITE_CHECK_STEPS,
 	MAX_SITE_CHECKS,
 	MAX_SITE_COMPONENTS,
@@ -122,6 +148,8 @@ export {
 	type SurfaceErrorCode,
 } from './offers.ts';
 export {
+	bridgeIsoScriptId,
+	bridgeMainScriptId,
 	mapOfferErrorToSurfaceError,
 	MAX_ANCHOR_PAGES,
 	MAX_ANCHOR_SELECTORS,
@@ -134,10 +162,13 @@ export {
 	MAX_SURFACE_SCOPES,
 	MAX_SURFACE_SLOTS,
 	originPermissionPattern,
+	privateBridgeIsoScriptId,
+	privateBridgeMainScriptId,
 	privateSiteContentScriptId,
 	siteContentScriptId,
 	siteContentScriptMatches,
 	SiteSurfaceError,
+	validateSchemaComplexity,
 	validateSiteSurface,
 	type PendingSiteSurfaceUpdate,
 	type StoredSiteSurface,

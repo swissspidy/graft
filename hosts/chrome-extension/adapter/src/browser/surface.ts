@@ -630,6 +630,22 @@ const slots: Record<string, Slot> = {
 		},
 		provides: { type: 'object', properties: {}, additionalProperties: false },
 	},
+	'page-bridge': {
+		kind: 'owned',
+		title: 'Page bridge',
+		description: 'A browser-owned declarative capability bridge exposed to the offering origin on navigator.graft without generated JavaScript.',
+		anchor: 'page bridge',
+		options: {
+			type: 'object',
+			properties: {
+				title: { type: 'string', minLength: 1, maxLength: 60 },
+				namespace: { type: 'string', pattern: '^[a-z][a-zA-Z0-9]{1,31}$' },
+			},
+			required: ['title', 'namespace'],
+			additionalProperties: false,
+		},
+		provides: { type: 'object', properties: {}, additionalProperties: false },
+	},
 };
 
 const triggers: SurfaceTriggers = {

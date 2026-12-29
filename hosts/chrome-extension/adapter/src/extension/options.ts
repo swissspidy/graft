@@ -224,6 +224,43 @@ function requestHostPermissionInGesture(origin: string): Promise<boolean> {
 	}
 }
 
+/**
+ * Requests missing optional API permissions and an optional host origin
+ * together in ONE synchronous `browser.permissions.request` call inside the
+ * click handler so Chrome and Firefox preserve transient user activation.
+ */
+function requestApprovalPermissionsInGesture(
+	permissions: string[] | undefined,
+	hostOrigin?: string,
+): Promise<{ granted: boolean; denied: string[]; hostGranted: boolean }> {
+	const perms = permissions && permissions.length > 0 ? permissions : [];
+	let pattern: string | undefined;
+	if (hostOrigin) {
+		try {
+			pattern = originPermissionPattern(hostOrigin);
+		} catch {
+			pattern = undefined;
+		}
+	}
+	if ((perms.length === 0 && !pattern) || typeof browser.permissions?.request !== 'function') {
+		return Promise.resolve({ granted: true, denied: [], hostGranted: !hostOrigin });
+	}
+	const req: chrome.permissions.Permissions = {};
+	if (perms.length > 0) {
+		req.permissions = perms as chrome.runtime.ManifestPermission[];
+	}
+	if (pattern) {
+		req.origins = [pattern];
+	}
+	try {
+		return Promise.resolve(browser.permissions.request(req))
+			.then((granted) => ({ granted: Boolean(granted), denied: granted ? [] : perms, hostGranted: Boolean(granted) }))
+			.catch(() => ({ granted: false, denied: perms, hostGranted: false }));
+	} catch {
+		return Promise.resolve({ granted: false, denied: perms, hostGranted: false });
+	}
+}
+
 function clearCompileOfferParam(): void {
 	try {
 		const url = new URL(location.href);
@@ -260,6 +297,7 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 	const permissions = job.mode === 'offer' ? job.intent.permissions : job.source.permissions;
 	const criteria = job.mode === 'offer' ? job.intent.criteria : job.source.criteria;
 	const targetHost = job.mode === 'offer' ? (job.intent.host ?? CHROME) : (job.source.host ?? CHROME);
+	const targetSlot = job.mode === 'offer' ? job.intent.slot : job.source.previousBuild?.mount?.slot;
 
 	const card = el('section', undefined, 'compile-offer-card');
 	card.dataset.mode = job.mode;
@@ -281,7 +319,13 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 		const badgeRow = el('div', undefined, 'row');
 		const badge = el('span', `From ${origin}`, 'origin-badge');
 		badge.dir = 'ltr';
-		badgeRow.append(badge, el('span', targetHost === HOST ? 'App surface · scoped to this site' : 'Side panel · limited to this site', 'pill'));
+		const pillText =
+			targetHost === HOST
+				? 'App surface · scoped to this site'
+				: targetSlot === 'page-bridge'
+					? 'Page bridge · callable by this site'
+					: 'Side panel · limited to this site';
+		badgeRow.append(badge, el('span', pillText, 'pill'));
 		if (incognito) {
 			badgeRow.append(el('span', 'Private window · session only', 'pill warn'));
 		}
@@ -826,19 +870,25 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		}
 		section.append(el('h3', 'It may'));
 		if (item.origin) {
-			section.append(
-				el(
-					'p',
-					item.namespace === 'app'
-						? `Scoped to ${item.origin}: calls go only to this app’s declared API with your session, and it cannot mount inside locked areas.`
-						: `Limited to ${item.origin}: it cannot see or change tabs, tab groups or bookmarks on other sites, and the site cannot read what is shown in the side panel.`,
-					'muted',
-				),
-			);
+			const scopeCopy =
+				item.namespace === 'app'
+					? `Scoped to ${item.origin}: calls go only to this app’s declared API with your session, and it cannot mount inside locked areas.`
+					: item.slotId === 'page-bridge'
+						? `Limited to ${item.origin}: exposes declared methods on navigator.graft${item.bridgeNamespace ? ` (${item.bridgeNamespace})` : ''} over a browser-owned MessagePort with zero generated JavaScript. It cannot see tabs or data on other sites.`
+						: `Limited to ${item.origin}: it cannot see or change tabs, tab groups or bookmarks on other sites, and the site cannot read what is shown in the side panel.`;
+			section.append(el('p', scopeCopy, 'muted'));
 		}
 		const permissions = el('ul');
 		item.permissions.forEach((p) => permissions.append(el('li', p.title)));
 		section.append(permissions);
+		if (item.slotId === 'page-bridge' && item.bridgeMethods && item.bridgeMethods.length > 0) {
+			section.append(el('h3', `Page bridge methods (${item.bridgeNamespace ?? 'bridge'})`));
+			const methodList = el('ul');
+			item.bridgeMethods.forEach((m) =>
+				methodList.append(el('li', m.description ? `${m.name}: ${m.description}` : m.name)),
+			);
+			section.append(methodList);
+		}
 		if (item.triggers.length > 0) {
 			section.append(el('h3', 'Runs on its own'));
 			if (item.identity) {
@@ -946,7 +996,7 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					),
 				);
 			}
-			if (item.namespace !== 'app') {
+			if (item.namespace !== 'app' && item.slotId !== 'page-bridge') {
 				siteRow.append(
 					button(
 						'Copy spec to user customizations',
@@ -1079,6 +1129,32 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					'muted',
 				),
 			);
+			const stagedIsBridge = staged.slotId === 'page-bridge';
+			const slotChanged = Boolean(staged.slotId && staged.slotId !== item.slotId);
+			if (stagedIsBridge) {
+				const accessCopy = slotChanged
+					? `Access change: moves from ${item.slot} to ${staged.slot ?? 'Page bridge'}. Approving will expose declared methods directly to ${item.origin ?? 'this site'} on navigator.graft${staged.bridgeNamespace ? ` (${staged.bridgeNamespace})` : ''} over a browser-owned MessagePort.`
+					: staged.bridgeNamespace && staged.bridgeNamespace !== item.bridgeNamespace
+						? `Page bridge namespace changes from ${item.bridgeNamespace ?? 'bridge'} to ${staged.bridgeNamespace} on ${item.origin ?? 'this site'}.`
+						: `Exposes declared methods to ${item.origin ?? 'this site'} on navigator.graft${staged.bridgeNamespace ? ` (${staged.bridgeNamespace})` : ''} over a browser-owned MessagePort.`;
+				const accessNote = el('p', accessCopy, slotChanged ? 'offer-warning' : 'muted');
+				if (slotChanged) {
+					accessNote.setAttribute('role', 'note');
+				}
+				stagedBox.append(accessNote);
+				if (staged.bridgeMethods && staged.bridgeMethods.length > 0) {
+					stagedBox.append(el('h3', `Updated page bridge methods (${staged.bridgeNamespace ?? 'bridge'})`));
+					const stagedMethodList = el('ul');
+					staged.bridgeMethods.forEach((m) =>
+						stagedMethodList.append(el('li', m.description ? `${m.name}: ${m.description}` : m.name)),
+					);
+					stagedBox.append(stagedMethodList);
+				}
+			} else if (slotChanged) {
+				const accessNote = el('p', `Access change: moves from ${item.slot} to ${staged.slot ?? staged.slotId}.`, 'offer-warning');
+				accessNote.setAttribute('role', 'note');
+				stagedBox.append(accessNote);
+			}
 			const stagedPerms = el('ul');
 			staged.permissions.forEach((p) => stagedPerms.append(el('li', p.title)));
 			stagedBox.append(el('h3', 'Updated permissions'), stagedPerms);
@@ -1117,8 +1193,9 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					'Approve update',
 					`${domKey}/approve-staged`,
 					() => {
-						const permReq = requestOptionalPermissionsInGesture(staged.missingOptionalPermissions);
-						return permReq.then(async ({ granted, denied }) => {
+						const hostOrigin = stagedIsBridge && staged.needsHostPermission ? item.origin : undefined;
+						const permReq = requestApprovalPermissionsInGesture(staged.missingOptionalPermissions, hostOrigin);
+						return permReq.then(async ({ granted, denied, hostGranted }) => {
 							await send({
 								type: 'approve-staged',
 								id: item.id,
@@ -1129,6 +1206,8 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 							});
 							if (!granted && denied.length > 0) {
 								showToast(`Update approved, but optional browser permission(s) (${denied.join(', ')}) were not granted.`, 'error');
+							} else if (hostOrigin && !hostGranted) {
+								showToast(`Update approved, but site permission for ${hostOrigin} was not granted yet.`, 'error');
 							}
 						});
 					},
@@ -1149,9 +1228,11 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 		const approvedText =
 			item.namespace === 'app' && item.origin
 				? `Approved: shown in ${item.origin} (${item.slot}).`
-				: item.origin
-					? `Approved: shown in the side panel for ${item.origin}.`
-					: 'Approved: shown in the app.';
+				: item.slotId === 'page-bridge' && item.origin
+					? `Approved: exposed to ${item.origin} on navigator.graft (${item.bridgeNamespace ?? 'bridge'}).`
+					: item.origin
+						? `Approved: shown in the side panel for ${item.origin}.`
+						: 'Approved: shown in the app.';
 		const status = el('p', item.approved ? (item.blocked ? `Approved, but not shown: ${item.blocked}` : approvedText) : 'Waiting for approval.', 'status');
 		status.id = `customization-${index}-status`;
 		section.append(status);
@@ -1160,6 +1241,11 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			const missing = item.missingOptionalPermissions;
 			section.append(
 				el('p', `Optional browser permissions not yet granted (${missing.join(', ')}): features needing them will be refused until granted.`, 'muted'),
+			);
+		}
+		if (item.approved && item.slotId === 'page-bridge' && item.needsHostPermission && item.origin) {
+			section.append(
+				el('p', `Site permission for ${item.origin} is not yet granted: navigator.graft cannot be attached on this site until granted.`, 'muted'),
 			);
 		}
 
@@ -1190,8 +1276,9 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 					if (item.approved) {
 						return send({ type: 'revoke', id: item.id, ...incArg });
 					}
-					const permReq = requestOptionalPermissionsInGesture(item.missingOptionalPermissions);
-					return permReq.then(async ({ granted, denied }) => {
+					const hostOrigin = item.slotId === 'page-bridge' && item.needsHostPermission ? item.origin : undefined;
+					const permReq = requestApprovalPermissionsInGesture(item.missingOptionalPermissions, hostOrigin);
+					return permReq.then(async ({ granted, denied, hostGranted }) => {
 						await send({
 							type: 'approve',
 							id: item.id,
@@ -1202,6 +1289,8 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 						});
 						if (!granted && denied.length > 0) {
 							showToast(`Approved, but optional browser permission(s) (${denied.join(', ')}) were not granted.`, 'error');
+						} else if (hostOrigin && !hostGranted) {
+							showToast(`Approved, but site permission for ${hostOrigin} was not granted yet.`, 'error');
 						}
 					});
 				},
@@ -1220,6 +1309,24 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 								showToast(`Granted browser permission(s): ${missing.join(', ')}.`, 'ok');
 							} else {
 								showToast(`Browser permission(s) still denied: ${denied.join(', ')}.`, 'error');
+							}
+						}),
+					{ secondary: true, describedBy: heading.id },
+				),
+			);
+		}
+		if (item.approved && item.slotId === 'page-bridge' && item.needsHostPermission && item.origin) {
+			const targetOrigin = item.origin;
+			section.append(
+				button(
+					'Grant site permission',
+					`${domKey}/grant-site-host`,
+					() =>
+						requestHostPermissionInGesture(targetOrigin).then((granted) => {
+							if (granted) {
+								showToast(`Granted site permission for ${targetOrigin}.`, 'ok');
+							} else {
+								showToast(`Site permission for ${targetOrigin} was not granted.`, 'error');
 							}
 						}),
 					{ secondary: true, describedBy: heading.id },
@@ -1266,7 +1373,14 @@ function drawActivity(loaded: ActivityReply | Error): void {
 	for (const entry of activity) {
 		const li = el('li');
 		li.dataset.entry = entry.id;
-		const who = entry.source.kind === 'trigger' ? `on its own (${entry.source.trigger})` : entry.source.kind === 'undo' ? 'undone by you' : 'by you';
+		const who =
+			entry.source.kind === 'trigger'
+				? `on its own (${entry.source.trigger})`
+				: entry.source.kind === 'bridge'
+					? `via page bridge (${entry.source.namespace}.${entry.source.method})`
+					: entry.source.kind === 'undo'
+						? 'undone by you'
+						: 'by you';
 		const outcome = entry.outcome === 'ok' ? '' : entry.outcome === 'refused' ? ` Refused: ${entry.error ?? entry.code}` : ` Failed: ${entry.error ?? entry.code}`;
 		const siteNote =
 			(entry.customization.startsWith('site:') || entry.customization.startsWith('app:')) && entry.origin ? ` On ${entry.origin}.` : '';

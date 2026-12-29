@@ -1,18 +1,16 @@
 import { resolveAnchor } from '../host/anchor.ts';
-import type { ContentMessage, MountInfo, RenderReply, Reply } from './messages.ts';
+import { BRIDGE_NAMESPACE_RE, containsUndefinedOrCycle, hasForbiddenProtoKey, isSafeRecordKey } from '../host/bridge-keys.ts';
+import type { BridgeConnectReply, BridgeNamespaceInfo, ContentMessage, MountInfo, RenderReply, Reply } from './messages.ts';
 import { CustomizationView } from './view.ts';
 
 /**
  * The content script: runs in the app's pages, in the extension's isolated world.
- * It finds each customization's anchor, inserts an element of its own
- * there with a shadow root (so the app's styles and the customization's
- * do not mix) and draws the view the background script renders (./view.ts).
- *
- * It holds no data and no capabilities. It guards against duplicate injection
- * (static + dynamic content scripts or active-tab nudges), keeps running when
- * an SPA lands on a route with no mounts yet, and tears down and remounts
- * views cleanly across client-side `pushState`/`replaceState`/`popstate` route
- * transitions without touching the page's MAIN world.
+ * It handles two isolated responsibilities:
+ * 1. DOM mounting for `host: browser` app customizations inside shadow roots.
+ * 2. Top-level `MessagePort` relay between the static `bridge-main.js` MAIN-world
+ *    shim and the service worker for approved `page-bridge` customizations,
+ *    reading Blink's isolated-world `navigator.userActivation.isActive` (fail closed)
+ *    and rejecting subframes and prototype-pollution keys before IPC.
  */
 
 const ANCHOR_TIMEOUT = 5_000;
@@ -29,17 +27,309 @@ if (g.__graftContentActive) {
 } else {
 	g.__graftContentActive = true;
 
-	const send = async <T>(message: ContentMessage): Promise<T> => {
-		const reply = (await browser.runtime.sendMessage(message)) as Reply<T> | undefined;
-		if (!reply) {
-			throw new Error('The extension did not answer.');
+	const sendRaw = async <T>(message: ContentMessage): Promise<Reply<T>> => {
+		try {
+			const reply = (await browser.runtime.sendMessage(message)) as Reply<T> | undefined;
+			if (!reply) {
+				return { ok: false, error: 'The extension did not answer.', code: 'graft_not_allowed', errorName: 'NotAllowedError' };
+			}
+			return reply;
+		} catch (error) {
+			return {
+				ok: false,
+				error: error instanceof Error ? error.message : String(error),
+				code: 'graft_not_allowed',
+				errorName: 'NotAllowedError',
+			};
 		}
+	};
+
+	const send = async <T>(message: ContentMessage): Promise<T> => {
+		const reply = await sendRaw<T>(message);
 		if (!reply.ok) {
 			throw new Error(reply.error);
 		}
 		return reply.value;
 	};
 
+	// --- ISOLATED-world MessagePort page-bridge relay (top-level frame only, attached synchronously at document_start) ---
+	const bridgePorts = new Map<string, Set<MessagePort>>();
+	let revocationEpoch = 0;
+
+	const postBridgeReady = (): void => {
+		if (window !== window.top) {
+			return;
+		}
+		const origin = window.location.origin;
+		if (origin && origin !== 'null') {
+			try {
+				window.postMessage({ __graftBridge: 'ready' }, origin);
+			} catch {
+				// Ignore non-standard origins.
+			}
+		}
+	};
+
+	const revokeBridgePorts = (namespace?: string): void => {
+		revocationEpoch++;
+		const targets =
+			typeof namespace === 'string' && namespace.length > 0
+				? (bridgePorts.has(namespace) ? [[namespace, bridgePorts.get(namespace)!] as const] : [])
+				: [...bridgePorts.entries()];
+		for (const [ns, ports] of targets) {
+			for (const port of [...ports]) {
+				try {
+					port.postMessage({
+						__graftBridge: 'revoked',
+						name: 'NotAllowedError',
+						code: 'graft_not_allowed',
+						message: 'This bridge is no longer approved.',
+					});
+				} catch {
+					// Ignore already-closed ports.
+				}
+				try {
+					port.close();
+				} catch {
+					// Ignore close errors.
+				}
+			}
+			bridgePorts.delete(ns);
+		}
+	};
+
+	const readFailClosedUserActivation = (): boolean => {
+		const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
+		return ua?.isActive === true;
+	};
+
+	if (window === window.top) {
+		window.addEventListener('message', (event: MessageEvent) => {
+			const data = event.data as { __graftBridge?: unknown; namespace?: unknown } | null;
+			if (!data || typeof data !== 'object' || typeof data.__graftBridge !== 'string') {
+				return;
+			}
+			const origin = window.location.origin;
+			if (!origin || origin === 'null' || event.origin !== origin) {
+				return;
+			}
+			if (event.source !== window) {
+				// Never forward subframe postMessage handshakes to the service worker.
+				const port = event.ports?.[0];
+				if (port) {
+					try {
+						port.postMessage({
+							__graftBridge: 'error',
+							name: 'NotAllowedError',
+							code: 'graft_not_allowed',
+							message: 'Page bridge is only available in top-level frames.',
+						});
+					} catch {
+						// Ignore closed port.
+					}
+					try {
+						port.close();
+					} catch {
+						// Ignore close errors.
+					}
+				}
+				return;
+			}
+
+			if (data.__graftBridge === 'ping') {
+				try {
+					window.postMessage({ __graftBridge: 'pong' }, origin);
+				} catch {
+					// Ignore errors.
+				}
+				return;
+			}
+
+			if (data.__graftBridge === 'list') {
+				const port = event.ports?.[0];
+				if (!port) {
+					return;
+				}
+				void sendRaw<BridgeNamespaceInfo[]>({ type: 'bridge-list' }).then((reply) => {
+					try {
+						if (reply.ok) {
+							port.postMessage({ __graftBridge: 'result', value: reply.value });
+						} else {
+							port.postMessage({
+								__graftBridge: 'error',
+								name: reply.errorName ?? 'NotAllowedError',
+								code: reply.code ?? 'graft_not_allowed',
+								message: reply.error,
+							});
+						}
+					} catch {
+						// Ignore closed port.
+					} finally {
+						try {
+							port.close();
+						} catch {
+							// Ignore close errors.
+						}
+					}
+				});
+				return;
+			}
+
+			if (data.__graftBridge === 'connect') {
+				const port = event.ports?.[0];
+				if (!port) {
+					return;
+				}
+				const namespace = data.namespace;
+				if (typeof namespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(namespace) || !isSafeRecordKey(namespace)) {
+					try {
+						port.postMessage({
+							__graftBridge: 'error',
+							name: 'NotAllowedError',
+							code: 'graft_not_allowed',
+							message: 'Invalid bridge namespace.',
+						});
+					} catch {
+						// Ignore closed port.
+					}
+					try {
+						port.close();
+					} catch {
+						// Ignore close errors.
+					}
+					return;
+				}
+				const epochAtConnect = revocationEpoch;
+				void sendRaw<BridgeConnectReply>({ type: 'bridge-connect', namespace }).then((reply) => {
+					if (epochAtConnect !== revocationEpoch) {
+						try {
+							port.postMessage({
+								__graftBridge: 'error',
+								name: 'NotAllowedError',
+								code: 'graft_not_allowed',
+								message: 'This bridge is no longer approved.',
+							});
+						} catch {
+							// Ignore closed port.
+						}
+						try {
+							port.close();
+						} catch {
+							// Ignore close errors.
+						}
+						return;
+					}
+					if (!reply.ok) {
+						try {
+							port.postMessage({
+								__graftBridge: 'error',
+								name: reply.errorName ?? 'NotAllowedError',
+								code: reply.code ?? 'graft_not_allowed',
+								message: reply.error,
+							});
+						} catch {
+							// Ignore closed port.
+						}
+						try {
+							port.close();
+						} catch {
+							// Ignore close errors.
+						}
+						return;
+					}
+					const ns = reply.value.namespace;
+					let set = bridgePorts.get(ns);
+					if (!set) {
+						set = new Set();
+						bridgePorts.set(ns, set);
+					}
+					set.add(port);
+
+					port.onmessage = (portEvent: MessageEvent) => {
+						// Read Blink's isolated-world transient user activation synchronously before any async work (fail closed).
+						const userActivated = readFailClosedUserActivation();
+						const payload = portEvent.data as {
+							__graftBridge?: unknown;
+							id?: unknown;
+							method?: unknown;
+							input?: unknown;
+						} | null;
+						if (!payload || typeof payload !== 'object') {
+							return;
+						}
+						if (payload.__graftBridge === 'close') {
+							bridgePorts.get(ns)?.delete(port);
+							try {
+								port.close();
+							} catch {
+								// Ignore close errors.
+							}
+							return;
+						}
+						if (payload.__graftBridge !== 'call') {
+							return;
+						}
+						const id = typeof payload.id === 'number' ? payload.id : -1;
+						const method = payload.method;
+						const normalizedInput = payload.input === undefined ? {} : payload.input;
+						if (
+							typeof method !== 'string' ||
+							!isSafeRecordKey(method) ||
+							containsUndefinedOrCycle(normalizedInput) ||
+							hasForbiddenProtoKey(normalizedInput)
+						) {
+							try {
+								port.postMessage({
+									__graftBridge: 'error',
+									id,
+									name: 'DataError',
+									code: 'graft_invalid_input',
+									message: 'Invalid bridge method or input.',
+								});
+							} catch {
+								// Ignore closed port.
+							}
+							return;
+						}
+						void sendRaw<unknown>({
+							type: 'bridge-call',
+							namespace: ns,
+							method,
+							input: normalizedInput,
+							userActivated,
+						}).then((callReply) => {
+							try {
+								if (callReply.ok) {
+									port.postMessage({ __graftBridge: 'result', id, value: callReply.value });
+								} else {
+									port.postMessage({
+										__graftBridge: 'error',
+										id,
+										name: callReply.errorName ?? 'OperationError',
+										code: callReply.code ?? 'graft_bridge_error',
+										message: callReply.error,
+									});
+								}
+							} catch {
+								// Ignore closed port.
+							}
+						});
+					};
+
+					port.start();
+					try {
+						port.postMessage({ __graftBridge: 'connected', namespace: ns, methods: reply.value.methods });
+					} catch {
+						bridgePorts.get(ns)?.delete(port);
+					}
+				});
+			}
+		});
+
+		postBridgeReady();
+	}
+
+	// --- Shadow DOM mounting for `host: browser` app customizations ---
 	const mounted = new Map<string, { info: MountInfo; view: CustomizationView }>();
 	let infos: MountInfo[] = [];
 	const waitingSince = new Map<string, number>();
@@ -206,7 +496,10 @@ if (g.__graftContentActive) {
 
 	g.__graftContentRefresh = (resetViews = false) => {
 		lastHref = location.href;
-		void syncMounts(resetViews);
+		postBridgeReady();
+		if (document.documentElement) {
+			void syncMounts(resetViews);
+		}
 	};
 
 	// Always attach lightweight SPA route listeners even if initial `infos.length === 0`,
@@ -220,15 +513,17 @@ if (g.__graftContentActive) {
 		if (!message || typeof message !== 'object') {
 			return;
 		}
-		const type = (message as { type?: unknown }).type;
-		if (type === 'graft-route-change') {
+		const msg = message as { type?: unknown; namespace?: unknown };
+		if (msg.type === 'graft-route-change') {
 			if (location.href !== lastHref) {
 				onRouteChange();
 			} else {
 				void syncMounts(true);
 			}
-		} else if (type === 'graft-mounts-changed') {
+		} else if (msg.type === 'graft-mounts-changed') {
 			void syncMounts(false);
+		} else if (msg.type === 'graft-bridge-revoked') {
+			revokeBridgePorts(typeof msg.namespace === 'string' ? msg.namespace : undefined);
 		}
 	});
 
@@ -242,9 +537,16 @@ if (g.__graftContentActive) {
 			placeAll();
 		}
 	});
-	if (document.documentElement) {
-		observer.observe(document.documentElement, { childList: true, subtree: true });
-	}
 
-	void syncMounts(false);
+	const startDomMounting = () => {
+		if (document.documentElement) {
+			observer.observe(document.documentElement, { childList: true, subtree: true });
+		}
+		void syncMounts(false);
+	};
+	if (document.documentElement) {
+		startDomMounting();
+	} else {
+		document.addEventListener('DOMContentLoaded', startDomMounting, { once: true });
+	}
 }

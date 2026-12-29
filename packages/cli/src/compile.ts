@@ -72,8 +72,8 @@ export async function compileFile(specFile: string, options: CompileCommandOptio
 			specHash,
 			surface,
 			model: options.model,
-			host: host.guide,
-			format: host.format,
+			host: host.guideForSpec?.(spec) ?? host.guide,
+			format: host.formatForSpec?.(spec) ?? host.format,
 			maxAttempts: options.attempts ?? 3,
 			...(previous ? { previous, checks: previous.checks } : {}),
 			...(sandbox

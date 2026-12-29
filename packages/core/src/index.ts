@@ -1,5 +1,5 @@
 export { hasErrors, type Diagnostic, type Severity, type SpecLocation } from './diagnostics.ts';
-export { type UiCompiler, type UiFormat } from './build/format.ts';
+export { type BridgeRuntime, type BuildCompiler, type BuildFormat, type UiCompiler, type UiFormat } from './build/format.ts';
 export { compileSchema, type SchemaError, type Validator } from './schema.ts';
 export { parseSpec, type ParsedSpec } from './spec/parse.ts';
 export { validateSpec, type SpecValidation, type ValidateSpecOptions } from './spec/validate.ts';
@@ -12,8 +12,81 @@ export { validateSurface, type SurfaceValidation } from './surface/validate.ts';
 export { canonicalJson, hashSurface, sha256 } from './surface/hash.ts';
 export type { Capability, CapabilityGuards, CapabilityRateLimit, JsonSchema, Migration, Scope, Slot, Surface, SurfaceTriggers, TriggerEvent } from './surface/types.ts';
 export { hashSpec, normalizeSpecSource } from './spec/hash.ts';
-export type { AndExpr, Binding, Build, BuildUi, CanExpr, Check, CheckStep, CompareExpr, Computed, DataRef, DataSource, DaysSinceExpr, EqExpr, EventBinding, EventStep, Expression, IfExpr, Logic, NotExpr, OrExpr, Refs, Schedule, SlotRef, TargetRef, Trigger, TriggerRefs, Value } from './build/types.ts';
-export { getPath, isAnd, isBinding, isCan, isDataRef, isEq, isExpression, isNot, isOr, isSlotRef, isTargetRef, walkValue } from './build/expressions.ts';
+export type {
+	AndExpr,
+	Binding,
+	BucketExpr,
+	Build,
+	BuildUi,
+	CallRef,
+	CanExpr,
+	Check,
+	CheckStep,
+	ClampExpr,
+	CoalesceExpr,
+	CompareExpr,
+	CompareOp,
+	Computed,
+	CountExpr,
+	DataRef,
+	DataSource,
+	DaysSinceExpr,
+	EqExpr,
+	EventBinding,
+	EventStep,
+	Expression,
+	FilterExpr,
+	IfExpr,
+	InputRef,
+	ItemRef,
+	Logic,
+	MapExpr,
+	NotExpr,
+	OmitExpr,
+	OrExpr,
+	PickExpr,
+	Refs,
+	Schedule,
+	SlotRef,
+	TargetRef,
+	Trigger,
+	TriggerRefs,
+	TruncateExpr,
+	Value,
+} from './build/types.ts';
+export {
+	compareOp,
+	getPath,
+	hasUnsafePath,
+	isAnd,
+	isBinding,
+	isBucket,
+	isCallRef,
+	isCan,
+	isClamp,
+	isCoalesce,
+	isCompare,
+	isCount,
+	isDataRef,
+	isDaysSince,
+	isDynamic,
+	isEq,
+	isExpression,
+	isFilter,
+	isIf,
+	isInputRef,
+	isItemRef,
+	isMap,
+	isNot,
+	isOmit,
+	isOr,
+	isPick,
+	isSlotRef,
+	isTargetRef,
+	isTruncate,
+	UNSAFE_KEYS,
+	walkValue,
+} from './build/expressions.ts';
 export {
 	describeWhen,
 	intervalSeconds,
@@ -29,7 +102,24 @@ export {
 	type TriggerCall,
 	type TriggerRun,
 } from './build/triggers.ts';
-export { createCan, evaluate, isAction, resolveStepInput, type Action, type ActionStep, type EvalContext } from './build/evaluate.ts';
+export { createCan, evaluate, isAction, MAX_EVAL_ARRAY_LENGTH, MAX_EVAL_STEPS, resolveStepInput, type Action, type ActionStep, type EvalBudget, type EvalContext } from './build/evaluate.ts';
+export {
+	BRIDGE_CATALOG_ID,
+	BRIDGE_PROTOCOL,
+	BridgeInvokeError,
+	isBridgeBuild,
+	MAX_BRIDGE_CALLS_PER_METHOD,
+	type BridgeBuild,
+	type BridgeBuildUi,
+	type BridgeCallStep,
+	type BridgeFormatOptions,
+	type BridgeMethod,
+	type BridgeMethodGuards,
+} from './bridge/types.ts';
+export { bridgeRefs, migrateBridge, slotPropsUsedBridge, validateBridge } from './bridge/validate.ts';
+export { containsUnsafeKey, invokeBridge, projectToSchema } from './bridge/invoke.ts';
+export { bridgeCompiler } from './bridge/compiler.ts';
+export { bridgeFormat, createBridgeFormat } from './bridge/format.ts';
 export {
 	createGuardTracker,
 	enforceCeilings,

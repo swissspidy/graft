@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hashSpec, hashSurface, type Check, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { compileAndVerifyBrowserSpec, normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
-import type { AuthoringConfig, OptionsMessage } from '../src/extension/messages.ts';
+import type { AuthoringConfig, Listed, OptionsMessage } from '../src/extension/messages.ts';
 import { appSurface } from '../src/host/surface.ts';
 
 function setupOptionsDom(): void {
@@ -774,5 +774,230 @@ Lists issues.
 		});
 		expect(unmigrated.ok).toBe(false);
 		expect(badModel.generate).not.toHaveBeenCalled();
+	});
+});
+
+describe('Options page staged slot-change review', () => {
+	it('displays staged page-bridge namespace and methods before approval and requests host permission for the staged slot', async () => {
+		vi.resetModules();
+		setupOptionsDom();
+
+		const listedItem: Listed = {
+			id: 'site:https://notes.example#open-pages',
+			specHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+			buildHash: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+			title: 'Open pages',
+			from: 'site:https://notes.example',
+			namespace: 'site',
+			host: 'chrome',
+			origin: 'https://notes.example',
+			buildSource: 'bundle',
+			slot: 'Side panel',
+			slotId: 'side-panel',
+			permissions: [{ scope: 'tabs:read', title: 'Read tabs' }],
+			criteria: [{ text: 'Lists open pages', checks: ['Shows open tabs'] }],
+			approved: true,
+			triggers: [],
+			staged: {
+				title: 'FocusNote bridge',
+				specHash: 'sha256:3333333333333333333333333333333333333333333333333333333333333333',
+				buildHash: 'sha256:4444444444444444444444444444444444444444444444444444444444444444',
+				buildSource: 'bundle',
+				reason: 'offer-update',
+				stagedAt: '2026-12-28T00:00:00.000Z',
+				slot: 'Page bridge',
+				slotId: 'page-bridge',
+				bridgeNamespace: 'upgradedBridge',
+				bridgeMethods: [{ name: 'presence', description: 'Quantized tab presence.' }],
+				needsHostPermission: true,
+				permissions: [{ scope: 'tabs:read', title: 'Read tabs' }],
+				criteria: [{ text: 'Exposes presence', checks: ['Returns quantized count'] }],
+			},
+		};
+
+		const permissionRequests: Array<Record<string, unknown>> = [];
+		const sentMessages: OptionsMessage[] = [];
+		const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+			sentMessages.push(msg);
+			switch (msg.type) {
+				case 'list':
+					return { ok: true, value: [listedItem] };
+				case 'site-surfaces':
+					return { ok: true, value: [] };
+				case 'activity':
+					return {
+						ok: true,
+						value: {
+							activity: [],
+							runs: [],
+							paused: false,
+							safeMode: false,
+							policy: { disableSiteOffers: false, safeMode: false },
+						},
+					};
+				case 'build-cache-stats':
+					return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+				case 'authoring-config':
+					return { ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: '' } };
+				case 'approve-staged':
+					return { ok: true, value: null };
+				default:
+					return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+			}
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			storage: { onChanged: { addListener: vi.fn() } },
+			permissions: {
+				request: vi.fn(async (req: Record<string, unknown>) => {
+					permissionRequests.push(req);
+					return true;
+				}),
+			},
+		});
+
+		await import('../src/extension/options.ts');
+
+		let stagedBox: HTMLElement | null = null;
+		await vi.waitFor(() => {
+			stagedBox = document.querySelector<HTMLElement>('.staged-update');
+			expect(stagedBox).not.toBeNull();
+		});
+		const stagedText = stagedBox!.textContent ?? '';
+		expect(stagedText).toContain('Access change: moves from Side panel to Page bridge');
+		expect(stagedText).toContain('navigator.graft (upgradedBridge)');
+		expect(stagedText).toContain('presence: Quantized tab presence.');
+
+		const approveBtn = [...stagedBox!.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent === 'Approve update',
+		);
+		expect(approveBtn).toBeDefined();
+		approveBtn!.click();
+
+		await vi.waitFor(() => {
+			expect(sentMessages.some((m) => m.type === 'approve-staged')).toBe(true);
+		});
+		expect(permissionRequests).toEqual([{ origins: ['https://notes.example/*'] }]);
+	});
+
+	it('preserves the page-bridge label on rebuild and upgrade compilation confirmation cards', async () => {
+		vi.resetModules();
+		setupOptionsDom();
+
+		const bridgeItem: Listed = {
+			id: 'site:https://notes.example#focusnote',
+			specHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+			buildHash: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+			title: 'FocusNote bridge',
+			from: 'site:https://notes.example',
+			namespace: 'site',
+			host: 'chrome',
+			origin: 'https://notes.example',
+			buildSource: 'bundle',
+			slot: 'Page bridge',
+			slotId: 'page-bridge',
+			permissions: [{ scope: 'tabs:read', title: 'Read tabs' }],
+			criteria: [{ text: 'Exposes presence', checks: ['Returns quantized count'] }],
+			approved: true,
+			triggers: [],
+			upgrade: {
+				reason: 'surface-changed',
+				summary: 'Surface changed; recompile required.',
+				changes: ['Updated capability schema'],
+				canAutoReverify: false,
+			},
+		};
+
+		const sourceReply = {
+			id: bridgeItem.id,
+			title: bridgeItem.title,
+			source: '---\ngraft: 1\nid: focusnote\nhost: chrome\n---\n# FocusNote\n',
+			specHash: bridgeItem.specHash,
+			buildHash: bridgeItem.buildHash,
+			origin: 'https://notes.example',
+			host: 'chrome' as const,
+			buildSource: 'bundle' as const,
+			permissions: bridgeItem.permissions,
+			criteria: [{ id: 'c1', text: 'Exposes presence' }],
+			checks: [],
+			previousBuild: {
+				graft: 1,
+				spec: { id: 'focusnote', hash: bridgeItem.specHash },
+				surface: { host: 'chrome', hostVersion: '1', hash: 'sha256:0000' },
+				mount: { slot: 'page-bridge', title: 'FocusNote bridge', namespace: 'focusNote' },
+				ui: {},
+				events: {},
+				data: {},
+				checks: [],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			},
+		};
+
+		const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+			switch (msg.type) {
+				case 'list':
+					return { ok: true, value: [bridgeItem] };
+				case 'site-surfaces':
+					return { ok: true, value: [] };
+				case 'activity':
+					return {
+						ok: true,
+						value: {
+							activity: [],
+							runs: [],
+							paused: false,
+							safeMode: false,
+							policy: { disableSiteOffers: false, safeMode: false },
+						},
+					};
+				case 'build-cache-stats':
+					return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+				case 'authoring-config':
+					return { ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-test' } };
+				case 'get-customization-source':
+					return { ok: true, value: sourceReply };
+				default:
+					return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+			}
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			storage: { onChanged: { addListener: vi.fn() } },
+			permissions: { request: vi.fn(async () => true) },
+		});
+
+		await import('../src/extension/options.ts');
+
+		let rebuildBtn: HTMLButtonElement | undefined;
+		await vi.waitFor(() => {
+			rebuildBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+				(b) => b.textContent === 'Rebuild checks and UI locally',
+			);
+			expect(rebuildBtn).toBeDefined();
+		});
+		rebuildBtn!.click();
+
+		await vi.waitFor(() => {
+			const card = document.querySelector<HTMLElement>('.compile-offer-card[data-mode="rebuild"]');
+			expect(card).not.toBeNull();
+			expect(card!.textContent).toContain('Page bridge · callable by this site');
+			expect(card!.textContent).not.toContain('Side panel · limited to this site');
+		});
+
+		const upgradeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent === 'Upgrade & recompile',
+		);
+		expect(upgradeBtn).toBeDefined();
+		upgradeBtn!.click();
+
+		await vi.waitFor(() => {
+			const card = document.querySelector<HTMLElement>('.compile-offer-card[data-mode="upgrade"]');
+			expect(card).not.toBeNull();
+			expect(card!.textContent).toContain('Page bridge · callable by this site');
+			expect(card!.textContent).not.toContain('Side panel · limited to this site');
+		});
 	});
 });

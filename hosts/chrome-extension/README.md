@@ -24,8 +24,12 @@ design and its limits are in
 [ADR 0017](../../docs/adr/0017-browser-activity-undo-and-triggers.md),
 [ADR 0018](../../docs/adr/0018-preview-and-safe-mode-in-the-extension.md),
 [ADR 0021](../../docs/adr/0021-site-offered-customizations.md),
-[ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md)
-and [ADR 0024](../../docs/adr/0024-site-declared-app-surfaces.md).
+[ADR 0023](../../docs/adr/0023-chrome-capabilities-guards-and-bounded-ai.md),
+[ADR 0024](../../docs/adr/0024-site-declared-app-surfaces.md),
+and [ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md).
+Websites can also offer `page-bridge` (`graft-bridge/1.0`) bundles that expose
+redacted, gateway-enforced methods to the offering origin on `navigator.graft`
+over a browser-owned `MessagePort` with zero generated JavaScript.
 
 The target app here is **Tasklet** (`fixtures/tasklet`), a small task
 tracker standing in for a third-party app: pages with ARIA landmarks, a
@@ -140,6 +144,26 @@ offline via `ContractSandbox` when IssueDesk upgrades from `v1` to `v2`. Visit
 http://127.0.0.1:4493/bad-surfaces to see all hostile surface refusals, and
 http://127.0.0.1:4493/app1 vs `/app2` for `basePath` isolation.
 
+### Try page-consumable capabilities (FocusNote)
+
+Start **FocusNote**, a strict-CSP (`script-src 'self'`) note workspace that
+offers a `page-bridge` (`graft-bridge/1.0`, namespace `focusNote`) bundle and
+spec pinned with `sha384-` integrity digests:
+
+```sh
+pnpm exec tsx hosts/chrome-extension/fixtures/page-bridge/server.ts
+# Default: http://127.0.0.1:4494 (--port and --host supported)
+```
+
+Open http://127.0.0.1:4494, click the Graft toolbar button, click **Verify &
+add**, and approve **FocusNote bridge** on the options page. FocusNote can then
+call `navigator.graft.connect('focusNote')` over a browser-owned `MessagePort`
+to read quantized `presence` (without raw tab URLs), run user-activated
+`classifyNote` and `summarizeNote` against your configured AI provider, and
+exercise the **Bypass Lab** (cooldown spam, raw URL / undeclared capability
+probe, prototype-key probe, `/iframe-probe` subframe isolation, and live
+post-revocation / Safe Mode replay against held handles).
+
 ## Layout
 
 | Path | What |
@@ -147,13 +171,14 @@ http://127.0.0.1:4493/app1 vs `/app2` for `basePath` isolation.
 | `fixtures/tasklet/server.ts` | The target app, and the fixture protocol (`/__fixture/*`) that makes a copy of it a sandbox |
 | `fixtures/site-offers/server.ts` | Fieldnotes: a small docs site offering `open-pages` via `<link rel="graft-spec">` and `<link rel="graft-bundle">`, `reading-digest` at `/digest`, plus `/spec-only` and `/bad-offers` |
 | `fixtures/site-surface/server.ts` | IssueDesk: a cooperating issue tracker declaring its own `host: browser` surface via `<link rel="graft-surface">` (`v1`/`v2` migrations, SPA navigation, `/bad-surfaces`, and multi-tenant `/app1` vs `/app2`) |
+| `fixtures/page-bridge/server.ts` | FocusNote: a strict-CSP app offering a `graft-bridge/1.0` `page-bridge` bundle (`presence`, `classifyNote`, `summarizeNote`), Bypass Lab, and `/iframe-probe` ([ADR 0026](../../docs/adr/0026-page-consumable-declarative-bridge-builds.md)) |
 | `adapter/src/apps/tasklet.ts` | Tasklet described from the outside: slots as DOM anchors, capabilities as API bindings, scopes as app roles, and where the drift probe looks. A description may also list `locked` areas (a payment form, legal text): an anchor found inside one is broken, never re-anchored there ([ADR 0013](../../docs/adr/0013-operating-and-recovering.md)) |
 | `adapter/src/host` | The browser host: surface model, URL patterns, HTTP bindings and output projection, anchor resolution (including mandatory locked areas), the `graft:browser` catalog and view renderer, the gateway |
 | `adapter/src/host/offers.ts` | Site-offered customizations: origin checks, SRI verification, bounded credential-less fetching, local bundle re-verification, and the shared build cache ([ADR 0021](../../docs/adr/0021-site-offered-customizations.md)) |
 | `adapter/src/host/site-surfaces.ts`, `contract-sandbox.ts` | Site-declared app surface boundary validation (Contract 3), MV3 optional host permission & dynamic script helpers, and browser-safe zero-network `ContractSandbox` ([ADR 0024](../../docs/adr/0024-site-declared-app-surfaces.md)) |
 | `adapter/src/host/undo.ts`, `activity.ts`, `runner.ts` | Undo declared next to a write's binding, the activity log, and running triggers through the gateway |
-| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel slot, privacy-quantized browser capabilities, bounded AI bindings, and `originScopedTabs` for site-offered customizations |
-| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, dynamic content scripts, activity, undo, triggers), SPA-aware content script, side panel/sidebar, options page, generated manifest |
+| `adapter/src/browser` | The browser's own surface (`host: chrome`): the side panel and page-bridge slots, privacy-quantized browser capabilities, bounded AI bindings, and `originScopedTabs` for site-offered customizations |
+| `adapter/src/extension` | The MV3 background script (service worker in Chrome, event page in Firefox: gateway, guards, isolated KV store, bounded AI runtime, dynamic content scripts, page-bridge gateway, activity, undo, triggers), SPA-aware content script, static `bridge-main.ts` (`navigator.graft`), side panel/sidebar, options page, generated manifest |
 | `adapter/src/node` | The sandbox, the drift probe, upgrading after drift, and the CLI |
 | `adapter/surfaces/tasklet.json` | The Tasklet surface, fingerprinted against Tasklet 1 |
 | `adapter/surfaces/chrome.json` | The browser surface, generated from `src/browser` |

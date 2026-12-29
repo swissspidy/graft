@@ -11,7 +11,7 @@ import {
 	type Surface,
 	type Verification,
 } from '@swissspidy/graft-core';
-import { browserA2UIFormat, chromeA2UIFormat } from '../host/a2ui.ts';
+import { browserA2UIFormat, chromeA2UIFormat, chromeBridgeFormat, chromeBridgeNotes } from '../host/a2ui.ts';
 import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { chromeHostGuide, contractHostGuide } from '../host/guide.ts';
 import { checkSiteBuildBounds, hasUrlCredentials, isTrustworthyOrigin, siteCompilerNotes, validateBrowserSpecForSurface } from '../host/offers.ts';
@@ -566,8 +566,11 @@ export async function compileAndVerifyChromeSpec(options: {
 	const specHash = await hashSpec(source);
 	const problems: string[] = [];
 	let lastVerification: Verification | undefined;
+	const isBridge = spec.manifest.mount.slot === 'page-bridge';
+	const format = isBridge ? chromeBridgeFormat : chromeA2UIFormat;
+	const baseNotes = isBridge ? chromeBridgeNotes : chromeHostGuide.notes;
 	const notes = untrusted ? siteCompilerNotes() : undefined;
-	const host = notes ? { ...chromeHostGuide, notes: `${chromeHostGuide.notes}\n\n${notes}` } : chromeHostGuide;
+	const host = { ...chromeHostGuide, notes: notes ? `${baseNotes}\n\n${notes}` : baseNotes };
 	const compileModel: ModelClient = notes
 		? {
 				generate: (request) =>
@@ -579,7 +582,7 @@ export async function compileAndVerifyChromeSpec(options: {
 		spec,
 		specHash,
 		surface,
-		format: chromeA2UIFormat,
+		format,
 		model: compileModel,
 		host,
 		...(checks ? { checks } : {}),
@@ -593,8 +596,9 @@ export async function compileAndVerifyChromeSpec(options: {
 		verify: async (build) => {
 			if (untrusted) {
 				try {
-					if (build.mount?.slot !== 'side-panel') {
-						throw new Error('Site-offered builds must mount in the side-panel slot.');
+					const slot = build.mount?.slot;
+					if (slot !== spec.manifest.mount.slot || (slot !== 'side-panel' && slot !== 'page-bridge')) {
+						throw new Error('Site-offered builds must match their spec slot (side-panel or page-bridge).');
 					}
 					checkSiteBuildBounds(build);
 				} catch (error) {

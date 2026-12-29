@@ -7,7 +7,7 @@
 	"surface": {
 		"host": "chrome",
 		"hostVersion": "121",
-		"hash": "sha256:8f610311100480afa1f39d8b3db62a7bee2ad3edcf6c1a1b947ad1280091a4cb"
+		"hash": "sha256:cedf7a5ccf34fea001ca67d4a090d5e38990d220f4621b3d5b6933725ce50fee"
 	},
 	"mount": {
 		"slot": "side-panel",

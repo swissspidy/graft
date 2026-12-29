@@ -1,7 +1,7 @@
 import buildSchema from '../../../../schemas/build.schema.json' with { type: 'json' };
 import { describeSchemaError } from '../schema-errors.ts';
 import { lazyValidator, type Validator } from '../schema.ts';
-import type { UiFormat } from '../build/format.ts';
+import type { BuildFormat } from '../build/format.ts';
 import { extractRefs } from '../build/refs.ts';
 import type { Build, Check } from '../build/types.ts';
 import { validateBuild } from '../build/validate.ts';
@@ -21,8 +21,8 @@ const validateCheck: Validator = lazyValidator({ $defs: buildSchema.$defs, $ref:
 
 const validateBuildShape: Validator = lazyValidator(buildSchema);
 
-/** Ensures the caller's UI format supports compiling. */
-function compileFormat(format: UiFormat): UiFormat {
+/** Ensures the caller's format supports compiling. */
+function compileFormat(format: BuildFormat): BuildFormat {
 	if (!format.compiler) {
 		throw new Error(`The ${format.name} format has no compiler.`);
 	}
@@ -250,6 +250,18 @@ function checkProblems(checks: Check[], criteria: string[], implicitUsers: reado
 				);
 				if (!hasDirect) {
 					problems.push(`Check ${i + 1} (${check.criterion}) expects "${expectation.refused}" to be refused, but has no step {"action": "${expectation.refused}", "direct": true}.`);
+				}
+			}
+			if ('invokeRefused' in expectation && typeof expectation.invokeRefused === 'string') {
+				const hasInvoke = (check.steps ?? []).some((step) => 'invoke' in step && step.invoke === expectation.invokeRefused);
+				if (!hasInvoke) {
+					problems.push(`Check ${i + 1} (${check.criterion}) expects invoking "${expectation.invokeRefused}" to be refused, but has no step {"invoke": "${expectation.invokeRefused}"}.`);
+				}
+			}
+			if ('returned' in expectation || 'returnedMatches' in expectation || 'returnedExcludesKeys' in expectation) {
+				const hasInvoke = (check.steps ?? []).some((step) => 'invoke' in step);
+				if (!hasInvoke) {
+					problems.push(`Check ${i + 1} (${check.criterion}) checks an invoked return value, but has no "invoke" step.`);
 				}
 			}
 		}

@@ -17,7 +17,35 @@ export type ContentMessage =
 	| { type: 'mounts' }
 	| { type: 'render'; id: string; state?: Record<string, unknown> }
 	| { type: 'act'; id: string; key: string; state?: Record<string, unknown>; userActivated?: boolean }
-	| { type: 'anchor'; slot: string; status: 'moved' | 'broken'; reason: string };
+	| { type: 'anchor'; slot: string; status: 'moved' | 'broken'; reason: string }
+	| { type: 'bridge-list' }
+	| { type: 'bridge-connect'; namespace: string }
+	| { type: 'bridge-call'; namespace: string; method: string; input?: unknown; userActivated: boolean };
+
+/** Public descriptor for one method of an approved `page-bridge` namespace (secret-free). */
+export interface BridgeMethodDescriptor {
+	description?: string;
+	input: unknown;
+	output: unknown;
+	guards?: {
+		cooldownMs?: number;
+		rateLimit?: { maxCalls: number; windowMs: number };
+		userActivation?: boolean;
+	};
+}
+
+/** Public metadata returned by `navigator.graft.list()` for one approved namespace (secret-free). */
+export interface BridgeNamespaceInfo {
+	namespace: string;
+	title: string;
+	methods: Record<string, BridgeMethodDescriptor>;
+}
+
+/** Handshake reply returned by `bridge-connect`. */
+export interface BridgeConnectReply {
+	namespace: string;
+	methods: string[];
+}
 
 export type PanelMessage =
 	| { type: 'panel-mounts'; tabId?: number }
@@ -279,6 +307,16 @@ export interface ListedStaged {
 	buildSource: 'compiled' | 'bundle';
 	reason: StagedUpdateReason;
 	stagedAt: string;
+	/** Display title of the staged update's mount slot. */
+	slot?: string;
+	/** Raw slot id of the staged update (e.g. `'side-panel'`, `'page-bridge'`). */
+	slotId?: string;
+	/** For staged `page-bridge` updates: the `navigator.graft` namespace it will expose. */
+	bridgeNamespace?: string;
+	/** For staged `page-bridge` updates: declared method summaries exposed if approved. */
+	bridgeMethods?: Array<{ name: string; description: string }>;
+	/** True when the staged update targets `page-bridge` and still lacks MV3 host permission for its origin. */
+	needsHostPermission?: boolean;
 	permissions: Array<{ scope: string; title: string }>;
 	/** Browser optional_permissions required by the staged update's scopes. */
 	optionalPermissions?: string[];
@@ -325,6 +363,14 @@ export interface Listed {
 	/** True when `origin` is a loopback origin (`127.0.0.0/8`, `localhost`, `[::1]`). */
 	loopback?: boolean;
 	slot: string;
+	/** Raw slot id (e.g. `'side-panel'`, `'page-bridge'`). */
+	slotId?: string;
+	/** For `page-bridge` customizations: the approved `navigator.graft` namespace. */
+	bridgeNamespace?: string;
+	/** For `page-bridge` customizations: declared method summaries shown on options.html. */
+	bridgeMethods?: Array<{ name: string; description: string }>;
+	/** True when an approved `page-bridge` customization still lacks MV3 host permission for its origin. */
+	needsHostPermission?: boolean;
 	permissions: Array<{ scope: string; title: string }>;
 	/** Browser optional_permissions required by this customization's scopes. */
 	optionalPermissions?: string[];
@@ -414,4 +460,4 @@ export interface OptionsReplies {
 	'clear-build-cache': { cleared: number };
 }
 
-export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferOrSurfaceErrorCode };
+export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferOrSurfaceErrorCode | string; errorName?: string };

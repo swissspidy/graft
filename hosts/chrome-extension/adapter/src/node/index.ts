@@ -23,6 +23,8 @@ export { upgradeAfterDrift } from './upgrade.ts';
 export { FakeTabs, PERSON, startChromeSandbox, verifyInChrome, type ChromeSandbox } from './chrome-sandbox.ts';
 export { PROTOCOL } from '@swissspidy/graft-a2ui';
 export {
+	BRIDGE_CATALOG_ID,
+	BRIDGE_PROTOCOL,
 	buildHash,
 	createBundle,
 	extractRefs,
@@ -30,6 +32,7 @@ export {
 	hashSurface,
 	modelAnswers,
 	validateSpec,
+	type BridgeBuild,
 	type Build,
 	type CustomizationBundle,
 	type Surface,

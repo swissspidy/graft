@@ -3,7 +3,20 @@ import type { Diagnostic } from '../diagnostics.ts';
 import type { Spec } from '../spec/types.ts';
 import type { Surface } from '../surface/types.ts';
 
-const VIEW_EXPECTATION_KEYS = new Set(['rows', 'columns', 'text', 'cell', 'input', 'action', 'run', 'refused']);
+const VIEW_EXPECTATION_KEYS = new Set([
+	'rows',
+	'columns',
+	'text',
+	'cell',
+	'input',
+	'action',
+	'run',
+	'refused',
+	'returned',
+	'returnedMatches',
+	'returnedExcludesKeys',
+	'invokeRefused',
+]);
 
 export interface AuditChecksOptions {
 	/** Target surface, used to tell read scopes/capabilities from write ones. */
@@ -14,7 +27,9 @@ export interface AuditChecksOptions {
 
 /**
  * Whether a single expectation is trivially satisfied by an empty/unmounted
- * snapshot (`texts: []`, `tables: []`, `actions: []`) or matches any text.
+ * snapshot (`texts: []`, `tables: []`, `actions: []`), matches any text,
+ * or makes an empty/no-op bridge assertion (`returnedMatches: {}`,
+ * `returnedExcludesKeys: []`).
  */
 function isEmptySatisfiedExpectation(expectation: Record<string, unknown>): boolean {
 	if (Object.hasOwn(expectation, 'rows')) {
@@ -29,15 +44,38 @@ function isEmptySatisfiedExpectation(expectation: Record<string, unknown>): bool
 	if (Object.hasOwn(expectation, 'action')) {
 		return expectation.available === false;
 	}
-	return false;
+	if (Object.hasOwn(expectation, 'returnedMatches')) {
+		const matcher = expectation.returnedMatches;
+		return typeof matcher === 'object' && matcher !== null && !Array.isArray(matcher) && Object.keys(matcher).length === 0;
+	}
+	if (Object.hasOwn(expectation, 'returnedExcludesKeys')) {
+		return Array.isArray(expectation.returnedExcludesKeys) && expectation.returnedExcludesKeys.length === 0;
+	}
+	if (Object.hasOwn(expectation, 'invokeRefused')) {
+		return typeof expectation.invokeRefused !== 'string' || expectation.invokeRefused.trim() === '';
+	}
+	return Object.keys(expectation).length === 0;
+}
+
+function isStepObject(step: unknown): step is Record<string, unknown> {
+	return typeof step === 'object' && step !== null && !Array.isArray(step);
+}
+
+function hasNonInvokeStep(check: Check): boolean {
+	return Array.isArray(check.steps) && check.steps.some((step) => isStepObject(step) && !Object.hasOwn(step, 'invoke'));
+}
+
+function hasInvokeStep(check: Check): boolean {
+	return Array.isArray(check.steps) && check.steps.some((step) => isStepObject(step) && Object.hasOwn(step, 'invoke'));
 }
 
 /**
  * Whether a check would pass trivially on an empty/no-op build: it performs
- * no steps and every expectation only asserts emptiness or absence.
+ * no UI/trigger steps and either has no expectations or every expectation
+ * only asserts emptiness, absence, or a trivial bridge matcher.
  */
 export function isVacuousCheck(check: Check): boolean {
-	if ((check.steps?.length ?? 0) > 0) {
+	if (hasNonInvokeStep(check)) {
 		return false;
 	}
 	if (check.expect.length === 0) {
@@ -125,12 +163,14 @@ export function auditChecks(spec: Spec, checks: Check[], options?: AuditChecksOp
 
 	const vacuousFlags = checks.map((check) => isVacuousCheck(check));
 	if (vacuousFlags.every(Boolean)) {
+		const bridgeSuite = checks.some(hasInvokeStep);
 		diagnostics.push({
 			severity: 'error',
 			code: 'checks-suite-vacuous',
 			path: '/checks',
-			message:
-				'Every check in the suite has no steps and only asserts empty or absent UI, so a blank or unmounted build would pass all checks. Add positive rendering or host-state expectations.',
+			message: bridgeSuite
+				? 'Every check in the suite has only empty or trivial expectations, so a blank or unmounted build (or no-op bridge) would pass all checks. Add positive return, refusal, or host-state expectations.'
+				: 'Every check in the suite has no steps and only asserts empty or absent UI, so a blank or unmounted build would pass all checks. Add positive rendering or host-state expectations.',
 		});
 	} else {
 		// Group checks by criterion so a negative/empty check paired with a positive check for the same criterion does not warn.
@@ -142,11 +182,14 @@ export function auditChecks(spec: Spec, checks: Check[], options?: AuditChecksOp
 		});
 		for (const [criterion, indices] of byCriterion) {
 			if (indices.every((index) => vacuousFlags[index])) {
+				const bridgeCriterion = indices.some((index) => hasInvokeStep(checks[index]!));
 				diagnostics.push({
 					severity: 'warning',
 					code: 'check-vacuous',
 					path: `/checks/${indices[0]}`,
-					message: `Criterion "${criterion}" only has vacuous checks (no steps and only empty/absent UI expectations), so an unmounted build would pass it. Pair it with a positive expectation when the customization should still render.`,
+					message: bridgeCriterion
+						? `Criterion "${criterion}" only has vacuous bridge checks (empty or trivial expectations), so a no-op bridge would pass it. Add a non-empty return, refusal, or host-state expectation.`
+						: `Criterion "${criterion}" only has vacuous checks (no steps and only empty/absent UI expectations), so an unmounted build would pass it. Pair it with a positive expectation when the customization should still render.`,
 				});
 			}
 		}

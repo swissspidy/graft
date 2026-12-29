@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { canonicalJson, hasErrors, hashSpec, hashSurface, validateBuild, validateSpec, validateSurface, verificationProblem, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { formatSpecLocation } from './format.ts';
-import { hostFormat } from './hosts.ts';
+import { formatForBuild } from './hosts.ts';
 import { loadSurface } from './validate.ts';
 import { hasSpecFrontmatter } from './verify.ts';
 
@@ -240,7 +240,7 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 		}
 
 		if (surface) {
-			const format = await hostFormat(surface.surface.host);
+			const format = await formatForBuild(surface.surface.host, value);
 			// A stale spec hash is reported above, once, in words that say what to do; the rest of
 			// the spec (mount, permissions, criteria) is still checked against the spec as it is now.
 			const validation = await validateBuild(value, surface.surface, { format, ...(spec ? { spec: { spec: spec.spec, hash: String(claimed.spec?.hash) } } : {}) });
