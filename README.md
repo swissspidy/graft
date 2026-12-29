@@ -108,8 +108,10 @@ Suppose an editor wants a dedicated review queue under **Posts**:
 Explore more examples in [`examples/specs`](examples/specs) (admin pages, row
 actions, Dashboard widgets, a block editor checklist, a Kanban board, scheduled
 automation), [`examples/agency`](examples/agency) (a custom-post-type client
-site with agency policy), [`examples/emdash`](examples/emdash), and
-[`examples/chrome-extension`](examples/chrome-extension).
+site with agency policy), [`examples/emdash`](examples/emdash),
+[`examples/chrome-extension`](examples/chrome-extension), and
+[`examples/browser`](examples/browser) (browser-surface tools plus the
+canonical `graft-bridge/1.0` `focus-note` bridge).
 
 ## Try it
 
@@ -163,9 +165,11 @@ See the [WordPress](hosts/wordpress/README.md),
   mounted customization—to open the guided **Describe → Review → Build &
   verify** flow pre-targeted to that screen
   ([ADR 0022](docs/adr/0022-contextual-authoring-proposals-and-discovery.md)).
-  Pick a starter idea or describe what you need in plain English; drafts open
-  as a readable summary card (with the Markdown editor tucked away until
-  needed) and any clarifying questions render as interactive A2UI controls
+  Pick a starter idea, describe what you need in plain English, or switch to
+  **Import from PHP snippet** to extract a spec along with its persistent state
+  contracts and surface gaps; drafts open as a readable summary card (with the
+  Markdown editor tucked away until needed) and any clarifying questions render
+  as interactive A2UI controls
   ([ADR 0020](docs/adr/0020-mcp-ai-capabilities-and-nightly.md)). Model calls
   go through the site's WordPress AI client so keys never reach the browser,
   and checks run in a hidden Playground iframe (or from a terminal with
@@ -229,11 +233,12 @@ the browser into a zero-generated-JS runtime for cooperating web apps:
   ([ADR 0027](docs/adr/0027-typed-environments-and-navigator-environments.md)):**
   Approved pages can discover, verify, and delegate bounded compute to typed
   execution environments—a built-in zero-network static `fence` worker earning
-  `L1.5`, the `browser` gateway, or Ed25519 key-pinned `client-native`/`remote`
-  endpoints—with per-call challenge-response, empirical `sandbox-probe/1`
-  boundary admission, `voicebox-transport/1` file-transfer validation, and hard
-  timeout, streaming-byte, and concurrency ceilings (**Environment Workbench** +
-  6-Vector Falsification Lab).
+  `L1.5`, the `browser` gateway, or Ed25519 key-pinned HTTP and
+  `native://<hostName>` Native Messaging hosts (`client-native`/`remote`, behind
+  `optional_permissions: ["nativeMessaging"]`)—with per-call challenge-response,
+  empirical `sandbox-probe/1` boundary admission, `voicebox-transport/1`
+  file-transfer validation, and hard timeout, streaming-byte, and concurrency
+  ceilings (**Environment Workbench** + 6-Vector Falsification Lab).
 
 Run `pnpm build:extension && pnpm demo:runtime` to launch all four interactive
 demos together behind one local hub.
@@ -281,9 +286,11 @@ demos together behind one local hub.
 - **Independent verification.** The model writes checks from the criteria
   before seeing any implementation—so it never grades its own homework.
   Subjective criteria (*"looks clean"*) are sent back to the author, vacuous
-  check suites are rejected before freezing, and `graft build --audit` flags
-  coverage blind spots (untested roles or write builds missing host-state
-  checks) ([ADR 0025](docs/adr/0025-check-strength-diff-oracle-and-extraction.md)).
+  check suites are rejected before freezing, and `graft build --audit`,
+  `graft check --audit`, and approval cards in wp-admin and the browser
+  extension flag coverage blind spots (untested roles or write builds missing
+  host-state checks)
+  ([ADR 0025](docs/adr/0025-check-strength-diff-oracle-and-extraction.md)).
   The same verifier checks UI snapshots, trigger runs, and `graft-bridge/1.0`
   method invocations (`invoke` steps, `returned`, `returnedMatches`,
   `returnedExcludesKeys`, `invokeRefused`). Offline `graft check` verifies
@@ -292,8 +299,8 @@ demos together behind one local hub.
   **surface** (slots, capabilities, scopes, trigger bounds, and optional
   environment contract). When the surface or build format changes, builds step
   up the ladder until a candidate passes the frozen checks (with optional
-  semantic snapshot diffing against the incumbent build to surface unasserted
-  visual or behavioral drift):
+  `--diff` snapshot and bridge-invocation diffing against the incumbent build
+  to surface unasserted visual or behavioral drift):
 
 | Rung | When | Outcome |
 | --- | --- | --- |
@@ -354,7 +361,7 @@ pnpm demo:runtime
 pnpm graft validate --surface hosts/wordpress/plugin/surfaces/7.1.json examples/specs
 pnpm graft build examples/builds/review-queue.json \
   --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs/review-queue.md [--fix-refs] [--audit]
-pnpm graft check examples/specs examples/builds --surface hosts/wordpress/plugin/surfaces/7.1.json
+pnpm graft check examples/specs examples/builds --surface hosts/wordpress/plugin/surfaces/7.1.json [--audit]
 pnpm check:builds   # fast integrity check across every example and canary build on every host
 pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/*.json
 pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.8.json --spec examples/emdash/specs examples/emdash/builds/*.json
@@ -369,7 +376,7 @@ pnpm graft extract legacy-widget.php \
 
 # Surfaces and upgrade canary
 pnpm graft canary --corpus fixtures/canary/tenants \
-  --from hosts/wordpress/plugin/surfaces/7.1.json --scenario move-row-actions   # or --to <surface.json>
+  --from hosts/wordpress/plugin/surfaces/7.1.json --scenario move-row-actions [--diff]   # or --to <surface.json>
 pnpm surface:generate [--wp nightly] [--check]
 pnpm surface:generate --site <mu-plugin.php> --name <site> --out-dir <dir>
 
