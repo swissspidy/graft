@@ -297,7 +297,7 @@ async function openCompileConfirmCard(job: CompileCardJob): Promise<void> {
 	const permissions = job.mode === 'offer' ? job.intent.permissions : job.source.permissions;
 	const criteria = job.mode === 'offer' ? job.intent.criteria : job.source.criteria;
 	const targetHost = job.mode === 'offer' ? (job.intent.host ?? CHROME) : (job.source.host ?? CHROME);
-	const targetSlot = job.mode === 'offer' ? job.intent.slot : undefined;
+	const targetSlot = job.mode === 'offer' ? job.intent.slot : job.source.previousBuild?.mount?.slot;
 
 	const card = el('section', undefined, 'compile-offer-card');
 	card.dataset.mode = job.mode;

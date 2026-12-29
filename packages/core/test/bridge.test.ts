@@ -37,6 +37,7 @@ import {
 	type BuildFormat,
 	type Check,
 	type EvalContext,
+	type JsonSchema,
 	type ModelClient,
 	type Sandbox,
 	type Surface,
@@ -2974,5 +2975,233 @@ permissions:
 		const tDupId = performance.now();
 		expect(projectToSchema(duplicateIdOutput, items500)).toEqual(empty500);
 		expect(performance.now() - tDupId).toBeLessThan(1500);
+	});
+
+	it('applies sibling additionalProperties constraints when allOf declares a property and omits keys forbidden by sibling additionalProperties: false', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build: baseBuild } = await makeValidBridgeBuild(surface);
+		const makeOutputBuild = (outputSchema: JsonSchema): BridgeBuild => {
+			const b = structuredClone(baseBuild);
+			b.ui.methods = {
+				read: {
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: outputSchema,
+					calls: [{ as: 'res', call: 'tabs.list', input: {} }],
+					return: { $call: 'res' },
+				},
+			};
+			b.refs = extractRefs(b, surface, bridgeFormat);
+			return b;
+		};
+
+		// 1. Top-level additionalProperties schema must still project `x` declared only inside allOf
+		const additionalPlusAllOf: JsonSchema = {
+			type: 'object',
+			additionalProperties: {
+				type: 'object',
+				properties: {
+					profile: {
+						type: 'object',
+						properties: { keep: { type: 'string' } },
+					},
+				},
+			},
+			allOf: [{ properties: { x: { type: 'object', additionalProperties: true } } }],
+		};
+		const nestedPayload = { x: { profile: { keep: 'yes', secret: 'TOP_SECRET' } } };
+		expect(projectToSchema(additionalPlusAllOf, nestedPayload)).toEqual({ x: { profile: { keep: 'yes' } } });
+		const projectedInvoke = await bridgeFormat.invoke!(makeOutputBuild(additionalPlusAllOf), 'read', {}, {
+			call: async () => nestedPayload,
+			surface,
+			userActivated: true,
+		});
+		expect(projectedInvoke).toEqual({ x: { profile: { keep: 'yes' } } });
+
+		// 2. Sibling additionalProperties: false on a schema not declaring `x` omits `x` (and rejects when required)
+		const forbiddenOptional: JsonSchema = {
+			type: 'object',
+			properties: { ok: { type: 'boolean' } },
+			additionalProperties: false,
+			allOf: [{ properties: { x: { type: 'string' } } }],
+		};
+		expect(projectToSchema(forbiddenOptional, { ok: true, x: 'leak' })).toEqual({ ok: true });
+		await expect(
+			bridgeFormat.invoke!(makeOutputBuild(forbiddenOptional), 'read', {}, {
+				call: async () => ({ ok: true, x: 'leak' }),
+				surface,
+				userActivated: true,
+			}),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+
+		const forbiddenRequired: JsonSchema = {
+			type: 'object',
+			additionalProperties: false,
+			allOf: [{ properties: { x: { type: 'string' } }, required: ['x'] }],
+		};
+		expect(projectToSchema(forbiddenRequired, { x: 'leak' })).toEqual({});
+		await expect(
+			bridgeFormat.invoke!(makeOutputBuild(forbiddenRequired), 'read', {}, {
+				call: async () => ({ x: 'leak' }),
+				surface,
+				userActivated: true,
+			}),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+	});
+
+	it('isolates subsequent verifier checks from pending timed-out sandbox calls and fails closed on hung sandboxes', async () => {
+		const rawSurface: Surface = {
+			...testSurfaceBase,
+			capabilities: {
+				...testSurfaceBase.capabilities,
+				'state.write': {
+					kind: 'write',
+					description: 'Slow state write',
+					scopes: ['tabs:read'],
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+					guards: { timeoutMs: 15 },
+				},
+				'state.read': {
+					kind: 'read',
+					description: 'Read state flag',
+					scopes: ['tabs:read'],
+					input: { type: 'object', properties: {}, additionalProperties: false },
+					output: { type: 'object', properties: { dirty: { type: 'boolean' } }, required: ['dirty'], additionalProperties: false },
+				},
+			},
+		};
+		const surface: Surface = { ...rawSurface, hash: await hashSurface(rawSurface) };
+		const isoSpecSource = `---
+graft: 1
+id: isolation-test
+host: chrome
+mount:
+  slot: page-bridge
+  title: Isolation test
+  namespace: isoTest
+permissions:
+  - tabs:read
+---
+
+# Isolation test
+
+## Acceptance criteria
+
+- Check 1 times out cleanly {#c1}
+- Check 2 observes only clean fixture state {#c2}
+`;
+		const spec = validateSpec(isoSpecSource, { surface }).spec!;
+		const specHash = await hashSpec(isoSpecSource);
+		const build: BridgeBuild = {
+			graft: 1,
+			spec: { id: 'isolation-test', hash: specHash },
+			surface: { host: surface.host, hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'page-bridge', title: 'Isolation test', namespace: 'isoTest' },
+			ui: {
+				protocol: BRIDGE_PROTOCOL,
+				catalogId: BRIDGE_CATALOG_ID,
+				methods: {
+					writeSlow: {
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+						calls: [{ as: 'w', call: 'state.write', input: {} }],
+						return: { ok: { $call: 'w.ok' } },
+					},
+					readState: {
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { dirty: { type: 'boolean' } }, required: ['dirty'], additionalProperties: false },
+						calls: [{ as: 'r', call: 'state.read', input: {} }],
+						return: { dirty: { $call: 'r.dirty' } },
+					},
+				},
+			},
+			events: {},
+			data: {},
+			checks: [
+				{
+					criterion: 'c1',
+					steps: [{ invoke: 'writeSlow', input: {} }],
+					expect: [{ invokeRefused: 'writeSlow', code: 'graft_timeout' }],
+				},
+				{
+					criterion: 'c2',
+					steps: [{ invoke: 'readState', input: {} }],
+					expect: [{ returned: { dirty: false } }],
+				},
+			],
+			refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test' },
+		};
+		build.refs = extractRefs(build, surface, bridgeFormat);
+
+		// 1. Slow 80ms write settles during grace wait before Check 2 resets/seeds -> Check 2 sees dirty: false
+		let dirty = false;
+		let resetCount = 0;
+		const slowWriteSandbox: Sandbox = {
+			reset: async () => {
+				resetCount += 1;
+				dirty = false;
+			},
+			seed: async () => ({ users: { you: ['member'] } }),
+			scopes: async () => ({ 'tabs:read': true }),
+			slotInstances: async () => [{}],
+			call: async (_user, capability) => {
+				if (capability === 'state.write') {
+					await new Promise<void>((resolve) => setTimeout(resolve, 80));
+					dirty = true;
+					return { ok: true };
+				}
+				return { dirty };
+			},
+			assert: async () => ({ ok: true, actual: null }),
+		};
+		const settledReport = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: slowWriteSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		expect(settledReport.passed).toBe(true);
+		expect(resetCount).toBe(2);
+
+		// 2. Truly hung write exceeding grace wait -> Check 2 fails closed without reusing sandbox
+		let releaseHung!: () => void;
+		let hungResets = 0;
+		let hungReads = 0;
+		const hungSandbox: Sandbox = {
+			reset: async () => {
+				hungResets += 1;
+			},
+			seed: async () => ({ users: { you: ['member'] } }),
+			scopes: async () => ({ 'tabs:read': true }),
+			slotInstances: async () => [{}],
+			call: (_user, capability) => {
+				if (capability === 'state.write') {
+					return new Promise((resolve) => {
+						releaseHung = () => resolve({ ok: true });
+					});
+				}
+				hungReads += 1;
+				return Promise.resolve({ dirty: false });
+			},
+			assert: async () => ({ ok: true, actual: null }),
+		};
+		const hungReport = await verifyBuild({
+			build,
+			spec,
+			surface,
+			sandbox: hungSandbox,
+			format: bridgeFormat,
+			createCan: () => () => true,
+		});
+		releaseHung();
+		expect(hungReport.passed).toBe(false);
+		expect(hungReport.results[0]?.passed).toBe(true);
+		expect(hungReport.results[1]?.passed).toBe(false);
+		expect(hungReport.results[1]?.failures[0]).toContain('refusing to reuse tainted sandbox');
+		expect(hungResets).toBe(1);
+		expect(hungReads).toBe(0);
 	});
 });

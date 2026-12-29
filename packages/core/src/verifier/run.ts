@@ -91,6 +91,27 @@ interface Instance {
 	snapshot: Snapshot;
 }
 
+const PENDING_CALL_SETTLE_MS = 500;
+
+async function waitForPendingCalls(pending: Set<Promise<unknown>>, timeoutMs: number): Promise<boolean> {
+	if (pending.size === 0) {
+		return true;
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const deadline = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, timeoutMs);
+			timer.unref?.();
+		});
+		await Promise.race([Promise.allSettled([...pending]).then(() => undefined), deadline]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
+	return pending.size === 0;
+}
+
 /**
  * Runs every check of a build against a sandbox. Each check starts from a
  * clean sandbox with its own fixtures, renders the build headlessly for the
@@ -103,9 +124,21 @@ interface Instance {
 export async function verifyBuild(options: VerifyOptions): Promise<Verification> {
 	const { build, spec } = options;
 	const results: CheckResult[] = [];
+	const pendingCalls = new Set<Promise<unknown>>();
+	let sandboxTainted = false;
 	await options.sandbox.prepare?.(options.surface);
 	for (const [index, check] of build.checks.entries()) {
-		results.push(await runCheck(options, check, index));
+		if (sandboxTainted || (index > 0 && pendingCalls.size > 0 && !(await waitForPendingCalls(pendingCalls, PENDING_CALL_SETTLE_MS)))) {
+			sandboxTainted = true;
+			results.push({
+				criterion: check.criterion,
+				check: index,
+				passed: false,
+				failures: ['Sandbox call from a previous check did not settle after timeout; refusing to reuse tainted sandbox.'],
+			});
+			continue;
+		}
+		results.push(await runCheck(options, check, index, pendingCalls));
 	}
 	const checked = new Set(build.checks.map((c) => c.criterion));
 	const unchecked = spec.criteria.map((c) => c.id).filter((id) => !checked.has(id));
@@ -121,7 +154,12 @@ export async function verifyBuild(options: VerifyOptions): Promise<Verification>
 	};
 }
 
-async function runCheck(options: VerifyOptions, check: Check, index: number): Promise<CheckResult> {
+async function runCheck(
+	options: VerifyOptions,
+	check: Check,
+	index: number,
+	pendingCalls: Set<Promise<unknown>>,
+): Promise<CheckResult> {
 	const { build, spec, sandbox } = options;
 	const failures: string[] = [];
 	const result = (snapshots?: Snapshot[]): CheckResult => ({
@@ -184,10 +222,15 @@ async function runCheck(options: VerifyOptions, check: Check, index: number): Pr
 				() => {
 					const promise = Promise.resolve(sandbox.call(viewer, capability, input));
 					started = true;
-					// Release only when the underlying sandbox call settles (not on timeout),
-					// using .then(releaseOnce, releaseOnce) so post-timeout rejections never
-					// create unhandled rejections.
-					promise.then(releaseOnce, releaseOnce);
+					pendingCalls.add(promise);
+					// Release concurrency and untrack only when the underlying sandbox call settles
+					// (not on timeout), using .then(onSettle, onSettle) so post-timeout rejections
+					// never create unhandled rejections.
+					const onSettle = () => {
+						pendingCalls.delete(promise);
+						releaseOnce();
+					};
+					promise.then(onSettle, onSettle);
 					return promise;
 				},
 				{

@@ -880,4 +880,124 @@ describe('Options page staged slot-change review', () => {
 		});
 		expect(permissionRequests).toEqual([{ origins: ['https://notes.example/*'] }]);
 	});
+
+	it('preserves the page-bridge label on rebuild and upgrade compilation confirmation cards', async () => {
+		vi.resetModules();
+		setupOptionsDom();
+
+		const bridgeItem: Listed = {
+			id: 'site:https://notes.example#focusnote',
+			specHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+			buildHash: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+			title: 'FocusNote bridge',
+			from: 'site:https://notes.example',
+			namespace: 'site',
+			host: 'chrome',
+			origin: 'https://notes.example',
+			buildSource: 'bundle',
+			slot: 'Page bridge',
+			slotId: 'page-bridge',
+			permissions: [{ scope: 'tabs:read', title: 'Read tabs' }],
+			criteria: [{ text: 'Exposes presence', checks: ['Returns quantized count'] }],
+			approved: true,
+			triggers: [],
+			upgrade: {
+				reason: 'surface-changed',
+				summary: 'Surface changed; recompile required.',
+				changes: ['Updated capability schema'],
+				canAutoReverify: false,
+			},
+		};
+
+		const sourceReply = {
+			id: bridgeItem.id,
+			title: bridgeItem.title,
+			source: '---\ngraft: 1\nid: focusnote\nhost: chrome\n---\n# FocusNote\n',
+			specHash: bridgeItem.specHash,
+			buildHash: bridgeItem.buildHash,
+			origin: 'https://notes.example',
+			host: 'chrome' as const,
+			buildSource: 'bundle' as const,
+			permissions: bridgeItem.permissions,
+			criteria: [{ id: 'c1', text: 'Exposes presence' }],
+			checks: [],
+			previousBuild: {
+				graft: 1,
+				spec: { id: 'focusnote', hash: bridgeItem.specHash },
+				surface: { host: 'chrome', hostVersion: '1', hash: 'sha256:0000' },
+				mount: { slot: 'page-bridge', title: 'FocusNote bridge', namespace: 'focusNote' },
+				ui: {},
+				events: {},
+				data: {},
+				checks: [],
+				refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+				provenance: { compiler: 'test' },
+			},
+		};
+
+		const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+			switch (msg.type) {
+				case 'list':
+					return { ok: true, value: [bridgeItem] };
+				case 'site-surfaces':
+					return { ok: true, value: [] };
+				case 'activity':
+					return {
+						ok: true,
+						value: {
+							activity: [],
+							runs: [],
+							paused: false,
+							safeMode: false,
+							policy: { disableSiteOffers: false, safeMode: false },
+						},
+					};
+				case 'build-cache-stats':
+					return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+				case 'authoring-config':
+					return { ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-test' } };
+				case 'get-customization-source':
+					return { ok: true, value: sourceReply };
+				default:
+					return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+			}
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			storage: { onChanged: { addListener: vi.fn() } },
+			permissions: { request: vi.fn(async () => true) },
+		});
+
+		await import('../src/extension/options.ts');
+
+		let rebuildBtn: HTMLButtonElement | undefined;
+		await vi.waitFor(() => {
+			rebuildBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+				(b) => b.textContent === 'Rebuild checks and UI locally',
+			);
+			expect(rebuildBtn).toBeDefined();
+		});
+		rebuildBtn!.click();
+
+		await vi.waitFor(() => {
+			const card = document.querySelector<HTMLElement>('.compile-offer-card[data-mode="rebuild"]');
+			expect(card).not.toBeNull();
+			expect(card!.textContent).toContain('Page bridge · callable by this site');
+			expect(card!.textContent).not.toContain('Side panel · limited to this site');
+		});
+
+		const upgradeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent === 'Upgrade & recompile',
+		);
+		expect(upgradeBtn).toBeDefined();
+		upgradeBtn!.click();
+
+		await vi.waitFor(() => {
+			const card = document.querySelector<HTMLElement>('.compile-offer-card[data-mode="upgrade"]');
+			expect(card).not.toBeNull();
+			expect(card!.textContent).toContain('Page bridge · callable by this site');
+			expect(card!.textContent).not.toContain('Side panel · limited to this site');
+		});
+	});
 });

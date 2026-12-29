@@ -512,10 +512,15 @@ function projectToSchemasInternal(
 		let additionalForbidden = false;
 		let additionalExplicitTrue = false;
 		const additionalSchemas: JsonSchema[] = [];
+		const additionalEntries: Array<{
+			props: Record<string, JsonSchema> | undefined;
+			schema: false | JsonSchema;
+		}> = [];
 
 		for (const s of objects) {
-			if (isPlainRecord(s.properties)) {
-				for (const key of Object.keys(s.properties)) {
+			const props = isPlainRecord(s.properties) ? (s.properties as Record<string, JsonSchema>) : undefined;
+			if (props) {
+				for (const key of Object.keys(props)) {
 					if (UNSAFE_KEYS.has(key)) {
 						continue;
 					}
@@ -524,17 +529,19 @@ function projectToSchemasInternal(
 						list = [];
 						propertySchemas.set(key, list);
 					}
-					list.push((s.properties as Record<string, JsonSchema>)[key]!);
+					list.push(props[key]!);
 				}
 			}
 			if (Object.hasOwn(s, 'additionalProperties')) {
 				const additional = s.additionalProperties as JsonSchema | undefined;
 				if (additional === false) {
 					additionalForbidden = true;
+					additionalEntries.push({ props, schema: false });
 				} else if (additional === true) {
 					additionalExplicitTrue = true;
 				} else if (isPlainRecord(additional)) {
 					additionalSchemas.push(additional);
+					additionalEntries.push({ props, schema: additional });
 				}
 			}
 		}
@@ -550,7 +557,27 @@ function projectToSchemasInternal(
 			}
 			const propVal = record[key];
 			if (propVal !== undefined) {
-				out[key] = projectToSchemasInternal(propSchemas, propVal, depth + 1, state);
+				let keyForbidden = false;
+				let combinedSchemas = propSchemas;
+				for (const entry of additionalEntries) {
+					if (entry.props && Object.hasOwn(entry.props, key)) {
+						continue;
+					}
+					if (entry.schema === false) {
+						keyForbidden = true;
+						break;
+					}
+					if (combinedSchemas === propSchemas) {
+						combinedSchemas = [...propSchemas];
+					}
+					combinedSchemas.push(entry.schema);
+				}
+				if (keyForbidden) {
+					state.invalid = true;
+					state.remaining--;
+					continue;
+				}
+				out[key] = projectToSchemasInternal(combinedSchemas, propVal, depth + 1, state);
 			} else {
 				state.remaining--;
 			}

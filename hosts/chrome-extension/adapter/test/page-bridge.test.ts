@@ -1553,4 +1553,227 @@ describe('page-bridge surface, bundle validation & background gateway', () => {
 		};
 		expect(() => checkSiteBuildBounds(badBuild)).toThrow(/\$ref/);
 	});
+
+	it('does not dispatch basePerform when the capability ceiling aborts during live authorization', async () => {
+		const offerUrl = 'https://notes.example/graft/abort-auth.bundle.json';
+		const { bundleText, integrity } = await makeVerifiedBridgeBundle({
+			namespace: 'abortAuth',
+			withOmittedActivationCooldown: true,
+		});
+		const harness = await loadBridgeHarness({
+			files: { [offerUrl]: bundleText },
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Notes home',
+					active: true,
+					links: [{ kind: 'bundle', href: '/graft/abort-auth.bundle.json', integrity, title: 'Abort auth bridge' }],
+				},
+			],
+		});
+		let releaseAuth: (() => void) | undefined;
+		try {
+			const { api, optionsSender, panelSender, contentSender } = harness;
+			expect(
+				(
+					await api.handle(
+						{
+							type: 'save-authoring-config',
+							config: { provider: 'openai', model: 'mock-gpt', apiKey: 'sk-test-abort', baseUrl: 'http://127.0.0.1:4499' },
+						},
+						optionsSender,
+					)
+				).ok,
+			).toBe(true);
+
+			const added = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: offerUrl, integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(added.ok).toBe(true);
+			if (!added.ok) return;
+			const id = added.value.id;
+			const listed = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const item = listed.ok ? listed.value.find((e) => e.id === id) : undefined;
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+
+			const fetchMock = vi.mocked(globalThis.fetch);
+			fetchMock.mockClear();
+
+			// Pause the livePerform authorization check right after the capability guard admission persists
+			// (immediately before enforceCeilings runs).
+			const browserMock = (globalThis as unknown as {
+				browser: {
+					storage: { local: { set: (items: Record<string, unknown>) => Promise<void> } };
+					permissions: { contains: ReturnType<typeof vi.fn<(query: { origins?: string[]; permissions?: string[] }) => Promise<boolean>>> };
+				};
+			}).browser;
+			const origSet = browserMock.storage.local.set.bind(browserMock.storage.local);
+			let guardPersists = 0;
+			let armed = false;
+			browserMock.storage.local.set = async (items: Record<string, unknown>) => {
+				if (Object.hasOwn(items, 'guardState')) {
+					guardPersists += 1;
+					// 1st guardState write is method-level cooldown; 2nd is ai.classify onGuardAdmitted.
+					if (guardPersists === 2) {
+						armed = true;
+					}
+				}
+				return origSet(items);
+			};
+			let paused = false;
+			let enteredLiveAuth!: () => void;
+			const liveAuthEntered = new Promise<void>((resolve) => {
+				enteredLiveAuth = resolve;
+			});
+			const origContains = browserMock.permissions.contains.getMockImplementation()!;
+			browserMock.permissions.contains.mockImplementation(async (query: { origins?: string[]; permissions?: string[] }) => {
+				if (armed && !paused && query.origins?.includes('https://notes.example/*')) {
+					paused = true;
+					enteredLiveAuth();
+					await new Promise<void>((resolve) => {
+						releaseAuth = resolve;
+					});
+				}
+				return origContains(query);
+			});
+
+			vi.useFakeTimers();
+			const callPromise = api.handle(
+				{
+					type: 'bridge-call',
+					namespace: 'abortAuth',
+					method: 'classifyNoExplicitActivation',
+					input: { text: 'hello' },
+					userActivated: true,
+				},
+				contentSender('https://notes.example/'),
+			);
+			await liveAuthEntered;
+			// Advance past ai.classify's 30s ceiling so enforceCeilings aborts the signal while auth is waiting.
+			await vi.advanceTimersByTimeAsync(31_000);
+			// Release the delayed authorization check (unblocking withStateLock) and verify the call
+			// timed out without dispatching basePerform (fetch to the AI endpoint).
+			releaseAuth?.();
+			releaseAuth = undefined;
+			const res = await callPromise;
+			expect(res).toMatchObject({ ok: false, code: 'graft_timeout' });
+			await vi.runAllTimersAsync();
+			const aiCalls = fetchMock.mock.calls.filter(([url]) => String(url).startsWith('http://127.0.0.1:4499/'));
+			expect(aiCalls).toHaveLength(0);
+		} finally {
+			releaseAuth?.();
+			vi.useRealTimers();
+			harness.restore();
+		}
+	});
+
+	it('records live assertStillAuthorized refusals in Activity exactly once without leaking step input', async () => {
+		const offerUrl = 'https://notes.example/graft/auth-activity.bundle.json';
+		const { bundleText, integrity } = await makeVerifiedBridgeBundle({
+			namespace: 'authActivity',
+			withMultiStep: true,
+		});
+		const harness = await loadBridgeHarness({
+			files: { [offerUrl]: bundleText },
+			optionalPermissions: ['idle'],
+			tabs: [
+				{
+					id: 10,
+					url: 'https://notes.example/',
+					title: 'Notes home',
+					active: true,
+					links: [{ kind: 'bundle', href: '/graft/auth-activity.bundle.json', integrity, title: 'Auth activity bridge' }],
+				},
+			],
+		});
+		try {
+			const { api, optionsSender, panelSender, contentSender, tabsQuery, idleQueryState, tabs } = harness;
+			const added = (await api.handle(
+				{ type: 'panel-offer-add', tabId: 10, kind: 'bundle', url: offerUrl, integrity },
+				panelSender,
+			)) as Reply<PanelOfferAddReply>;
+			expect(added.ok).toBe(true);
+			if (!added.ok) return;
+			const id = added.value.id;
+			const listed = (await api.handle({ type: 'list' }, optionsSender)) as Reply<Listed[]>;
+			const item = listed.ok ? listed.value.find((e) => e.id === id) : undefined;
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+
+			// 1. Mid-invocation revocation between step 1 (tabs.list) and step 2 (idle.state)
+			let releaseStep1!: () => void;
+			let enteredStep1!: () => void;
+			const step1Entered = new Promise<void>((resolve) => {
+				enteredStep1 = resolve;
+			});
+			tabsQuery.mockImplementationOnce(() => {
+				enteredStep1();
+				return new Promise((resolve) => {
+					releaseStep1 = () => resolve(tabs);
+				});
+			});
+			idleQueryState.mockClear();
+
+			const multiPromise = api.handle(
+				{ type: 'bridge-call', namespace: 'authActivity', method: 'tabsThenIdle', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			await step1Entered;
+			expect((await api.handle({ type: 'revoke', id }, optionsSender)).ok).toBe(true);
+			releaseStep1();
+			expect(await multiPromise).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+			expect(idleQueryState).toHaveBeenCalledTimes(0);
+
+			// 2. Post-call revocation right before returning a single-step read (presence)
+			expect((await api.handle({ type: 'approve', id, specHash: item!.specHash, buildHash: item!.buildHash }, optionsSender)).ok).toBe(true);
+			let releaseSingle!: () => void;
+			let enteredSingle!: () => void;
+			const singleEntered = new Promise<void>((resolve) => {
+				enteredSingle = resolve;
+			});
+			tabsQuery.mockImplementationOnce(() => {
+				enteredSingle();
+				return new Promise((resolve) => {
+					releaseSingle = () => resolve(tabs);
+				});
+			});
+			const singlePromise = api.handle(
+				{ type: 'bridge-call', namespace: 'authActivity', method: 'presence', input: {}, userActivated: false },
+				contentSender('https://notes.example/'),
+			);
+			await singleEntered;
+			expect((await api.handle({ type: 'revoke', id }, optionsSender)).ok).toBe(true);
+			releaseSingle();
+			expect(await singlePromise).toMatchObject({ ok: false, errorName: 'NotAllowedError', code: 'graft_not_allowed' });
+
+			const actLog = (await api.handle({ type: 'activity' }, optionsSender)) as Reply<ActivityReply>;
+			expect(actLog.ok).toBe(true);
+			if (actLog.ok) {
+				const multiRefusals = actLog.value.activity.filter(
+					(e) => e.source.kind === 'bridge' && e.source.namespace === 'authActivity' && e.source.method === 'tabsThenIdle',
+				);
+				expect(multiRefusals).toHaveLength(1);
+				expect(multiRefusals[0]).toMatchObject({
+					capability: 'idle.state',
+					outcome: 'refused',
+					code: 'graft_not_allowed',
+				});
+				expect(Object.hasOwn(multiRefusals[0]!, 'input')).toBe(false);
+
+				const singleRefusals = actLog.value.activity.filter(
+					(e) => e.source.kind === 'bridge' && e.source.namespace === 'authActivity' && e.source.method === 'presence',
+				);
+				expect(singleRefusals).toHaveLength(1);
+				expect(singleRefusals[0]).toMatchObject({
+					capability: 'tabs.list',
+					outcome: 'refused',
+					code: 'graft_not_allowed',
+				});
+				expect(Object.hasOwn(singleRefusals[0]!, 'input')).toBe(false);
+			}
+		} finally {
+			harness.restore();
+		}
+	});
 });

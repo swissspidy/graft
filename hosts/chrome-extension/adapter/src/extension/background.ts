@@ -2170,19 +2170,37 @@ async function bridgeCall(
 	const onCall = recorder(installed, surface, source, origin, tabCtx);
 	const primaryCapability = methodDef.calls[0]?.call ?? `bridge:${namespace}.${rawMethod}`;
 
-	const assertStillAuthorized = () =>
-		withStateLock((tx) =>
-			assertBridgeAuthorizedInLock(
-				tx,
-				origin,
-				isIncognito,
-				installed.id,
-				namespace,
-				expectedSpecHash,
-				expectedBuildHash,
-				surface,
-			),
-		);
+	let authRefusalRecorded = false;
+	const assertStillAuthorized = async (capability: string) => {
+		try {
+			return await withStateLock((tx) =>
+				assertBridgeAuthorizedInLock(
+					tx,
+					origin,
+					isIncognito,
+					installed.id,
+					namespace,
+					expectedSpecHash,
+					expectedBuildHash,
+					surface,
+				),
+			);
+		} catch (error) {
+			if (error instanceof BridgeError && !authRefusalRecorded) {
+				authRefusalRecorded = true;
+				const declared = Object.hasOwn(surface.capabilities, capability) ? surface.capabilities[capability] : undefined;
+				onCall({
+					capability,
+					kind: declared?.kind ?? 'read',
+					input: {},
+					outcome: 'refused',
+					code: error.code,
+					error: error.message,
+				});
+			}
+			throw error;
+		}
+	};
 
 	// Enforce method-level guards ONCE before capability execution (zero double-charging in invoke()).
 	// Check effective unconditional user-activation requirement BEFORE charging cooldown/rateLimit.
@@ -2225,6 +2243,9 @@ async function bridgeCall(
 				expectedBuildHash,
 				surface,
 			);
+			if (signal?.aborted) {
+				throw signal.reason instanceof Error ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+			}
 			// Start the capability call synchronously inside the state lock (wrapped in a
 			// non-thenable object so the lock releases immediately while preventing revocation
 			// or Safe Mode writes from interleaving between live authorization and dispatch).
@@ -2261,7 +2282,7 @@ async function bridgeCall(
 	try {
 		output = await chromeBridgeFormat.invoke!(build, rawMethod, normalizedInput, {
 			call: async (capability, stepInput) => {
-				await assertStillAuthorized();
+				await assertStillAuthorized(capability);
 				return callGateway(capability, stepInput);
 			},
 			surface,
@@ -2284,7 +2305,7 @@ async function bridgeCall(
 	}
 
 	// Recheck live authorization right before returning protected results to the page.
-	await assertStillAuthorized();
+	await assertStillAuthorized(primaryCapability);
 
 	if (hasForbiddenProtoKey(output)) {
 		throw new BridgeError('OperationError', 'graft_invalid_output', `Output of bridge method "${rawMethod}" contains a forbidden property.`);
