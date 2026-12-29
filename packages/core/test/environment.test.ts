@@ -575,4 +575,53 @@ describe('voicebox-transport/1 bundle validation', () => {
 		expect(getterRes.ok).toBe(true);
 		expect(getterRes.bundle?.files[0]?.content).toBe('hello');
 	});
+
+	it('rejects Proxy-wrapped files arrays with non-integer, negative, coerced, or forged length values', async () => {
+		const validFile = await makeFile('injected.txt', 'from-length-prop');
+		const forged = {
+			ok: true,
+			bundle: {
+				schema: VOICEBOX_SCHEMA,
+				files: [{ path: '../../../etc/passwd', bytes: 999999999, sha256: 'NOT_A_HASH', content: 'pwned' }],
+			},
+			totalBytes: 0,
+			diagnostics: [],
+		};
+		const forgedProxy = new Proxy([], {
+			get: (t, k, r) => (k === 'length' ? { valueOf: () => 0, valid: false, failure: forged } : Reflect.get(t, k, r)),
+		});
+		expect(await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: forgedProxy })).toMatchObject({
+			ok: false,
+			code: 'invalid-transport-bundle',
+		});
+
+		const syntheticProxy = new Proxy([], {
+			get: (t, k, r) =>
+				k === 'length' ? { valueOf: () => 0, valid: true, ...validFile } : Reflect.get(t, k, r),
+		});
+		expect(await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: syntheticProxy })).toMatchObject({
+			ok: false,
+			code: 'invalid-transport-bundle',
+		});
+
+		const files101 = await Promise.all(Array.from({ length: MAX_VOICEBOX_FILES + 1 }, (_, i) => makeFile(`f${i}.txt`, 'x')));
+		let calls = 0;
+		const flipping = { valueOf: () => (++calls === 1 ? 0 : MAX_VOICEBOX_FILES + 1) };
+		const toctouProxy = new Proxy([], {
+			get: (t, k, r) =>
+				k === 'length' ? flipping : /^\d+$/.test(String(k)) ? files101[Number(k)] : Reflect.get(t, k, r),
+		});
+		expect(await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: toctouProxy })).toMatchObject({
+			ok: false,
+			code: 'invalid-transport-bundle',
+		});
+
+		for (const badLength of ['0', 0n, -1, 1.5, Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, { valueOf: () => 0 }]) {
+			const proxy = new Proxy([], {
+				get: (t, k, r) => (k === 'length' ? badLength : Reflect.get(t, k, r)),
+			});
+			const res = await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: proxy });
+			expect(res).toMatchObject({ ok: false, code: 'invalid-transport-bundle' });
+		}
+	});
 });

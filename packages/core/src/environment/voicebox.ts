@@ -72,7 +72,10 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 	if (!Array.isArray(rawFiles)) {
 		return fail('invalid-transport-bundle', '/files', 'Transport bundle "files" must be an array.');
 	}
-	const fileCount = rawFiles.length;
+	const fileCount: unknown = rawFiles.length;
+	if (typeof fileCount !== 'number' || !Number.isSafeInteger(fileCount) || fileCount < 0) {
+		return fail('invalid-transport-bundle', '/files', 'Transport bundle "files" length must be a non-negative safe integer.');
+	}
 	if (fileCount > MAX_VOICEBOX_FILES) {
 		return fail(
 			'too-many-files',
@@ -92,42 +95,42 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 	type SnapshotEntry =
 		| { valid: true; path: string; bytes: number; content: string; sha256: string }
 		| { valid: false; failure: VoiceboxValidation };
-	const snapshot: SnapshotEntry[] = new Array(fileCount);
+	const snapshot: SnapshotEntry[] = [];
 	for (let i = 0; i < fileCount; i += 1) {
 		const entry = rawFiles[i];
 		const entryPath = `/files/${i}`;
 		if (!isPlainRecord(entry)) {
-			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', entryPath, 'Each transport file entry must be an object.') };
+			snapshot.push({ valid: false, failure: fail('invalid-transport-bundle', entryPath, 'Each transport file entry must be an object.') });
 			continue;
 		}
 		const filePath = entry.path;
 		if (typeof filePath !== 'string') {
-			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/path`, 'Transport file "path" must be a string.') };
+			snapshot.push({ valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/path`, 'Transport file "path" must be a string.') });
 			continue;
 		}
 		const fileBytes = entry.bytes;
 		if (typeof fileBytes !== 'number' || !Number.isSafeInteger(fileBytes) || fileBytes < 0) {
-			snapshot[i] = {
+			snapshot.push({
 				valid: false,
 				failure: fail(
 					'invalid-transport-bundle',
 					`${entryPath}/bytes`,
 					'Transport file "bytes" must be a non-negative safe integer.',
 				),
-			};
+			});
 			continue;
 		}
 		const fileContent = entry.content;
 		if (typeof fileContent !== 'string') {
-			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/content`, 'Transport file "content" must be a string.') };
+			snapshot.push({ valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/content`, 'Transport file "content" must be a string.') });
 			continue;
 		}
 		const fileSha256 = entry.sha256;
 		if (typeof fileSha256 !== 'string') {
-			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/sha256`, 'Transport file "sha256" must be a string.') };
+			snapshot.push({ valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/sha256`, 'Transport file "sha256" must be a string.') });
 			continue;
 		}
-		snapshot[i] = { valid: true, path: filePath, bytes: fileBytes, content: fileContent, sha256: fileSha256 };
+		snapshot.push({ valid: true, path: filePath, bytes: fileBytes, content: fileContent, sha256: fileSha256 });
 	}
 
 	const seenPaths = new Set<string>();

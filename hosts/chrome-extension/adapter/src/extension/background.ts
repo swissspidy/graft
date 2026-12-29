@@ -405,17 +405,18 @@ let managedPolicyGeneration = 0;
 const hasManagedOnChanged = typeof browser.storage?.onChanged?.addListener === 'function';
 
 if (hasManagedOnChanged) {
-	browser.storage.onChanged.addListener((_changes, area) => {
+	browser.storage.onChanged.addListener((changes, area) => {
 		if (area === 'managed') {
 			managedPolicyGeneration += 1;
 			managedPolicyInFlight = undefined;
+			const policyRestricted =
+				changes?.safeMode?.newValue === true || changes?.disableSiteOffers?.newValue === true;
 			void Promise.resolve()
 				.then(() => syncDynamicContentScripts())
 				.catch(() => {});
 			void Promise.resolve()
 				.then(async () => {
-					const policy = await readManagedPolicy();
-					if (policy.safeMode || policy.disableSiteOffers) {
+					if (policyRestricted) {
 						await notifyAllTabsBridgeAndEnvRevoked();
 					}
 					await notifyOriginTabsMountsChanged();
@@ -2232,6 +2233,8 @@ async function deleteEnvSessionById(sessionId: string): Promise<void> {
 
 async function clearAllEnvSessions(): Promise<void> {
 	envStateGeneration += 1;
+	envStateHydrating = false;
+	pendingEnvRevokePredicates = [];
 	envSessions.clear();
 	for (const controller of envSessionControllers.values()) {
 		if (!controller.signal.aborted) {
@@ -2239,7 +2242,16 @@ async function clearAllEnvSessions(): Promise<void> {
 		}
 	}
 	envSessionControllers.clear();
-	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, () => ({}));
+	await sessionQueue.exclusive(async (peek) => {
+		const current = await peek<Record<string, unknown> | undefined>(ENV_SESSIONS_STORAGE_KEY, undefined);
+		if (
+			current === undefined ||
+			(typeof current === 'object' && current !== null && !Array.isArray(current) && Object.keys(current).length === 0)
+		) {
+			return;
+		}
+		await sessionStorageBackend.set({ [ENV_SESSIONS_STORAGE_KEY]: {} });
+	});
 }
 
 async function persistSameOriginPin(pinKey: string, publicKey: string): Promise<void> {

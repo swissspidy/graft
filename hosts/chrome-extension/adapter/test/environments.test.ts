@@ -983,4 +983,121 @@ describe('CodeRabbit PR #130 remediation regressions', () => {
 		);
 		expect((sessionData.envSessions as Record<string, unknown>)[sid]).toBeUndefined();
 	});
+
+	it('skips session writes in clearAllEnvSessions when empty and clears pre-hydration sessions on managed safeMode', async () => {
+		const extId = 'test-env-managed-clear';
+		const extOrigin = `chrome-extension://${extId}`;
+		const localData: Record<string, unknown> = {};
+		const sessionData: Record<string, unknown> = {};
+		const managedData: Record<string, unknown> = { safeMode: false, disableSiteOffers: false };
+		const listeners: Array<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void> = [];
+		const managedGet = vi.fn(async () => ({ ...managedData }));
+		const sessionSet = vi.fn(async (items: Record<string, unknown>) => {
+			for (const [k, v] of Object.entries(items)) {
+				sessionData[k] = structuredClone(v);
+			}
+		});
+		const boot = async () => {
+			listeners.length = 0;
+			vi.resetModules();
+			vi.stubGlobal('browser', {
+				runtime: {
+					id: extId,
+					getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+					sendMessage: vi.fn(async () => undefined),
+					onInstalled: { addListener: vi.fn() },
+					onMessage: { addListener: vi.fn() },
+				},
+				storage: {
+					local: {
+						get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+						set: vi.fn(async (items: Record<string, unknown>) => {
+							for (const [k, v] of Object.entries(items)) {
+								localData[k] = structuredClone(v);
+							}
+						}),
+					},
+					session: {
+						get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+						set: sessionSet,
+					},
+					managed: { get: managedGet },
+					onChanged: {
+						addListener: (fn: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void) => {
+							listeners.push(fn);
+						},
+					},
+				},
+				alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+				tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+				permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			});
+			vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+				const u = String(input);
+				if (u === `${extOrigin}/graft/surfaces.json`) {
+					return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+				}
+				return new Response(JSON.stringify([]), { status: 200 });
+			});
+			delete (globalThis as { graft?: unknown }).graft;
+			await import('../src/extension/background.ts');
+		};
+		const flush = async () => {
+			for (let i = 0; i < 12; i += 1) {
+				await Promise.resolve();
+			}
+		};
+
+		await boot();
+		await flush();
+		managedGet.mockClear();
+		sessionSet.mockClear();
+
+		// No-op safeMode: false -> false must neither fetch managed policy nor write session storage.
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: false } }, 'managed');
+		}
+		await flush();
+		expect(managedGet).not.toHaveBeenCalled();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		// Enabling safeMode when envSessions is absent or already empty must not write session storage.
+		managedData.safeMode = true;
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		sessionData.envSessions = {};
+		for (const fn of listeners) {
+			fn({ disableSiteOffers: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		// Pre-hydration restart with persisted envSessions must clear them when managed safeMode flips true.
+		const sid = 'sess-pre-hydration';
+		sessionData.envSessions = {
+			[sid]: {
+				sessionId: sid,
+				id: 'fence',
+				kind: 'fence',
+				label: 'Fence',
+				origin: 'https://good.example',
+				incognito: false,
+				namespace: 'workbench',
+				ceilings: { timeoutMs: 5000, maxOutputBytes: 4096, maxConcurrency: 2 },
+				boundary: { schema: 'sandbox-probe/1', level: 'L1.5', filesystem: 'none', processes: 'isolated', network: 'none', syscalls: 'browser-sandbox', checks: [] },
+			},
+		};
+		await boot();
+		sessionSet.mockClear();
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).toHaveBeenCalledTimes(1);
+		expect(sessionData.envSessions).toEqual({});
+	});
 });
