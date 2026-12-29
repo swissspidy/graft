@@ -15,6 +15,51 @@ import type { BuildFormat } from './format.ts';
 import type { Build, Refs, Value } from './types.ts';
 
 const validateShape = lazyValidator<Build>(buildSchema);
+const MAX_BUILD_DEPTH = 128;
+
+function exceedsMaxDepth(root: unknown, maxDepth: number): boolean {
+	if (root === null || typeof root !== 'object') {
+		return false;
+	}
+	const ancestors = new Set<object>();
+	const seenDepth = new Map<object, number>();
+	const stack: Array<{ node: object; depth: number; exiting?: boolean }> = [{ node: root, depth: 0 }];
+	while (stack.length > 0) {
+		const frame = stack.pop()!;
+		if (frame.exiting) {
+			ancestors.delete(frame.node);
+			continue;
+		}
+		const { node, depth } = frame;
+		if (depth > maxDepth || ancestors.has(node)) {
+			return true;
+		}
+		const prev = seenDepth.get(node);
+		if (prev !== undefined && depth <= prev) {
+			continue;
+		}
+		seenDepth.set(node, depth);
+		ancestors.add(node);
+		stack.push({ node, depth, exiting: true });
+		if (Array.isArray(node)) {
+			for (let i = node.length - 1; i >= 0; i--) {
+				const child = node[i];
+				if (child !== null && typeof child === 'object') {
+					stack.push({ node: child, depth: depth + 1 });
+				}
+			}
+		} else {
+			const keys = Object.keys(node);
+			for (let i = keys.length - 1; i >= 0; i--) {
+				const child = (node as Record<string, unknown>)[keys[i]!];
+				if (child !== null && typeof child === 'object') {
+					stack.push({ node: child, depth: depth + 1 });
+				}
+			}
+		}
+	}
+	return false;
+}
 
 export interface BuildValidation {
 	ok: boolean;
@@ -48,6 +93,19 @@ export interface ValidateBuildOptions {
  * content.
  */
 export async function validateBuild(value: unknown, surface: Surface, options: ValidateBuildOptions): Promise<BuildValidation> {
+	if (exceedsMaxDepth(value, MAX_BUILD_DEPTH)) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'build-too-deep',
+					message: `The build exceeds the maximum nesting depth of ${MAX_BUILD_DEPTH}.`,
+					path: '/',
+				},
+			],
+		};
+	}
 	if (!validateShape(value)) {
 		return {
 			ok: false,

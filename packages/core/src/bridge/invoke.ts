@@ -37,12 +37,23 @@ function isJsonPrimitive(value: unknown): boolean {
 
 const MAX_WALK_DEPTH = 64;
 const MAX_WALK_NODES = 10_000;
+const MAX_WALK_STRING_CHARS = 4 * 1024 * 1024;
 
 interface WalkState {
 	ancestors: Set<object>;
 	remaining: number;
+	remainingChars: number;
 	invalid: boolean;
 	schemaCycle?: boolean;
+}
+
+function chargeStringChars(state: WalkState, value: string): boolean {
+	state.remainingChars -= value.length;
+	if (state.remainingChars < 0) {
+		state.invalid = true;
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -179,7 +190,7 @@ function containsUndefinedOrCycle(value: unknown, maxDepth = MAX_WALK_DEPTH, max
 }
 
 function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState): unknown {
-	if (state.remaining <= 0) {
+	if (state.remaining <= 0 || state.remainingChars < 0) {
 		state.invalid = true;
 		return null;
 	}
@@ -187,6 +198,9 @@ function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState
 	if (value === null || typeof value !== 'object') {
 		if (!isJsonPrimitive(value)) {
 			state.invalid = true;
+			return null;
+		}
+		if (typeof value === 'string' && !chargeStringChars(state, value)) {
 			return null;
 		}
 		return value;
@@ -201,7 +215,7 @@ function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState
 		if (isArray) {
 			const out: unknown[] = [];
 			for (let i = 0; i < value.length; i++) {
-				if (state.remaining <= 0) {
+				if (state.remaining <= 0 || state.remainingChars < 0) {
 					state.invalid = true;
 					break;
 				}
@@ -217,12 +231,15 @@ function stripUnsafeKeysInternal(value: unknown, depth: number, state: WalkState
 		}
 		const out: Record<string, unknown> = {};
 		for (const key of Object.keys(value)) {
-			if (state.remaining <= 0) {
+			if (state.remaining <= 0 || state.remainingChars < 0) {
 				state.invalid = true;
 				break;
 			}
 			const val = (value as Record<string, unknown>)[key];
 			if (!UNSAFE_KEYS.has(key) && val !== undefined) {
+				if (!chargeStringChars(state, key)) {
+					break;
+				}
 				out[key] = stripUnsafeKeysInternal(val, depth + 1, state);
 			} else {
 				state.remaining--;
@@ -264,12 +281,18 @@ function flattenAllOfSchemas(
 ): { hasFalse: boolean; objects: Array<Record<string, unknown>> } {
 	const objects: Array<Record<string, unknown>> = [];
 	const seen = new Set<object>();
-	const stack: Array<{ schema: JsonSchema; depth: number }> = [];
+	const ancestors = new Set<object>();
+	const stack: Array<{ schema: JsonSchema; depth: number; exiting?: boolean }> = [];
 	for (let i = schemas.length - 1; i >= 0; i--) {
 		stack.push({ schema: schemas[i]!, depth: 0 });
 	}
 	while (stack.length > 0) {
-		const { schema, depth } = stack.pop()!;
+		const frame = stack.pop()!;
+		if (frame.exiting) {
+			ancestors.delete(frame.schema as object);
+			continue;
+		}
+		const { schema, depth } = frame;
 		if (state.remaining <= 0 || depth > MAX_WALK_DEPTH) {
 			state.invalid = true;
 			return { hasFalse: true, objects };
@@ -279,6 +302,11 @@ function flattenAllOfSchemas(
 		}
 		if (schema === true || !isPlainRecord(schema)) {
 			continue;
+		}
+		if (ancestors.has(schema)) {
+			state.schemaCycle = true;
+			state.invalid = true;
+			return { hasFalse: true, objects };
 		}
 		if (seen.has(schema)) {
 			continue;
@@ -291,6 +319,8 @@ function flattenAllOfSchemas(
 			if (rest !== null) {
 				objects.push(rest);
 			}
+			ancestors.add(schema);
+			stack.push({ schema, depth, exiting: true });
 			for (let i = allOf.length - 1; i >= 0; i--) {
 				stack.push({ schema: allOf[i] as JsonSchema, depth: depth + 1 });
 			}
@@ -330,7 +360,7 @@ function projectToSchemasInternal(
 	activeOwners?: ReadonlySet<object>,
 	allowOwnerFallback = false,
 ): unknown {
-	if (state.remaining <= 0) {
+	if (state.remaining <= 0 || state.remainingChars < 0) {
 		state.invalid = true;
 		return null;
 	}
@@ -341,6 +371,13 @@ function projectToSchemasInternal(
 	const { hasFalse, objects } = flattenAllOfSchemas(schemas, state);
 	if (hasFalse) {
 		state.remaining--;
+		if (state.schemaCycle) {
+			state.invalid = true;
+			if (value === null || typeof value !== 'object') {
+				return null;
+			}
+			return Array.isArray(value) ? [] : {};
+		}
 		if (value === null || typeof value !== 'object') {
 			if (!isJsonPrimitive(value)) {
 				state.invalid = true;
@@ -358,6 +395,9 @@ function projectToSchemasInternal(
 		state.remaining--;
 		if (!isJsonPrimitive(value)) {
 			state.invalid = true;
+			return null;
+		}
+		if (typeof value === 'string' && !chargeStringChars(state, value)) {
 			return null;
 		}
 		return value;
@@ -412,6 +452,7 @@ function projectToSchemasInternal(
 			const branchState: WalkState = {
 				ancestors: state.ancestors,
 				remaining: state.remaining - 1,
+				remainingChars: state.remainingChars,
 				invalid: false,
 			};
 			const candidate = projectToSchemasInternal(
@@ -423,6 +464,7 @@ function projectToSchemasInternal(
 				true,
 			);
 			state.remaining = branchState.remaining;
+			state.remainingChars = branchState.remainingChars;
 			if (branchState.schemaCycle) {
 				state.schemaCycle = true;
 				state.invalid = true;
@@ -466,7 +508,7 @@ function projectToSchemasInternal(
 		if (isArray) {
 			const out: unknown[] = [];
 			for (let i = 0; i < value.length; i++) {
-				if (state.remaining <= 0) {
+				if (state.remaining <= 0 || state.remainingChars < 0) {
 					state.invalid = true;
 					break;
 				}
@@ -489,12 +531,22 @@ function projectToSchemasInternal(
 						elemSchemas.push(s.items as JsonSchema);
 					}
 				}
-				if (
-					itemForbidden ||
-					(elemSchemas.length === 0 &&
-						objects.some((s) => s.unevaluatedItems === false) &&
-						!objects.some((s) => Object.hasOwn(s, 'contains')))
-				) {
+				if (elemSchemas.length === 0 && objects.some((s) => s.unevaluatedItems === false)) {
+					const containsSchemas: JsonSchema[] = [];
+					for (const s of objects) {
+						if (Object.hasOwn(s, 'contains') && (typeof s.contains === 'boolean' || isPlainRecord(s.contains))) {
+							containsSchemas.push(s.contains as JsonSchema);
+						}
+					}
+					if (containsSchemas.length === 0) {
+						itemForbidden = true;
+					} else if (containsSchemas.length === 1) {
+						elemSchemas.push(containsSchemas[0]!);
+					} else {
+						elemSchemas.push({ anyOf: containsSchemas });
+					}
+				}
+				if (itemForbidden) {
 					state.invalid = true;
 					return [];
 				}
@@ -548,7 +600,7 @@ function projectToSchemasInternal(
 
 		const out: Record<string, unknown> = {};
 		for (const [key, propSchemas] of propertySchemas.entries()) {
-			if (state.remaining <= 0) {
+			if (state.remaining <= 0 || state.remainingChars < 0) {
 				state.invalid = true;
 				break;
 			}
@@ -577,6 +629,9 @@ function projectToSchemasInternal(
 					state.remaining--;
 					continue;
 				}
+				if (!chargeStringChars(state, key)) {
+					break;
+				}
 				out[key] = projectToSchemasInternal(combinedSchemas, propVal, depth + 1, state);
 			} else {
 				state.remaining--;
@@ -588,7 +643,7 @@ function projectToSchemasInternal(
 		// forbidden by any sibling/allOf schema.
 		if (!additionalForbidden && (additionalSchemas.length > 0 || additionalExplicitTrue)) {
 			for (const key of Object.keys(record)) {
-				if (state.remaining <= 0) {
+				if (state.remaining <= 0 || state.remainingChars < 0) {
 					state.invalid = true;
 					break;
 				}
@@ -597,6 +652,9 @@ function projectToSchemasInternal(
 				}
 				const propVal = record[key];
 				if (!UNSAFE_KEYS.has(key) && propVal !== undefined) {
+					if (!chargeStringChars(state, key)) {
+						break;
+					}
 					out[key] =
 						additionalSchemas.length > 0
 							? projectToSchemasInternal(additionalSchemas, propVal, depth + 1, state)
@@ -627,6 +685,7 @@ export function projectToSchema(schema: JsonSchema, value: unknown, depth = 0): 
 	const state: WalkState = {
 		ancestors: new Set<object>(),
 		remaining: MAX_WALK_NODES,
+		remainingChars: MAX_WALK_STRING_CHARS,
 		invalid: false,
 	};
 	return projectToSchemaInternal(schema, value, depth, state);
@@ -662,9 +721,9 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 		throw new BridgeInvokeError('graft_invalid_input', 'Input contains a forbidden prototype property.');
 	}
 
-	const validateInput = compileSchema(methodDef.input);
 	let inputValid = false;
 	try {
+		const validateInput = compileSchema(methodDef.input);
 		inputValid = validateInput(normalizedInput);
 	} catch {
 		throw new BridgeInvokeError('graft_invalid_input', `Invalid input for bridge method "${method}".`);
@@ -687,7 +746,7 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 	const unconditionalActivatedStep = runtime.surface
 		? methodDef.calls.find(
 				(step) =>
-					step.when === undefined &&
+					(step.when === undefined || step.when === true) &&
 					Object.hasOwn(runtime.surface!.capabilities, step.call) &&
 					runtime.surface!.capabilities[step.call]?.guards?.userActivation === true,
 			)
@@ -703,7 +762,13 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 	}
 	if (runtime.guards && methodDef.guards) {
 		const key = runtime.guardKeyPrefix ? `${runtime.guardKeyPrefix}:method:${method}` : `method:${method}`;
-		const refusal = runtime.guards.checkGuards(key, methodDef.guards, {
+		// Forward only supported BridgeMethodGuards so unvalidated builds cannot leak maxConcurrency slots.
+		const methodGuards = {
+			...(methodDef.guards.cooldownMs !== undefined ? { cooldownMs: methodDef.guards.cooldownMs } : {}),
+			...(methodDef.guards.rateLimit !== undefined ? { rateLimit: methodDef.guards.rateLimit } : {}),
+			...(methodDef.guards.userActivation !== undefined ? { userActivation: methodDef.guards.userActivation } : {}),
+		};
+		const refusal = runtime.guards.checkGuards(key, methodGuards, {
 			now: runtime.now,
 			userActivated: activated,
 			preview: runtime.preview,
@@ -754,18 +819,22 @@ export async function invokeBridge(build: Build, method: string, input: unknown,
 	const projectionState: WalkState = {
 		ancestors: new Set<object>(),
 		remaining: MAX_WALK_NODES,
+		remainingChars: MAX_WALK_STRING_CHARS,
 		invalid: false,
 	};
 	const projected = projectToSchemaInternal(methodDef.output, rawReturn, 0, projectionState);
+	if (projectionState.remainingChars < 0) {
+		throw new BridgeInvokeError('graft_invalid_output', `Output of bridge method "${method}" exceeds the maximum serialized size.`);
+	}
 	if (projectionState.invalid || projected === undefined || containsUndefinedOrCycle(projected)) {
 		throw new BridgeInvokeError('graft_invalid_output', `Output of bridge method "${method}" does not match its declared output schema.`);
 	}
 	if (containsUnsafeKey(projected)) {
 		throw new BridgeInvokeError('graft_invalid_output', `Output of bridge method "${method}" contains a forbidden prototype property.`);
 	}
-	const validateOutput = compileSchema(methodDef.output);
 	let outputValid = false;
 	try {
+		const validateOutput = compileSchema(methodDef.output);
 		outputValid = validateOutput(projected);
 	} catch {
 		throw new BridgeInvokeError('graft_invalid_output', `Output of bridge method "${method}" does not match its declared output schema.`);

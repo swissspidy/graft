@@ -143,30 +143,47 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 		const existing = states.get(key);
 		const currentActive = existing?.active ?? 0;
 
-		if (guards.maxConcurrency !== undefined && currentActive >= guards.maxConcurrency) {
-			return {
-				code: 'graft_concurrency_limit',
-				message: `At most ${guards.maxConcurrency} concurrent ${guards.maxConcurrency === 1 ? 'call is' : 'calls are'} allowed for this capability.`,
-			};
+		if (guards.maxConcurrency !== undefined) {
+			if (!Number.isSafeInteger(guards.maxConcurrency) || guards.maxConcurrency < 1) {
+				return {
+					code: 'graft_concurrency_limit',
+					message: 'Concurrency limit must be a positive integer.',
+				};
+			}
+			if (currentActive >= guards.maxConcurrency) {
+				return {
+					code: 'graft_concurrency_limit',
+					message: `At most ${guards.maxConcurrency} concurrent ${guards.maxConcurrency === 1 ? 'call is' : 'calls are'} allowed for this capability.`,
+				};
+			}
 		}
 
-		if (
-			guards.cooldownMs !== undefined &&
-			guards.cooldownMs > 0 &&
-			existing?.lastCall !== undefined &&
-			now - existing.lastCall < guards.cooldownMs
-		) {
-			const retryAfterMs = Math.max(0, guards.cooldownMs - (now - existing.lastCall));
-			return {
-				code: 'graft_cooldown',
-				message: `Wait ${retryAfterMs} ms before calling this capability again.`,
-				retryAfterMs,
-			};
+		if (guards.cooldownMs !== undefined) {
+			if (!Number.isFinite(guards.cooldownMs) || guards.cooldownMs < 0) {
+				return {
+					code: 'graft_cooldown',
+					message: 'Cooldown must be a finite non-negative number.',
+				};
+			}
+			if (guards.cooldownMs > 0 && existing?.lastCall !== undefined && now - existing.lastCall < guards.cooldownMs) {
+				const retryAfterMs = Math.max(0, guards.cooldownMs - (now - existing.lastCall));
+				return {
+					code: 'graft_cooldown',
+					message: `Wait ${retryAfterMs} ms before calling this capability again.`,
+					retryAfterMs,
+				};
+			}
 		}
 
 		let activeTimestamps: number[] | undefined;
 		if (guards.rateLimit !== undefined) {
 			const { maxCalls, windowMs } = guards.rateLimit;
+			if (!Number.isSafeInteger(maxCalls) || maxCalls < 0 || !Number.isFinite(windowMs) || windowMs <= 0) {
+				return {
+					code: 'graft_rate_limited',
+					message: 'Rate limit requires finite non-negative maxCalls and positive windowMs.',
+				};
+			}
 			activeTimestamps = (existing?.timestamps ?? []).filter((ts) => now - ts < windowMs);
 			if (activeTimestamps.length >= maxCalls) {
 				const oldest = activeTimestamps[0];
@@ -208,7 +225,7 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 		checkGuards,
 
 		acquireConcurrency(key: string, maxConcurrency: number): GuardRefusal | undefined {
-			if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
+			if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) {
 				return {
 					code: 'graft_concurrency_limit',
 					message: 'Concurrency limit must be a positive integer.',
@@ -348,6 +365,10 @@ export async function enforceCeilings<T>(fn: (signal: AbortSignal) => Promise<T>
 	if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {
 		throw new RangeError(`Invalid timeoutMs (${timeoutMs}): expected a positive finite number.`);
 	}
+	const maxOutputBytes = ceilings?.maxOutputBytes;
+	if (maxOutputBytes !== undefined && (!Number.isFinite(maxOutputBytes) || maxOutputBytes < 0 || maxOutputBytes > Number.MAX_SAFE_INTEGER)) {
+		throw new RangeError(`Invalid maxOutputBytes (${maxOutputBytes}): expected a non-negative finite number.`);
+	}
 
 	const controller = new AbortController();
 	const externalSignal = ceilings?.signal;
@@ -464,12 +485,12 @@ export async function enforceCeilings<T>(fn: (signal: AbortSignal) => Promise<T>
 		throw triggerTimeout();
 	}
 
-	if (ceilings?.maxOutputBytes !== undefined) {
-		const bytes = measureOutputBytes(result);
-		if (bytes > ceilings.maxOutputBytes) {
+	if (maxOutputBytes !== undefined) {
+		const bytes = measureOutputBytes(result, maxOutputBytes);
+		if (bytes > maxOutputBytes) {
 			throw new GuardError(
 				'graft_output_too_large',
-				`Capability output (${bytes} bytes) exceeded the ${ceilings.maxOutputBytes}-byte limit.`,
+				`Capability output (${bytes} bytes) exceeded the ${maxOutputBytes}-byte limit.`,
 			);
 		}
 	}
@@ -477,16 +498,30 @@ export async function enforceCeilings<T>(fn: (signal: AbortSignal) => Promise<T>
 	return result;
 }
 
-function measureOutputBytes(value: unknown): number {
+function measureOutputBytes(value: unknown, maxOutputBytes?: number): number {
 	if (value === undefined) {
 		return 0;
 	}
 	if (typeof value === 'string') {
+		if (maxOutputBytes !== undefined && value.length > maxOutputBytes) {
+			return value.length;
+		}
 		return encoder.encode(value).byteLength;
 	}
-	if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+	if (
+		value instanceof Uint8Array ||
+		value instanceof ArrayBuffer ||
+		ArrayBuffer.isView(value) ||
+		(typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+	) {
 		return value.byteLength;
 	}
 	const serialized = JSON.stringify(value);
-	return serialized === undefined ? 0 : encoder.encode(serialized).byteLength;
+	if (serialized === undefined) {
+		return 0;
+	}
+	if (maxOutputBytes !== undefined && serialized.length > maxOutputBytes) {
+		return serialized.length;
+	}
+	return encoder.encode(serialized).byteLength;
 }
