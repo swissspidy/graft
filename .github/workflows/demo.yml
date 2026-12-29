@@ -23,7 +23,10 @@ permissions: {}
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Native PHP 8.3 for verifying the examples, as in ci.yml; the demo's own test boots Playground.
+    runs-on: ubuntu-24.04
+    env:
+      GRAFT_PHP: native
     permissions:
       contents: read
     steps:

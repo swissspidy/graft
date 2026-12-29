@@ -5,7 +5,7 @@
  * Prints one JSON line: { "wp", "php", "checks": [{ "name", "ok", "detail" }] }.
  */
 
-require '/wordpress/wp-load.php';
+require getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-load.php';
 
 // Smoke test users never log in with passwords; keep bcrypt cost minimal in PHP-WASM.
 add_filter(
@@ -158,7 +158,7 @@ check( 'surface lists the graft capabilities', isset( $surface['capabilities']['
 // Store, lifecycle and gateway (milestone 3).
 // ---------------------------------------------------------------------------
 
-$examples = json_decode( (string) file_get_contents( '/graft-fixtures/examples.json' ), true );
+$examples = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/examples.json' ), true );
 $queue    = $examples['review-queue'];
 $admin    = user( 'administrator' );
 
@@ -813,7 +813,7 @@ $policy = array();
 wp_set_current_user( $admin );
 
 // The runner evaluates like the TypeScript core.
-$conformance = json_decode( (string) file_get_contents( '/graft-fixtures/trigger-expressions.json' ), true );
+$conformance = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/trigger-expressions.json' ), true );
 $disagree    = array();
 foreach ( $conformance['cases'] as $case ) {
 	$value = Graft\evaluate_trigger_value( $case['value'], $conformance['target'], (float) strtotime( $conformance['now'] ) );

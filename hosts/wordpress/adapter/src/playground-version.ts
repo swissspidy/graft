@@ -13,3 +13,13 @@ export function playgroundVersion(hostVersion: string): string {
 	}
 	return version.split('.').slice(0, 2).join('.');
 }
+
+/**
+ * Playground CLI version the adapter is tested with. It is run through npx
+ * on demand rather than installed, because it is large and only the surface
+ * generator and sandbox need it.
+ */
+export const PLAYGROUND_CLI = '@wp-playground/cli@3.1.60';
+
+/** PHP version used when none is given; matches Playground CLI's default. */
+export const DEFAULT_PHP = '8.3';

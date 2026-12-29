@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures.ts';
 import { login } from './login.ts';
 
 /**
@@ -6,8 +7,7 @@ import { login } from './login.ts';
  * seeded active, with its daily trigger and its trigger on publishing. An
  * administrator sees what runs on its own and as whom, tries it as a dry
  * run, pauses and runs it; publishing a post runs the other trigger from
- * WP-Cron, as the automation user. Runs after runtime.spec.ts (one
- * worker, files in order), whose pending posts it leaves alone.
+ * WP-Cron, as the automation user.
  */
 test.describe.configure({ mode: 'serial' });
 

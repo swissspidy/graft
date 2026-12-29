@@ -335,6 +335,13 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
 | `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations (contextual side panel, cost-confirmed `options.html` compile, local bundle rebuild, staged updates, rollback, ADR 0019 upgrades, loopback session grants, cache clear), quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), and the unified demo showcase smoke test |
 
+The WordPress suites boot Playground, whose WebAssembly PHP takes about a
+second per request. With PHP 8.3 (and its SQLite extension) installed, set
+`GRAFT_PHP=native` to run them on it instead, some 20 times as fast, with the
+same WordPress release and SQLite driver:
+`GRAFT_PHP=native pnpm verify:examples`. CI does; the PHP 7.4 and 8.4 smoke
+tests, `test:compile` and the demo still run in Playground there.
+
 CI runs all of these, plus a weekly canary against WordPress nightly. As of
 WordPress 7.3-alpha the surface is unchanged (same hash as 7.1) and every
 customization re-passes its checks.

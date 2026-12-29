@@ -5,7 +5,7 @@
  * builds and the verification records e2e/server.ts produced, then approved.
  */
 
-require_once '/wordpress/wp-load.php';
+require_once getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-load.php';
 
 // Throwaway e2e test site; keep bcrypt cost minimal so seeding and Playwright logins are fast in PHP-WASM.
 add_filter(
@@ -66,9 +66,9 @@ wp_insert_post(
 wp_insert_term( 'Waiting too long', 'post_tag', array( 'slug' => 'waiting-too-long' ) );
 
 wp_set_current_user( 1 );
-$examples = json_decode( (string) file_get_contents( '/graft-fixtures/examples.json' ), true );
+$examples = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/examples.json' ), true );
 // The builds decoded as objects, so they are stored exactly as written (empty objects stay objects).
-$raw_examples = json_decode( (string) file_get_contents( '/graft-fixtures/examples.json' ) );
+$raw_examples = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/examples.json' ) );
 foreach ( $examples as $spec_id => $example ) {
 	$version = Graft\create_version(
 		array(
@@ -86,4 +86,4 @@ foreach ( $examples as $spec_id => $example ) {
 
 // An application password for the CLI (graft site ...), read by the tests.
 list( $app_password ) = WP_Application_Passwords::create_new_application_password( 1, array( 'name' => 'graft-e2e' ) );
-file_put_contents( '/graft-fixtures/app-password.txt', $app_password );
+file_put_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/app-password.txt', $app_password );

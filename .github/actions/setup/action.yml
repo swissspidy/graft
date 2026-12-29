@@ -1,0 +1,27 @@
+name: Set up
+description: Node.js, pnpm, the workspace's dependencies and optionally Chromium. Check out the repository first.
+
+inputs:
+  chromium:
+    description: >-
+      Chromium to install: "headless-shell" for ordinary browser tests, "full"
+      for ones that load an extension. Without --with-deps, which takes longer than the
+      download: runners have the libraries, and it only adds fonts.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        cache: pnpm
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+    - if: inputs.chromium == 'headless-shell'
+      run: pnpm exec playwright install --only-shell chromium
+      shell: bash
+    - if: inputs.chromium == 'full'
+      run: pnpm exec playwright install --no-shell chromium
+      shell: bash

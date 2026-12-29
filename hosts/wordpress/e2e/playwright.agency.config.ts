@@ -21,5 +21,7 @@ export default defineConfig({
 		timeout: 300_000,
 		reuseExistingServer: !process.env.CI,
 		stdout: 'pipe',
+		// Lets it remove the site's files.
+		gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
 	},
 });

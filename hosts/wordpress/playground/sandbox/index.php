@@ -4,7 +4,8 @@
  * verifier boots (at /graft-sandbox/), never shipped with the plugin.
  *
  * Accepts POST JSON { op, ... } with the X-Graft-Sandbox header set to the
- * GRAFT_SANDBOX_TOKEN constant, and answers JSON. Operations:
+ * GRAFT_SANDBOX_TOKEN constant, and answers JSON. Without an op, it answers
+ * { ok: true }: the sandbox is ready. Operations:
  *
  * - model { model }: the content model to reproduce (see model.php); null for WordPress as it is.
  * - reset: delete all posts, terms and users but the admin.
@@ -23,7 +24,7 @@
  * - dump: the host half of the surface and its fingerprint.
  */
 
-require dirname( __DIR__ ) . '/wp-load.php';
+require getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-load.php';
 require_once ABSPATH . 'wp-admin/includes/user.php';
 
 // Verification fixtures never log in with passwords; keep bcrypt cost minimal in PHP-WASM.
@@ -48,7 +49,8 @@ if ( ! defined( 'GRAFT_SANDBOX_TOKEN' ) || ! is_string( $token ) || ! hash_equal
 }
 
 $request = json_decode( (string) file_get_contents( 'php://input' ), true );
-if ( ! is_array( $request ) ) {
+if ( ! is_array( $request ) || ! isset( $request['op'] ) ) {
+	// Whoever started the sandbox asks whether it is ready.
 	respond( array( 'ok' => true ) );
 }
 

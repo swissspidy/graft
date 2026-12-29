@@ -3,18 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createNativeSite, runNativeScript, useNativePhp } from './native.ts';
+import { DEFAULT_PHP, PLAYGROUND_CLI } from './playground-version.ts';
 
-export { playgroundVersion } from './playground-version.ts';
-
-/**
- * Playground CLI version the adapter is tested with. It is run through npx
- * on demand rather than installed, because it is large and only the surface
- * generator and sandbox need it.
- */
-export const PLAYGROUND_CLI = '@wp-playground/cli@3.1.60';
-
-/** PHP version used when none is given; matches Playground CLI's default. */
-export const DEFAULT_PHP = '8.3';
+export { DEFAULT_PHP, PLAYGROUND_CLI, playgroundVersion } from './playground-version.ts';
 
 export const paths = {
 	plugin: fileURLToPath(new URL('../../plugin', import.meta.url)),
@@ -35,9 +27,23 @@ export interface RunPhpOptions {
 
 /**
  * Boots WordPress in Playground with the Graft plugin mounted and active,
- * runs one PHP script and returns its standard output.
+ * runs one PHP script and returns its standard output. Tests may use native
+ * PHP instead (see native.ts).
  */
 export async function runPhp({ wp, php = DEFAULT_PHP, script, mounts = {} }: RunPhpOptions): Promise<string> {
+	if (await useNativePhp(wp, php)) {
+		const site = await createNativeSite({
+			wp,
+			cli: PLAYGROUND_CLI,
+			mounts: { [paths.plugin]: '/wordpress/wp-content/plugins/graft', [paths.playground]: '/graft-playground', ...mounts },
+			steps: [{ step: 'activatePlugin', pluginPath: 'graft/graft.php' }],
+		});
+		try {
+			return await runNativeScript(site, script);
+		} finally {
+			await site.remove();
+		}
+	}
 	// With a blueprint, Playground takes versions from the blueprint and
 	// ignores --php, so each run gets a copy with preferredVersions set.
 	const blueprint = JSON.parse(await readFile(join(paths.playground, 'blueprint.json'), 'utf8')) as object;
