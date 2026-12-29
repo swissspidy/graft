@@ -34,18 +34,10 @@ jobs:
         with:
           fetch-depth: 0 # latest commit touching the WordPress plugin, for its nightly version
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
         with:
-          node-version: 24
-          cache: pnpm
-      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
-        with:
-          php-version: '8.6'
-          extensions: curl, dom, mbstring, pdo_sqlite, sqlite3
-          coverage: none
-          tools: none
-      - run: pnpm install --frozen-lockfile
+          chromium: headless-shell
+          php: true
       - run: pnpm build
       - name: Verify the example builds against their criteria
         run: pnpm verify:examples --out "$RUNNER_TEMP/verifications"
@@ -211,8 +203,6 @@ jobs:
               console.log(`Firefox nightly XPI written (${version}, ${retained.length} retained)`);
             })().catch((err) => { console.error(err); process.exit(1); });
           ' "$gecko_id" "$ext_version" "$ext_version_name" "$sha" "$base_url" "$RETAIN_ARCHIVES" "https://github.com/${OWNER}/${REPOSITORY}"
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
       - name: The demo boots from its blueprint and shows the examples, or nothing is published
         run: pnpm test:demo
         env:
