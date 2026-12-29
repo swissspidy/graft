@@ -7,7 +7,7 @@
 	"surface": {
 		"host": "wordpress",
 		"hostVersion": "7.1.5",
-		"hash": "sha256:6780265ad8ea3a07f86793e901bd939761c084b57133444663aa8fb2247c2173"
+		"hash": "sha256:1dda5b454454fd8b395f9b868df9e2f56eab86d3c09e3b19f442a31d1e447cf6"
 	},
 	"mount": {
 		"slot": "dashboard.widget",
