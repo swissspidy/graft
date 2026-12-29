@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import { DEFAULT_PHP, PLAYGROUND_CLI } from './playground.ts';
+import { closeWelcomeGuide } from './welcome-guide.ts';
 
 /**
  * Builds the Playground demo, serves it locally, boots WordPress from its
@@ -82,7 +83,7 @@ try {
 			console.log(`✔ ${what}`);
 		} catch (error) {
 			failures.push(what);
-			console.log(`✖ ${what}: ${(error as Error).message.split('\n')[0]}`);
+			console.log(`✖ ${what}: ${(error as Error).message}`);
 			// What the page showed, for the CI artifact: a screenshot, and any open dialogs with their buttons.
 			await page.screenshot({ path: `test-results/demo-failure-${failures.length}.png` }).catch(() => {});
 			const dialogs = await page
@@ -124,8 +125,7 @@ try {
 	);
 	await page.screenshot({ path: 'test-results/demo-board.png', fullPage: true });
 	await check('the publish checklist shows in the block editor', async () => {
-		const guide = page.getByRole('dialog', { name: /welcome/i });
-		await page.addLocatorHandler(guide, () => guide.getByRole('button', { name: /close/i }).click());
+		await closeWelcomeGuide(page);
 		await page.goto(`http://127.0.0.1:${site}/wp-admin/edit.php`);
 		await page.locator('#the-list').getByRole('link', { name: 'Year in review (outline)', exact: true }).first().click();
 		const toggle = page.getByRole('button', { name: 'Publish checklist' });

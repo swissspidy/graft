@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
 import { login } from './login.ts';
+import { closeWelcomeGuide } from '../adapter/src/welcome-guide.ts';
 
 /**
  * The plugin serves the example specs' builds (A2UI surfaces, drawn by
@@ -206,8 +207,7 @@ test('subscribers get no review queue', async ({ page }) => {
 // Last, because it renames and publishes Draft B.
 test('the publish checklist in the block editor: no code, follows typing, saves, publishes', async ({ page }) => {
 	await login(page, 'editor');
-	const guide = page.getByRole('dialog', { name: /welcome/i });
-	await page.addLocatorHandler(guide, () => guide.getByRole('button', { name: /close/i }).click());
+	await closeWelcomeGuide(page);
 	await page.goto('/wp-admin/edit.php');
 	await page.locator('#the-list').getByRole('link', { name: 'Draft B', exact: true }).first().click();
 	const panel = page.locator('.graft-editor-panel');
