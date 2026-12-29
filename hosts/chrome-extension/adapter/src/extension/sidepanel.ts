@@ -73,10 +73,12 @@ let latestTabId: number | undefined;
 
 const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}:${info.incognito ? 'inc' : 'std'}`;
 
-function getOrCreateView(info: PanelInfo, tabId: number | undefined): CustomizationView {
+function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: CustomizationView; created: boolean } {
 	const id = viewKey(info);
 	let view = views.get(id);
+	let created = false;
 	if (!view) {
+		created = true;
 		view = new CustomizationView(
 			info.id,
 			info.title,
@@ -92,19 +94,21 @@ function getOrCreateView(info: PanelInfo, tabId: number | undefined): Customizat
 		);
 		views.set(id, view);
 	}
-	return view;
+	return { view, created };
 }
 
-function renderOtherSites(): void {
+function renderOtherSites(rerenderExisting = true): void {
 	if (!otherDetails.open) {
 		otherList.replaceChildren();
 		return;
 	}
 	const hosts: HTMLElement[] = [];
 	for (const info of latestOther) {
-		const view = getOrCreateView(info, latestTabId);
+		const { view, created } = getOrCreateView(info, latestTabId);
 		hosts.push(view.host);
-		void view.render();
+		if (created || rerenderExisting) {
+			void view.render();
+		}
 	}
 	reconcile(otherList, hosts);
 }
@@ -201,7 +205,6 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		card.append(el('p', 'offer-url', showFullUrl ? offer.url : offerPath(offer)));
 	}
 	if (offer.error) {
-		card.dataset.code = offer.error.code;
 		const msg = el('p', 'offer-status error', offer.error.message);
 		msg.dataset.code = offer.error.code;
 		card.append(msg);
@@ -284,7 +287,6 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		status.setAttribute('role', feedback.tone === 'error' ? 'alert' : 'status');
 		if (feedback.code) {
 			status.dataset.code = feedback.code;
-			card.dataset.code = feedback.code;
 		}
 		card.append(status);
 	}
@@ -402,6 +404,18 @@ async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Pr
 	await drawOffers();
 }
 
+let lastOffersRenderKey: string | undefined;
+
+function effectiveOfferFeedback(origin: string, offer: SiteOfferInfo): OfferFeedback | undefined {
+	const key = offerKey(origin, offer);
+	const feedback = offerFeedback.get(key);
+	if (feedback?.tone === 'ok' && feedback.installedStatus !== undefined && feedback.installedStatus !== offer.installed?.status) {
+		offerFeedback.delete(key);
+		return undefined;
+	}
+	return feedback;
+}
+
 /** Scans the active tab's declared `<link>` offers without fetching them or calling a model. */
 async function drawOffers(): Promise<void> {
 	const root = document.getElementById('offers');
@@ -415,6 +429,7 @@ async function drawOffers(): Promise<void> {
 		reply = await send<PanelOffersReply>({ type: 'panel-offers', ...(tabId !== undefined ? { tabId } : {}) });
 	} catch {
 		if (mine === scanning) {
+			lastOffersRenderKey = undefined;
 			root.hidden = true;
 			root.replaceChildren();
 		}
@@ -424,16 +439,31 @@ async function drawOffers(): Promise<void> {
 		return;
 	}
 	if (reply.policyDisabled) {
+		const key = 'policyDisabled';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = false;
 		root.replaceChildren(el('p', 'muted', 'Site-offered customizations are disabled by your organization’s policy.'));
 		return;
 	}
 	if (reply.safeMode || !reply.origin || reply.tabId === undefined) {
+		const key = 'hidden';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = true;
 		root.replaceChildren();
 		return;
 	}
 	if (reply.needsPermission) {
+		const key = JSON.stringify(['needsPermission', reply.origin]);
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = false;
 		root.replaceChildren(
 			el('p', 'muted', `To check ${reply.origin} for offered customizations, click the Graft toolbar button on that tab.`),
@@ -442,11 +472,15 @@ async function drawOffers(): Promise<void> {
 	}
 	if (reply.offers.length === 0) {
 		if (reply.error) {
+			const key = JSON.stringify(['error', reply.origin, reply.error]);
+			if (key === lastOffersRenderKey) {
+				return;
+			}
+			lastOffersRenderKey = key;
 			root.hidden = false;
 			const heading = el('h2', undefined, `Not available on ${reply.origin}`);
 			const list = el('ul', 'offer-list');
 			const card = el('li', 'offer-card');
-			card.dataset.code = reply.error.code;
 			const head = el('div', 'offer-head');
 			head.append(el('span', 'offer-title', reply.origin), el('span', 'pill error', 'Refused'));
 			const msg = el('p', 'offer-status error', reply.error.message);
@@ -457,10 +491,25 @@ async function drawOffers(): Promise<void> {
 			root.replaceChildren(heading, list);
 			return;
 		}
+		const key = 'empty';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = true;
 		root.replaceChildren();
 		return;
 	}
+	const renderKey = JSON.stringify({
+		tabId: reply.tabId,
+		origin: reply.origin,
+		offers: reply.offers,
+		feedback: reply.offers.map((offer) => effectiveOfferFeedback(reply.origin!, offer) ?? null),
+	});
+	if (renderKey === lastOffersRenderKey) {
+		return;
+	}
+	lastOffersRenderKey = renderKey;
 	root.hidden = false;
 	const heading = el('h2', undefined, `Offered by ${reply.origin}`);
 	const note = el('p', 'muted', 'Nothing runs until you review and approve it. Each one is limited to this site.');
@@ -493,7 +542,7 @@ async function drawOffers(): Promise<void> {
  * in the primary list; other-origin approved site offers stay inside a collapsed
  * lazy `<details id="other-sites">` that makes zero `panel-render` calls while closed.
  */
-async function draw(): Promise<void> {
+async function draw(rerenderExisting = true): Promise<void> {
 	const root = document.getElementById('panel')!;
 	const mine = ++drawing;
 	const tabId = pinnedTabId();
@@ -544,9 +593,11 @@ async function draw(): Promise<void> {
 	} else {
 		const primaryHosts: HTMLElement[] = [];
 		for (const info of primary) {
-			const view = getOrCreateView(info, tabId);
+			const { view, created } = getOrCreateView(info, tabId);
 			primaryHosts.push(view.host);
-			void view.render();
+			if (created || rerenderExisting) {
+				void view.render();
+			}
 		}
 		// In place: a view that stays is never detached, so a focused button in it keeps its focus.
 		reconcile(primaryContainer, primaryHosts);
@@ -556,7 +607,7 @@ async function draw(): Promise<void> {
 	if (other.length > 0) {
 		otherSummary.textContent = `Other sites (${other.length})`;
 		if (otherDetails.open) {
-			renderOtherSites();
+			renderOtherSites(rerenderExisting);
 		} else {
 			otherList.replaceChildren();
 		}
@@ -569,19 +620,36 @@ async function draw(): Promise<void> {
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined;
+let pendingOffers = false;
+let pendingRerender = false;
 let unloading = false;
-function refresh(): void {
+function scheduleRefresh(includeOffers: boolean, rerenderExisting = true): void {
 	if (unloading) {
 		return;
 	}
+	if (includeOffers) {
+		pendingOffers = true;
+	}
+	if (rerenderExisting) {
+		pendingRerender = true;
+	}
 	clearTimeout(timer);
 	timer = setTimeout(() => {
+		const shouldDrawOffers = pendingOffers;
+		const shouldRerender = pendingRerender;
+		pendingOffers = false;
+		pendingRerender = false;
 		if (unloading) {
 			return;
 		}
-		void draw();
-		void drawOffers();
+		void draw(shouldRerender);
+		if (shouldDrawOffers) {
+			void drawOffers();
+		}
 	}, 300);
+}
+function refresh(): void {
+	scheduleRefresh(true, true);
 }
 window.addEventListener('pagehide', () => {
 	unloading = true;
@@ -595,12 +663,12 @@ browser.storage.onChanged.addListener((changes, area) => {
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {
-		refresh();
+		scheduleRefresh(true, false);
 	}
 });
 browser.runtime.onMessage?.addListener((message: unknown) => {
 	if (!unloading && typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'panel-rescan') {
-		void draw();
+		void draw(true);
 		void drawOffers();
 	}
 });
@@ -611,8 +679,16 @@ browser.tabs.onUpdated.addListener((_id, change) => {
 		refresh();
 	}
 });
-browser.tabs.onActivated.addListener(refresh);
-browser.windows?.onFocusChanged?.addListener(refresh);
+browser.tabs.onActivated.addListener(() => {
+	if (pinnedTabId() === undefined) {
+		refresh();
+	}
+});
+browser.windows?.onFocusChanged?.addListener(() => {
+	if (pinnedTabId() === undefined) {
+		refresh();
+	}
+});
 browser.bookmarks?.onCreated?.addListener(refresh);
 browser.bookmarks?.onRemoved?.addListener(refresh);
 browser.bookmarks?.onChanged?.addListener(refresh);

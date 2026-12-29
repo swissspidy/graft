@@ -1950,8 +1950,18 @@ function panelContext(surface: Surface, installed: Installed, tabCtx?: TabContex
 	};
 }
 
+function selectStored(map: Record<string, Installed>, targetId: string | undefined): Installed[] {
+	if (targetId === undefined) {
+		return Object.values(map);
+	}
+	if (Object.hasOwn(map, targetId) && map[targetId]!.id === targetId) {
+		return [map[targetId]!];
+	}
+	return Object.values(map).filter((item) => item.id === targetId);
+}
+
 /** The customizations served in the side panel, filtered by incognito context and enterprise policy. */
-async function panelMounts(incognito = false): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
+async function panelMounts(incognito = false, targetId?: string): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
 	const surface = await browserSurface();
 	if (!surface) {
 		return undefined;
@@ -1961,10 +1971,10 @@ async function panelMounts(incognito = false): Promise<{ surface: Surface; mount
 	if (policy.safeMode || (await read('safeMode', false))) {
 		return { surface, mounts };
 	}
-	const localList = Object.values(await localStored());
-	const localPreviews = await activePreviews(Date.now(), false);
-	const incognitoList = incognito ? Object.values(await incognitoStored()) : [];
-	const incognitoPreviews = incognito ? await activePreviews(Date.now(), true) : new Map<string, Preview>();
+	const localList = selectStored(await localStored(), targetId);
+	const localPreviews = localList.length > 0 ? await activePreviews(Date.now(), false) : new Map<string, Preview>();
+	const incognitoList = incognito ? selectStored(await incognitoStored(), targetId) : [];
+	const incognitoPreviews = incognito && incognitoList.length > 0 ? await activePreviews(Date.now(), true) : new Map<string, Preview>();
 
 	const candidates: Array<{ installed: Installed; previews: Map<string, Preview> }> = [];
 	for (const installed of localList) {
@@ -3607,7 +3617,7 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 		...(cookieStoreId ? { cookieStoreId } : {}),
 		...(typeof tab?.windowId === 'number' ? { windowId: tab.windowId } : {}),
 	};
-	const found = await panelMounts(activeIncognito);
+	const found = type === 'panel-mounts' ? await panelMounts(activeIncognito) : typeof id === 'string' ? await panelMounts(activeIncognito, id) : undefined;
 	if (type === 'panel-mounts') {
 		const mounts = (found?.mounts ?? []).map((m): PanelInfo => {
 			const origin = siteOriginOf(m.installed);

@@ -820,14 +820,27 @@ function drawSiteSurfaces(loaded: ListedSiteSurface[] | Error): void {
 	root.replaceChildren(section);
 }
 
+let lastCustomizationsRenderKey: string | undefined;
+
 function drawCustomizations(loaded: Listed[] | Error): void {
 	const root = document.getElementById('customizations')!;
 	if (loaded instanceof Error) {
+		lastCustomizationsRenderKey = undefined;
 		root.replaceChildren(el('p', `Could not load the customizations: ${loaded.message}`, 'error'));
 		root.firstElementChild!.setAttribute('role', 'alert');
 		return;
 	}
 	const list = loaded;
+	const renderKey = JSON.stringify({
+		list,
+		rebuild: [...openRebuildChoiceKeys].sort(),
+		feedback: [...updateCheckFeedback.entries()],
+		persist: [...loopbackPersistChoices.entries()],
+	});
+	if (renderKey === lastCustomizationsRenderKey) {
+		return;
+	}
+	lastCustomizationsRenderKey = renderKey;
 	root.replaceChildren();
 	if (list.length === 0) {
 		root.append(el('p', 'No customizations.'));
@@ -1382,7 +1395,8 @@ function drawActivity(loaded: ActivityReply | Error): void {
 					: entry.source.kind === 'undo'
 						? 'undone by you'
 						: 'by you';
-		const outcome = entry.outcome === 'ok' ? '' : entry.outcome === 'refused' ? ` Refused: ${entry.error ?? entry.code}` : ` Failed: ${entry.error ?? entry.code}`;
+		const detail = entry.error && entry.code && !entry.error.includes(entry.code) ? `${entry.error} (${entry.code})` : (entry.error ?? entry.code);
+		const outcome = entry.outcome === 'ok' ? '' : entry.outcome === 'refused' ? ` Refused: ${detail}` : ` Failed: ${detail}`;
 		const siteNote =
 			(entry.customization.startsWith('site:') || entry.customization.startsWith('app:')) && entry.origin ? ` On ${entry.origin}.` : '';
 		const text = el('span', `${time(entry.at)}, ${entry.title}, ${who}: ${entry.text}.${siteNote}${outcome}`);
@@ -1552,6 +1566,8 @@ function setupAuthoring(): void {
 	let currentConfig: AuthoringConfig = { provider: 'gemini', model: DEFAULT_MODELS.gemini, apiKey: '' };
 	let loadedModelsKey: string | null = null;
 	let configLoaded = false;
+	let configSaved = false;
+	const dirty = { provider: false, model: false, apiKey: false, baseUrl: false };
 	let modelLoadToken = 0;
 	const currentBaseUrl = (): string | undefined => baseUrlInput.value.trim() || undefined;
 
@@ -1614,8 +1630,15 @@ function setupAuthoring(): void {
 		providerBadge.className = hasKey ? 'pill ok' : 'pill warn';
 		providerBadge.textContent = hasKey ? `${providerSelect.value} · configured` : 'API key needed for AI drafting';
 	};
-	keyInput.addEventListener('input', refreshProviderBadge);
+	keyInput.addEventListener('input', () => {
+		dirty.apiKey = true;
+		refreshProviderBadge();
+	});
+	modelInput.addEventListener('input', () => {
+		dirty.model = true;
+	});
 	baseUrlInput.addEventListener('input', () => {
+		dirty.baseUrl = true;
 		modelLoadToken++;
 		loadModelsBtn.disabled = false;
 		loadedModelsKey = null;
@@ -1623,12 +1646,14 @@ function setupAuthoring(): void {
 
 	providerSelect.addEventListener('change', () => {
 		const p = providerSelect.value as AuthoringProvider;
+		dirty.provider = true;
 		modelLoadToken++;
 		loadModelsBtn.disabled = false;
 		configStatus.textContent = '';
 		modelInput.placeholder = DEFAULT_MODELS[p];
 		if (!modelInput.value || Object.values(DEFAULT_MODELS).includes(modelInput.value)) {
 			modelInput.value = DEFAULT_MODELS[p];
+			dirty.model = true;
 		}
 		if (!loadedModelsKey?.startsWith(`${p}|`)) {
 			loadedModelsKey = null;
@@ -1648,6 +1673,11 @@ function setupAuthoring(): void {
 	loadModelsBtn.addEventListener('click', () => void loadModels(false));
 
 	saveConfigBtn.addEventListener('click', async () => {
+		configSaved = true;
+		dirty.provider = true;
+		dirty.model = true;
+		dirty.apiKey = true;
+		dirty.baseUrl = true;
 		try {
 			currentConfig = await send({
 				type: 'save-authoring-config',
@@ -1673,6 +1703,8 @@ function setupAuthoring(): void {
 	});
 
 	clearKeyBtn.addEventListener('click', async () => {
+		configSaved = true;
+		dirty.apiKey = true;
 		keyInput.value = '';
 		currentConfig = await send({ type: 'save-authoring-config', config: { apiKey: '' } });
 		configStatus.textContent = 'API key cleared.';
@@ -1683,17 +1715,27 @@ function setupAuthoring(): void {
 	providerRow.append(providerSelect, modelInput, modelList, keyInput, baseUrlInput, loadModelsBtn, saveConfigBtn, clearKeyBtn, configStatus);
 	settings.append(providerRow);
 
-	// Load saved provider config.
+	// Load saved provider config without clobbering fields already edited or saved by the user.
 	void send({ type: 'authoring-config' })
 		.then((loaded) => {
-			currentConfig = loaded;
-			providerSelect.value = loaded.provider;
-			modelInput.value = loaded.model;
-			keyInput.value = loaded.apiKey;
-			baseUrlInput.value = loaded.baseUrl ?? '';
+			if (!configSaved) {
+				currentConfig = loaded;
+			}
+			if (!dirty.provider) {
+				providerSelect.value = loaded.provider;
+			}
+			if (!dirty.model) {
+				modelInput.value = loaded.model;
+			}
+			if (!dirty.apiKey) {
+				keyInput.value = loaded.apiKey;
+			}
+			if (!dirty.baseUrl) {
+				baseUrlInput.value = loaded.baseUrl ?? '';
+			}
 			configLoaded = true;
 			refreshProviderBadge();
-			if (settings.open && loaded.apiKey.trim()) {
+			if (settings.open && (keyInput.value || currentConfig.apiKey).trim()) {
 				void loadModels(true);
 			}
 		})

@@ -426,6 +426,7 @@ const APP_JS = `(() => {
 				ok: false,
 				probe: 'raw-url-probe',
 				rawUrlFound,
+				status: rawUrlFound ? 'leaked' : 'blocked — raw URL not present (excluded)',
 				undeclaredMethodRefusal: undeclaredRefusal,
 			});
 		} catch (err) {
