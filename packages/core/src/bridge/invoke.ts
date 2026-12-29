@@ -241,6 +241,7 @@ const strippedCombinatorCache: Record<'anyOf' | 'oneOf', WeakMap<object, Record<
 	anyOf: new WeakMap(),
 	oneOf: new WeakMap(),
 };
+const failedSchemaCache = new WeakSet<object>();
 
 function stripSchemaKey(
 	schema: Record<string, unknown>,
@@ -301,8 +302,21 @@ function flattenAllOfSchemas(
 }
 
 function safeValidateSchema(schema: JsonSchema, value: unknown): boolean {
+	const isObj = typeof schema === 'object' && schema !== null;
+	if (isObj && failedSchemaCache.has(schema)) {
+		return false;
+	}
+	let validate: ReturnType<typeof compileSchema>;
 	try {
-		return compileSchema(schema)(value);
+		validate = compileSchema(schema);
+	} catch {
+		if (isObj) {
+			failedSchemaCache.add(schema);
+		}
+		return false;
+	}
+	try {
+		return validate(value);
 	} catch {
 		return false;
 	}

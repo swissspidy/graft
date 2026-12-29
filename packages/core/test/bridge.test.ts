@@ -7,6 +7,7 @@ import {
 	bridgeCompiler,
 	bridgeFormat,
 	BridgeInvokeError,
+	compileSchema,
 	compileSpec,
 	containsUnsafeKey,
 	createBridgeFormat,
@@ -2845,5 +2846,133 @@ permissions:
 			nested: { y: 'hello', w: 'world' },
 		});
 		expect(projectToSchema(nestedMultiAnyOfUneval, { nested: { x: 'only-x', secret: 'leak' } })).toEqual({ nested: {} });
+	});
+
+	it('negative-caches failed compileSchema calls in safeValidateSchema for colliding and invalid $id schemas', async () => {
+		const surface: Surface = { ...testSurfaceBase, hash: await hashSurface(testSurfaceBase) };
+		const { build } = await makeValidBridgeBuild(surface);
+		const largeExamples = [Array.from({ length: 10_000 }, (_, i) => ({ a: i, b: 'x' }))];
+		const items500 = Array.from({ length: 500 }, () => ({ k: 'v1', secret: 'drop' }));
+		const expected500 = Array.from({ length: 500 }, () => ({ k: 'v1' }));
+		const empty500 = Array.from({ length: 500 }, () => ({}));
+		const zeros500 = Array.from({ length: 500 }, () => 0);
+
+		const makeCollidingOutput = () => ({
+			type: 'array',
+			items: {
+				anyOf: [
+					{
+						$id: 'https://example.com/a/b',
+						$defs: {
+							a: { $id: 'c' },
+							b: { $id: 'https://github.com/c' },
+						},
+						examples: largeExamples,
+					},
+					{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] },
+				],
+			},
+		});
+
+		const invokeOutput = makeCollidingOutput();
+		expect(() => compileSchema(invokeOutput)).not.toThrow();
+		expect(() => compileSchema(invokeOutput.items.anyOf[0]!)).toThrow(/Duplicate schema URI/);
+
+		build.ui.methods.idCollisionPerf = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: invokeOutput,
+			calls: [],
+			return: { $map: [zeros500, { k: 'v1', secret: 'drop' }] },
+		};
+
+		const tInvokeCold = performance.now();
+		expect(
+			await bridgeFormat.invoke!(build, 'idCollisionPerf', {}, { call: async () => null, surface, userActivated: false }),
+		).toEqual(expected500);
+		expect(performance.now() - tInvokeCold).toBeLessThan(1500);
+
+		const tInvokeWarm = performance.now();
+		expect(
+			await bridgeFormat.invoke!(build, 'idCollisionPerf', {}, { call: async () => null, surface, userActivated: false }),
+		).toEqual(expected500);
+		expect(performance.now() - tInvokeWarm).toBeLessThan(1500);
+
+		const directOutput = makeCollidingOutput();
+		const tDirectCold = performance.now();
+		expect(projectToSchema(directOutput, items500)).toEqual(expected500);
+		expect(performance.now() - tDirectCold).toBeLessThan(1500);
+
+		const tDirectWarm = performance.now();
+		expect(projectToSchema(directOutput, items500)).toEqual(expected500);
+		expect(performance.now() - tDirectWarm).toBeLessThan(1500);
+
+		// allOf-wrapped variant where the colliding $id sits on ownerSchema (memoized stripped clone)
+		const allOfOwnerColliding = {
+			type: 'array',
+			items: {
+				allOf: [{ type: 'object' }],
+				$id: 'https://example.com/a/b',
+				$defs: {
+					a: { $id: 'c' },
+					b: { $id: 'https://github.com/c' },
+				},
+				anyOf: [{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] }],
+				examples: largeExamples,
+			},
+		};
+		expect(() => compileSchema(allOfOwnerColliding)).not.toThrow();
+		expect(() => compileSchema(allOfOwnerColliding.items)).toThrow(/Duplicate schema URI/);
+		const tAllOfCold = performance.now();
+		expect(projectToSchema(allOfOwnerColliding, items500)).toEqual(empty500);
+		expect(performance.now() - tAllOfCold).toBeLessThan(1500);
+
+		build.ui.methods.idCollisionAllOfOwner = {
+			input: { type: 'object', properties: {}, additionalProperties: false },
+			output: allOfOwnerColliding,
+			calls: [],
+			return: { $map: [zeros500, { k: 'v1', secret: 'drop' }] },
+		};
+		const tAllOfInvoke = performance.now();
+		await expect(
+			bridgeFormat.invoke!(build, 'idCollisionAllOfOwner', {}, { call: async () => null, surface, userActivated: false }),
+		).rejects.toMatchObject({ code: 'graft_invalid_output' });
+		expect(performance.now() - tAllOfInvoke).toBeLessThan(1500);
+
+		// Unvalidated schemas with malformed or duplicate $id in direct projectToSchema
+		const invalidIdOutput = {
+			type: 'array',
+			items: {
+				anyOf: [
+					{ $defs: { a: { $id: 'http://[::1' } }, examples: largeExamples },
+					{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] },
+				],
+			},
+		};
+		expect(() => compileSchema(invalidIdOutput.items)).toThrow();
+		expect(() => compileSchema(invalidIdOutput.items.anyOf[0]!)).toThrow();
+		const tInvalidId = performance.now();
+		expect(projectToSchema(invalidIdOutput, items500)).toEqual(empty500);
+		expect(performance.now() - tInvalidId).toBeLessThan(1500);
+
+		const duplicateIdOutput = {
+			type: 'array',
+			items: {
+				anyOf: [
+					{
+						$defs: {
+							a: { $id: 'https://example.com/dup' },
+							b: { $id: 'https://example.com/dup' },
+						},
+						examples: largeExamples,
+					},
+					{ type: 'object', properties: { k: { const: 'v1' } }, required: ['k'] },
+				],
+			},
+		};
+		expect(() => compileSchema(duplicateIdOutput.items)).toThrow(/Duplicate schema URI/);
+		expect(() => compileSchema(duplicateIdOutput.items.anyOf[0]!)).toThrow(/Duplicate schema URI/);
+		const tDupId = performance.now();
+		expect(projectToSchema(duplicateIdOutput, items500)).toEqual(empty500);
+		expect(performance.now() - tDupId).toBeLessThan(1500);
 	});
 });
