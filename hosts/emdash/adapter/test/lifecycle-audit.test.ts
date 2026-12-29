@@ -25,7 +25,7 @@ import {
 
 // Tests run from the repository root.
 const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, 'utf8');
-const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.7.json')) as Surface;
+const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.8.json')) as Surface;
 const publishQueueSource = read('examples/emdash/specs/publish-queue.md');
 const publishQueueBuild = JSON.parse(read('examples/emdash/builds/publish-queue.json')) as Build;
 

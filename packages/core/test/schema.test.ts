@@ -10,7 +10,7 @@ const read = (path: string) => readFileSync(join(root, path), 'utf8');
 
 const hosts = [
 	{ surface: 'hosts/wordpress/plugin/surfaces/7.1.json', examples: ['review-queue', 'quick-approve', 'waiting-posts'], dir: 'examples', format: wordpressA2UIFormat },
-	{ surface: 'hosts/emdash/adapter/surfaces/1.7.json', examples: ['publish-queue', 'go-live', 'drafts-glance'], dir: 'examples/emdash', format: emdashA2UIFormat },
+	{ surface: 'hosts/emdash/adapter/surfaces/1.8.json', examples: ['publish-queue', 'go-live', 'drafts-glance'], dir: 'examples/emdash', format: emdashA2UIFormat },
 ];
 
 type Mutation = [string, (build: Build) => void];
@@ -86,7 +86,7 @@ describe('JSON Schema validation', () => {
 	});
 
 	it('leaves the schemas it is given untouched', async () => {
-		const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.7.json')) as Surface;
+		const surface = JSON.parse(read('hosts/emdash/adapter/surfaces/1.8.json')) as Surface;
 		const before = JSON.stringify(surface);
 		await validateBuild(JSON.parse(read('examples/emdash/builds/go-live.json')) as Build, surface, { format: emdashA2UIFormat });
 		expect(JSON.stringify(surface)).toBe(before);

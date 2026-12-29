@@ -268,7 +268,7 @@ pnpm graft build examples/builds/review-queue.json \
 pnpm graft check examples/specs examples/builds --surface hosts/wordpress/plugin/surfaces/7.1.json
 pnpm check:builds   # fast integrity check across every example and canary build on every host
 pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/*.json
-pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.7.json --spec examples/emdash/specs examples/emdash/builds/*.json
+pnpm graft verify --surface hosts/emdash/adapter/surfaces/1.8.json --spec examples/emdash/specs examples/emdash/builds/*.json
 pnpm graft bundle --spec examples/agency/specs/upcoming-events.md --surface examples/agency/surface.json \
   --out upcoming-events.bundle.json examples/agency/builds/upcoming-events.json
 

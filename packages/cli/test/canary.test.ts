@@ -20,7 +20,7 @@ vi.mock('../src/hosts.ts', async (importOriginal) => {
 const { canaryCommand } = await import('../src/canary.ts');
 const root = join(import.meta.dirname, '../../..');
 const wpSurface = join(root, 'hosts/wordpress/plugin/surfaces/7.1.json');
-const emdashSurface = join(root, 'hosts/emdash/adapter/surfaces/1.7.json');
+const emdashSurface = join(root, 'hosts/emdash/adapter/surfaces/1.8.json');
 
 describe('graft canary', () => {
 	afterEach(() => {

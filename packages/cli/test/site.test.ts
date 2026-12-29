@@ -31,7 +31,7 @@ const wpSurface = JSON.parse(readFileSync(join(root, 'hosts/wordpress/plugin/sur
 const wpSpecSource = readFileSync(join(root, 'examples/specs/review-queue.md'), 'utf8');
 const wpBuild = JSON.parse(readFileSync(join(root, 'examples/builds/review-queue.json'), 'utf8')) as Build;
 
-const emdashSurface = JSON.parse(readFileSync(join(root, 'hosts/emdash/adapter/surfaces/1.7.json'), 'utf8')) as Surface;
+const emdashSurface = JSON.parse(readFileSync(join(root, 'hosts/emdash/adapter/surfaces/1.8.json'), 'utf8')) as Surface;
 const emdashSpecFile = join(root, 'examples/emdash/specs/publish-queue.md');
 const emdashBuildFile = join(root, 'examples/emdash/builds/publish-queue.json');
 const emdashSpecSource = readFileSync(emdashSpecFile, 'utf8');
