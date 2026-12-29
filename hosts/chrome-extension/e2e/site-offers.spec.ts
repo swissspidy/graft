@@ -246,9 +246,9 @@ test('refuses missing integrity, cross-origin, SRI mismatch, unsupported scope, 
 		const card = (title: string) => offers.locator('.offer-card', { hasText: title });
 
 		// Refused before fetching anything.
-		await expect(card('Missing integrity')).toHaveAttribute('data-code', 'offer-missing-integrity');
+		await expect(card('Missing integrity').locator('[data-code="offer-missing-integrity"]')).toBeVisible();
 		await expect(card('Missing integrity').getByRole('button')).toHaveCount(0);
-		await expect(card('Cross-origin spec')).toHaveAttribute('data-code', 'offer-cross-origin');
+		await expect(card('Cross-origin spec').locator('[data-code="offer-cross-origin"]')).toBeVisible();
 		await expect(card('Cross-origin spec').getByRole('button')).toHaveCount(0);
 
 		// Refused on click (fetch / SRI / spec validation / local sandbox re-verification).

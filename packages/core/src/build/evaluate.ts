@@ -33,6 +33,8 @@ export const MAX_EVAL_ARRAY_LENGTH = 500;
 /** Maximum total recursive evaluation steps and loop iterations per top-level evaluation or invocation. */
 export const MAX_EVAL_STEPS = 10_000;
 
+const MAX_EVAL_DEPTH = 64;
+
 /** Shared mutable step counter threaded through recursive `evaluate()` calls. */
 export interface EvalBudget {
 	steps: number;
@@ -338,19 +340,23 @@ function readPath(root: unknown, path: string, budget: EvalBudget): unknown {
 export function evaluate(value: Value | undefined, ctx: EvalContext): unknown {
 	const budget: EvalBudget = ctx.budget ?? { steps: 0, limit: MAX_EVAL_STEPS };
 	const scopedCtx: EvalContext = ctx.budget ? ctx : { ...ctx, budget };
-	return evaluateInternal(value, scopedCtx, budget);
+	return evaluateInternal(value, scopedCtx, budget, 0);
 }
 
-function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: EvalBudget): unknown {
+function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: EvalBudget, depth: number): unknown {
+	if (depth > MAX_EVAL_DEPTH) {
+		throw new RangeError(`Expression evaluation exceeded the maximum depth of ${MAX_EVAL_DEPTH}.`);
+	}
 	chargeEvalSteps(budget);
 	if (value === null || value === undefined || typeof value !== 'object') {
 		return value;
 	}
+	const nextDepth = depth + 1;
 	if (Array.isArray(value)) {
 		if (value.length > budget.limit - budget.steps) {
 			chargeEvalSteps(budget, value.length);
 		}
-		return value.map((item) => evaluateInternal(item, ctx, budget));
+		return value.map((item) => evaluateInternal(item, ctx, budget, nextDepth));
 	}
 	const objKeys = Object.keys(value);
 	if (!objKeys.some((key) => key.startsWith('$'))) {
@@ -360,7 +366,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		const result: Record<string, unknown> = {};
 		for (const key of objKeys) {
 			if (!UNSAFE_KEYS.has(key)) {
-				result[key] = evaluateInternal((value as Record<string, Value>)[key], ctx, budget);
+				result[key] = evaluateInternal((value as Record<string, Value>)[key], ctx, budget, nextDepth);
 			}
 		}
 		return result;
@@ -384,23 +390,23 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		return readPath(ctx.item, value.$item, budget);
 	}
 	if (isCan(value)) {
-		return ctx.can(value.$can, value.on === undefined ? undefined : evaluateInternal(value.on, ctx, budget));
+		return ctx.can(value.$can, value.on === undefined ? undefined : evaluateInternal(value.on, ctx, budget, nextDepth));
 	}
 	if (isEq(value)) {
-		const [a, b] = value.$eq.map((item) => evaluateInternal(item, ctx, budget));
+		const [a, b] = value.$eq.map((item) => evaluateInternal(item, ctx, budget, nextDepth));
 		return equalJsonValues(a ?? null, b ?? null, budget);
 	}
 	const op = compareOp(value);
 	if (op) {
-		const [a, b] = (value as unknown as Record<string, Value[]>)[op]!.map((item) => evaluateInternal(item, ctx, budget));
+		const [a, b] = (value as unknown as Record<string, Value[]>)[op]!.map((item) => evaluateInternal(item, ctx, budget, nextDepth));
 		return compare(op, a, b, budget);
 	}
 	if (isIf(value)) {
 		const [condition, then, otherwise] = value.$if;
-		return evaluateInternal(evaluateInternal(condition, ctx, budget) === true ? then : otherwise, ctx, budget);
+		return evaluateInternal(evaluateInternal(condition, ctx, budget, nextDepth) === true ? then : otherwise, ctx, budget, nextDepth);
 	}
 	if (isDaysSince(value)) {
-		const date = evaluateInternal(value.$daysSince, ctx, budget);
+		const date = evaluateInternal(value.$daysSince, ctx, budget, nextDepth);
 		if (typeof date === 'string' && date.length > 64) {
 			chargeEvalSteps(budget, Math.floor(date.length / 64));
 		}
@@ -408,20 +414,20 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		return Number.isNaN(time) ? null : Math.floor(((ctx.now ?? Date.now()) - time) / DAY);
 	}
 	if (isAnd(value)) {
-		return value.$and.every((item) => evaluateInternal(item, ctx, budget) === true);
+		return value.$and.every((item) => evaluateInternal(item, ctx, budget, nextDepth) === true);
 	}
 	if (isOr(value)) {
-		return value.$or.some((item) => evaluateInternal(item, ctx, budget) === true);
+		return value.$or.some((item) => evaluateInternal(item, ctx, budget, nextDepth) === true);
 	}
 	if (isNot(value)) {
-		return evaluateInternal(value.$not, ctx, budget) !== true;
+		return evaluateInternal(value.$not, ctx, budget, nextDepth) !== true;
 	}
 	if (isPick(value)) {
 		const [targetExpr, keys] = value.$pick;
 		if (keys.length > budget.limit - budget.steps) {
 			chargeEvalSteps(budget, keys.length);
 		}
-		const target = evaluateInternal(targetExpr, ctx, budget);
+		const target = evaluateInternal(targetExpr, ctx, budget, nextDepth);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$pick');
 			chargeEvalSteps(budget, target.length);
@@ -447,7 +453,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	if (isOmit(value)) {
 		const [targetExpr, keys] = value.$omit;
 		chargeEvalSteps(budget, keys.length);
-		const target = evaluateInternal(targetExpr, ctx, budget);
+		const target = evaluateInternal(targetExpr, ctx, budget, nextDepth);
 		if (Array.isArray(target)) {
 			assertBoundedArray(target, '$omit');
 			chargeEvalSteps(budget, target.length);
@@ -470,7 +476,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isFilter(value)) {
 		const [listExpr, predExpr] = value.$filter;
-		const list = evaluateInternal(listExpr, ctx, budget);
+		const list = evaluateInternal(listExpr, ctx, budget, nextDepth);
 		if (!Array.isArray(list)) {
 			return [];
 		}
@@ -478,7 +484,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		const out: unknown[] = [];
 		for (const item of list) {
 			chargeEvalSteps(budget);
-			if (evaluateInternal(predExpr, { ...ctx, item, budget }, budget) === true) {
+			if (evaluateInternal(predExpr, { ...ctx, item, budget }, budget, nextDepth) === true) {
 				out.push(item);
 			}
 		}
@@ -486,7 +492,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isMap(value)) {
 		const [listExpr, tplExpr] = value.$map;
-		const list = evaluateInternal(listExpr, ctx, budget);
+		const list = evaluateInternal(listExpr, ctx, budget, nextDepth);
 		if (!Array.isArray(list)) {
 			return [];
 		}
@@ -494,12 +500,12 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 		const out: unknown[] = [];
 		for (const item of list) {
 			chargeEvalSteps(budget);
-			out.push(evaluateInternal(tplExpr, { ...ctx, item, budget }, budget));
+			out.push(evaluateInternal(tplExpr, { ...ctx, item, budget }, budget, nextDepth));
 		}
 		return out;
 	}
 	if (isCount(value)) {
-		const list = evaluateInternal(value.$count, ctx, budget);
+		const list = evaluateInternal(value.$count, ctx, budget, nextDepth);
 		if (!Array.isArray(list)) {
 			return 0;
 		}
@@ -521,7 +527,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 				return null;
 			}
 		}
-		const n = evaluateInternal(expr, ctx, budget);
+		const n = evaluateInternal(expr, ctx, budget, nextDepth);
 		if (typeof n !== 'number' || !Number.isFinite(n)) {
 			return null;
 		}
@@ -534,7 +540,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isClamp(value)) {
 		const [expr, min, max] = value.$clamp;
-		const n = evaluateInternal(expr, ctx, budget);
+		const n = evaluateInternal(expr, ctx, budget, nextDepth);
 		if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isFinite(min) || !Number.isFinite(max) || min > max) {
 			return null;
 		}
@@ -542,7 +548,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isTruncate(value)) {
 		const [expr, max] = value.$truncate;
-		const text = evaluateInternal(expr, ctx, budget);
+		const text = evaluateInternal(expr, ctx, budget, nextDepth);
 		if (typeof text !== 'string' || !Number.isFinite(max) || max < 0) {
 			return null;
 		}
@@ -564,7 +570,7 @@ function evaluateInternal(value: Value | undefined, ctx: EvalContext, budget: Ev
 	}
 	if (isCoalesce(value)) {
 		for (const candidate of value.$coalesce) {
-			const resolved = evaluateInternal(candidate, ctx, budget);
+			const resolved = evaluateInternal(candidate, ctx, budget, nextDepth);
 			if (resolved !== null && resolved !== undefined) {
 				return resolved;
 			}

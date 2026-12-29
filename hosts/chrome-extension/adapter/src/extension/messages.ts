@@ -283,6 +283,8 @@ export interface RenderReply {
 	view: ViewNode[];
 	state: Record<string, unknown>;
 	notice?: { tone: 'success' | 'error'; text: string };
+	/** Content hash of the verified build that produced this reply, when known. */
+	buildHash?: string;
 }
 
 /** A trigger as the options page lists it. */

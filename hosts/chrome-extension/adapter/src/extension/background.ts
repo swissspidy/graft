@@ -411,6 +411,9 @@ if (hasManagedOnChanged) {
 			managedPolicyInFlight = undefined;
 			const policyRestricted =
 				changes?.safeMode?.newValue === true || changes?.disableSiteOffers?.newValue === true;
+			if (policyRestricted) {
+				clearAllEnvSessionsInMemory();
+			}
 			void Promise.resolve()
 				.then(() => syncDynamicContentScripts())
 				.catch(() => {});
@@ -1950,8 +1953,18 @@ function panelContext(surface: Surface, installed: Installed, tabCtx?: TabContex
 	};
 }
 
+function selectStored(map: Record<string, Installed>, targetId: string | undefined): Installed[] {
+	if (targetId === undefined) {
+		return Object.values(map);
+	}
+	if (Object.hasOwn(map, targetId) && map[targetId]!.id === targetId) {
+		return [map[targetId]!];
+	}
+	return Object.values(map).filter((item) => item.id === targetId);
+}
+
 /** The customizations served in the side panel, filtered by incognito context and enterprise policy. */
-async function panelMounts(incognito = false): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
+async function panelMounts(incognito = false, targetId?: string): Promise<{ surface: Surface; mounts: Mount[] } | undefined> {
 	const surface = await browserSurface();
 	if (!surface) {
 		return undefined;
@@ -1961,10 +1974,10 @@ async function panelMounts(incognito = false): Promise<{ surface: Surface; mount
 	if (policy.safeMode || (await read('safeMode', false))) {
 		return { surface, mounts };
 	}
-	const localList = Object.values(await localStored());
-	const localPreviews = await activePreviews(Date.now(), false);
-	const incognitoList = incognito ? Object.values(await incognitoStored()) : [];
-	const incognitoPreviews = incognito ? await activePreviews(Date.now(), true) : new Map<string, Preview>();
+	const localList = selectStored(await localStored(), targetId);
+	const localPreviews = localList.length > 0 ? await activePreviews(Date.now(), false) : new Map<string, Preview>();
+	const incognitoList = incognito ? selectStored(await incognitoStored(), targetId) : [];
+	const incognitoPreviews = incognito && incognitoList.length > 0 ? await activePreviews(Date.now(), true) : new Map<string, Preview>();
 
 	const candidates: Array<{ installed: Installed; previews: Map<string, Preview> }> = [];
 	for (const installed of localList) {
@@ -2317,7 +2330,7 @@ async function deleteEnvSessionById(sessionId: string): Promise<void> {
 	await deleteEnvSessions((session) => session.sessionId === sessionId);
 }
 
-async function clearAllEnvSessions(): Promise<void> {
+function clearAllEnvSessionsInMemory(): void {
 	envStateGeneration += 1;
 	envAcquisitionGeneration += 1;
 	envStateHydrating = false;
@@ -2330,6 +2343,10 @@ async function clearAllEnvSessions(): Promise<void> {
 		}
 	}
 	envSessionControllers.clear();
+}
+
+async function clearAllEnvSessions(): Promise<void> {
+	clearAllEnvSessionsInMemory();
 	await sessionQueue.exclusive(async (peek) => {
 		const current = await peek<Record<string, unknown> | undefined>(ENV_SESSIONS_STORAGE_KEY, undefined);
 		if (
@@ -3271,10 +3288,51 @@ async function envCall(
 					'QuotaExceededError',
 				);
 			}
+			let released = false;
+			const releaseOnce = () => {
+				if (!released) {
+					released = true;
+					envGuardTracker.releaseConcurrency(concurrencyKey);
+				}
+			};
+			let deferredRelease = false;
+			let offscreenSettled = false;
 			try {
-				result = await runFenceOperation({ op: 'call', method: rawMethod, input: normalizedInput }, session.ceilings);
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				if (!(await isAuthorizedBeforeDispatch())) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				result = await runFenceOperation(
+					{ op: 'call', method: rawMethod, input: normalizedInput },
+					session.ceilings,
+					callController.signal,
+					{
+						onOffscreenPending: (settled) => {
+							deferredRelease = true;
+							void settled.then(() => {
+								offscreenSettled = true;
+								releaseOnce();
+							});
+						},
+					},
+				);
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+			} catch (error) {
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				throw error;
 			} finally {
-				envGuardTracker.releaseConcurrency(concurrencyKey);
+				if (!deferredRelease || offscreenSettled || !callController.signal.aborted) {
+					releaseOnce();
+				}
 			}
 		} else if (session.id === 'browser') {
 			const concurrencyKey = 'env:browser';
@@ -3307,6 +3365,9 @@ async function envCall(
 						// Use .then(releaseOnce, releaseOnce) — NOT .finally() — so a post-timeout
 						// rejection never creates an unhandled rejection, while retaining the slot
 						// until the underlying bridge call settles.
+						// Intentionally do not hold the global env:browser slot past bridgeCall timeout:
+						// gateway.ts keeps the per-customization capability slot held until settlement,
+						// avoiding permanent cross-origin DoS from hung non-abortable browser calls.
 						promise.then(releaseOnce, releaseOnce);
 						return promise;
 					},
@@ -3361,6 +3422,13 @@ async function envCall(
 					signal: callController.signal,
 					beforeDispatch: isAuthorizedBeforeDispatch,
 				},
+			);
+		}
+		if (hasForbiddenProtoKey(result)) {
+			throw new EnvironmentError(
+				'graft_invalid_output',
+				`Environment output for "${rawMethod}" contains a forbidden property.`,
+				'OperationError',
 			);
 		}
 		logEnvActivity('ok');
@@ -3607,7 +3675,7 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 		...(cookieStoreId ? { cookieStoreId } : {}),
 		...(typeof tab?.windowId === 'number' ? { windowId: tab.windowId } : {}),
 	};
-	const found = await panelMounts(activeIncognito);
+	const found = type === 'panel-mounts' ? await panelMounts(activeIncognito) : typeof id === 'string' ? await panelMounts(activeIncognito, id) : undefined;
 	if (type === 'panel-mounts') {
 		const mounts = (found?.mounts ?? []).map((m): PanelInfo => {
 			const origin = siteOriginOf(m.installed);
@@ -3636,12 +3704,14 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 	const userActivated = type === 'panel-act' && (message as { userActivated?: unknown }).userActivated === true;
 	const context = panelContext(found.surface, mount.installed, tabCtx, userActivated);
 	const state = stateOf(rawState);
+	const buildHashValue = mount.installed.verification.build;
 	if (type === 'panel-render') {
 		const rendered = await renderMount(context, mount, state);
-		return { view: rendered.view, state: rendered.state };
+		return { view: rendered.view, state: rendered.state, ...(buildHashValue ? { buildHash: buildHashValue } : {}) };
 	}
 	if (type === 'panel-act' && typeof key === 'string') {
-		return act(context, mount, key, state);
+		const result = await act(context, mount, key, state);
+		return { ...result, ...(buildHashValue ? { buildHash: buildHashValue } : {}) };
 	}
 	throw new Error('Unknown message.');
 }
@@ -9150,9 +9220,15 @@ const optionsHandlers: OptionsHandlers = {
 		if (!on && (await readManagedPolicy()).safeMode) {
 			throw new Error(POLICY_SAFE_MODE_REASON);
 		}
+		if (on) {
+			clearAllEnvSessionsInMemory();
+		}
 		await queue.exclusive(async () => {
 			if (!on && (await readManagedPolicy()).safeMode) {
 				throw new Error(POLICY_SAFE_MODE_REASON);
+			}
+			if (on) {
+				clearAllEnvSessionsInMemory();
 			}
 			await localStorageBackend.set({ safeMode: on });
 		});

@@ -58,6 +58,12 @@ function pinnedTabId(): number | undefined {
 const views = new Map<string, CustomizationView>();
 /** The latest draw started: an older one whose reply arrives late must not overwrite it. */
 let drawing = 0;
+/** Monotonic dirty markers per customization ID so ABA swaps inside the debounce window still re-render without forcing unchanged views to re-render. */
+let dirtySeq = 0;
+const pendingDirty = new Map<string, number>();
+const markDirty = (id: string): void => {
+	pendingDirty.set(id, ++dirtySeq);
+};
 
 /** Persistent containers so opening "Other sites" survives 300ms refreshes and focus stays intact. */
 const primaryContainer = el('div', 'panel-primary');
@@ -73,38 +79,75 @@ let latestTabId: number | undefined;
 
 const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}:${info.incognito ? 'inc' : 'std'}`;
 
-function getOrCreateView(info: PanelInfo, tabId: number | undefined): CustomizationView {
+const MAX_MISMATCH_RETRIES = 3;
+const mismatchRetries = new Map<string, number>();
+
+function clearMismatchRetries(id: string): void {
+	for (const key of [...mismatchRetries.keys()]) {
+		const view = views.get(key);
+		if (!view || view.id === id) {
+			mismatchRetries.delete(key);
+		}
+	}
+}
+
+function acceptReply(key: string, view: CustomizationView, info: PanelInfo, reply: RenderReply, kind: 'render' | 'act'): RenderReply | undefined {
+	if (views.get(key) !== view) {
+		return undefined;
+	}
+	if ((reply.buildHash ?? '') !== (info.buildHash ?? '')) {
+		const retries = (mismatchRetries.get(key) ?? 0) + 1;
+		mismatchRetries.set(key, retries);
+		if (retries <= MAX_MISMATCH_RETRIES) {
+			markDirty(info.id);
+			scheduleRefresh(false, false);
+		}
+		return kind === 'act' ? reply : undefined;
+	}
+	mismatchRetries.delete(key);
+	return reply;
+}
+
+function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: CustomizationView; created: boolean } {
 	const id = viewKey(info);
 	let view = views.get(id);
+	let created = false;
 	if (!view) {
+		created = true;
 		view = new CustomizationView(
 			info.id,
 			info.title,
 			{
-				render: (state) => send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state }),
-				act: (key, state) => {
+				render: async (state) => {
+					const reply = await send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state });
+					return acceptReply(id, view!, info, reply, 'render');
+				},
+				act: async (key, state) => {
 					const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
 					const userActivated = ua ? ua.isActive === true : true;
-					return send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
+					const reply = await send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
+					return acceptReply(id, view!, info, reply, 'act');
 				},
 			},
 			info.origin ? `From ${info.origin}` : undefined,
 		);
 		views.set(id, view);
 	}
-	return view;
+	return { view, created };
 }
 
-function renderOtherSites(): void {
+function renderOtherSites(rerenderExisting = true, dirtyIds?: ReadonlyMap<string, number>): void {
 	if (!otherDetails.open) {
 		otherList.replaceChildren();
 		return;
 	}
 	const hosts: HTMLElement[] = [];
 	for (const info of latestOther) {
-		const view = getOrCreateView(info, latestTabId);
+		const { view, created } = getOrCreateView(info, latestTabId);
 		hosts.push(view.host);
-		void view.render();
+		if (created || rerenderExisting || dirtyIds?.has(info.id)) {
+			void view.render();
+		}
 	}
 	reconcile(otherList, hosts);
 }
@@ -201,7 +244,6 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		card.append(el('p', 'offer-url', showFullUrl ? offer.url : offerPath(offer)));
 	}
 	if (offer.error) {
-		card.dataset.code = offer.error.code;
 		const msg = el('p', 'offer-status error', offer.error.message);
 		msg.dataset.code = offer.error.code;
 		card.append(msg);
@@ -284,7 +326,6 @@ function drawOfferCard(tabId: number, origin: string, offer: SiteOfferInfo): HTM
 		status.setAttribute('role', feedback.tone === 'error' ? 'alert' : 'status');
 		if (feedback.code) {
 			status.dataset.code = feedback.code;
-			card.dataset.code = feedback.code;
 		}
 		card.append(status);
 	}
@@ -402,6 +443,18 @@ async function addOffer(tabId: number, origin: string, offer: SiteOfferInfo): Pr
 	await drawOffers();
 }
 
+let lastOffersRenderKey: string | undefined;
+
+function effectiveOfferFeedback(origin: string, offer: SiteOfferInfo): OfferFeedback | undefined {
+	const key = offerKey(origin, offer);
+	const feedback = offerFeedback.get(key);
+	if (feedback?.tone === 'ok' && feedback.installedStatus !== undefined && feedback.installedStatus !== offer.installed?.status) {
+		offerFeedback.delete(key);
+		return undefined;
+	}
+	return feedback;
+}
+
 /** Scans the active tab's declared `<link>` offers without fetching them or calling a model. */
 async function drawOffers(): Promise<void> {
 	const root = document.getElementById('offers');
@@ -415,6 +468,7 @@ async function drawOffers(): Promise<void> {
 		reply = await send<PanelOffersReply>({ type: 'panel-offers', ...(tabId !== undefined ? { tabId } : {}) });
 	} catch {
 		if (mine === scanning) {
+			lastOffersRenderKey = undefined;
 			root.hidden = true;
 			root.replaceChildren();
 		}
@@ -424,16 +478,31 @@ async function drawOffers(): Promise<void> {
 		return;
 	}
 	if (reply.policyDisabled) {
+		const key = 'policyDisabled';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = false;
 		root.replaceChildren(el('p', 'muted', 'Site-offered customizations are disabled by your organization’s policy.'));
 		return;
 	}
 	if (reply.safeMode || !reply.origin || reply.tabId === undefined) {
+		const key = 'hidden';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = true;
 		root.replaceChildren();
 		return;
 	}
 	if (reply.needsPermission) {
+		const key = JSON.stringify(['needsPermission', reply.origin]);
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = false;
 		root.replaceChildren(
 			el('p', 'muted', `To check ${reply.origin} for offered customizations, click the Graft toolbar button on that tab.`),
@@ -442,11 +511,15 @@ async function drawOffers(): Promise<void> {
 	}
 	if (reply.offers.length === 0) {
 		if (reply.error) {
+			const key = JSON.stringify(['error', reply.origin, reply.error]);
+			if (key === lastOffersRenderKey) {
+				return;
+			}
+			lastOffersRenderKey = key;
 			root.hidden = false;
 			const heading = el('h2', undefined, `Not available on ${reply.origin}`);
 			const list = el('ul', 'offer-list');
 			const card = el('li', 'offer-card');
-			card.dataset.code = reply.error.code;
 			const head = el('div', 'offer-head');
 			head.append(el('span', 'offer-title', reply.origin), el('span', 'pill error', 'Refused'));
 			const msg = el('p', 'offer-status error', reply.error.message);
@@ -457,10 +530,25 @@ async function drawOffers(): Promise<void> {
 			root.replaceChildren(heading, list);
 			return;
 		}
+		const key = 'empty';
+		if (key === lastOffersRenderKey) {
+			return;
+		}
+		lastOffersRenderKey = key;
 		root.hidden = true;
 		root.replaceChildren();
 		return;
 	}
+	const renderKey = JSON.stringify({
+		tabId: reply.tabId,
+		origin: reply.origin,
+		offers: reply.offers,
+		feedback: reply.offers.map((offer) => effectiveOfferFeedback(reply.origin!, offer) ?? null),
+	});
+	if (renderKey === lastOffersRenderKey) {
+		return;
+	}
+	lastOffersRenderKey = renderKey;
 	root.hidden = false;
 	const heading = el('h2', undefined, `Offered by ${reply.origin}`);
 	const note = el('p', 'muted', 'Nothing runs until you review and approve it. Each one is limited to this site.');
@@ -493,21 +581,34 @@ async function drawOffers(): Promise<void> {
  * in the primary list; other-origin approved site offers stay inside a collapsed
  * lazy `<details id="other-sites">` that makes zero `panel-render` calls while closed.
  */
-async function draw(): Promise<void> {
+let pendingDrawRerender = false;
+async function draw(rerenderExisting = true): Promise<void> {
 	const root = document.getElementById('panel')!;
+	if (rerenderExisting) {
+		pendingDrawRerender = true;
+	}
 	const mine = ++drawing;
+	const dirtySnapshot = new Map(pendingDirty);
 	const tabId = pinnedTabId();
 	let reply: PanelMountsReply;
 	try {
 		reply = await send<PanelMountsReply>({ type: 'panel-mounts', ...(tabId !== undefined ? { tabId } : {}) });
 	} catch (error) {
 		if (mine === drawing) {
+			pendingDrawRerender = true;
 			root.replaceChildren(el('p', 'error', `Could not load the customizations: ${(error as Error).message}`));
 		}
 		return;
 	}
 	if (mine !== drawing) {
 		return;
+	}
+	const shouldRerender = pendingDrawRerender;
+	pendingDrawRerender = false;
+	for (const [id, seq] of dirtySnapshot) {
+		if (pendingDirty.get(id) === seq) {
+			pendingDirty.delete(id);
+		}
 	}
 	latestTabId = tabId;
 	const infos = reply.mounts;
@@ -524,6 +625,7 @@ async function draw(): Promise<void> {
 	}
 	for (const key of [...views.keys()].filter((k) => !keepKeys.has(k))) {
 		views.delete(key);
+		mismatchRetries.delete(key);
 	}
 
 	if (primary.length === 0 && other.length === 0) {
@@ -544,9 +646,11 @@ async function draw(): Promise<void> {
 	} else {
 		const primaryHosts: HTMLElement[] = [];
 		for (const info of primary) {
-			const view = getOrCreateView(info, tabId);
+			const { view, created } = getOrCreateView(info, tabId);
 			primaryHosts.push(view.host);
-			void view.render();
+			if (created || shouldRerender || dirtySnapshot.has(info.id)) {
+				void view.render();
+			}
 		}
 		// In place: a view that stays is never detached, so a focused button in it keeps its focus.
 		reconcile(primaryContainer, primaryHosts);
@@ -556,7 +660,7 @@ async function draw(): Promise<void> {
 	if (other.length > 0) {
 		otherSummary.textContent = `Other sites (${other.length})`;
 		if (otherDetails.open) {
-			renderOtherSites();
+			renderOtherSites(shouldRerender, dirtySnapshot);
 		} else {
 			otherList.replaceChildren();
 		}
@@ -569,38 +673,149 @@ async function draw(): Promise<void> {
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined;
+let pendingOffers = false;
+let pendingRerender = false;
 let unloading = false;
-function refresh(): void {
+function scheduleRefresh(includeOffers: boolean, rerenderExisting = true): void {
 	if (unloading) {
 		return;
 	}
+	if (includeOffers) {
+		pendingOffers = true;
+	}
+	if (rerenderExisting) {
+		pendingRerender = true;
+	}
 	clearTimeout(timer);
 	timer = setTimeout(() => {
+		const shouldDrawOffers = pendingOffers;
+		const shouldRerender = pendingRerender;
+		pendingOffers = false;
+		pendingRerender = false;
 		if (unloading) {
 			return;
 		}
-		void draw();
-		void drawOffers();
+		void draw(shouldRerender);
+		if (shouldDrawOffers) {
+			void drawOffers();
+		}
 	}, 300);
+}
+function refresh(): void {
+	scheduleRefresh(true, true);
 }
 window.addEventListener('pagehide', () => {
 	unloading = true;
 	clearTimeout(timer);
 });
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function customizationChanged(prev: unknown, next: unknown): boolean {
+	if (prev === next) {
+		return false;
+	}
+	if (!isRecord(prev) || !isRecord(next)) {
+		return true;
+	}
+	const sig = (entry: Record<string, unknown>): string => {
+		const verification = isRecord(entry.verification) ? entry.verification : undefined;
+		const build = isRecord(entry.build) ? entry.build : undefined;
+		const staged = isRecord(entry.staged) ? entry.staged : undefined;
+		const stagedVerification = staged && isRecord(staged.verification) ? staged.verification : undefined;
+		const previous = isRecord(entry.previous) ? entry.previous : undefined;
+		const previousVerification = previous && isRecord(previous.verification) ? previous.verification : undefined;
+		return JSON.stringify([
+			entry.title,
+			entry.specHash,
+			verification?.build,
+			verification?.passed,
+			entry.buildHash,
+			build?.hash,
+			entry.buildSource,
+			entry.grant,
+			entry.grantScope,
+			entry.triggerGrants,
+			entry.approvedAt,
+			entry.paused,
+			entry.enabled,
+			entry.origin,
+			staged?.specHash,
+			stagedVerification?.build,
+			previous?.specHash,
+			previousVerification?.build,
+		]);
+	};
+	try {
+		return sig(prev) !== sig(next);
+	} catch {
+		return true;
+	}
+}
+
+function recordEntryChanged(prev: unknown, next: unknown): boolean {
+	if (prev === next) {
+		return false;
+	}
+	try {
+		return JSON.stringify(prev) !== JSON.stringify(next);
+	} catch {
+		return true;
+	}
+}
+
+/** Marks IDs added, removed, or modified in a storage record change; returns false when a non-record forces a full rerender. */
+function collectDirtyIds(change: { oldValue?: unknown; newValue?: unknown }, changed: (a: unknown, b: unknown) => boolean): boolean {
+	const { oldValue, newValue } = change;
+	if ((oldValue !== undefined && !isRecord(oldValue)) || (newValue !== undefined && !isRecord(newValue))) {
+		return false;
+	}
+	const prev = oldValue ?? {};
+	const next = newValue ?? {};
+	for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+		if (!Object.hasOwn(prev, id) || !Object.hasOwn(next, id) || changed(prev[id], next[id])) {
+			markDirty(id);
+			clearMismatchRetries(id);
+		}
+	}
+	return true;
+}
+
 // What is shown changes with approvals, session grants, incognito installs, previews, policy, safe mode, tabs, bookmarks, and tab groups.
 browser.storage.onChanged.addListener((changes, area) => {
-	if (
+	const relevant =
 		(area === 'local' && ['customizations', 'previews', 'safeMode', 'siteSurfaces'].some((key) => key in changes)) ||
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
-		area === 'managed'
-	) {
-		refresh();
+		area === 'managed';
+	if (!relevant) {
+		return;
 	}
+	let rerenderAll = false;
+	if (area === 'local') {
+		if ('customizations' in changes && !collectDirtyIds(changes.customizations!, customizationChanged)) {
+			rerenderAll = true;
+		}
+		if ('previews' in changes && !collectDirtyIds(changes.previews!, recordEntryChanged)) {
+			rerenderAll = true;
+		}
+	} else if (area === 'session') {
+		if ('incognitoCustomizations' in changes && !collectDirtyIds(changes.incognitoCustomizations!, customizationChanged)) {
+			rerenderAll = true;
+		}
+		for (const key of ['incognitoPreviews', 'sessionGrants'] as const) {
+			if (key in changes && !collectDirtyIds(changes[key]!, recordEntryChanged)) {
+				rerenderAll = true;
+			}
+		}
+	}
+	if (rerenderAll) {
+		mismatchRetries.clear();
+	}
+	scheduleRefresh(true, rerenderAll);
 });
 browser.runtime.onMessage?.addListener((message: unknown) => {
 	if (!unloading && typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'panel-rescan') {
-		void draw();
+		void draw(true);
 		void drawOffers();
 	}
 });
@@ -611,8 +826,12 @@ browser.tabs.onUpdated.addListener((_id, change) => {
 		refresh();
 	}
 });
-browser.tabs.onActivated.addListener(refresh);
-browser.windows?.onFocusChanged?.addListener(refresh);
+browser.tabs.onActivated.addListener(() => {
+	scheduleRefresh(pinnedTabId() === undefined, true);
+});
+browser.windows?.onFocusChanged?.addListener(() => {
+	scheduleRefresh(pinnedTabId() === undefined, true);
+});
 browser.bookmarks?.onCreated?.addListener(refresh);
 browser.bookmarks?.onRemoved?.addListener(refresh);
 browser.bookmarks?.onChanged?.addListener(refresh);

@@ -387,6 +387,7 @@ const APP_JS = `(() => {
 			for (let i = 0; i < 3; i++) {
 				try {
 					const val = await handle.call('presence', {});
+					lastPresence = val;
 					attempts.push({ attempt: i + 1, ok: true, value: val });
 				} catch (err) {
 					const formatted = formatError(err);
@@ -412,20 +413,34 @@ const APP_JS = `(() => {
 				undeclaredRefusal = formatError(err);
 			}
 			let sample = lastPresence;
+			let sampleError = null;
 			if (!sample) {
 				try {
 					sample = await handle.call('presence', {});
 					lastPresence = sample;
 				} catch (err) {
-					sample = formatError(err);
+					sampleError = formatError(err);
 				}
+			}
+			if (!sample) {
+				show(bypassOut, {
+					ok: false,
+					probe: 'raw-url-probe',
+					sampleOk: false,
+					status: 'error — could not obtain a presence sample',
+					sampleError,
+					undeclaredMethodRefusal: undeclaredRefusal,
+				});
+				return;
 			}
 			const serialized = JSON.stringify(sample);
 			const rawUrlFound = /"url"|https?:\\/\\//i.test(serialized);
 			show(bypassOut, {
 				ok: false,
 				probe: 'raw-url-probe',
+				sampleOk: true,
 				rawUrlFound,
+				status: rawUrlFound ? 'leaked' : 'blocked — raw URL not present (excluded)',
 				undeclaredMethodRefusal: undeclaredRefusal,
 			});
 		} catch (err) {

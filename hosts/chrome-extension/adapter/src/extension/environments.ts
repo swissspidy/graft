@@ -107,10 +107,18 @@ async function ensureOffscreenDocument(): Promise<void> {
 	await offscreenCreatePromise;
 }
 
+function fenceAbortError(signal?: AbortSignal): unknown {
+	return signal?.reason ?? new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+}
+
 function runFenceInDirectWorker(
 	operation: FenceOperation,
 	ceilings: EnvironmentCeilings,
+	signal?: AbortSignal,
 ): Promise<unknown> {
+	if (signal?.aborted) {
+		return Promise.reject(fenceAbortError(signal));
+	}
 	const id = nextFenceOpId++;
 	const workerUrl = browser.runtime.getURL('fence-worker.js');
 
@@ -130,12 +138,16 @@ function runFenceInDirectWorker(
 		}
 
 		let settled = false;
+		const onAbort = () => {
+			finish(() => reject(fenceAbortError(signal)));
+		};
 		const finish = (fn: () => void) => {
 			if (settled) {
 				return;
 			}
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener('abort', onAbort);
 			try {
 				worker.terminate();
 			} catch {
@@ -155,6 +167,14 @@ function runFenceInDirectWorker(
 				),
 			);
 		}, ceilings.timeoutMs);
+
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
 
 		worker.onmessage = (event: MessageEvent) => {
 			const data = event.data as { id?: unknown; ok?: unknown; value?: unknown; code?: unknown; errorName?: unknown; error?: unknown } | null;
@@ -224,52 +244,109 @@ function runFenceInDirectWorker(
 	});
 }
 
+export interface FenceOperationOptions {
+	/**
+	 * Invoked once an offscreen `fence-offscreen` message is dispatched, with a
+	 * promise that resolves only when the underlying offscreen operation settles
+	 * (even if `signal` aborts and rejects the returned promise early).
+	 */
+	onOffscreenPending?: (settled: Promise<void>) => void;
+}
+
 export async function runFenceOperation(
 	operation: FenceOperation,
 	requestedCeilings?: Partial<EnvironmentCeilings>,
+	signal?: AbortSignal,
+	options?: FenceOperationOptions,
 ): Promise<unknown> {
+	if (signal?.aborted) {
+		throw fenceAbortError(signal);
+	}
 	const ceilings = effectiveCeilings(DEFAULT_ENV_CEILINGS, requestedCeilings);
 
 	if (typeof Worker === 'function') {
-		return runFenceInDirectWorker(operation, ceilings);
+		return runFenceInDirectWorker(operation, ceilings, signal);
 	}
+
+	const raceWithAbort = async <T>(promise: Promise<T>): Promise<T> => {
+		if (!signal) {
+			return promise;
+		}
+		if (signal.aborted) {
+			promise.catch(() => {});
+			throw fenceAbortError(signal);
+		}
+		let onAbort: (() => void) | undefined;
+		try {
+			return await Promise.race([
+				promise,
+				new Promise<never>((_, reject) => {
+					onAbort = () => {
+						promise.catch(() => {});
+						reject(fenceAbortError(signal));
+					};
+					signal.addEventListener('abort', onAbort, { once: true });
+				}),
+			]);
+		} finally {
+			if (onAbort) {
+				signal.removeEventListener('abort', onAbort);
+			}
+		}
+	};
 
 	const deadline = Date.now() + ceilings.timeoutMs;
 	let setupTimer: ReturnType<typeof setTimeout> | undefined;
 	const setupPromise = ensureOffscreenDocument();
 	try {
-		await Promise.race([
-			setupPromise,
-			new Promise<never>((_, reject) => {
-				setupTimer = setTimeout(() => {
-					setupPromise.catch(() => {});
-					reject(
-						new EnvironmentError(
-							'graft_timeout',
-							`Fence execution timed out after ${ceilings.timeoutMs}ms.`,
-							'TimeoutError',
-						),
-					);
-				}, ceilings.timeoutMs);
-			}),
-		]);
+		await raceWithAbort(
+			Promise.race([
+				setupPromise,
+				new Promise<never>((_, reject) => {
+					setupTimer = setTimeout(() => {
+						setupPromise.catch(() => {});
+						reject(
+							new EnvironmentError(
+								'graft_timeout',
+								`Fence execution timed out after ${ceilings.timeoutMs}ms.`,
+								'TimeoutError',
+							),
+						);
+					}, ceilings.timeoutMs);
+				}),
+			]),
+		);
 	} finally {
 		if (setupTimer !== undefined) {
 			clearTimeout(setupTimer);
 		}
+	}
+	if (signal?.aborted) {
+		throw fenceAbortError(signal);
 	}
 	const remainingMs = deadline - Date.now();
 	if (remainingMs <= 0) {
 		throw new EnvironmentError('graft_timeout', `Fence execution timed out after ${ceilings.timeoutMs}ms.`, 'TimeoutError');
 	}
 	const id = nextFenceOpId++;
-	const reply = (await browser.runtime.sendMessage({
-		target: 'fence-offscreen',
-		id,
-		...operation,
-		timeoutMs: Math.max(1, remainingMs),
-		maxOutputBytes: ceilings.maxOutputBytes,
-	})) as FenceOffscreenReply | undefined;
+	const dispatchPromise = Promise.resolve(
+		browser.runtime.sendMessage({
+			target: 'fence-offscreen',
+			id,
+			...operation,
+			timeoutMs: Math.max(1, remainingMs),
+			maxOutputBytes: ceilings.maxOutputBytes,
+		}),
+	);
+	if (options?.onOffscreenPending) {
+		options.onOffscreenPending(
+			dispatchPromise.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+	}
+	const reply = (await raceWithAbort(dispatchPromise)) as FenceOffscreenReply | undefined;
 
 	if (!reply || typeof reply !== 'object') {
 		throw new EnvironmentError('environment-unreachable', 'Fence offscreen host did not respond.', 'OperationError');

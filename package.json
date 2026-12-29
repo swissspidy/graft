@@ -45,7 +45,7 @@
     "build:extension:firefox": "tsx hosts/chrome-extension/adapter/scripts/build-extension.ts --target firefox",
     "serve:extension": "tsx hosts/chrome-extension/fixtures/tasklet/server.ts",
     "demo:runtime": "tsx hosts/chrome-extension/fixtures/showcase/server.ts",
-    "test:e2e:extension": "pnpm build:extension && playwright test -c hosts/chrome-extension/e2e/playwright.config.ts",
+    "test:e2e:extension": "pnpm build:extension && pnpm build:extension:firefox && playwright test -c hosts/chrome-extension/e2e/playwright.config.ts",
     "build:packages": "tsx scripts/build-packages.ts",
     "version-packages": "changeset version && pnpm install --lockfile-only",
     "test:packages": "tsx scripts/test-packages.ts"

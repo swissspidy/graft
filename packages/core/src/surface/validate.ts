@@ -2,6 +2,7 @@ import surfaceSchema from '../../../../schemas/surface.schema.json' with { type:
 import { compileSchema, lazyValidator } from '../schema.ts';
 import { hasErrors, type Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';
+import { fingerprintPublicKey } from '../environment/identity.ts';
 import { MAX_TIMEOUT_MS } from '../gateway/guards.ts';
 import { hashSurface } from './hash.ts';
 import type { JsonSchema, Surface } from './types.ts';
@@ -58,23 +59,23 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 		}
 		if (capability.guards) {
 			const g = capability.guards;
-			if (g.cooldownMs !== undefined && (!Number.isInteger(g.cooldownMs) || g.cooldownMs < 0)) {
+			if (g.cooldownMs !== undefined && (!Number.isSafeInteger(g.cooldownMs) || g.cooldownMs < 0)) {
 				error('surface-invalid-guard', `${path}/guards/cooldownMs`, `Capability "${name}" guard "cooldownMs" must be a finite non-negative integer.`);
 			}
 			if (g.rateLimit !== undefined) {
-				if (!Number.isInteger(g.rateLimit.maxCalls) || g.rateLimit.maxCalls < 1) {
+				if (!Number.isSafeInteger(g.rateLimit.maxCalls) || g.rateLimit.maxCalls < 1) {
 					error('surface-invalid-guard', `${path}/guards/rateLimit/maxCalls`, `Capability "${name}" guard "rateLimit.maxCalls" must be a finite positive integer.`);
 				}
-				if (!Number.isInteger(g.rateLimit.windowMs) || g.rateLimit.windowMs < 1) {
+				if (!Number.isSafeInteger(g.rateLimit.windowMs) || g.rateLimit.windowMs < 1) {
 					error('surface-invalid-guard', `${path}/guards/rateLimit/windowMs`, `Capability "${name}" guard "rateLimit.windowMs" must be a finite positive integer.`);
 				}
 			}
-			if (g.timeoutMs !== undefined && (!Number.isInteger(g.timeoutMs) || g.timeoutMs < 1 || g.timeoutMs > MAX_TIMEOUT_MS)) {
+			if (g.timeoutMs !== undefined && (!Number.isSafeInteger(g.timeoutMs) || g.timeoutMs < 1 || g.timeoutMs > MAX_TIMEOUT_MS)) {
 				error('surface-invalid-guard', `${path}/guards/timeoutMs`, `Capability "${name}" guard "timeoutMs" must be a finite positive integer up to ${MAX_TIMEOUT_MS}.`);
 			}
 			for (const field of ['maxOutputBytes', 'maxConcurrency'] as const) {
 				const v = g[field];
-				if (v !== undefined && (!Number.isInteger(v) || v < 1)) {
+				if (v !== undefined && (!Number.isSafeInteger(v) || v < 1)) {
 					error('surface-invalid-guard', `${path}/guards/${field}`, `Capability "${name}" guard "${field}" must be a finite positive integer.`);
 				}
 			}
@@ -101,13 +102,24 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 	}
 
 	if (surface.environment) {
+		if (surface.environment.publicKey !== undefined) {
+			try {
+				await fingerprintPublicKey(surface.environment.publicKey);
+			} catch (err) {
+				error(
+					'surface-invalid-environment',
+					'/environment/publicKey',
+					`Environment "publicKey" must be a valid base64-encoded Ed25519 SPKI public key: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
 		const { ceilings } = surface.environment;
-		if (!Number.isInteger(ceilings.timeoutMs) || ceilings.timeoutMs < 1 || ceilings.timeoutMs > MAX_TIMEOUT_MS) {
+		if (!Number.isSafeInteger(ceilings.timeoutMs) || ceilings.timeoutMs < 1 || ceilings.timeoutMs > MAX_TIMEOUT_MS) {
 			error('surface-invalid-environment', '/environment/ceilings/timeoutMs', `Environment ceiling "timeoutMs" must be a finite positive integer up to ${MAX_TIMEOUT_MS}.`);
 		}
 		for (const field of ['maxOutputBytes', 'maxConcurrency'] as const) {
 			const v = ceilings[field];
-			if (!Number.isInteger(v) || v < 1) {
+			if (!Number.isSafeInteger(v) || v < 1) {
 				error('surface-invalid-environment', `/environment/ceilings/${field}`, `Environment ceiling "${field}" must be a finite positive integer.`);
 			}
 		}

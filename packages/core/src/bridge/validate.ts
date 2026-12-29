@@ -46,6 +46,18 @@ const ALIAS_NAME_RE = /^[a-z][a-zA-Z0-9_]{0,31}$/;
 const BRIDGE_UI_KEYS = new Set(['protocol', 'catalogId', 'methods']);
 const BRIDGE_METHOD_KEYS = new Set(['description', 'input', 'output', 'guards', 'calls', 'return']);
 const BRIDGE_STEP_KEYS = new Set(['as', 'call', 'input', 'when']);
+const MAX_BRIDGE_EXPR_DEPTH = 64;
+const MAX_BRIDGE_EXPR_VISITS = 50_000;
+
+interface ExprWalkState {
+	active: Set<object>;
+	remaining: number;
+	aborted: boolean;
+}
+
+function createExprWalkState(): ExprWalkState {
+	return { active: new Set<object>(), remaining: MAX_BRIDGE_EXPR_VISITS, aborted: false };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -64,14 +76,63 @@ interface ExprCheckContext {
 	slotProps: string[];
 	seenAliases: ReadonlySet<string>;
 	diagnostics: Diagnostic[];
+	walk: ExprWalkState;
 }
 
-function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckContext, inLoop: boolean): void {
+function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckContext, inLoop: boolean, depth = 0): void {
+	if (ctx.walk.aborted) {
+		return;
+	}
+	if (depth > MAX_BRIDGE_EXPR_DEPTH) {
+		ctx.diagnostics.push({
+			severity: 'error',
+			code: 'bridge-expression-too-deep',
+			path,
+			message: `Bridge expression exceeds maximum nesting depth of ${MAX_BRIDGE_EXPR_DEPTH}.`,
+		});
+		ctx.walk.aborted = true;
+		return;
+	}
+	if (--ctx.walk.remaining < 0) {
+		ctx.diagnostics.push({
+			severity: 'error',
+			code: 'bridge-expression-too-large',
+			path,
+			message: `Bridge expression exceeds maximum traversal budget of ${MAX_BRIDGE_EXPR_VISITS} visits.`,
+		});
+		ctx.walk.aborted = true;
+		return;
+	}
 	if (value === null || value === undefined || typeof value !== 'object') {
 		return;
 	}
+	if (ctx.walk.active.has(value)) {
+		ctx.diagnostics.push({
+			severity: 'error',
+			code: 'bridge-expression-cycle',
+			path,
+			message: 'Bridge expression contains a cyclic reference.',
+		});
+		ctx.walk.aborted = true;
+		return;
+	}
+	ctx.walk.active.add(value);
+	try {
+		validateBridgeExpressionObject(value, path, ctx, inLoop, depth);
+	} finally {
+		ctx.walk.active.delete(value);
+	}
+}
+
+function validateBridgeExpressionObject(value: object, path: string, ctx: ExprCheckContext, inLoop: boolean, depth: number): void {
+	const nextDepth = depth + 1;
 	if (Array.isArray(value)) {
-		value.forEach((item, index) => validateBridgeExpression(item, `${path}/${index}`, ctx, inLoop));
+		for (let index = 0; index < value.length; index++) {
+			validateBridgeExpression(value[index], `${path}/${index}`, ctx, inLoop, nextDepth);
+			if (ctx.walk.aborted) {
+				return;
+			}
+		}
 		return;
 	}
 	const record = value as Record<string, unknown>;
@@ -135,46 +196,56 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 			error('build-unknown-scope', path, `Unknown scope "${record.$can}".`);
 		}
 		if (record.on !== undefined) {
-			validateBridgeExpression(record.on, `${path}/on`, ctx, inLoop);
+			validateBridgeExpression(record.on, `${path}/on`, ctx, inLoop, nextDepth);
 		}
 		return;
 	}
 	if (isEq(record)) {
-		validateBridgeExpression(record.$eq[0], `${path}/$eq/0`, ctx, inLoop);
-		validateBridgeExpression(record.$eq[1], `${path}/$eq/1`, ctx, inLoop);
+		validateBridgeExpression(record.$eq[0], `${path}/$eq/0`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(record.$eq[1], `${path}/$eq/1`, ctx, inLoop, nextDepth);
 		return;
 	}
 	if (isAnd(record)) {
-		record.$and.forEach((item, i) => validateBridgeExpression(item, `${path}/$and/${i}`, ctx, inLoop));
+		for (let i = 0; i < record.$and.length; i++) {
+			validateBridgeExpression(record.$and[i], `${path}/$and/${i}`, ctx, inLoop, nextDepth);
+			if (ctx.walk.aborted) {
+				return;
+			}
+		}
 		return;
 	}
 	if (isOr(record)) {
-		record.$or.forEach((item, i) => validateBridgeExpression(item, `${path}/$or/${i}`, ctx, inLoop));
+		for (let i = 0; i < record.$or.length; i++) {
+			validateBridgeExpression(record.$or[i], `${path}/$or/${i}`, ctx, inLoop, nextDepth);
+			if (ctx.walk.aborted) {
+				return;
+			}
+		}
 		return;
 	}
 	if (isNot(record)) {
-		validateBridgeExpression(record.$not, `${path}/$not`, ctx, inLoop);
+		validateBridgeExpression(record.$not, `${path}/$not`, ctx, inLoop, nextDepth);
 		return;
 	}
 	const cmp = compareOp(record);
 	if (cmp) {
 		const args = (record as Record<string, Value[]>)[cmp]!;
-		validateBridgeExpression(args[0], `${path}/${cmp}/0`, ctx, inLoop);
-		validateBridgeExpression(args[1], `${path}/${cmp}/1`, ctx, inLoop);
+		validateBridgeExpression(args[0], `${path}/${cmp}/0`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(args[1], `${path}/${cmp}/1`, ctx, inLoop, nextDepth);
 		return;
 	}
 	if (isIf(record)) {
-		validateBridgeExpression(record.$if[0], `${path}/$if/0`, ctx, inLoop);
-		validateBridgeExpression(record.$if[1], `${path}/$if/1`, ctx, inLoop);
-		validateBridgeExpression(record.$if[2], `${path}/$if/2`, ctx, inLoop);
+		validateBridgeExpression(record.$if[0], `${path}/$if/0`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(record.$if[1], `${path}/$if/1`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(record.$if[2], `${path}/$if/2`, ctx, inLoop, nextDepth);
 		return;
 	}
 	if (isDaysSince(record)) {
-		validateBridgeExpression(record.$daysSince, `${path}/$daysSince`, ctx, inLoop);
+		validateBridgeExpression(record.$daysSince, `${path}/$daysSince`, ctx, inLoop, nextDepth);
 		return;
 	}
 	if (isPick(record)) {
-		validateBridgeExpression(record.$pick[0], `${path}/$pick/0`, ctx, inLoop);
+		validateBridgeExpression(record.$pick[0], `${path}/$pick/0`, ctx, inLoop, nextDepth);
 		record.$pick[1].forEach((key, i) => {
 			if (UNSAFE_KEYS.has(key)) {
 				error('bridge-unsafe-key', `${path}/$pick/1/${i}`, `Prototype property "${key}" is forbidden in "$pick".`);
@@ -183,7 +254,7 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 		return;
 	}
 	if (isOmit(record)) {
-		validateBridgeExpression(record.$omit[0], `${path}/$omit/0`, ctx, inLoop);
+		validateBridgeExpression(record.$omit[0], `${path}/$omit/0`, ctx, inLoop, nextDepth);
 		record.$omit[1].forEach((key, i) => {
 			if (UNSAFE_KEYS.has(key)) {
 				error('bridge-unsafe-key', `${path}/$omit/1/${i}`, `Prototype property "${key}" is forbidden in "$omit".`);
@@ -192,22 +263,22 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 		return;
 	}
 	if (isFilter(record)) {
-		validateBridgeExpression(record.$filter[0], `${path}/$filter/0`, ctx, inLoop);
-		validateBridgeExpression(record.$filter[1], `${path}/$filter/1`, ctx, true);
+		validateBridgeExpression(record.$filter[0], `${path}/$filter/0`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(record.$filter[1], `${path}/$filter/1`, ctx, true, nextDepth);
 		return;
 	}
 	if (isMap(record)) {
-		validateBridgeExpression(record.$map[0], `${path}/$map/0`, ctx, inLoop);
-		validateBridgeExpression(record.$map[1], `${path}/$map/1`, ctx, true);
+		validateBridgeExpression(record.$map[0], `${path}/$map/0`, ctx, inLoop, nextDepth);
+		validateBridgeExpression(record.$map[1], `${path}/$map/1`, ctx, true, nextDepth);
 		return;
 	}
 	if (isCount(record)) {
-		validateBridgeExpression(record.$count, `${path}/$count`, ctx, inLoop);
+		validateBridgeExpression(record.$count, `${path}/$count`, ctx, inLoop, nextDepth);
 		return;
 	}
 	if (isBucket(record)) {
 		const [expr, thresholds, labels] = record.$bucket;
-		validateBridgeExpression(expr, `${path}/$bucket/0`, ctx, inLoop);
+		validateBridgeExpression(expr, `${path}/$bucket/0`, ctx, inLoop, nextDepth);
 		if (labels.length !== thresholds.length + 1) {
 			error('bridge-invalid-operator', `${path}/$bucket`, `"$bucket" must have exactly thresholds.length + 1 labels (got ${labels.length} for ${thresholds.length} thresholds).`);
 		}
@@ -223,7 +294,7 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 	}
 	if (isClamp(record)) {
 		const [expr, min, max] = record.$clamp;
-		validateBridgeExpression(expr, `${path}/$clamp/0`, ctx, inLoop);
+		validateBridgeExpression(expr, `${path}/$clamp/0`, ctx, inLoop, nextDepth);
 		if (!Number.isFinite(min) || !Number.isFinite(max) || min > max) {
 			error('bridge-invalid-operator', `${path}/$clamp`, `"$clamp" requires finite min <= max (got ${min}, ${max}).`);
 		}
@@ -231,14 +302,19 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 	}
 	if (isTruncate(record)) {
 		const [expr, max] = record.$truncate;
-		validateBridgeExpression(expr, `${path}/$truncate/0`, ctx, inLoop);
+		validateBridgeExpression(expr, `${path}/$truncate/0`, ctx, inLoop, nextDepth);
 		if (!Number.isInteger(max) || max < 0) {
 			error('bridge-invalid-operator', `${path}/$truncate/1`, `"$truncate" max length must be a non-negative integer (got ${max}).`);
 		}
 		return;
 	}
 	if (isCoalesce(record)) {
-		record.$coalesce.forEach((item, i) => validateBridgeExpression(item, `${path}/$coalesce/${i}`, ctx, inLoop));
+		for (let i = 0; i < record.$coalesce.length; i++) {
+			validateBridgeExpression(record.$coalesce[i], `${path}/$coalesce/${i}`, ctx, inLoop, nextDepth);
+			if (ctx.walk.aborted) {
+				return;
+			}
+		}
 		return;
 	}
 
@@ -250,7 +326,10 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 
 	for (const [key, item] of Object.entries(record)) {
 		if (!UNSAFE_KEYS.has(key)) {
-			validateBridgeExpression(item, `${path}/${pointerKey(key)}`, ctx, inLoop);
+			validateBridgeExpression(item, `${path}/${pointerKey(key)}`, ctx, inLoop, nextDepth);
+			if (ctx.walk.aborted) {
+				return;
+			}
 		}
 	}
 }
@@ -258,6 +337,7 @@ function validateBridgeExpression(value: unknown, path: string, ctx: ExprCheckCo
 /** Validates a `graft-bridge/1.0` build against its surface (and optional spec). */
 export function validateBridge(build: Build, surface: Surface, _spec?: Spec): Diagnostic[] {
 	const diagnostics: Diagnostic[] = [];
+	const walk = createExprWalkState();
 	const error = (code: string, path: string, message: string) => diagnostics.push({ severity: 'error', code, path, message });
 
 	if (!isBridgeBuild(build)) {
@@ -405,14 +485,23 @@ export function validateBridge(build: Build, surface: Surface, _spec?: Spec): Di
 					anyCapabilityNeedsActivation = true;
 				}
 
-				const exprCtx: ExprCheckContext = { surface, slotProps, seenAliases, diagnostics };
+				const exprCtx: ExprCheckContext = { surface, slotProps, seenAliases, diagnostics, walk };
 				if (rawStep.when !== undefined) {
+					walk.aborted = false;
 					validateBridgeExpression(rawStep.when, `${stepPath}/when`, exprCtx, false);
 				}
+				let skipInputSchema = false;
 				if (rawStep.input !== undefined) {
+					const beforeInputDiags = diagnostics.length;
+					walk.aborted = false;
 					validateBridgeExpression(rawStep.input, `${stepPath}/input`, exprCtx, false);
+					skipInputSchema =
+						walk.aborted ||
+						diagnostics
+							.slice(beforeInputDiags)
+							.some((d) => d.code === 'bridge-unknown-operator' || d.code === 'bridge-unsafe-key');
 				}
-				if (capability) {
+				if (capability && !skipInputSchema) {
 					checkAgainstSchema(
 						capability.input,
 						rawStep.input ?? null,
@@ -439,27 +528,157 @@ export function validateBridge(build: Build, surface: Surface, _spec?: Spec): Di
 		if (!Object.hasOwn(method, 'return')) {
 			error('bridge-invalid-method', `${methodPath}/return`, `Method "${methodName}" must declare a "return" expression.`);
 		} else {
-			validateBridgeExpression(method.return, `${methodPath}/return`, { surface, slotProps, seenAliases, diagnostics }, false);
+			walk.aborted = false;
+			validateBridgeExpression(method.return, `${methodPath}/return`, { surface, slotProps, seenAliases, diagnostics, walk }, false);
 		}
 	}
 
 	return diagnostics;
 }
 
-function collectExpressions(value: unknown, visit: (node: Record<string, unknown>) => void): void {
+function collectExpressions(
+	value: unknown,
+	visit: (node: Record<string, unknown>) => void,
+	state: ExprWalkState,
+	depth = 0,
+): void {
+	if (state.aborted) {
+		return;
+	}
+	if (depth > MAX_BRIDGE_EXPR_DEPTH || --state.remaining < 0) {
+		state.aborted = true;
+		return;
+	}
 	if (value === null || value === undefined || typeof value !== 'object') {
 		return;
 	}
-	if (Array.isArray(value)) {
-		for (const item of value) {
-			collectExpressions(item, visit);
-		}
+	if (state.active.has(value)) {
+		state.aborted = true;
 		return;
 	}
-	const record = value as Record<string, unknown>;
-	visit(record);
-	for (const item of Object.values(record)) {
-		collectExpressions(item, visit);
+	state.active.add(value);
+	try {
+		const nextDepth = depth + 1;
+		if (Array.isArray(value)) {
+			for (let i = 0; i < value.length; i++) {
+				collectExpressions(value[i], visit, state, nextDepth);
+				if (state.aborted) {
+					return;
+				}
+			}
+			return;
+		}
+		const record = value as Record<string, unknown>;
+		visit(record);
+		if (state.aborted) {
+			return;
+		}
+		// Mirror validateBridgeExpression depth counting so operator operand arrays
+		// are not counted as an extra nesting level.
+		if (isInputRef(record) || isCallRef(record) || isItemRef(record) || isSlotRef(record) || isDataRef(record) || isTargetRef(record)) {
+			return;
+		}
+		if (isCan(record)) {
+			if (record.on !== undefined) {
+				collectExpressions(record.on, visit, state, nextDepth);
+			}
+			return;
+		}
+		if (isEq(record)) {
+			collectExpressions(record.$eq[0], visit, state, nextDepth);
+			collectExpressions(record.$eq[1], visit, state, nextDepth);
+			return;
+		}
+		if (isAnd(record)) {
+			for (let i = 0; i < record.$and.length; i++) {
+				collectExpressions(record.$and[i], visit, state, nextDepth);
+				if (state.aborted) {
+					return;
+				}
+			}
+			return;
+		}
+		if (isOr(record)) {
+			for (let i = 0; i < record.$or.length; i++) {
+				collectExpressions(record.$or[i], visit, state, nextDepth);
+				if (state.aborted) {
+					return;
+				}
+			}
+			return;
+		}
+		if (isNot(record)) {
+			collectExpressions(record.$not, visit, state, nextDepth);
+			return;
+		}
+		const cmp = compareOp(record);
+		if (cmp) {
+			const args = (record as Record<string, Value[]>)[cmp]!;
+			collectExpressions(args[0], visit, state, nextDepth);
+			collectExpressions(args[1], visit, state, nextDepth);
+			return;
+		}
+		if (isIf(record)) {
+			collectExpressions(record.$if[0], visit, state, nextDepth);
+			collectExpressions(record.$if[1], visit, state, nextDepth);
+			collectExpressions(record.$if[2], visit, state, nextDepth);
+			return;
+		}
+		if (isDaysSince(record)) {
+			collectExpressions(record.$daysSince, visit, state, nextDepth);
+			return;
+		}
+		if (isPick(record)) {
+			collectExpressions(record.$pick[0], visit, state, nextDepth);
+			return;
+		}
+		if (isOmit(record)) {
+			collectExpressions(record.$omit[0], visit, state, nextDepth);
+			return;
+		}
+		if (isFilter(record)) {
+			collectExpressions(record.$filter[0], visit, state, nextDepth);
+			collectExpressions(record.$filter[1], visit, state, nextDepth);
+			return;
+		}
+		if (isMap(record)) {
+			collectExpressions(record.$map[0], visit, state, nextDepth);
+			collectExpressions(record.$map[1], visit, state, nextDepth);
+			return;
+		}
+		if (isCount(record)) {
+			collectExpressions(record.$count, visit, state, nextDepth);
+			return;
+		}
+		if (isBucket(record)) {
+			collectExpressions(record.$bucket[0], visit, state, nextDepth);
+			return;
+		}
+		if (isClamp(record)) {
+			collectExpressions(record.$clamp[0], visit, state, nextDepth);
+			return;
+		}
+		if (isTruncate(record)) {
+			collectExpressions(record.$truncate[0], visit, state, nextDepth);
+			return;
+		}
+		if (isCoalesce(record)) {
+			for (let i = 0; i < record.$coalesce.length; i++) {
+				collectExpressions(record.$coalesce[i], visit, state, nextDepth);
+				if (state.aborted) {
+					return;
+				}
+			}
+			return;
+		}
+		for (const item of Object.values(record)) {
+			collectExpressions(item, visit, state, nextDepth);
+			if (state.aborted) {
+				return;
+			}
+		}
+	} finally {
+		state.active.delete(value);
 	}
 }
 
@@ -470,32 +689,36 @@ export function bridgeRefs(build: Build): Pick<Refs, 'capabilities' | 'scopes' |
 	if (!isBridgeBuild(build) || !isRecord(build.ui.methods)) {
 		return { capabilities: [], scopes: [], catalog: {} };
 	}
+	const walk = createExprWalkState();
+	const collect = (value: unknown) => {
+		walk.aborted = false;
+		collectExpressions(
+			value,
+			(node) => {
+				if (isCan(node)) {
+					scopes.add(node.$can);
+				}
+			},
+			walk,
+		);
+	};
 	for (const method of Object.values(build.ui.methods)) {
 		if (!isRecord(method)) {
 			continue;
 		}
 		if (Array.isArray(method.calls)) {
 			for (const step of method.calls) {
-				if (isRecord(step) && typeof step.call === 'string') {
+				if (!isRecord(step)) {
+					continue;
+				}
+				if (typeof step.call === 'string') {
 					capabilities.add(step.call);
 				}
-				collectExpressions(step.when, (node) => {
-					if (isCan(node)) {
-						scopes.add(node.$can);
-					}
-				});
-				collectExpressions(step.input, (node) => {
-					if (isCan(node)) {
-						scopes.add(node.$can);
-					}
-				});
+				collect(step.when);
+				collect(step.input);
 			}
 		}
-		collectExpressions(method.return, (node) => {
-			if (isCan(node)) {
-				scopes.add(node.$can);
-			}
-		});
+		collect(method.return);
 	}
 	return {
 		capabilities: [...capabilities].sort(),
@@ -510,27 +733,31 @@ export function slotPropsUsedBridge(build: Build): string[] {
 	if (!isBridgeBuild(build) || !isRecord(build.ui.methods)) {
 		return [];
 	}
+	const walk = createExprWalkState();
+	const collect = (value: unknown) => {
+		walk.aborted = false;
+		collectExpressions(
+			value,
+			(node) => {
+				if (isSlotRef(node)) {
+					props.add(node.$slot.split('.')[0] ?? '');
+				}
+			},
+			walk,
+		);
+	};
 	for (const method of Object.values(build.ui.methods)) {
 		if (!isRecord(method)) {
 			continue;
 		}
 		for (const step of Array.isArray(method.calls) ? method.calls : []) {
-			collectExpressions(step.when, (node) => {
-				if (isSlotRef(node)) {
-					props.add(node.$slot.split('.')[0] ?? '');
-				}
-			});
-			collectExpressions(step.input, (node) => {
-				if (isSlotRef(node)) {
-					props.add(node.$slot.split('.')[0] ?? '');
-				}
-			});
-		}
-		collectExpressions(method.return, (node) => {
-			if (isSlotRef(node)) {
-				props.add(node.$slot.split('.')[0] ?? '');
+			if (!isRecord(step)) {
+				continue;
 			}
-		});
+			collect(step.when);
+			collect(step.input);
+		}
+		collect(method.return);
 	}
 	props.delete('');
 	return [...props].sort();
@@ -552,6 +779,9 @@ function rewriteScopeInValue(value: Value | undefined, from: string, to: string)
 	}
 	const out: Record<string, Value> = {};
 	for (const [k, v] of Object.entries(value)) {
+		if (UNSAFE_KEYS.has(k)) {
+			continue;
+		}
 		out[k] = rewriteScopeInValue(v as Value, from, to) as Value;
 	}
 	return out;
@@ -565,10 +795,16 @@ export function migrateBridge(build: Build, migration: Migration): Build | undef
 	if (migration.op !== 'rename') {
 		return undefined;
 	}
+	if (!isRecord(build.ui.methods)) {
+		return undefined;
+	}
 	if (migration.kind === 'capability') {
 		let changed = false;
 		const nextMethods: Record<string, BridgeMethod> = {};
 		for (const [name, method] of Object.entries(build.ui.methods)) {
+			if (UNSAFE_KEYS.has(name)) {
+				continue;
+			}
 			const nextCalls: BridgeCallStep[] = method.calls.map((step) => {
 				if (step.call === migration.from) {
 					changed = true;
@@ -583,6 +819,9 @@ export function migrateBridge(build: Build, migration: Migration): Build | undef
 	if (migration.kind === 'scope') {
 		const nextMethods: Record<string, BridgeMethod> = {};
 		for (const [name, method] of Object.entries(build.ui.methods)) {
+			if (UNSAFE_KEYS.has(name)) {
+				continue;
+			}
 			nextMethods[name] = {
 				...method,
 				calls: method.calls.map((step) => ({

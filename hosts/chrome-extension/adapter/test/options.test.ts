@@ -1000,4 +1000,135 @@ describe('Options page staged slot-change review', () => {
 			expect(card!.textContent).not.toContain('Side panel · limited to this site');
 		});
 	});
+
+	it('F5: failed save or clear before initial authoring-config resolves does not block hydrating persisted config', async () => {
+		const runCase = async (buttonLabel: 'Save provider' | 'Clear key') => {
+			vi.resetModules();
+			setupOptionsDom();
+			let resolveConfig!: (value: { ok: true; value: AuthoringConfig }) => void;
+			const configPromise = new Promise<{ ok: true; value: AuthoringConfig }>((r) => {
+				resolveConfig = r;
+			});
+			const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+				switch (msg.type) {
+					case 'list':
+						return { ok: true, value: [] };
+					case 'activity':
+						return {
+							ok: true,
+							value: {
+								activity: [],
+								runs: [],
+								paused: false,
+								safeMode: false,
+								policy: { disableSiteOffers: false, safeMode: false },
+							},
+						};
+					case 'build-cache-stats':
+						return { ok: true, value: { count: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+					case 'authoring-config':
+						return configPromise;
+					case 'save-authoring-config':
+						return { ok: false, error: 'Simulated save failure' };
+					default:
+						return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+				}
+			});
+			vi.stubGlobal('browser', {
+				runtime: { sendMessage },
+				storage: { onChanged: { addListener: vi.fn() } },
+			});
+			await import('../src/extension/options.ts');
+			const details = document.querySelector<HTMLDetailsElement>('#authoring details')!;
+			const btn = [...details.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === buttonLabel)!;
+			const configStatus = details.querySelector<HTMLSpanElement>('.row > span.muted')!;
+			btn.click();
+			await vi.waitFor(() => {
+				expect(configStatus.textContent).toBe('Simulated save failure');
+			});
+			resolveConfig({
+				ok: true,
+				value: { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-saved-123', baseUrl: 'https://api.example/v1' },
+			});
+			const providerSelect = document.getElementById('authoring-provider') as HTMLSelectElement;
+			const keyInput = document.getElementById('authoring-key') as HTMLInputElement;
+			const baseUrlInput = document.getElementById('authoring-base-url') as HTMLInputElement;
+			await vi.waitFor(() => {
+				expect(providerSelect.value).toBe('openai');
+				expect(keyInput.value).toBe('sk-saved-123');
+				expect(baseUrlInput.value).toBe('https://api.example/v1');
+			});
+		};
+		await runCase('Save provider');
+		await runCase('Clear key');
+	});
+
+	it('CR-T2: Clear key preserves a replacement API key typed while awaiting save-authoring-config', async () => {
+		vi.resetModules();
+		setupOptionsDom();
+		let resolveClear!: (value: { ok: true; value: AuthoringConfig }) => void;
+		const clearPromise = new Promise<{ ok: true; value: AuthoringConfig }>((r) => {
+			resolveClear = r;
+		});
+		let resolveSecondClear!: (value: { ok: true; value: AuthoringConfig }) => void;
+		const secondClearPromise = new Promise<{ ok: true; value: AuthoringConfig }>((r) => {
+			resolveSecondClear = r;
+		});
+		let clearCount = 0;
+		const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+			switch (msg.type) {
+				case 'list':
+					return { ok: true, value: [] };
+				case 'activity':
+					return {
+						ok: true,
+						value: {
+							activity: [],
+							runs: [],
+							paused: false,
+							safeMode: false,
+							policy: { disableSiteOffers: false, safeMode: false },
+						},
+					};
+				case 'build-cache-stats':
+					return { ok: true, value: { count: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+				case 'authoring-config':
+					return { ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-old' } };
+				case 'save-authoring-config':
+					clearCount++;
+					return clearCount === 1 ? clearPromise : secondClearPromise;
+				default:
+					return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+			}
+		});
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			storage: { onChanged: { addListener: vi.fn() } },
+		});
+		await import('../src/extension/options.ts');
+		const details = document.querySelector<HTMLDetailsElement>('#authoring details')!;
+		const clearBtn = [...details.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === 'Clear key')!;
+		const keyInput = document.getElementById('authoring-key') as HTMLInputElement;
+		const configStatus = details.querySelector<HTMLSpanElement>('.row > span.muted')!;
+		await vi.waitFor(() => {
+			expect(keyInput.value).toBe('sk-old');
+		});
+
+		// Click Clear key, then enter a replacement key before save resolves.
+		clearBtn.click();
+		keyInput.value = 'sk-replacement';
+		keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+		resolveClear({ ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: '' } });
+		await vi.waitFor(() => {
+			expect(configStatus.textContent).toBe('API key cleared.');
+		});
+		expect(keyInput.value).toBe('sk-replacement');
+
+		// Clicking Clear key without subsequent edits clears the input once save resolves.
+		clearBtn.click();
+		resolveSecondClear({ ok: true, value: { provider: 'openai', model: 'gpt-4o', apiKey: '' } });
+		await vi.waitFor(() => {
+			expect(keyInput.value).toBe('');
+		});
+	});
 });
