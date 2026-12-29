@@ -92,6 +92,8 @@ test('showcase hub links to all four isolated runtime demos and loads them with 
 			});
 			const response = await page.goto(url);
 			expect(response?.status(), `${label} HTTP status`).toBe(200);
+			const demoCsp = response?.headers()['content-security-policy'] ?? '';
+			expect(demoCsp.trim().length, `${label} Content-Security-Policy header`).toBeGreaterThan(0);
 			return page;
 		};
 
@@ -149,6 +151,7 @@ test('showcase close is idempotent and does not hang on open keep-alive connecti
 				if (buffered.includes('\r\n\r\n')) {
 					keepAliveSocket.off('data', onData);
 					keepAliveSocket.off('error', onError);
+					keepAliveSocket.on('error', () => {});
 					resolve();
 				}
 			};
@@ -169,9 +172,12 @@ test('showcase close is idempotent and does not hang on open keep-alive connecti
 		await Promise.all([showcase.close(), showcase.close()]);
 	} finally {
 		keepAliveSocket.destroy();
+		await showcase.close();
 	}
 
 	for (const url of allUrls) {
 		await expect(fetch(url)).rejects.toThrow();
 	}
+
+	await expect(startShowcaseServer({ host: '0.0.0.0' })).rejects.toThrow(RangeError);
 });

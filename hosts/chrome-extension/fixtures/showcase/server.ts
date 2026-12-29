@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, isIPv4 } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { formatHostForOrigin, startEnvironmentsServer } from '../environments/server.ts';
@@ -259,6 +259,15 @@ function assertValidPort(port: number): void {
 	}
 }
 
+function isLoopbackHost(host: string): boolean {
+	const normalized = host.toLowerCase();
+	return (
+		normalized === 'localhost' ||
+		normalized === '::1' ||
+		(isIPv4(normalized) && normalized.startsWith('127.'))
+	);
+}
+
 function renderHubHtml(demos: ShowcaseDemoInfo[]): string {
 	const cards = demos
 		.map((demo) => {
@@ -369,6 +378,11 @@ async function closeServers(hub: Server, children: CloseableServer[]): Promise<v
 export async function startShowcaseServer(options: ShowcaseServerOptions = {}): Promise<ShowcaseServer> {
 	const host = options.host ?? '127.0.0.1';
 	const port = options.port ?? 0;
+	if (!isLoopbackHost(host)) {
+		throw new RangeError(
+			`Invalid host "${host}": showcase only binds to loopback addresses because child demos listen on 127.0.0.1.`,
+		);
+	}
 	assertValidPort(port);
 
 	const childResults = await Promise.allSettled([

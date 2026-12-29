@@ -878,36 +878,48 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 		server.once('error', reject);
 		server.listen(options.port ?? 0, host, () => resolve());
 	});
-	const address = server.address() as AddressInfo;
-	origin = `http://${host}:${address.port}`;
+	const closeServer = (): Promise<void> =>
+		new Promise<void>((resolve) => {
+			server.close(() => resolve());
+			server.closeAllConnections();
+		});
 
-	surfaceV1 = await buildIssueDeskSurface(origin, 1);
-	surfaceV2 = await buildIssueDeskSurface(origin, 2, { previous: surfaceV1.hash });
-	surfaceV1Bytes = Buffer.from(JSON.stringify(surfaceV1, null, 2), 'utf8');
-	surfaceV2Bytes = Buffer.from(JSON.stringify(surfaceV2, null, 2), 'utf8');
-	surfaceV1Integrity = sri384(surfaceV1Bytes);
-	surfaceV2Integrity = sri384(surfaceV2Bytes);
+	let address: AddressInfo;
+	try {
+		address = server.address() as AddressInfo;
+		origin = `http://${host}:${address.port}`;
 
-	const builtV1 = await buildUrgentTriageBundle(surfaceV1);
-	bundleV1Bytes = Buffer.from(JSON.stringify(builtV1.bundle, null, 2), 'utf8');
-	specV1Bytes = Buffer.from(builtV1.specSource, 'utf8');
-	bundleV1Integrity = sri384(bundleV1Bytes);
-	specV1Integrity = sri384(specV1Bytes);
+		surfaceV1 = await buildIssueDeskSurface(origin, 1);
+		surfaceV2 = await buildIssueDeskSurface(origin, 2, { previous: surfaceV1.hash });
+		surfaceV1Bytes = Buffer.from(JSON.stringify(surfaceV1, null, 2), 'utf8');
+		surfaceV2Bytes = Buffer.from(JSON.stringify(surfaceV2, null, 2), 'utf8');
+		surfaceV1Integrity = sri384(surfaceV1Bytes);
+		surfaceV2Integrity = sri384(surfaceV2Bytes);
 
-	const builtV2 = await buildUrgentTriageBundle(surfaceV2);
-	bundleV2Bytes = Buffer.from(JSON.stringify(builtV2.bundle, null, 2), 'utf8');
-	specV2Bytes = Buffer.from(builtV2.specSource, 'utf8');
-	bundleV2Integrity = sri384(bundleV2Bytes);
-	specV2Integrity = sri384(specV2Bytes);
+		const builtV1 = await buildUrgentTriageBundle(surfaceV1);
+		bundleV1Bytes = Buffer.from(JSON.stringify(builtV1.bundle, null, 2), 'utf8');
+		specV1Bytes = Buffer.from(builtV1.specSource, 'utf8');
+		bundleV1Integrity = sri384(bundleV1Bytes);
+		specV1Integrity = sri384(specV1Bytes);
 
-	const app1Surface = await buildIssueDeskSurface(origin, 1, { basePath: '/app1' });
-	app1SurfaceBytes = Buffer.from(JSON.stringify(app1Surface, null, 2), 'utf8');
-	app1SurfaceIntegrity = sri384(app1SurfaceBytes);
-	const app1Built = await buildUrgentTriageBundle(app1Surface);
-	app1BundleBytes = Buffer.from(JSON.stringify(app1Built.bundle, null, 2), 'utf8');
-	app1BundleIntegrity = sri384(app1BundleBytes);
+		const builtV2 = await buildUrgentTriageBundle(surfaceV2);
+		bundleV2Bytes = Buffer.from(JSON.stringify(builtV2.bundle, null, 2), 'utf8');
+		specV2Bytes = Buffer.from(builtV2.specSource, 'utf8');
+		bundleV2Integrity = sri384(bundleV2Bytes);
+		specV2Integrity = sri384(specV2Bytes);
 
-	hostileMap = makeHostileSurfaces(surfaceV1);
+		const app1Surface = await buildIssueDeskSurface(origin, 1, { basePath: '/app1' });
+		app1SurfaceBytes = Buffer.from(JSON.stringify(app1Surface, null, 2), 'utf8');
+		app1SurfaceIntegrity = sri384(app1SurfaceBytes);
+		const app1Built = await buildUrgentTriageBundle(app1Surface);
+		app1BundleBytes = Buffer.from(JSON.stringify(app1Built.bundle, null, 2), 'utf8');
+		app1BundleIntegrity = sri384(app1BundleBytes);
+
+		hostileMap = makeHostileSurfaces(surfaceV1);
+	} catch (error) {
+		await closeServer();
+		throw error;
+	}
 
 	return {
 		url: origin,
@@ -941,11 +953,7 @@ export async function startSiteSurfaceServer(options: SiteSurfaceServerOptions =
 		clearLog: () => {
 			requestLog.length = 0;
 		},
-		close: () =>
-			new Promise<void>((resolve) => {
-				server.close(() => resolve());
-				server.closeAllConnections();
-			}),
+		close: closeServer,
 	};
 }
 
