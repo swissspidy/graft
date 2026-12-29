@@ -1673,11 +1673,6 @@ function setupAuthoring(): void {
 	loadModelsBtn.addEventListener('click', () => void loadModels(false));
 
 	saveConfigBtn.addEventListener('click', async () => {
-		configSaved = true;
-		dirty.provider = true;
-		dirty.model = true;
-		dirty.apiKey = true;
-		dirty.baseUrl = true;
 		try {
 			currentConfig = await send({
 				type: 'save-authoring-config',
@@ -1688,6 +1683,11 @@ function setupAuthoring(): void {
 					baseUrl: baseUrlInput.value,
 				},
 			});
+			configSaved = true;
+			dirty.provider = true;
+			dirty.model = true;
+			dirty.apiKey = true;
+			dirty.baseUrl = true;
 			baseUrlInput.value = currentConfig.baseUrl ?? '';
 			configStatus.textContent = currentConfig.apiKey ? 'Saved.' : 'Saved (no API key set).';
 			refreshProviderBadge();
@@ -1703,12 +1703,18 @@ function setupAuthoring(): void {
 	});
 
 	clearKeyBtn.addEventListener('click', async () => {
-		configSaved = true;
-		dirty.apiKey = true;
-		keyInput.value = '';
-		currentConfig = await send({ type: 'save-authoring-config', config: { apiKey: '' } });
-		configStatus.textContent = 'API key cleared.';
-		refreshProviderBadge();
+		try {
+			currentConfig = await send({ type: 'save-authoring-config', config: { apiKey: '' } });
+			configSaved = true;
+			dirty.apiKey = true;
+			keyInput.value = '';
+			configStatus.textContent = 'API key cleared.';
+			refreshProviderBadge();
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			configStatus.textContent = msg;
+			showToast(msg, 'error');
+		}
 	});
 
 	const providerRow = el('div', undefined, 'row');

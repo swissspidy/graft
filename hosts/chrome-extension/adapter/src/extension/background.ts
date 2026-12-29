@@ -411,6 +411,9 @@ if (hasManagedOnChanged) {
 			managedPolicyInFlight = undefined;
 			const policyRestricted =
 				changes?.safeMode?.newValue === true || changes?.disableSiteOffers?.newValue === true;
+			if (policyRestricted) {
+				clearAllEnvSessionsInMemory();
+			}
 			void Promise.resolve()
 				.then(() => syncDynamicContentScripts())
 				.catch(() => {});
@@ -2327,7 +2330,7 @@ async function deleteEnvSessionById(sessionId: string): Promise<void> {
 	await deleteEnvSessions((session) => session.sessionId === sessionId);
 }
 
-async function clearAllEnvSessions(): Promise<void> {
+function clearAllEnvSessionsInMemory(): void {
 	envStateGeneration += 1;
 	envAcquisitionGeneration += 1;
 	envStateHydrating = false;
@@ -2340,6 +2343,10 @@ async function clearAllEnvSessions(): Promise<void> {
 		}
 	}
 	envSessionControllers.clear();
+}
+
+async function clearAllEnvSessions(): Promise<void> {
+	clearAllEnvSessionsInMemory();
 	await sessionQueue.exclusive(async (peek) => {
 		const current = await peek<Record<string, unknown> | undefined>(ENV_SESSIONS_STORAGE_KEY, undefined);
 		if (
@@ -3282,7 +3289,28 @@ async function envCall(
 				);
 			}
 			try {
-				result = await runFenceOperation({ op: 'call', method: rawMethod, input: normalizedInput }, session.ceilings);
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				if (!(await isAuthorizedBeforeDispatch())) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				result = await runFenceOperation(
+					{ op: 'call', method: rawMethod, input: normalizedInput },
+					session.ceilings,
+					callController.signal,
+				);
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+			} catch (error) {
+				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				throw error;
 			} finally {
 				envGuardTracker.releaseConcurrency(concurrencyKey);
 			}
@@ -3317,6 +3345,9 @@ async function envCall(
 						// Use .then(releaseOnce, releaseOnce) — NOT .finally() — so a post-timeout
 						// rejection never creates an unhandled rejection, while retaining the slot
 						// until the underlying bridge call settles.
+						// Intentionally do not hold the global env:browser slot past bridgeCall timeout:
+						// gateway.ts keeps the per-customization capability slot held until settlement,
+						// avoiding permanent cross-origin DoS from hung non-abortable browser calls.
 						promise.then(releaseOnce, releaseOnce);
 						return promise;
 					},
@@ -3371,6 +3402,13 @@ async function envCall(
 					signal: callController.signal,
 					beforeDispatch: isAuthorizedBeforeDispatch,
 				},
+			);
+		}
+		if (hasForbiddenProtoKey(result)) {
+			throw new EnvironmentError(
+				'graft_invalid_output',
+				`Environment output for "${rawMethod}" contains a forbidden property.`,
+				'OperationError',
 			);
 		}
 		logEnvActivity('ok');
@@ -9160,9 +9198,15 @@ const optionsHandlers: OptionsHandlers = {
 		if (!on && (await readManagedPolicy()).safeMode) {
 			throw new Error(POLICY_SAFE_MODE_REASON);
 		}
+		if (on) {
+			clearAllEnvSessionsInMemory();
+		}
 		await queue.exclusive(async () => {
 			if (!on && (await readManagedPolicy()).safeMode) {
 				throw new Error(POLICY_SAFE_MODE_REASON);
+			}
+			if (on) {
+				clearAllEnvSessionsInMemory();
 			}
 			await localStorageBackend.set({ safeMode: on });
 		});

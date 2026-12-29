@@ -890,7 +890,7 @@ export function originScopedTabs(inner: Tabs, origin: string, options: OriginSco
 				openTabs.some(
 					(tab) =>
 						tabInOrigin(tab) &&
-						(tab.url === url || (canReadPageContext && (() => { try { return stripUrlToPath(tab.url) === url; } catch { return false; } })())),
+						((canReadTabs && tab.url === url) || (canReadPageContext && (() => { try { return stripUrlToPath(tab.url) === url; } catch { return false; } })())),
 				)
 			) {
 				return;

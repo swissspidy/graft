@@ -2308,4 +2308,17 @@ describe('Service worker (background.ts) guards, incognito isolation, daily AI b
 		expect(secondReply.ok && secondReply.value.notice?.tone).toBe('success');
 		expect(sw.graft.guardTracker.activeConcurrency(guardKey)).toBe(0);
 	});
+
+	it('F3: rejects raw same-origin tab URL with query string under page_context:read without tabs:read', async () => {
+		const fake = new FakeBrowser();
+		fake.seed([{ title: 'Secret Doc', url: 'https://site-a.example/doc?token=secret123', active: true }], Date.now());
+		const scoped = originScopedTabs(fake, 'https://site-a.example', {
+			grantedScopes: new Set(['page_context:read', 'bookmarks:write']),
+		});
+		await expect(scoped.createBookmark('Leak?', 'https://site-a.example/doc?token=secret123')).rejects.toMatchObject({
+			code: 'graft_url_not_allowed',
+		});
+		const allowed = await scoped.createBookmark('Safe', 'https://site-a.example/doc');
+		expect(allowed.url).toBe('https://site-a.example/doc');
+	});
 });

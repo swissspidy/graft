@@ -542,8 +542,12 @@ async function drawOffers(): Promise<void> {
  * in the primary list; other-origin approved site offers stay inside a collapsed
  * lazy `<details id="other-sites">` that makes zero `panel-render` calls while closed.
  */
+let pendingDrawRerender = false;
 async function draw(rerenderExisting = true): Promise<void> {
 	const root = document.getElementById('panel')!;
+	if (rerenderExisting) {
+		pendingDrawRerender = true;
+	}
 	const mine = ++drawing;
 	const tabId = pinnedTabId();
 	let reply: PanelMountsReply;
@@ -551,6 +555,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 		reply = await send<PanelMountsReply>({ type: 'panel-mounts', ...(tabId !== undefined ? { tabId } : {}) });
 	} catch (error) {
 		if (mine === drawing) {
+			pendingDrawRerender = true;
 			root.replaceChildren(el('p', 'error', `Could not load the customizations: ${(error as Error).message}`));
 		}
 		return;
@@ -558,6 +563,8 @@ async function draw(rerenderExisting = true): Promise<void> {
 	if (mine !== drawing) {
 		return;
 	}
+	const shouldRerender = pendingDrawRerender;
+	pendingDrawRerender = false;
 	latestTabId = tabId;
 	const infos = reply.mounts;
 	const activeOrigin = reply.activeOrigin;
@@ -595,7 +602,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 		for (const info of primary) {
 			const { view, created } = getOrCreateView(info, tabId);
 			primaryHosts.push(view.host);
-			if (created || rerenderExisting) {
+			if (created || shouldRerender) {
 				void view.render();
 			}
 		}
@@ -607,7 +614,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 	if (other.length > 0) {
 		otherSummary.textContent = `Other sites (${other.length})`;
 		if (otherDetails.open) {
-			renderOtherSites(rerenderExisting);
+			renderOtherSites(shouldRerender);
 		} else {
 			otherList.replaceChildren();
 		}
