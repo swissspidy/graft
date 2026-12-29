@@ -21,5 +21,11 @@ export function playgroundVersion(hostVersion: string): string {
  */
 export const PLAYGROUND_CLI = '@wp-playground/cli@3.1.60';
 
-/** PHP version used when none is given; matches Playground CLI's default. */
+/** Playground's PHP version when none is given; matches the CLI's default. */
 export const DEFAULT_PHP = '8.3';
+
+/**
+ * PHP version GRAFT_PHP=native needs (see native.ts). Newer than Playground,
+ * which has no build of it yet.
+ */
+export const NATIVE_PHP = '8.6';

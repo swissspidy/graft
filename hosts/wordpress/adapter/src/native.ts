@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFi
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { DEFAULT_PHP } from './playground-version.ts';
+import { NATIVE_PHP } from './playground-version.ts';
 
 /**
  * WordPress on the machine's own PHP instead of Playground's WebAssembly
@@ -58,12 +58,12 @@ async function installedPhp(): Promise<string | undefined> {
 
 /**
  * Whether to run WordPress on the installed PHP (GRAFT_PHP=native) rather
- * than in Playground. Only the default PHP version is taken from the
- * machine, and it has to be that very one, so that results do not depend on
- * the engine: others (PHP 7.4) and unreleased WordPress run in Playground.
+ * than in Playground, when no PHP version is given or it is NATIVE_PHP. The
+ * machine has to have that very version, so that results do not depend on the
+ * machine. Other versions (PHP 7.4) and unreleased WordPress run in Playground.
  */
-export async function useNativePhp(wp: string, php: string): Promise<boolean> {
-	if (process.env.GRAFT_PHP !== 'native' || php !== DEFAULT_PHP || !/^(latest|\d+\.\d+(\.\d+)?)$/.test(wp)) {
+export async function useNativePhp(wp: string, php: string = NATIVE_PHP): Promise<boolean> {
+	if (process.env.GRAFT_PHP !== 'native' || php !== NATIVE_PHP || !/^(latest|\d+\.\d+(\.\d+)?)$/.test(wp)) {
 		return false;
 	}
 	const installed = await installedPhp();

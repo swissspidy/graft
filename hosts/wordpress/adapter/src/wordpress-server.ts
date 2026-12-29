@@ -8,6 +8,7 @@ import { DEFAULT_PHP, PLAYGROUND_CLI } from './playground-version.ts';
 export interface WordPressServerOptions {
 	port: number;
 	wp: string;
+	/** PHP version; the engine's own (NATIVE_PHP or DEFAULT_PHP) when omitted. */
 	php?: string;
 	workers: number;
 	/** Host path → path in the site. */
@@ -27,7 +28,7 @@ export interface WordPressServer {
 }
 
 /** Starts a throwaway WordPress on a port of 127.0.0.1, in Playground or on native PHP. */
-export async function startWordPressServer({ port, wp, php = DEFAULT_PHP, workers, mounts, steps, verbose = false, detached = true }: WordPressServerOptions): Promise<WordPressServer> {
+export async function startWordPressServer({ port, wp, php, workers, mounts, steps, verbose = false, detached = true }: WordPressServerOptions): Promise<WordPressServer> {
 	const stdio = verbose ? 'inherit' : 'ignore';
 	if (await useNativePhp(wp, php)) {
 		const site = await createNativeSite({ wp, cli: PLAYGROUND_CLI, url: `http://127.0.0.1:${port}`, mounts, steps });
@@ -40,9 +41,10 @@ export async function startWordPressServer({ port, wp, php = DEFAULT_PHP, worker
 			},
 		};
 	}
+	const playgroundPhp = php ?? DEFAULT_PHP;
 	const dir = await mkdtemp(join(tmpdir(), 'graft-server-'));
 	const blueprint = join(dir, 'blueprint.json');
-	await writeFile(blueprint, JSON.stringify({ preferredVersions: { php, wp }, steps }));
+	await writeFile(blueprint, JSON.stringify({ preferredVersions: { php: playgroundPhp, wp }, steps }));
 	const child = spawn(
 		'npx',
 		[
@@ -51,7 +53,7 @@ export async function startWordPressServer({ port, wp, php = DEFAULT_PHP, worker
 			'server',
 			`--port=${port}`,
 			`--wp=${wp}`,
-			`--php=${php}`,
+			`--php=${playgroundPhp}`,
 			`--workers=${workers}`,
 			...Object.entries(mounts).map(([from, to]) => `--mount=${from}:${to}`),
 			`--blueprint=${blueprint}`,

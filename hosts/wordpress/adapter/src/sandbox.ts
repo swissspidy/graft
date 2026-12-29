@@ -2,7 +2,7 @@ import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PHP, paths } from './playground.ts';
+import { paths } from './playground.ts';
 import { protocolSandbox, type ProtocolSandbox } from './sandbox-protocol.ts';
 import { startWordPressServer } from './wordpress-server.ts';
 
@@ -26,7 +26,7 @@ const sandboxDir = fileURLToPath(new URL('../../playground/sandbox', import.meta
  * native.ts). Nothing in it is tenant data; every check resets it and seeds
  * its own fixtures.
  */
-export async function startSandbox({ wp = '7.1', php = DEFAULT_PHP, verbose = false }: SandboxOptions = {}): Promise<WordPressSandbox> {
+export async function startSandbox({ wp = '7.1', php, verbose = false }: SandboxOptions = {}): Promise<WordPressSandbox> {
 	const port = await freePort();
 	const token = randomBytes(24).toString('hex');
 	const server = await startWordPressServer({

@@ -23,8 +23,8 @@ permissions: {}
 
 jobs:
   build:
-    # Native PHP 8.3 for verifying the examples, as in ci.yml; the demo's own test boots Playground.
-    runs-on: ubuntu-24.04
+    # Native PHP for verifying the examples, as in ci.yml; the demo's own test boots Playground.
+    runs-on: ubuntu-latest
     env:
       GRAFT_PHP: native
     permissions:
@@ -39,6 +39,12 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '8.6'
+          extensions: curl, dom, mbstring, pdo_sqlite, sqlite3
+          coverage: none
+          tools: none
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Verify the example builds against their criteria

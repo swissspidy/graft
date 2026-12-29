@@ -19,10 +19,10 @@ concurrency:
 permissions:
   contents: read
 
-# Jobs marked "native PHP" run WordPress on the runner's own PHP with opcache instead of
-# Playground's WebAssembly PHP, about 20 times as fast (GRAFT_PHP=native, see
-# hosts/wordpress/adapter/src/native.ts). They need PHP 8.3, which ubuntu-24.04 has; another
-# version fails rather than falling back. Playground itself is covered by wordpress-playground*
+# Jobs with GRAFT_PHP=native run WordPress on the runner's own PHP with opcache instead of
+# Playground's WebAssembly PHP, about 20 times as fast (see
+# hosts/wordpress/adapter/src/native.ts). The setup action installs the PHP 8.6 it needs;
+# another version fails rather than falling back. Playground itself is covered by wordpress-playground*
 # and wordpress-demo. Jobs are split so that none takes much longer than its setup.
 
 jobs:
@@ -50,7 +50,7 @@ jobs:
       - run: pnpm test
 
   wordpress:
-    runs-on: ubuntu-24.04 # native PHP
+    runs-on: ubuntu-latest
     env:
       GRAFT_PHP: native
     steps:
@@ -58,6 +58,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
+        with:
+          php: true
       - name: Lint PHP
         run: find hosts/wordpress/plugin hosts/wordpress/playground -name '*.php' -print0 | xargs -0 -n1 -P4 php -l
       - name: Check the checked-in surface is up to date
@@ -72,7 +74,7 @@ jobs:
         run: pnpm test:compile
 
   wordpress-canary:
-    runs-on: ubuntu-24.04 # native PHP
+    runs-on: ubuntu-latest
     env:
       GRAFT_PHP: native
     steps:
@@ -80,6 +82,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
+        with:
+          php: true
       - name: Every synthetic host change reaches its expected rung
         run: pnpm test:canary
 
@@ -108,7 +112,7 @@ jobs:
         run: pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/waiting-posts.json
 
   wordpress-demo:
-    runs-on: ubuntu-24.04 # native PHP
+    runs-on: ubuntu-latest
     env:
       GRAFT_PHP: native
     steps:
@@ -118,6 +122,7 @@ jobs:
       - uses: $/.github/actions/setup
         with:
           chromium: headless-shell
+          php: true
       - run: pnpm build
       - name: The Playground demo boots from its blueprint and shows the examples
         run: pnpm test:demo
@@ -129,7 +134,7 @@ jobs:
           if-no-files-found: ignore
 
   wordpress-e2e:
-    runs-on: ubuntu-24.04 # native PHP
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -144,6 +149,7 @@ jobs:
       - uses: $/.github/actions/setup
         with:
           chromium: headless-shell
+          php: true
       - name: End-to-end tests in wp-admin
         run: pnpm test:e2e --shard ${{ matrix.shard }}/3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -154,7 +160,7 @@ jobs:
           if-no-files-found: ignore
 
   wordpress-e2e-agency:
-    runs-on: ubuntu-24.04 # native PHP
+    runs-on: ubuntu-latest
     env:
       GRAFT_PHP: native
       GRAFT_E2E_BROWSER_VERIFY: '1' # Runners can reach playground.wordpress.net: verify in the browser.
@@ -165,6 +171,7 @@ jobs:
       - uses: $/.github/actions/setup
         with:
           chromium: headless-shell
+          php: true
       - name: End-to-end tests on an agency-built client site
         run: pnpm test:e2e:agency
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

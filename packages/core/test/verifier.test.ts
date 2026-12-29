@@ -98,6 +98,31 @@ describe('verifyBuild', () => {
 		expect(result.results.slice(1).every((r) => r.passed)).toBe(true);
 	});
 
+	it('prepares each check in one call when the sandbox can', async () => {
+		const build = await pageBuild();
+		const separate = await verifyBuild({ build, spec, surface, sandbox: fakeSandbox(), createCan, format });
+		const base = fakeSandbox();
+		let arranged = 0;
+		const sandbox = {
+			...base,
+			reset: () => Promise.reject(new Error('reset called')),
+			seed: () => Promise.reject(new Error('seed called')),
+			scopes: () => Promise.reject(new Error('scopes called')),
+			async arrange(f: Record<string, unknown>, scopes: string[]) {
+				if (arranged++ === 0) {
+					throw new FixtureError('Unknown collection "pages".');
+				}
+				await base.reset();
+				const { users } = await base.seed(f);
+				return { users, scopes: Object.fromEntries(await Promise.all(Object.keys(users).map(async (user) => [user, await base.scopes(user, scopes)] as const))) };
+			},
+		};
+		const result = await verifyBuild({ build, spec, surface, sandbox, createCan, format });
+		expect(arranged).toBe(build.checks.length);
+		expect(result.results[0]!.failures).toEqual(['The check\'s fixtures cannot be created: Unknown collection "pages".']);
+		expect(result.results.slice(1)).toEqual(separate.results.slice(1));
+	});
+
 	it('lets other sandbox errors through', async () => {
 		const sandbox = fakeSandbox();
 		sandbox.seed = async () => {

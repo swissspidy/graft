@@ -17,7 +17,7 @@ export const paths = {
 export interface RunPhpOptions {
 	/** WordPress version, e.g. 7.1, latest, beta or nightly. */
 	wp: string;
-	/** PHP version, DEFAULT_PHP when omitted. */
+	/** PHP version; the engine's own (NATIVE_PHP or DEFAULT_PHP) when omitted. */
 	php?: string;
 	/** Script path inside the Playground file system, under /graft-playground. */
 	script: string;
@@ -30,7 +30,7 @@ export interface RunPhpOptions {
  * runs one PHP script and returns its standard output. Tests may use native
  * PHP instead (see native.ts).
  */
-export async function runPhp({ wp, php = DEFAULT_PHP, script, mounts = {} }: RunPhpOptions): Promise<string> {
+export async function runPhp({ wp, php, script, mounts = {} }: RunPhpOptions): Promise<string> {
 	if (await useNativePhp(wp, php)) {
 		const site = await createNativeSite({
 			wp,
@@ -44,18 +44,19 @@ export async function runPhp({ wp, php = DEFAULT_PHP, script, mounts = {} }: Run
 			await site.remove();
 		}
 	}
+	const playgroundPhp = php ?? DEFAULT_PHP;
 	// With a blueprint, Playground takes versions from the blueprint and
 	// ignores --php, so each run gets a copy with preferredVersions set.
 	const blueprint = JSON.parse(await readFile(join(paths.playground, 'blueprint.json'), 'utf8')) as object;
 	const dir = await mkdtemp(join(tmpdir(), 'graft-playground-'));
 	const blueprintFile = join(dir, 'blueprint.json');
-	await writeFile(blueprintFile, JSON.stringify({ ...blueprint, preferredVersions: { php, wp } }));
+	await writeFile(blueprintFile, JSON.stringify({ ...blueprint, preferredVersions: { php: playgroundPhp, wp } }));
 	const args = [
 		'--yes',
 		PLAYGROUND_CLI,
 		'php',
 		`--wp=${wp}`,
-		`--php=${php}`,
+		`--php=${playgroundPhp}`,
 		'--verbosity=quiet',
 		`--mount=${paths.plugin}:/wordpress/wp-content/plugins/graft`,
 		`--mount=${paths.playground}:/graft-playground`,
@@ -65,7 +66,7 @@ export async function runPhp({ wp, php = DEFAULT_PHP, script, mounts = {} }: Run
 		script,
 	];
 	try {
-		return await spawnOutput('npx', args, `${script} on WordPress ${wp}, PHP ${php}`);
+		return await spawnOutput('npx', args, `${script} on WordPress ${wp}, PHP ${playgroundPhp}`);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

@@ -1,5 +1,5 @@
 name: Set up
-description: Node.js, pnpm, the workspace's dependencies and optionally Chromium. The repository has to be checked out.
+description: Node.js, pnpm, the workspace's dependencies and optionally Chromium and PHP. The repository has to be checked out.
 
 inputs:
   chromium:
@@ -8,10 +8,20 @@ inputs:
       adds the whole browser, which loads extensions. Without --with-deps, which takes longer than the
       download: runners have the libraries, and it only adds fonts.
     default: ''
+  php:
+    description: Whether to install PHP for GRAFT_PHP=native, in the version it needs (NATIVE_PHP in hosts/wordpress/adapter/src/playground-version.ts).
+    default: 'false'
 
 runs:
   using: composite
   steps:
+    - if: inputs.php == 'true'
+      uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+      with:
+        php-version: '8.6'
+        extensions: curl, dom, mbstring, pdo_sqlite, sqlite3
+        coverage: none
+        tools: none
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
