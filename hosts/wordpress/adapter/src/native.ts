@@ -51,8 +51,11 @@ const PHP_ARGS = ['-d', 'opcache.enable=1', '-d', 'opcache.revalidate_freq=0', '
 async function installedPhp(): Promise<string | undefined> {
 	try {
 		return (await run('php', ['-r', 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;'])).stdout;
-	} catch {
-		return undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+			return undefined;
+		}
+		throw error;
 	}
 }
 

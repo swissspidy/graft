@@ -69,16 +69,27 @@ export async function startWordPressServer({ port, wp, php, workers, mounts, ste
 	};
 }
 
-/** Stops a detached process with its children, and waits for it, so that nothing writes to its files afterwards. */
-async function stopGroup(child: ChildProcess): Promise<void> {
-	if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+/**
+ * Stops a process, with its children when it is detached, and waits for it,
+ * so that nothing writes to its files afterwards. Killed when it takes longer
+ * than `grace` ms.
+ */
+export async function stopGroup(child: ChildProcess, grace = 5_000): Promise<void> {
+	const running = () => child.exitCode === null && child.signalCode === null;
+	if (child.pid === undefined || !running()) {
 		return;
 	}
 	const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-	try {
-		process.kill(-child.pid, 'SIGTERM');
-	} catch {
-		child.kill('SIGTERM');
+	for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+		try {
+			process.kill(-child.pid, signal);
+		} catch {
+			child.kill(signal);
+		}
+		await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, grace).unref())]);
+		if (!running()) {
+			return;
+		}
 	}
-	await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+	throw new Error(`Process ${child.pid} does not stop.`);
 }

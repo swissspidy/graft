@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { test as base } from '@playwright/test';
 import { siteFiles, startSite } from './site.ts';
@@ -23,16 +24,20 @@ export const test = base.extend<object, { site: Site }>({
 			const port = 9400 + parallelIndex;
 			const url = `http://127.0.0.1:${port}`;
 			// Refuse to test another process's site.
-			if (await answers(url)) {
+			if (await inUse(port)) {
 				throw new Error(`Port ${port} is in use: stop what is running there (server.ts?) first.`);
 			}
 			const server = await startSite(port);
 			try {
-				while (!(await answers(`${url}/wp-login.php`))) {
-					if (server.process.exitCode !== null) {
-						throw new Error(`WordPress exited with ${server.process.exitCode}. Set GRAFT_E2E_VERBOSE=1 for its output.`);
+				for (let ready = false; !ready; ) {
+					ready = await answers(`${url}/wp-login.php`);
+					// Also when something answers: it would not be this server.
+					if (server.process.exitCode !== null || server.process.signalCode !== null) {
+						throw new Error(`WordPress exited with ${server.process.exitCode ?? server.process.signalCode}. Set GRAFT_E2E_VERBOSE=1 for its output.`);
 					}
-					await new Promise((resolve) => setTimeout(resolve, 100));
+					if (!ready) {
+						await new Promise((resolve) => setTimeout(resolve, 100));
+					}
 				}
 				await use({ url, appPassword: (await readFile(join(siteFiles(port), 'app-password.txt'), 'utf8')).trim() });
 			} finally {
@@ -45,6 +50,18 @@ export const test = base.extend<object, { site: Site }>({
 		await use(site.url);
 	},
 });
+
+/** Whether anything listens on the port, whatever it answers. */
+function inUse(port: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const socket = connect(port, '127.0.0.1');
+		const done = (used: boolean) => {
+			socket.destroy();
+			resolve(used);
+		};
+		socket.once('connect', () => done(true)).once('error', () => done(false));
+	});
+}
 
 /** Whether a page is served; Playground answers 502 while it boots. */
 async function answers(url: string): Promise<boolean> {
