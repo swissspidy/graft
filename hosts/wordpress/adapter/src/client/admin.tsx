@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, Card, CardBody, CardHeader, Notice, SnackbarList, Spinner } from '@wordpress/components';
-import { compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type DraftContext, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
+import { auditChecks, compileSpec, describeCheck, describeWhen, draftSpec, hashSpec, triggerLimit, validateSpec, verifyBuild, type Build, type DraftContext, type SpecTrigger, type Surface } from '@swissspidy/graft-core';
 import { createCan } from '../can.ts';
 import { hostGuide } from '../guide.ts';
 import { playgroundVersion } from '../playground-version.ts';
@@ -159,6 +159,11 @@ function Version({
 	const granted = version.grant?.scopes ?? [];
 	const needed = [...new Set([...version.manifest.permissions, ...(current?.build.refs.scopes ?? [])])];
 	const criteria = new Map(parseSpec(version.source).criteria.map((c) => [c.id, c.text]));
+	const parsedForAudit = current && config.surface ? validateSpec(version.source, { surface: config.surface }).spec : undefined;
+	const checkAudit =
+		current && config.surface && parsedForAudit && Array.isArray(current.build.checks)
+			? auditChecks(parsedForAudit, current.build.checks, { surface: config.surface, build: current.build })
+			: [];
 	const prepared = Object.entries(version.builds).filter(([hash]) => hash !== config.surface?.hash);
 
 	return (
@@ -249,6 +254,20 @@ function Version({
 							))}
 						</tbody>
 					</table>
+					{checkAudit.length > 0 ? (
+						<div data-graft-check-audit="" style={{ marginTop: 8 }}>
+							<Notice status="warning" isDismissible={false}>
+								<strong>Check coverage warnings</strong>
+								<ul style={{ margin: '6px 0 0 18px', listStyle: 'disc' }}>
+									{checkAudit.map((d, i) => (
+										<li key={`${d.code}-${i}`} data-graft-audit-code={d.code}>
+											{d.message}
+										</li>
+									))}
+								</ul>
+							</Notice>
+						</div>
+					) : null}
 				</>
 			) : null}
 

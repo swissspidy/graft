@@ -1,4 +1,5 @@
 import {
+	auditChecks,
 	BridgeInvokeError,
 	canonicalJson,
 	compileSchema,
@@ -46,7 +47,9 @@ import {
 	effectiveCeilings,
 	EnvironmentError,
 	environmentIdForUrl,
+	isNativeEnvironmentUrl,
 	normalizeEnvironmentUrl,
+	normalizeNativeEnvironmentUrl,
 	pairHttpEnvironment,
 	probeHttpEnvironment,
 	toBoundarySummary,
@@ -184,7 +187,15 @@ import type {
 } from './messages.ts';
 import { checkDailyAiBudget, createAiCapabilities, redactApiKey, reserveDailyAiBudget, type AiCapabilityUsage } from './ai.ts';
 import { normalizeProviderBaseUrl } from './authoring.ts';
-import { buildListedEnvironments, runFenceOperation, toEnvDescriptor } from './environments.ts';
+import {
+	buildListedEnvironments,
+	callNativeEnvironment,
+	pairNativeEnvironment,
+	probeNativeEnvironment,
+	runFenceOperation,
+	toEnvDescriptor,
+	verifyNativeEnvironmentChallenge,
+} from './environments.ts';
 import { createQueue, type Storage } from './queue.ts';
 import { checkOptionalPermission, chromeTabs, collectPageContext, cookieStoreIdOf, toTab, type ChromeTabsAiHooks, type ChromeTabsStorageHooks } from './tabs.ts';
 
@@ -3408,7 +3419,8 @@ async function envCall(
 					'NotAllowedError',
 				);
 			}
-			result = await callHttpEnvironment(
+			const callFn = isNativeEnvironmentUrl(stored.url) ? callNativeEnvironment : callHttpEnvironment;
+			result = await callFn(
 				stored,
 				{
 					method: rawMethod,
@@ -5779,6 +5791,16 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 				: undefined;
 		const needsHostPermission = Boolean(isPageBridge && origin && !(await hasOriginPermission(origin)));
 
+		const auditSurface = exactSurface ?? targetSurface;
+		const parsedAuditSpec = auditSurface ? validateSpec(installed.source, { surface: auditSurface }).spec : validateSpec(installed.source).spec;
+		const checkAudit =
+			parsedAuditSpec && Array.isArray(installed.build.checks)
+				? auditChecks(parsedAuditSpec, installed.build.checks, {
+						...(auditSurface ? { surface: auditSurface } : {}),
+						build: installed.build,
+					}).map((d) => ({ code: d.code, message: d.message }))
+				: [];
+
 		result.push({
 			id: installed.id,
 			specHash: installed.specHash,
@@ -5793,15 +5815,16 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 			...(installed.grantScope ? { grantScope: installed.grantScope } : {}),
 			...(installed.incognito ? { incognito: true } : {}),
 			...(loopback ? { loopback: true } : {}),
-			slot: (exactSurface ?? targetSurface)?.slots[slotId]?.title ?? slotId,
+			slot: auditSurface?.slots[slotId]?.title ?? slotId,
 			slotId,
 			...(bridgeNamespace ? { bridgeNamespace } : {}),
 			...(bridgeMethods && bridgeMethods.length > 0 ? { bridgeMethods } : {}),
 			...(needsHostPermission ? { needsHostPermission: true } : {}),
-			permissions: installed.manifest.permissions.map((scope) => ({ scope, title: (exactSurface ?? targetSurface)?.scopes[scope]?.title ?? scope })),
+			permissions: installed.manifest.permissions.map((scope) => ({ scope, title: auditSurface?.scopes[scope]?.title ?? scope })),
 			...(activeOpt.optionalPermissions.length > 0 ? { optionalPermissions: activeOpt.optionalPermissions } : {}),
 			...(activeOpt.missingOptionalPermissions.length > 0 ? { missingOptionalPermissions: activeOpt.missingOptionalPermissions } : {}),
 			criteria: describeCriteriaFor(installed.source, installed.build, installed.manifest.host),
+			...(checkAudit.length > 0 ? { checkAudit } : {}),
 			approved: installed.grant !== null,
 			...(blocked ? { blocked } : {}),
 			...(canPreview && !safe
@@ -9495,14 +9518,18 @@ const optionsHandlers: OptionsHandlers = {
 		if (typeof rawUrl !== 'string') {
 			throw new EnvironmentError('environment-invalid-url', 'Environment URL is required.', 'DataError');
 		}
-		const normalized = normalizeEnvironmentUrl(rawUrl);
+		const isNative = isNativeEnvironmentUrl(rawUrl);
+		const baseUrl = isNative ? normalizeNativeEnvironmentUrl(rawUrl).baseUrl : normalizeEnvironmentUrl(rawUrl).baseUrl;
 		const existingMap = await localEnvironments();
-		const existingId = environmentIdForUrl(normalized.baseUrl);
+		const existingId = environmentIdForUrl(baseUrl);
 		const existing = Object.hasOwn(existingMap, existingId) ? existingMap[existingId] : undefined;
-		const paired = await pairHttpEnvironment(rawUrl, {
+		const pairOptions = {
 			...(existing ? { existingId: existing.id } : {}),
 			...(existing?.publicKey ? { expectedPublicKey: existing.publicKey } : {}),
-		});
+		};
+		const paired = isNative
+			? await pairNativeEnvironment(rawUrl, pairOptions)
+			: await pairHttpEnvironment(rawUrl, pairOptions);
 		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
 			...current,
 			[paired.id]: paired,
@@ -9526,7 +9553,7 @@ const optionsHandlers: OptionsHandlers = {
 		});
 		await deleteEnvSessions((session) => session.id === id);
 		await notifyTabsEnvRevoked({ envId: id });
-		if (removedOrigin) {
+		if (removedOrigin && !isNativeEnvironmentUrl(removedOrigin)) {
 			void maybeRevokeUnusedOriginPermission(removedOrigin).catch(() => {});
 		}
 		return null;
@@ -9549,10 +9576,15 @@ const optionsHandlers: OptionsHandlers = {
 		if (!stored) {
 			throw new EnvironmentError('environment-not-found', `Environment "${id}" is not paired.`, 'NotFoundError');
 		}
+		const isNative = isNativeEnvironmentUrl(stored.url);
 		if (stored.publicKey) {
-			await verifyEnvironmentChallenge(stored.url, stored.origin, stored.surfaceHash, stored.publicKey);
+			if (isNative) {
+				await verifyNativeEnvironmentChallenge(stored.url, stored.origin, stored.surfaceHash, stored.publicKey);
+			} else {
+				await verifyEnvironmentChallenge(stored.url, stored.origin, stored.surfaceHash, stored.publicKey);
+			}
 		}
-		const boundary = await probeHttpEnvironment(stored.url);
+		const boundary = isNative ? await probeNativeEnvironment(stored.url) : await probeHttpEnvironment(stored.url);
 		let committed: StoredEnvironment | undefined;
 		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => {
 			const live = Object.hasOwn(current, id) ? current[id] : undefined;

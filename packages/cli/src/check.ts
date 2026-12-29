@@ -1,6 +1,6 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { canonicalJson, hasErrors, hashSpec, hashSurface, validateBuild, validateSpec, validateSurface, verificationProblem, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { auditChecks, canonicalJson, hasErrors, hashSpec, hashSurface, validateBuild, validateSpec, validateSurface, verificationProblem, type Build, type Diagnostic, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
 import { formatSpecLocation } from './format.ts';
 import { formatForBuild } from './hosts.ts';
 import { loadSurface } from './validate.ts';
@@ -9,6 +9,8 @@ import { hasSpecFrontmatter } from './verify.ts';
 export interface CheckCommandOptions {
 	/** Surface files to check builds against, besides the surfaces found under the paths. */
 	surfaces?: string[];
+	/** Also audit every schema-valid build's checks for vacuity, audience gaps, and write-state coverage (ADR 0025). */
+	audit?: boolean;
 }
 
 export interface CheckFileResult {
@@ -245,6 +247,11 @@ export async function checkFiles(paths: string[], options: CheckCommandOptions =
 			// the spec (mount, permissions, criteria) is still checked against the spec as it is now.
 			const validation = await validateBuild(value, surface.surface, { format, ...(spec ? { spec: { spec: spec.spec, hash: String(claimed.spec?.hash) } } : {}) });
 			diagnostics.push(...validation.diagnostics.map((d) => ({ ...d, path: base + (d.path ?? '') })));
+			const candidate = value as unknown as Build;
+			if (options.audit && spec && validation.refs && Array.isArray(candidate.checks)) {
+				const audit = auditChecks(spec.spec, candidate.checks, { surface: surface.surface, build: candidate });
+				diagnostics.push(...audit.map((d) => ({ ...d, severity: 'warning' as const, path: base + (d.path ?? '') })));
+			}
 		}
 		return { diagnostics, spec: spec?.file };
 	};

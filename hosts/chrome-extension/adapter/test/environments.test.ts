@@ -3377,3 +3377,228 @@ Test bridge for offscreen fence abort slot retention.
 		expect(await call3Promise).toEqual({ ok: true, value: { n: 4 } });
 	});
 });
+
+describe('client-native Native Messaging transport', () => {
+	const originalBrowser = (globalThis as { browser?: unknown }).browser;
+
+	afterEach(() => {
+		if (originalBrowser === undefined) {
+			delete (globalThis as { browser?: unknown }).browser;
+		} else {
+			(globalThis as { browser?: unknown }).browser = originalBrowser;
+		}
+	});
+
+	function installMockNativeBrowser(
+		handler: (msg: Record<string, unknown>, port: { emitMessage: (v: unknown) => void; emitDisconnect: () => void }) => void,
+		options: { granted?: boolean } = {},
+	) {
+		const granted = options.granted ?? true;
+		const connectedHosts: string[] = [];
+		const mockBrowser = {
+			permissions: {
+				contains: vi.fn(async ({ permissions }: { permissions?: string[] }) =>
+					Boolean(granted && permissions?.includes('nativeMessaging')),
+				),
+			},
+			runtime: {
+				connectNative: vi.fn((hostName: string) => {
+					connectedHosts.push(hostName);
+					const msgListeners = new Set<(value: unknown) => void>();
+					const discListeners = new Set<() => void>();
+					let disconnected = false;
+					const emitMessage = (value: unknown) => {
+						if (disconnected) return;
+						for (const fn of [...msgListeners]) fn(value);
+					};
+					const emitDisconnect = () => {
+						if (disconnected) return;
+						disconnected = true;
+						for (const fn of [...discListeners]) fn();
+					};
+					return {
+						name: hostName,
+						disconnect: () => {
+							disconnected = true;
+						},
+						postMessage: (msg: Record<string, unknown>) => {
+							queueMicrotask(() => handler(msg, { emitMessage, emitDisconnect }));
+						},
+						onMessage: {
+							addListener: (fn: (value: unknown) => void) => msgListeners.add(fn),
+							removeListener: (fn: (value: unknown) => void) => msgListeners.delete(fn),
+						},
+						onDisconnect: {
+							addListener: (fn: () => void) => discListeners.add(fn),
+							removeListener: (fn: () => void) => discListeners.delete(fn),
+						},
+					} as unknown as chrome.runtime.Port;
+				}),
+			},
+		};
+		(globalThis as { browser?: unknown }).browser = mockBrowser;
+		return { mockBrowser, connectedHosts };
+	}
+
+	it('validates and normalizes native://<hostName> URLs per Chrome host-name rules', async () => {
+		const { isNativeEnvironmentUrl, normalizeNativeEnvironmentUrl, parseNativeHostUrl } = await import(
+			'../src/host/environments.ts'
+		);
+		expect(isNativeEnvironmentUrl('native://com.example.graft_host')).toBe(true);
+		expect(isNativeEnvironmentUrl('https://example.com')).toBe(false);
+		expect(normalizeNativeEnvironmentUrl('NATIVE://_com.example.graft_host')).toEqual({
+			hostName: '_com.example.graft_host',
+			baseUrl: 'native://_com.example.graft_host',
+			origin: 'native://_com.example.graft_host',
+		});
+		expect(parseNativeHostUrl('native://com.example.graft-host')).toBeUndefined();
+		expect(parseNativeHostUrl('native://Com.Example.Graft')).toBeUndefined();
+		expect(parseNativeHostUrl('native://bad/path')).toBeUndefined();
+		expect(parseNativeHostUrl('native://bad..host')).toBeUndefined();
+		expect(() => normalizeNativeEnvironmentUrl('native://')).toThrow(/environment-invalid-url/);
+	});
+
+	it('pairs over a single native port (supporting fresh-process ephemeral hosts), probes, verifies Ed25519 challenges, and calls createNativeHostHandler end-to-end', async () => {
+		const { callNativeEnvironment, pairNativeEnvironment, probeNativeEnvironment } = await import(
+			'../src/extension/environments.ts'
+		);
+		// Simulate Chrome launching a fresh process per connectNative() during pairing:
+		// a new ephemeral createNativeHostHandler() is created on every connectNative() call.
+		let freshProcesses = 0;
+		const freshPortHandlers = new WeakMap<object, ReturnType<typeof createNativeHostHandler>>();
+		const mockFreshBrowser = {
+			permissions: {
+				contains: vi.fn(async ({ permissions }: { permissions?: string[] }) => Boolean(permissions?.includes('nativeMessaging'))),
+			},
+			runtime: {
+				connectNative: vi.fn((hostName: string) => {
+					freshProcesses++;
+					const handle = createNativeHostHandler(`EphemeralHost-${freshProcesses}`);
+					const msgListeners = new Set<(value: unknown) => void>();
+					const discListeners = new Set<() => void>();
+					let disconnected = false;
+					const port = {
+						name: hostName,
+						disconnect: () => {
+							disconnected = true;
+						},
+						postMessage: (msg: Record<string, unknown>) => {
+							queueMicrotask(() => {
+								if (disconnected) return;
+								const reply = handle(msg);
+								for (const fn of [...msgListeners]) fn(reply);
+							});
+						},
+						onMessage: {
+							addListener: (fn: (value: unknown) => void) => msgListeners.add(fn),
+							removeListener: (fn: (value: unknown) => void) => msgListeners.delete(fn),
+						},
+						onDisconnect: {
+							addListener: (fn: () => void) => discListeners.add(fn),
+							removeListener: (fn: () => void) => discListeners.delete(fn),
+						},
+					};
+					freshPortHandlers.set(port, handle);
+					return port as unknown as chrome.runtime.Port;
+				}),
+			},
+		};
+		(globalThis as { browser?: unknown }).browser = mockFreshBrowser;
+		const freshPaired = await pairNativeEnvironment('native://com.example.ephemeral');
+		expect(freshProcesses).toBe(1);
+		expect(freshPaired.kind).toBe('client-native');
+		expect(freshPaired.boundary.level).toBe('not-earned');
+
+		// Persistent-key host across pair -> probe -> call.
+		const nativeHandle = createNativeHostHandler('DevNativeHost');
+		const { connectedHosts } = installMockNativeBrowser((msg, { emitMessage }) => {
+			emitMessage(nativeHandle(msg));
+		});
+
+		const paired = await pairNativeEnvironment('native://com.example.graft');
+		expect(paired.url).toBe('native://com.example.graft');
+		expect(paired.origin).toBe('native://com.example.graft');
+		expect(paired.kind).toBe('client-native');
+		expect(paired.label).toBe('DevNativeHost');
+		expect(paired.boundary.level).toBe('not-earned');
+		expect(paired.tierXConfirmed).toBe(false);
+		expect(paired.publicKey).toBeTruthy();
+		expect(paired.fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(connectedHosts).toEqual(['com.example.graft']);
+
+		const reprobed = await probeNativeEnvironment(paired.url);
+		expect(reprobed.level).toBe('not-earned');
+
+		const res = await callNativeEnvironment(paired, {
+			method: 'native.ping',
+			namespace: 'focusNote',
+			input: {},
+		});
+		expect(res).toEqual({
+			ok: true,
+			pong: true,
+			placement: 'client-native',
+			fingerprint: paired.fingerprint,
+		});
+		// 1 port for pair + 1 port for probe + 1 port for challenge+call.
+		expect(connectedHosts).toEqual(['com.example.graft', 'com.example.graft', 'com.example.graft']);
+	});
+
+	it('refuses native operations when nativeMessaging permission is not granted, host disconnects, key swaps, output exceeds ceiling, or host times out', async () => {
+		const { callNativeEnvironment, pairNativeEnvironment } = await import('../src/extension/environments.ts');
+		const nativeHandle = createNativeHostHandler('PermHost');
+
+		installMockNativeBrowser((msg, { emitMessage }) => emitMessage(nativeHandle(msg)), { granted: false });
+		await expect(pairNativeEnvironment('native://com.example.graft')).rejects.toMatchObject({
+			code: 'host_permission_missing',
+		});
+
+		// Pair with key A, then verify disconnect during challenge surfaces environment-unreachable (not key mismatch).
+		installMockNativeBrowser((msg, { emitMessage }) => emitMessage(nativeHandle(msg)), { granted: true });
+		const paired = await pairNativeEnvironment('native://com.example.graft');
+		installMockNativeBrowser((_msg, { emitDisconnect }) => emitDisconnect(), { granted: true });
+		await expect(
+			callNativeEnvironment(paired, { method: 'native.ping', namespace: 'focusNote', input: {} }),
+		).rejects.toMatchObject({ code: 'environment-unreachable' });
+
+		// Swap to host with key B on call -> environment-key-mismatch.
+		const swappedHandle = createNativeHostHandler('SwappedHost');
+		installMockNativeBrowser((msg, { emitMessage }) => emitMessage(swappedHandle(msg)), { granted: true });
+		await expect(
+			callNativeEnvironment(paired, { method: 'native.ping', namespace: 'focusNote', input: {} }),
+		).rejects.toMatchObject({ code: 'environment-key-mismatch' });
+
+		// Oversized output ceiling -> graft_output_too_large.
+		installMockNativeBrowser((msg, { emitMessage }) => {
+			if (msg.op === 'call') {
+				emitMessage({ id: msg.id, ok: true, value: { data: 'x'.repeat(2048) } });
+				return;
+			}
+			emitMessage(nativeHandle(msg));
+		});
+		await expect(
+			callNativeEnvironment(paired, {
+				method: 'native.ping',
+				namespace: 'focusNote',
+				input: {},
+				ceilings: { maxOutputBytes: 128 },
+			}),
+		).rejects.toMatchObject({ code: 'graft_output_too_large' });
+
+		// Non-responding host -> graft_timeout.
+		installMockNativeBrowser((msg, { emitMessage }) => {
+			if (msg.op === 'call') {
+				return; // intentionally hang
+			}
+			emitMessage(nativeHandle(msg));
+		});
+		await expect(
+			callNativeEnvironment(paired, {
+				method: 'native.ping',
+				namespace: 'focusNote',
+				input: {},
+				ceilings: { timeoutMs: 80 },
+			}),
+		).rejects.toMatchObject({ code: 'graft_timeout' });
+	});
+});

@@ -1,5 +1,5 @@
 import { canonicalJson } from '../surface/hash.ts';
-import type { Verification } from './run.ts';
+import type { InvokeRecord, Verification } from './run.ts';
 import type { Snapshot, SnapshotAction, SnapshotRow } from './snapshot.ts';
 
 export type SnapshotChangeKind =
@@ -10,7 +10,8 @@ export type SnapshotChangeKind =
 	| 'cells-changed'
 	| 'actions-changed'
 	| 'inputs-changed'
-	| 'texts-changed';
+	| 'texts-changed'
+	| 'invocations-changed';
 
 export interface SnapshotChange {
 	kind: SnapshotChangeKind;
@@ -254,9 +255,60 @@ export function diffSnapshots(before: Snapshot[], after: Snapshot[]): SnapshotCh
 }
 
 /**
- * Compares baseline verification snapshots (from an incumbent build) against
- * candidate verification snapshots (from an upgraded build) for every shared
- * check that captured snapshots (ADR 0025).
+ * Compares bridge method invocation records (`graft-bridge/1.0`) rendered by
+ * an incumbent build against a candidate build on the same check steps.
+ */
+export function diffInvocations(before: InvokeRecord[], after: InvokeRecord[]): SnapshotChange[] {
+	const changes: SnapshotChange[] = [];
+	if (before.length !== after.length) {
+		changes.push({
+			kind: 'invocations-changed',
+			detail: `invoked ${after.length} bridge call(s) instead of ${before.length}`,
+		});
+	}
+	const count = Math.min(before.length, after.length);
+	for (let i = 0; i < count; i++) {
+		const prev = before[i]!;
+		const next = after[i]!;
+		if (prev.method !== next.method) {
+			changes.push({
+				kind: 'invocations-changed',
+				detail: `step ${next.step} invoked "${next.method}" instead of "${prev.method}"`,
+			});
+			continue;
+		}
+		if (Boolean(prev.refused) !== Boolean(next.refused)) {
+			changes.push({
+				kind: 'invocations-changed',
+				detail: next.refused
+					? `"${next.method}" (step ${next.step}) was refused (${next.refused.code ?? next.refused.message}) instead of returning a value`
+					: `"${next.method}" (step ${next.step}) returned a value instead of being refused (${prev.refused?.code ?? prev.refused?.message})`,
+			});
+			continue;
+		}
+		if (prev.refused && next.refused) {
+			if ((prev.refused.code ?? '') !== (next.refused.code ?? '')) {
+				changes.push({
+					kind: 'invocations-changed',
+					detail: `"${next.method}" (step ${next.step}) refusal code changed from "${prev.refused.code ?? '(none)'}" to "${next.refused.code ?? '(none)'}"`,
+				});
+			}
+			continue;
+		}
+		if (canonicalJson(prev.returned ?? null) !== canonicalJson(next.returned ?? null)) {
+			changes.push({
+				kind: 'invocations-changed',
+				detail: `"${next.method}" (step ${next.step}) return payload changed from ${canonicalJson(prev.returned ?? null)} to ${canonicalJson(next.returned ?? null)}`,
+			});
+		}
+	}
+	return changes;
+}
+
+/**
+ * Compares baseline verification snapshots and bridge invocation records (from
+ * an incumbent build) against a candidate verification (from an upgraded build)
+ * for every shared check that captured them (ADR 0025, ADR 0026).
  */
 export function diffVerifications(baseline: Verification, candidate: Verification): UpgradeDrift {
 	const baselineByKey = new Map(baseline.results.map((r) => [`${r.criterion}#${r.check}`, r]));
@@ -266,11 +318,16 @@ export function diffVerifications(baseline: Verification, candidate: Verificatio
 
 	for (const result of candidate.results) {
 		const prev = baselineByKey.get(`${result.criterion}#${result.check}`);
-		if (!prev?.snapshots || !result.snapshots) {
+		const hasSnapshots = Boolean(prev?.snapshots && result.snapshots);
+		const hasInvocations = Boolean(prev?.invocations && result.invocations);
+		if (!hasSnapshots && !hasInvocations) {
 			continue;
 		}
 		compared++;
-		const changes = diffSnapshots(prev.snapshots, result.snapshots);
+		const changes: SnapshotChange[] = [
+			...(hasSnapshots ? diffSnapshots(prev!.snapshots!, result.snapshots!) : []),
+			...(hasInvocations ? diffInvocations(prev!.invocations!, result.invocations!) : []),
+		];
 		if (changes.length > 0) {
 			checks.push({ criterion: result.criterion, check: result.check, changes });
 			for (const change of changes) {

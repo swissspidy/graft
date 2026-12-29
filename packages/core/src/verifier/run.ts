@@ -54,6 +54,13 @@ export type VerifyOptions = VerifyOptionsBase &
 		  }
 	);
 
+export interface InvokeRecord {
+	step: number;
+	method: string;
+	returned?: unknown;
+	refused?: { code?: string; message: string };
+}
+
 export interface CheckResult {
 	criterion: string;
 	/** Index of the check in the build. */
@@ -63,6 +70,8 @@ export interface CheckResult {
 	failures: string[];
 	/** Rendered snapshots captured when `captureSnapshots: true` was passed to `verifyBuild`. */
 	snapshots?: Snapshot[];
+	/** Bridge method invocation outcomes captured when `captureSnapshots: true` was passed to `verifyBuild`. */
+	invocations?: InvokeRecord[];
 }
 
 export interface Verification {
@@ -161,12 +170,13 @@ async function runCheck(
 ): Promise<CheckResult> {
 	const { build, spec, sandbox } = options;
 	const failures: string[] = [];
-	const result = (snapshots?: Snapshot[]): CheckResult => ({
+	const result = (snapshots?: Snapshot[], capturedInvocations?: InvokeRecord[]): CheckResult => ({
 		criterion: check.criterion,
 		check: index,
 		passed: failures.length === 0,
 		failures,
 		...(snapshots ? { snapshots } : {}),
+		...(capturedInvocations && capturedInvocations.length > 0 ? { invocations: capturedInvocations } : {}),
 	});
 
 	const permissions = options.grant ?? spec.manifest.permissions;
@@ -517,14 +527,10 @@ async function runCheck(
 			failures.push(failure);
 		}
 	}
-	return result(options.captureSnapshots ? (isBridgeBuild(build) ? [] : view.map((item) => item.snapshot)) : undefined);
-}
-
-interface InvokeRecord {
-	step: number;
-	method: string;
-	returned?: unknown;
-	refused?: { code?: string; message: string };
+	return result(
+		options.captureSnapshots ? (isBridgeBuild(build) ? [] : view.map((item) => item.snapshot)) : undefined,
+		options.captureSnapshots && invocations.length > 0 ? invocations : undefined,
+	);
 }
 
 function invokeRefusedFailure(expectation: Record<string, unknown>, invocations: InvokeRecord[]): string | undefined {

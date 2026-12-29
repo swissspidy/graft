@@ -263,4 +263,37 @@ describe('graft build --fix-refs', () => {
 		const output = log.mock.calls.map((c) => String(c[0])).join('\n');
 		expect(output).toMatch(/bad\.md:\d+/);
 	});
+
+	it('emits advisory check-strength warnings when --audit is enabled without failing valid builds', async () => {
+		const dir = copyAgency();
+		const plain = await checkFiles([dir]);
+		expect(plain.ok).toBe(true);
+		expect(plain.files.every((f) => f.diagnostics.length === 0)).toBe(true);
+
+		const audited = await checkFiles([dir], { audit: true });
+		expect(audited.ok).toBe(true);
+		expect(codes(audited, 'builds/family-friendly.json')).toContain('check-vacuous');
+		expect(codes(audited, 'builds/upcoming-events.json')).toContain('check-audience-gap');
+		expect(codes(audited, 'managed/upcoming-events.json')).toContain('check-audience-gap');
+
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const code = await main(['check', '--audit', dir]);
+		expect(code).toBe(0);
+		expect(String(log.mock.calls[0]?.[0])).toContain('[check-vacuous]');
+
+		// Even an all-vacuous build (which auditChecks flags as severity 'error' during compile) stays advisory in graft check --audit.
+		const vacuousDir = copyAgency();
+		editJson(join(vacuousDir, 'builds/family-friendly.json'), (build) => {
+			build.checks = build.checks.map((c: { criterion: string }) => ({
+				criterion: c.criterion,
+				fixtures: {},
+				steps: [],
+				expect: [{ text: '' }],
+			}));
+		});
+		const vacuousAudit = await checkFiles([vacuousDir], { audit: true });
+		expect(vacuousAudit.ok).toBe(true);
+		const familyDiags = vacuousAudit.files.find((f) => f.file.endsWith('builds/family-friendly.json'))?.diagnostics ?? [];
+		expect(familyDiags.some((d) => d.code === 'checks-suite-vacuous' && d.severity === 'warning')).toBe(true);
+	});
 });

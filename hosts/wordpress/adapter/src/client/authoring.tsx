@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import apiFetch from '@wordpress/api-fetch';
 import { Button, CheckboxControl, Notice } from '@wordpress/components';
-import { compileSpec, draftSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type DraftContext, type ModelClient, type ModelResponse, type Spec, type Surface, type Verification } from '@swissspidy/graft-core';
+import { compileSpec, draftSpec, extractSpec, hashSpec, validateSpec, type Build, type ClarifyingQuestion, type CompileEvent, type DraftAnswer, type DraftContext, type ModelClient, type ModelResponse, type Spec, type StateContract, type Surface, type SurfaceGap, type Verification } from '@swissspidy/graft-core';
 import { wordpressA2UIFormat } from '../a2ui.ts';
 import { hostGuide } from '../guide.ts';
 import { ClarifyingQuestions } from './clarifying-questions.tsx';
@@ -540,7 +540,12 @@ export function Authoring({
 	model = restModel,
 }: AuthoringProps) {
 	const [activeContext, setActiveContext] = useState<DraftContext | undefined>(initialContext);
+	const [inputMode, setInputMode] = useState<'describe' | 'extract'>('describe');
 	const [request, setRequest] = useState('');
+	const [legacyCode, setLegacyCode] = useState('');
+	const [extractNotes, setExtractNotes] = useState('');
+	const [extractGaps, setExtractGaps] = useState<SurfaceGap[]>([]);
+	const [extractContracts, setExtractContracts] = useState<StateContract[]>([]);
 	const [drafting, setDrafting] = useState(false);
 	const [questions, setQuestions] = useState<ClarifyingQuestion[]>([]);
 	const [hasSpec, setHasSpec] = useState(Boolean(initialSource));
@@ -603,6 +608,8 @@ export function Authoring({
 		setError(null);
 		if (!isRefinement) {
 			setQuestions([]);
+			setExtractGaps([]);
+			setExtractContracts([]);
 		}
 		try {
 			const keepPrevious = Boolean(editingSpecId) || (isRefinement && hasSpec);
@@ -644,6 +651,51 @@ export function Authoring({
 			}
 		} catch (e) {
 			reportError(await extractRestError(e, 'Drafting failed.'));
+		} finally {
+			setDrafting(false);
+		}
+	};
+
+	const extract = async () => {
+		const trimmed = legacyCode.trim();
+		if (!trimmed) {
+			return;
+		}
+		setDrafting(true);
+		setError(null);
+		setQuestions([]);
+		try {
+			const extracted = await extractSpec({
+				code: trimmed,
+				surface,
+				model,
+				...(extractNotes.trim() ? { notes: extractNotes.trim() } : {}),
+			});
+			markAiReady();
+			if (!extracted.ok) {
+				if (extracted.spec) {
+					setSource(extracted.spec);
+					setDebounced(extracted.spec);
+					setHasSpec(true);
+					setSourceVisible(true);
+					setExtractGaps(extracted.gaps ?? []);
+					setExtractContracts(extracted.stateContracts ?? []);
+				} else if (!hasSpec) {
+					setExtractGaps(extracted.gaps ?? []);
+					setExtractContracts(extracted.stateContracts ?? []);
+				}
+				reportError(extracted.errors.join(' ') || 'Could not extract a valid spec from that PHP snippet.');
+				return;
+			}
+			setExtractGaps(extracted.gaps ?? []);
+			setExtractContracts(extracted.stateContracts ?? []);
+			setSource(extracted.spec);
+			setDebounced(extracted.spec);
+			setHasSpec(true);
+			setSourceVisible(false);
+			onNotify?.('Extracted a spec from the PHP snippet. Review any omitted behaviors and state contracts below before building.', 'success');
+		} catch (e) {
+			reportError(await extractRestError(e, 'Spec extraction failed.'));
 		} finally {
 			setDrafting(false);
 		}
@@ -862,113 +914,249 @@ export function Authoring({
 					borderRadius: 6,
 				}}
 			>
-				<div>
-					<label htmlFor="graft-spec-request" style={{ fontWeight: 600, color: '#1d2327' }}>
-						Describe what you want
-					</label>
-					<p id="graft-spec-request-hint" className="description" style={{ margin: '2px 0 0' }}>
-						Plain English; Graft drafts a spec with objective acceptance criteria you can review before building.
-					</p>
-				</div>
-				{ideas.length > 0 && !hasSpec ? (
-					<div data-graft-ideas="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-						<span style={{ fontSize: 12, color: '#646970' }}>Try an idea:</span>
-						{ideas.map((idea) => (
-							<button
-								key={idea.label}
-								type="button"
-								disabled={working}
-								onClick={() => {
-									setRequest(idea.prompt);
-									requestRef.current?.focus();
-								}}
-								style={{
-									fontSize: 12,
-									padding: '3px 10px',
-									borderRadius: 999,
-									border: '1px solid #c3c4c7',
-									background: '#fff',
-									color: '#1d2327',
-									cursor: working ? 'default' : 'pointer',
-									opacity: working ? 0.6 : 1,
-								}}
-							>
-								{idea.label}
-							</button>
-						))}
+				{!editingSpecId ? (
+					<div data-graft-input-mode="" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+						<Button
+							variant={inputMode === 'describe' ? 'primary' : 'secondary'}
+							size="compact"
+							disabled={working}
+							onClick={() => setInputMode('describe')}
+						>
+							Describe in plain English
+						</Button>
+						<Button
+							variant={inputMode === 'extract' ? 'primary' : 'secondary'}
+							size="compact"
+							disabled={working}
+							data-graft-extract-tab=""
+							onClick={() => setInputMode('extract')}
+						>
+							Import from PHP snippet
+						</Button>
 					</div>
 				) : null}
-				<textarea
-					ref={requestRef}
-					id="graft-spec-request"
-					value={request}
-					onChange={(event) => {
-						setRequest(event.target.value);
-						if (questions.length > 0) {
-							setQuestions([]);
-						}
-					}}
-					onKeyDown={(event) => {
-						if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !working && request.trim().length > 0) {
-							event.preventDefault();
-							void draft();
-						}
-					}}
-					rows={3}
-					placeholder="e.g. A dashboard widget listing pending posts older than 3 days with a quick approve button for editors."
-					aria-describedby="graft-spec-request-hint"
-					style={{
-						width: '100%',
-						padding: '10px 12px',
-						border: '1px solid #c3c4c7',
-						borderRadius: 4,
-						fontSize: 13,
-						lineHeight: 1.5,
-						resize: 'vertical',
-						boxSizing: 'border-box',
-					}}
-					disabled={working}
-				/>
-				<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-					<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-						<Button
-							variant={hasSpec ? 'secondary' : 'primary'}
-							isBusy={drafting}
-							disabled={working || request.trim().length === 0}
-							onClick={() => void draft()}
-						>
-							{hasSpec ? 'Re-draft spec' : 'Draft spec'}
-						</Button>
-						{!hasSpec ? (
-							<Button
-								variant="secondary"
-								disabled={working}
-								data-graft-open-spec=""
-								onClick={() => {
-									setHasSpec(true);
-									setSourceVisible(true);
-								}}
-							>
-								Write spec manually
-							</Button>
+				{inputMode === 'describe' ? (
+					<>
+						<div>
+							<label htmlFor="graft-spec-request" style={{ fontWeight: 600, color: '#1d2327' }}>
+								Describe what you want
+							</label>
+							<p id="graft-spec-request-hint" className="description" style={{ margin: '2px 0 0' }}>
+								Plain English; Graft drafts a spec with objective acceptance criteria you can review before building.
+							</p>
+						</div>
+						{ideas.length > 0 && !hasSpec ? (
+							<div data-graft-ideas="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+								<span style={{ fontSize: 12, color: '#646970' }}>Try an idea:</span>
+								{ideas.map((idea) => (
+									<button
+										key={idea.label}
+										type="button"
+										disabled={working}
+										onClick={() => {
+											setRequest(idea.prompt);
+											requestRef.current?.focus();
+										}}
+										style={{
+											fontSize: 12,
+											padding: '3px 10px',
+											borderRadius: 999,
+											border: '1px solid #c3c4c7',
+											background: '#fff',
+											color: '#1d2327',
+											cursor: working ? 'default' : 'pointer',
+											opacity: working ? 0.6 : 1,
+										}}
+									>
+										{idea.label}
+									</button>
+								))}
+							</div>
 						) : null}
-						{!hasSpec ? (
-							<Button variant="tertiary" disabled={working} onClick={onCancel}>
-								Cancel
-							</Button>
+						<textarea
+							ref={requestRef}
+							id="graft-spec-request"
+							value={request}
+							onChange={(event) => {
+								setRequest(event.target.value);
+								if (questions.length > 0) {
+									setQuestions([]);
+								}
+							}}
+							onKeyDown={(event) => {
+								if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !working && request.trim().length > 0) {
+									event.preventDefault();
+									void draft();
+								}
+							}}
+							rows={3}
+							placeholder="e.g. A dashboard widget listing pending posts older than 3 days with a quick approve button for editors."
+							aria-describedby="graft-spec-request-hint"
+							style={{
+								width: '100%',
+								padding: '10px 12px',
+								border: '1px solid #c3c4c7',
+								borderRadius: 4,
+								fontSize: 13,
+								lineHeight: 1.5,
+								resize: 'vertical',
+								boxSizing: 'border-box',
+							}}
+							disabled={working}
+						/>
+						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+							<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+								<Button
+									variant={hasSpec ? 'secondary' : 'primary'}
+									isBusy={drafting}
+									disabled={working || request.trim().length === 0}
+									onClick={() => void draft()}
+								>
+									{hasSpec ? 'Re-draft spec' : 'Draft spec'}
+								</Button>
+								{!hasSpec ? (
+									<Button
+										variant="secondary"
+										disabled={working}
+										data-graft-open-spec=""
+										onClick={() => {
+											setHasSpec(true);
+											setSourceVisible(true);
+										}}
+									>
+										Write spec manually
+									</Button>
+								) : null}
+								{!hasSpec ? (
+									<Button variant="tertiary" disabled={working} onClick={onCancel}>
+										Cancel
+									</Button>
+								) : null}
+							</div>
+							<span className="description" style={{ fontSize: 12, margin: 0 }}>
+								Ctrl/⌘ + Enter to draft
+							</span>
+						</div>
+						{questions.length > 0 ? (
+							<ClarifyingQuestions
+								questions={questions}
+								disabled={working}
+								onSubmit={(answers) => void draft(answers)}
+								onDismiss={() => setQuestions([])}
+							/>
+						) : null}
+					</>
+				) : (
+					<>
+						<div>
+							<label htmlFor="graft-legacy-code" style={{ fontWeight: 600, color: '#1d2327' }}>
+								Paste legacy PHP snippet or plugin code
+							</label>
+							<p id="graft-legacy-code-hint" className="description" style={{ margin: '2px 0 0' }}>
+								Graft extracts a validated spec for this site&apos;s surface, preserves persistent data contracts, and lists any behaviors outside the surface.
+							</p>
+						</div>
+						<textarea
+							id="graft-legacy-code"
+							data-graft-legacy-code=""
+							value={legacyCode}
+							onChange={(event) => setLegacyCode(event.target.value)}
+							onKeyDown={(event) => {
+								if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !working && legacyCode.trim().length > 0) {
+									event.preventDefault();
+									void extract();
+								}
+							}}
+							rows={6}
+							placeholder="<?php&#10;// Paste a functions.php snippet or small utility plugin here…"
+							aria-describedby="graft-legacy-code-hint"
+							style={{
+								width: '100%',
+								padding: '10px 12px',
+								border: '1px solid #c3c4c7',
+								borderRadius: 4,
+								fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+								fontSize: 12,
+								lineHeight: 1.5,
+								resize: 'vertical',
+								boxSizing: 'border-box',
+							}}
+							disabled={working}
+						/>
+						<input
+							type="text"
+							value={extractNotes}
+							onChange={(event) => setExtractNotes(event.target.value)}
+							placeholder="Optional notes (e.g. target slot, audience, or behaviors to ignore)"
+							disabled={working}
+							style={{
+								width: '100%',
+								padding: '6px 10px',
+								border: '1px solid #c3c4c7',
+								borderRadius: 4,
+								fontSize: 13,
+								boxSizing: 'border-box',
+							}}
+						/>
+						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+							<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+								<Button
+									variant="primary"
+									isBusy={drafting}
+									disabled={working || legacyCode.trim().length === 0}
+									data-graft-extract-submit=""
+									onClick={() => void extract()}
+								>
+									Extract spec
+								</Button>
+								{!hasSpec ? (
+									<Button variant="tertiary" disabled={working} onClick={onCancel}>
+										Cancel
+									</Button>
+								) : null}
+							</div>
+							<span className="description" style={{ fontSize: 12, margin: 0 }}>
+								Ctrl/⌘ + Enter to extract
+							</span>
+						</div>
+					</>
+				)}
+				{extractContracts.length > 0 || extractGaps.length > 0 ? (
+					<div
+						data-graft-extract-report=""
+						style={{
+							padding: '10px 12px',
+							background: '#fff',
+							border: '1px solid #c3c4c7',
+							borderRadius: 4,
+							fontSize: 13,
+						}}
+					>
+						{extractContracts.length > 0 ? (
+							<div style={{ marginBottom: extractGaps.length > 0 ? 10 : 0 }}>
+								<strong>State contracts to preserve</strong>
+								<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
+									{extractContracts.map((contract, i) => (
+										<li key={`${contract.kind}-${contract.name}-${i}`}>
+											<code>{contract.name}</code> ({contract.kind}): {contract.format}
+										</li>
+									))}
+								</ul>
+							</div>
+						) : null}
+						{extractGaps.length > 0 ? (
+							<div>
+								<strong>Behaviors outside this site&apos;s surface (omitted)</strong>
+								<ul style={{ margin: '4px 0 0 18px', listStyle: 'disc' }}>
+									{extractGaps.map((gap, i) => (
+										<li key={`${gap.behavior}-${i}`}>
+											<strong>{gap.behavior}</strong> — {gap.reason}
+										</li>
+									))}
+								</ul>
+							</div>
 						) : null}
 					</div>
-					<span className="description" style={{ fontSize: 12, margin: 0 }}>
-						Ctrl/⌘ + Enter to draft
-					</span>
-				</div>
-				{questions.length > 0 ? (
-					<ClarifyingQuestions
-						questions={questions}
-						disabled={working}
-						onSubmit={(answers) => void draft(answers)}
-						onDismiss={() => setQuestions([])}
-					/>
 				) : null}
 			</div>
 			{error ? (
