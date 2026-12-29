@@ -169,10 +169,19 @@ async function runCheck(
 		...(snapshots ? { snapshots } : {}),
 	});
 
-	await sandbox.reset();
+	const permissions = options.grant ?? spec.manifest.permissions;
+	const fixtures = check.fixtures ?? {};
 	let users: Record<string, string[]>;
+	let scopes: Record<string, Record<string, boolean>> | undefined;
+	if (!sandbox.arrange) {
+		await sandbox.reset();
+	}
 	try {
-		({ users } = await sandbox.seed(check.fixtures ?? {}));
+		if (sandbox.arrange) {
+			({ users, scopes } = await sandbox.arrange(fixtures, permissions));
+		} else {
+			({ users } = await sandbox.seed(fixtures));
+		}
 	} catch (error) {
 		if (!(error instanceof FixtureError)) {
 			throw error;
@@ -186,10 +195,9 @@ async function runCheck(
 		return result();
 	}
 
-	const permissions = options.grant ?? spec.manifest.permissions;
 	const audience = spec.manifest.audience ?? [];
 	const applies = audience.length === 0 || users[viewer]!.some((role) => audience.includes(role));
-	const can = options.createCan(await sandbox.scopes(viewer, permissions));
+	const can = options.createCan(scopes ? (scopes[viewer] ?? {}) : await sandbox.scopes(viewer, permissions));
 	// The check's clock: now, or later than the fixtures by `clock.advanceDays`.
 	const now = Date.now() + (check.clock?.advanceDays ?? 0) * 24 * 60 * 60 * 1000;
 	const guards = createGuardTracker({ now: () => now });

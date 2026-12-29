@@ -6,8 +6,9 @@ export default defineConfig({
 	testMatch: '*.spec.ts',
 	timeout: 60_000,
 	expect: { timeout: 10_000 },
-	fullyParallel: false,
-	workers: 1,
+	// Every test has its own browser and fixture servers (fixtures.ts).
+	fullyParallel: true,
+	workers: 4,
 	reporter: [['list']],
 	use: { trace: 'retain-on-failure' },
 });

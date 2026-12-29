@@ -181,7 +181,7 @@ export { extractRefs } from './build/refs.ts';
 export { validateBuild, type BuildValidation, type ValidateBuildOptions } from './build/validate.ts';
 export { nextSpecState, specEvents, specLifecycle, type SpecEvent, type SpecState } from './lifecycle/spec.ts';
 export { removeRow, rowKey } from './build/rows.ts';
-export { FixtureError, SandboxCallError, type FireOptions, type Sandbox } from './verifier/sandbox.ts';
+export { FixtureError, SandboxCallError, type ArrangedFixtures, type FireOptions, type Sandbox } from './verifier/sandbox.ts';
 export {
 	allActions,
 	createSnapshotEmitter,

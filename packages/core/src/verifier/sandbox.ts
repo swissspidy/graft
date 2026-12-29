@@ -23,6 +23,12 @@ export interface Sandbox {
 	seed(fixtures: Record<string, unknown>): Promise<{ users: Record<string, string[]> }>;
 	/** Which of the scopes the user can use with the host's own permissions. */
 	scopes(user: string, scopes: string[]): Promise<Record<string, boolean>>;
+	/**
+	 * `reset`, `seed` and `scopes` for every seeded user in one go, for hosts
+	 * where each call is a slow round trip. The verifier prefers it when it is
+	 * there; it has to leave the sandbox as the separate calls would.
+	 */
+	arrange?(fixtures: Record<string, unknown>, scopes: string[]): Promise<ArrangedFixtures>;
 	/** Runs a capability as a user. Rejects with a SandboxCallError when the host refuses. */
 	call(user: string, capability: string, input: unknown): Promise<unknown>;
 	/**
@@ -46,6 +52,13 @@ export interface Sandbox {
 	 * triggers leave it out, and checks that run one fail.
 	 */
 	fire?(options: FireOptions): Promise<TriggerRun>;
+}
+
+export interface ArrangedFixtures {
+	/** The roles of each user alias, as `seed` returns them. */
+	users: Record<string, string[]>;
+	/** Which of the scopes each user alias can use, as `scopes` returns them. */
+	scopes: Record<string, Record<string, boolean>>;
 }
 
 export interface FireOptions {

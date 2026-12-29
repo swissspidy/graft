@@ -7,7 +7,7 @@
  * approval.
  */
 
-require_once '/wordpress/wp-load.php';
+require_once getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-load.php';
 
 // Throwaway e2e test site; keep bcrypt cost minimal so seeding and Playwright logins are fast in PHP-WASM.
 add_filter(
@@ -75,7 +75,7 @@ wp_set_current_user( 1 );
 // The surface an administrator's browser records on first visit to Tools →
 // Customizations (the e2e tests exercise that when the agency changes the
 // content model).
-$surface = Graft\store_site_surface( json_decode( (string) file_get_contents( '/graft-agency/surface.json' ), true ) );
+$surface = Graft\store_site_surface( json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-agency/surface.json' ), true ) );
 if ( is_wp_error( $surface ) ) {
 	fwrite( STDERR, 'Site surface: ' . $surface->get_error_message() . "\n" );
 	exit( 1 );
@@ -85,9 +85,9 @@ Graft\sync_managed( true );
 
 // The centre's own customization, verified by e2e/agency-server.ts and
 // waiting for an administrator.
-$examples = json_decode( (string) file_get_contents( '/graft-fixtures/examples.json' ), true );
+$examples = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/examples.json' ), true );
 // The builds decoded as objects, so they are stored exactly as written (empty objects stay objects).
-$raw_examples = json_decode( (string) file_get_contents( '/graft-fixtures/examples.json' ) );
+$raw_examples = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/examples.json' ) );
 $example  = $examples['family-friendly'];
 $version  = Graft\create_version(
 	array(
@@ -99,12 +99,12 @@ $version  = Graft\create_version(
 Graft\attach_build( 'family-friendly', $version['version'], $raw_examples->{'family-friendly'}->build, $example['verification'] ?? null );
 
 list( $app_password ) = WP_Application_Passwords::create_new_application_password( 1, array( 'name' => 'graft-e2e' ) );
-file_put_contents( '/graft-fixtures/app-password.txt', $app_password );
+file_put_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/app-password.txt', $app_password );
 
 // Test hook: lets the tests "deploy" the agency's next release (see the
 // riverside_release option in sites/riverside.php). Administrators only.
 file_put_contents(
-	'/wordpress/wp-content/mu-plugins/riverside-release.php',
+	getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-content/mu-plugins/riverside-release.php',
 	<<<'PHP'
 <?php
 add_action(

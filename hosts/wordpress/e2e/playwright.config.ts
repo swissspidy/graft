@@ -5,22 +5,15 @@ export default defineConfig({
 	testMatch: '*.spec.ts',
 	testIgnore: ['agency.spec.ts'],
 	timeout: 60_000,
+	// A file's tests run in order; files run at the same time, each worker on a site of its
+	// own (fixtures.ts). One at a time in Playground, whose servers need the whole machine.
 	fullyParallel: false,
-	workers: 1,
+	workers: process.env.GRAFT_PHP === 'native' ? 4 : 1,
 	reporter: [['list']],
+	globalSetup: './global-setup.ts',
 	use: {
-		baseURL: 'http://127.0.0.1:9400',
 		trace: 'retain-on-failure',
 		// A Chromium other than the one this Playwright version downloads, e.g. CHROMIUM=/opt/pw-browsers/chromium.
 		...(process.env.CHROMIUM ? { launchOptions: { executablePath: process.env.CHROMIUM } } : {}),
-	},
-	webServer: {
-		command: 'pnpm build && tsx hosts/wordpress/e2e/server.ts',
-		cwd: '../../..',
-		url: 'http://127.0.0.1:9400/wp-login.php',
-		// The server verifies every example build in a sandbox before WordPress starts.
-		timeout: 600_000,
-		reuseExistingServer: !process.env.CI,
-		stdout: 'pipe',
 	},
 });

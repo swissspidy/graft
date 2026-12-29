@@ -618,6 +618,8 @@ test('supports local bundle rebuild with explicit cache choice, copy spec to use
 		await expect(stagedBox).toHaveCount(0);
 		await expect(persistedSection.getByRole('button', { name: 'Rollback to previous version' })).toBeVisible();
 
+		// The side panel redraws a moment after the change: a click before that would still run v1.
+		await panel.reload();
 		await liveBox.locator('tr', { hasText: 'Fieldnotes — Guide' }).getByRole('button', { name: 'Bookmark' }).click();
 		await expect(liveBox.getByText('Saved to bookmarks (v2)')).toBeVisible();
 
@@ -629,6 +631,7 @@ test('supports local bundle rebuild with explicit cache choice, copy spec to use
 		await persistedSection.getByRole('button', { name: 'Rollback to previous version' }).click();
 		await expect(persistedSection.getByRole('button', { name: 'Rollback to previous version' })).toHaveCount(0);
 		await expect(persistedSection.getByText(`Approved: shown in the side panel for ${site.origin}.`)).toBeVisible();
+		await panel.reload();
 		await liveBox.locator('tr', { hasText: 'Fieldnotes — Guide' }).getByRole('button', { name: 'Bookmark' }).click();
 		await expect(liveBox.getByText('Bookmarked')).toBeVisible();
 		await expect(liveBox.getByText('Saved to bookmarks (v2)')).toHaveCount(0);

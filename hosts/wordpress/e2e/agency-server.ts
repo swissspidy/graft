@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exampleFixtures, examplesDir } from '../adapter/src/fixtures.ts';
-import { DEFAULT_PHP, PLAYGROUND_CLI, paths } from '../adapter/src/playground.ts';
+import { paths } from '../adapter/src/playground.ts';
+import { startWordPressServer } from '../adapter/src/wordpress-server.ts';
 
 /**
  * Serves the Riverside Arts Centre, a client site an agency built
@@ -25,47 +25,35 @@ await writeFile(
 	join(dir, 'examples.json'),
 	JSON.stringify(await exampleFixtures({ dir: agencyDir, verifyAgainst: surface, ...(verificationsDir ? { verificationsDir } : {}) })),
 );
-await writeFile(
-	join(dir, 'blueprint.json'),
-	JSON.stringify({
-		preferredVersions: { php: DEFAULT_PHP, wp: '7.1' },
-		steps: [
-			{
-				step: 'defineWpConfigConsts',
-				// No server-side requests to wordpress.org (see e2e/server.ts).
-				consts: { WP_ENVIRONMENT_TYPE: 'local', WP_HTTP_BLOCK_EXTERNAL: true, GRAFT_BROWSER_VERIFICATION: process.env.GRAFT_E2E_BROWSER_VERIFY === '1' },
-			},
-			{
-				step: 'writeFile',
-				path: '/wordpress/wp-content/mu-plugins/riverside.php',
-				data: "<?php require '/graft-playground/sites/riverside.php';",
-			},
-			{ step: 'activatePlugin', pluginPath: 'graft/graft.php' },
-			{ step: 'runPHP', code: "<?php require '/graft-playground/seed-agency.php';" },
-		],
-	}),
-);
-
-const child = spawn(
-	'npx',
-	[
-		'--yes',
-		PLAYGROUND_CLI,
-		'server',
-		`--port=${port}`,
-		'--wp=7.1',
-		`--php=${DEFAULT_PHP}`,
-		'--workers=6',
-		`--mount=${paths.plugin}:/wordpress/wp-content/plugins/graft`,
-		`--mount=${paths.playground}:/graft-playground`,
-		`--mount=${agencyDir}:/graft-agency`,
-		`--mount=${join(agencyDir, 'managed')}:/wordpress/wp-content/graft-managed`,
-		`--mount=${dir}:/graft-fixtures`,
-		`--blueprint=${join(dir, 'blueprint.json')}`,
+const server = await startWordPressServer({
+	port: Number(port),
+	wp: '7.1',
+	workers: 6,
+	mounts: {
+		[paths.plugin]: '/wordpress/wp-content/plugins/graft',
+		[paths.playground]: '/graft-playground',
+		[agencyDir]: '/graft-agency',
+		[join(agencyDir, 'managed')]: '/wordpress/wp-content/graft-managed',
+		[dir]: '/graft-fixtures',
+	},
+	steps: [
+		{
+			step: 'defineWpConfigConsts',
+			// No server-side requests to wordpress.org (see e2e/server.ts).
+			consts: { WP_ENVIRONMENT_TYPE: 'local', WP_HTTP_BLOCK_EXTERNAL: true, GRAFT_BROWSER_VERIFICATION: process.env.GRAFT_E2E_BROWSER_VERIFY === '1' },
+		},
+		{
+			step: 'writeFile',
+			path: '/wordpress/wp-content/mu-plugins/riverside.php',
+			data: "<?php require getenv( 'GRAFT_ROOT' ) . '/graft-playground/sites/riverside.php';",
+		},
+		{ step: 'activatePlugin', pluginPath: 'graft/graft.php' },
+		{ step: 'runPHP', code: "<?php require getenv( 'GRAFT_ROOT' ) . '/graft-playground/seed-agency.php';" },
 	],
-	{ stdio: 'inherit' },
-);
+	verbose: true,
+	detached: false,
+});
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-	process.on(signal, () => child.kill(signal));
+	process.on(signal, () => void server.close().then(() => process.exit(0)));
 }
-child.on('exit', (code) => process.exit(code ?? 0));
+server.process.on('exit', (code) => void server.close().then(() => process.exit(code ?? 0)));

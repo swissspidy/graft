@@ -37,7 +37,8 @@ pnpm typecheck && pnpm test && pnpm validate:examples && pnpm check:builds
 Also run the slow suites for every host you touched from the README's Tests
 table (e.g. `pnpm test:wp` and `pnpm verify:examples` for WordPress). They
 boot Playground, EmDash, or Chromium and need network access on first run; if
-you cannot run one locally, say which one and why.
+you cannot run one locally, say which one and why. With PHP 8.6 installed, prefix
+the WordPress ones with `GRAFT_PHP=native`: minutes become seconds.
 
 ## Invariants
 
