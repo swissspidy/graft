@@ -38,7 +38,15 @@ export {
 } from './bridge/types.ts';
 export { removeRow, rowKey } from './build/rows.ts';
 export type { Build, DataSource, EventBinding, EventStep, Value } from './build/types.ts';
-export type { Capability, CapabilityGuards, CapabilityRateLimit } from './surface/types.ts';
+export type {
+	Capability,
+	CapabilityGuards,
+	CapabilityRateLimit,
+	EnvironmentCeilings,
+	EnvironmentIsolation,
+	EnvironmentKind,
+	SurfaceEnvironment,
+} from './surface/types.ts';
 export {
 	createGuardTracker,
 	enforceCeilings,
@@ -54,5 +62,32 @@ export {
 	type GuardTrackerOptions,
 	type PersistedGuardEntry,
 } from './gateway/guards.ts';
+export {
+	buildChallengePayload,
+	fingerprintPublicKey,
+	signChallenge,
+	verifyChallengeSignature,
+	type ChallengePayloadInput,
+} from './environment/identity.ts';
+export {
+	BOUNDARY_SCHEMA,
+	checkBoundaryAdmission,
+	validateBoundaryReport,
+	type BoundaryAdmissionOptions,
+	type BoundaryLevel,
+	type BoundaryReport,
+	type BoundaryValidation,
+	type ProbeCheck,
+	type RequiredBoundaryLevel,
+} from './environment/boundary.ts';
+export {
+	MAX_VOICEBOX_FILES,
+	MAX_VOICEBOX_TOTAL_BYTES,
+	validateVoiceboxBundle,
+	VOICEBOX_SCHEMA,
+	type VoiceboxBundle,
+	type VoiceboxFileEntry,
+	type VoiceboxValidation,
+} from './environment/voicebox.ts';
 export { describeCheck, type CheckDescribers } from './verifier/describe.ts';
 export { describeWhen, intervalSeconds, triggerLimit, type TriggerRun } from './build/triggers.ts';

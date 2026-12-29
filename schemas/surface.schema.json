@@ -53,6 +53,10 @@
       "description": "What builds may do without a viewer (ADR 0010): the host events and capabilities triggers may use, and the bounds every trigger runs within. Absent when the host runs no triggers.",
       "$ref": "#/$defs/triggers"
     },
+    "environment": {
+      "description": "Execution environment placement, optional Ed25519 identity key, isolation profile, and mandatory runtime ceilings. Part of the contract, so it is hashed.",
+      "$ref": "#/$defs/surfaceEnvironment"
+    },
     "migrations": {
       "type": "array",
       "items": { "$ref": "#/$defs/migration" }
@@ -203,6 +207,36 @@
           "required": ["op", "kind", "symbol"]
         }
       ]
+    },
+    "environmentIsolation": {
+      "type": "object",
+      "required": ["network", "filesystem"],
+      "additionalProperties": false,
+      "properties": {
+        "network": { "enum": ["none", "same-origin", "restricted", "unrestricted"] },
+        "filesystem": { "enum": ["none", "scoped", "unrestricted"] }
+      }
+    },
+    "environmentCeilings": {
+      "type": "object",
+      "required": ["timeoutMs", "maxOutputBytes", "maxConcurrency"],
+      "additionalProperties": false,
+      "properties": {
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "maxOutputBytes": { "type": "integer", "minimum": 1 },
+        "maxConcurrency": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "surfaceEnvironment": {
+      "type": "object",
+      "required": ["kind", "ceilings"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["browser", "fence", "client-native", "remote"] },
+        "publicKey": { "type": "string", "minLength": 1 },
+        "isolation": { "$ref": "#/$defs/environmentIsolation" },
+        "ceilings": { "$ref": "#/$defs/environmentCeilings" }
+      }
     }
   }
 }

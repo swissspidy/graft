@@ -100,6 +100,19 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 		}
 	}
 
+	if (surface.environment) {
+		const { ceilings } = surface.environment;
+		if (!Number.isInteger(ceilings.timeoutMs) || ceilings.timeoutMs < 1 || ceilings.timeoutMs > MAX_TIMEOUT_MS) {
+			error('surface-invalid-environment', '/environment/ceilings/timeoutMs', `Environment ceiling "timeoutMs" must be a finite positive integer up to ${MAX_TIMEOUT_MS}.`);
+		}
+		for (const field of ['maxOutputBytes', 'maxConcurrency'] as const) {
+			const v = ceilings[field];
+			if (!Number.isInteger(v) || v < 1) {
+				error('surface-invalid-environment', `/environment/ceilings/${field}`, `Environment ceiling "${field}" must be a finite positive integer.`);
+			}
+		}
+	}
+
 	const collections = {
 		slot: surface.slots,
 		capability: surface.capabilities,

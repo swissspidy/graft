@@ -1,6 +1,6 @@
 import { resolveAnchor } from '../host/anchor.ts';
 import { BRIDGE_NAMESPACE_RE, containsUndefinedOrCycle, hasForbiddenProtoKey, isSafeRecordKey } from '../host/bridge-keys.ts';
-import type { BridgeConnectReply, BridgeNamespaceInfo, ContentMessage, MountInfo, RenderReply, Reply } from './messages.ts';
+import type { BridgeConnectReply, BridgeNamespaceInfo, ContentMessage, EnvDescriptor, EnvHandleMetadata, EnvRequestOptions, MountInfo, RenderReply, Reply } from './messages.ts';
 import { CustomizationView } from './view.ts';
 
 /**
@@ -56,6 +56,29 @@ if (g.__graftContentActive) {
 	const bridgePorts = new Map<string, Set<MessagePort>>();
 	let revocationEpoch = 0;
 
+	interface TrackedEnvPort {
+		port: MessagePort;
+		envId: string;
+		namespace: string;
+		sessionId: string;
+	}
+	interface EnvRevocationFilter {
+		envId?: string;
+		namespace?: string;
+	}
+	interface PendingEnvAcquisition {
+		epoch: number;
+		seq: number;
+		released: boolean;
+	}
+	const envPorts = new Set<TrackedEnvPort>();
+	const MAX_PENDING_ENV_REVOCATIONS = 1024;
+	let envRevocationEpoch = 0;
+	let envRevocationSeq = 0;
+	let activeEnvAcquisitions = 0;
+	let pendingEnvRevocations: Array<{ seq: number; envId?: string; namespace?: string }> = [];
+	const ENV_METHOD_RE = /^[a-z][a-zA-Z0-9_.-]{0,63}$/;
+
 	const postBridgeReady = (): void => {
 		if (window !== window.top) {
 			return;
@@ -98,15 +121,211 @@ if (g.__graftContentActive) {
 		}
 	};
 
+	const beginEnvAcquisition = (): PendingEnvAcquisition => {
+		activeEnvAcquisitions += 1;
+		return { epoch: envRevocationEpoch, seq: envRevocationSeq, released: false };
+	};
+
+	const endEnvAcquisition = (acquisition: PendingEnvAcquisition): void => {
+		if (acquisition.released) {
+			return;
+		}
+		acquisition.released = true;
+		activeEnvAcquisitions -= 1;
+		if (activeEnvAcquisitions <= 0) {
+			activeEnvAcquisitions = 0;
+			pendingEnvRevocations = [];
+		}
+	};
+
+	const matchesEnvRevocationFilter = (target: { envId: string; namespace: string }, filter?: EnvRevocationFilter): boolean => {
+		if (filter?.envId && target.envId !== filter.envId) {
+			return false;
+		}
+		if (filter?.namespace && target.namespace !== filter.namespace) {
+			return false;
+		}
+		return true;
+	};
+
+	const isEnvAcquisitionRevoked = (acquisition: PendingEnvAcquisition, meta: EnvHandleMetadata): boolean => {
+		if (acquisition.epoch !== envRevocationEpoch) {
+			return true;
+		}
+		const target = { envId: meta.id, namespace: meta.namespace };
+		return pendingEnvRevocations.some((entry) => entry.seq > acquisition.seq && matchesEnvRevocationFilter(target, entry));
+	};
+
+	const revokeEnvPorts = (filter?: EnvRevocationFilter): void => {
+		const envId = filter?.envId || undefined;
+		const namespace = filter?.namespace || undefined;
+		const normalizedFilter = envId || namespace ? { ...(envId ? { envId } : {}), ...(namespace ? { namespace } : {}) } : undefined;
+		if (!normalizedFilter) {
+			envRevocationEpoch += 1;
+			pendingEnvRevocations = [];
+		} else if (activeEnvAcquisitions > 0) {
+			if (pendingEnvRevocations.length >= MAX_PENDING_ENV_REVOCATIONS) {
+				envRevocationEpoch += 1;
+				pendingEnvRevocations = [];
+			} else {
+				envRevocationSeq += 1;
+				pendingEnvRevocations.push({ seq: envRevocationSeq, ...normalizedFilter });
+			}
+		}
+		for (const entry of [...envPorts]) {
+			if (!matchesEnvRevocationFilter(entry, normalizedFilter)) {
+				continue;
+			}
+			try {
+				entry.port.postMessage({
+					__graftEnv: 'revoked',
+					name: 'NotAllowedError',
+					code: 'graft_not_allowed',
+					message: 'This environment handle has been revoked.',
+				});
+			} catch {
+				// Ignore already-closed ports.
+			}
+			try {
+				entry.port.close();
+			} catch {
+				// Ignore close errors.
+			}
+			envPorts.delete(entry);
+		}
+	};
+
 	const readFailClosedUserActivation = (): boolean => {
 		const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
 		return ua?.isActive === true;
 	};
 
+	const closeEnvPortWithError = (port: MessagePort, name: string, code: string, message: string): void => {
+		try {
+			port.postMessage({ __graftEnv: 'error', name, code, message });
+		} catch {
+			// Ignore closed port.
+		}
+		try {
+			port.close();
+		} catch {
+			// Ignore close errors.
+		}
+	};
+
+	const attachEnvPort = (port: MessagePort, meta: EnvHandleMetadata, acquisition: PendingEnvAcquisition): void => {
+		if (isEnvAcquisitionRevoked(acquisition, meta)) {
+			void sendRaw<null>({ type: 'env-close', sessionId: meta.sessionId }).catch(() => {});
+			closeEnvPortWithError(port, 'NotAllowedError', 'graft_not_allowed', 'This environment handle has been revoked.');
+			return;
+		}
+		const tracked: TrackedEnvPort = {
+			port,
+			envId: meta.id,
+			namespace: meta.namespace,
+			sessionId: meta.sessionId,
+		};
+		envPorts.add(tracked);
+
+		port.onmessage = (portEvent: MessageEvent) => {
+			// Read isolated-world transient user activation synchronously before any async work.
+			const userActivated = readFailClosedUserActivation();
+			const payload = portEvent.data as {
+				__graftEnv?: unknown;
+				id?: unknown;
+				method?: unknown;
+				input?: unknown;
+			} | null;
+			if (!payload || typeof payload !== 'object') {
+				return;
+			}
+			if (payload.__graftEnv === 'close') {
+				envPorts.delete(tracked);
+				void sendRaw<null>({ type: 'env-close', sessionId: tracked.sessionId }).catch(() => {});
+				try {
+					port.close();
+				} catch {
+					// Ignore close errors.
+				}
+				return;
+			}
+			if (payload.__graftEnv !== 'call') {
+				return;
+			}
+			const id = typeof payload.id === 'number' ? payload.id : -1;
+			const method = payload.method;
+			const normalizedInput = payload.input === undefined ? {} : payload.input;
+			if (
+				typeof method !== 'string' ||
+				!ENV_METHOD_RE.test(method) ||
+				!isSafeRecordKey(method) ||
+				containsUndefinedOrCycle(normalizedInput) ||
+				hasForbiddenProtoKey(normalizedInput)
+			) {
+				try {
+					port.postMessage({
+						__graftEnv: 'error',
+						id,
+						name: 'DataError',
+						code: 'graft_invalid_input',
+						message: 'Invalid environment method or input.',
+					});
+				} catch {
+					// Ignore closed port.
+				}
+				return;
+			}
+			void sendRaw<unknown>({
+				type: 'env-call',
+				sessionId: meta.sessionId,
+				envId: meta.id,
+				namespace: meta.namespace,
+				method,
+				input: normalizedInput,
+				userActivated,
+			}).then((callReply) => {
+				try {
+					if (callReply.ok) {
+						port.postMessage({ __graftEnv: 'result', id, value: callReply.value });
+					} else {
+						port.postMessage({
+							__graftEnv: 'error',
+							id,
+							name: callReply.errorName ?? 'OperationError',
+							code: callReply.code ?? 'graft_bridge_error',
+							message: callReply.error,
+						});
+					}
+				} catch {
+					// Ignore closed port.
+				}
+			});
+		};
+
+		port.start();
+		try {
+			port.postMessage({ __graftEnv: 'connected', handle: meta });
+		} catch {
+			envPorts.delete(tracked);
+			void sendRaw<null>({ type: 'env-close', sessionId: tracked.sessionId }).catch(() => {});
+		}
+	};
+
 	if (window === window.top) {
 		window.addEventListener('message', (event: MessageEvent) => {
-			const data = event.data as { __graftBridge?: unknown; namespace?: unknown } | null;
-			if (!data || typeof data !== 'object' || typeof data.__graftBridge !== 'string') {
+			const data = event.data as {
+				__graftBridge?: unknown;
+				__graftEnv?: unknown;
+				namespace?: unknown;
+				envId?: unknown;
+				options?: unknown;
+			} | null;
+			if (!data || typeof data !== 'object') {
+				return;
+			}
+			const isBridge = typeof data.__graftBridge === 'string';
+			const isEnv = typeof data.__graftEnv === 'string';
+			if (!isBridge && !isEnv) {
 				return;
 			}
 			const origin = window.location.origin;
@@ -119,7 +338,7 @@ if (g.__graftContentActive) {
 				if (port) {
 					try {
 						port.postMessage({
-							__graftBridge: 'error',
+							...(isEnv ? { __graftEnv: 'error' } : { __graftBridge: 'error' }),
 							name: 'NotAllowedError',
 							code: 'graft_not_allowed',
 							message: 'Page bridge is only available in top-level frames.',
@@ -132,6 +351,90 @@ if (g.__graftContentActive) {
 					} catch {
 						// Ignore close errors.
 					}
+				}
+				return;
+			}
+
+			if (isEnv) {
+				const port = event.ports?.[0];
+				if (!port) {
+					return;
+				}
+				if (data.__graftEnv === 'list') {
+					void sendRaw<EnvDescriptor[]>({ type: 'env-list' }).then((reply) => {
+						try {
+							if (reply.ok) {
+								port.postMessage({ __graftEnv: 'result', value: reply.value });
+							} else {
+								port.postMessage({
+									__graftEnv: 'error',
+									name: reply.errorName ?? 'NotAllowedError',
+									code: reply.code ?? 'graft_not_allowed',
+									message: reply.error,
+								});
+							}
+						} catch {
+							// Ignore closed port.
+						} finally {
+							try {
+								port.close();
+							} catch {
+								// Ignore close errors.
+							}
+						}
+					});
+					return;
+				}
+				if (data.__graftEnv === 'get') {
+					const envId = data.envId;
+					const namespace = data.namespace;
+					if (typeof envId !== 'string' || envId.length === 0 || envId.length > 128 || !isSafeRecordKey(envId)) {
+						closeEnvPortWithError(port, 'DataError', 'graft_invalid_input', 'Invalid environment id.');
+						return;
+					}
+					if (typeof namespace !== 'string' || !BRIDGE_NAMESPACE_RE.test(namespace) || !isSafeRecordKey(namespace)) {
+						closeEnvPortWithError(port, 'NotAllowedError', 'graft_not_allowed', 'Invalid namespace.');
+						return;
+					}
+					const acquisition = beginEnvAcquisition();
+					void sendRaw<EnvHandleMetadata>({ type: 'env-get', envId, namespace })
+						.then((reply) => {
+							if (!reply.ok) {
+								closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
+								return;
+							}
+							attachEnvPort(port, reply.value, acquisition);
+						})
+						.finally(() => {
+							endEnvAcquisition(acquisition);
+						});
+					return;
+				}
+				if (data.__graftEnv === 'request') {
+					// Read user activation synchronously before any await.
+					const userActivated = readFailClosedUserActivation();
+					const options = data.options;
+					if (options !== undefined && hasForbiddenProtoKey(options)) {
+						closeEnvPortWithError(port, 'DataError', 'graft_invalid_input', 'Invalid environment request options.');
+						return;
+					}
+					const acquisition = beginEnvAcquisition();
+					void sendRaw<EnvHandleMetadata>({
+						type: 'env-request',
+						...(options !== undefined ? { options: options as EnvRequestOptions } : {}),
+						userActivated,
+					})
+						.then((reply) => {
+							if (!reply.ok) {
+								closeEnvPortWithError(port, reply.errorName ?? 'NotAllowedError', reply.code ?? 'graft_not_allowed', reply.error);
+								return;
+							}
+							attachEnvPort(port, reply.value, acquisition);
+						})
+						.finally(() => {
+							endEnvAcquisition(acquisition);
+						});
+					return;
 				}
 				return;
 			}
@@ -513,7 +816,7 @@ if (g.__graftContentActive) {
 		if (!message || typeof message !== 'object') {
 			return;
 		}
-		const msg = message as { type?: unknown; namespace?: unknown };
+		const msg = message as { type?: unknown; namespace?: unknown; envId?: unknown };
 		if (msg.type === 'graft-route-change') {
 			if (location.href !== lastHref) {
 				onRouteChange();
@@ -523,7 +826,13 @@ if (g.__graftContentActive) {
 		} else if (msg.type === 'graft-mounts-changed') {
 			void syncMounts(false);
 		} else if (msg.type === 'graft-bridge-revoked') {
-			revokeBridgePorts(typeof msg.namespace === 'string' ? msg.namespace : undefined);
+			const ns = typeof msg.namespace === 'string' ? msg.namespace : undefined;
+			revokeBridgePorts(ns);
+			revokeEnvPorts(ns ? { namespace: ns } : undefined);
+		} else if (msg.type === 'graft-env-revoked') {
+			const envId = typeof msg.envId === 'string' ? msg.envId : undefined;
+			const ns = typeof msg.namespace === 'string' ? msg.namespace : undefined;
+			revokeEnvPorts(envId || ns ? { ...(envId ? { envId } : {}), ...(ns ? { namespace: ns } : {}) } : undefined);
 		}
 	});
 

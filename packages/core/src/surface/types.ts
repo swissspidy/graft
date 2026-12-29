@@ -86,6 +86,30 @@ export interface SurfaceTriggers {
 	events: Record<string, TriggerEvent>;
 }
 
+export type EnvironmentKind = 'browser' | 'fence' | 'client-native' | 'remote';
+
+export interface EnvironmentIsolation {
+	network: 'none' | 'same-origin' | 'restricted' | 'unrestricted';
+	filesystem: 'none' | 'scoped' | 'unrestricted';
+}
+
+export interface EnvironmentCeilings {
+	/** Maximum execution wall-time in milliseconds (1..2147483647). */
+	timeoutMs: number;
+	/** Maximum output size in bytes (>= 1). */
+	maxOutputBytes: number;
+	/** Maximum concurrent in-flight calls (>= 1). */
+	maxConcurrency: number;
+}
+
+export interface SurfaceEnvironment {
+	kind: EnvironmentKind;
+	/** Base64-encoded 44-byte SPKI Ed25519 public key. Optional for all placement kinds. */
+	publicKey?: string;
+	isolation?: EnvironmentIsolation;
+	ceilings: EnvironmentCeilings;
+}
+
 export interface Surface {
 	graft: 1;
 	host: string;
@@ -108,4 +132,6 @@ export interface Surface {
 	model?: Record<string, unknown>;
 	/** What builds may do without a viewer; absent when the host runs no triggers. */
 	triggers?: SurfaceTriggers;
+	/** Execution environment placement, optional identity key, isolation profile, and ceilings; hashed when present. */
+	environment?: SurfaceEnvironment;
 }

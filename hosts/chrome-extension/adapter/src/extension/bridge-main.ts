@@ -68,6 +68,7 @@
 
 	const NAMESPACE_RE = /^[a-z][a-zA-Z0-9]{1,31}$/;
 	const METHOD_RE = /^[a-z][a-zA-Z0-9_]{0,63}$/;
+	const ENV_METHOD_RE = /^[a-z][a-zA-Z0-9_.-]{0,63}$/;
 	const FORBIDDEN_PROTO_KEYS = new NativeSet(['__proto__', 'constructor', 'prototype']);
 	const FORBIDDEN_IDENTIFIERS = new NativeSet([
 		'__proto__',
@@ -84,7 +85,9 @@
 	const READY_TIMEOUT_MS = 4_000;
 	const READY_PING_INTERVAL_MS = 50;
 	const HANDSHAKE_TIMEOUT_MS = 10_000;
+	const ENV_ENDPOINT_HANDSHAKE_TIMEOUT_MS = 35_000;
 	const CALL_TIMEOUT_MS = 35_000;
+	const ENV_CALL_TIMEOUT_MS = 65_000;
 
 	function currentOrigin(): string {
 		try {
@@ -521,4 +524,332 @@
 	graftDesc.enumerable = true;
 	graftDesc.configurable = false;
 	nativeDefineProperty(navigator, 'graft', graftDesc);
+
+	// --- navigator.environments (ADR 0027) sharing static bridge-main.js ---
+	interface EnvHandle {
+		readonly id: string;
+		readonly kind: string;
+		readonly placement: string;
+		readonly label: string;
+		readonly fingerprint?: string;
+		readonly boundary: unknown;
+		readonly ceilings: unknown;
+		readonly namespace: string;
+		call(method: string, input?: unknown): Promise<unknown>;
+		close(): void;
+	}
+
+	function envList(): Promise<unknown[]> {
+		return promiseThen(ensureReady(), (ready) => {
+			if (!ready) {
+				return nativePromiseResolve([]);
+			}
+			const origin = currentOrigin();
+			if (!origin || origin === 'null') {
+				return nativePromiseResolve([]);
+			}
+			return new NativePromise<unknown[]>((resolve, reject) => {
+				const channel = new NativeMessageChannel();
+				const port = channel.port1;
+				let settled = false;
+				const finish = (fn: () => void) => {
+					if (settled) {
+						return;
+					}
+					settled = true;
+					nativeClearTimeout(timer);
+					try {
+						nativePortClose.call(port);
+					} catch {
+						// Ignore close errors.
+					}
+					fn();
+				};
+				const timer = nativeSetTimeout(() => {
+					finish(() => reject(toBridgeError('TimeoutError', 'graft_timeout', 'Listing environments timed out.')));
+				}, HANDSHAKE_TIMEOUT_MS);
+				port.onmessage = (ev: MessageEvent) => {
+					const msg = ev.data as { __graftEnv?: unknown; value?: unknown; name?: unknown; code?: unknown; message?: unknown } | null;
+					if (!msg || typeof msg !== 'object') {
+						return;
+					}
+					if (msg.__graftEnv === 'result') {
+						const value = nativeArrayIsArray(msg.value) ? msg.value : [];
+						finish(() => resolve(value));
+					} else if (msg.__graftEnv === 'error') {
+						finish(() =>
+							reject(
+								toBridgeError(
+									typeof msg.name === 'string' ? msg.name : 'NotAllowedError',
+									typeof msg.code === 'string' ? msg.code : 'graft_not_allowed',
+									typeof msg.message === 'string' ? msg.message : 'Unable to list environments.',
+								),
+							),
+						);
+					}
+				};
+				nativePortStart.call(port);
+				nativePostMessage({ __graftEnv: 'list' }, origin, [channel.port2]);
+			});
+		});
+	}
+
+	function openEnvHandle(
+		handshakePayload: Record<string, unknown>,
+		labelForError: string,
+		handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+	): Promise<EnvHandle> {
+		return promiseThen(ensureReady(), (ready) => {
+			if (!ready) {
+				return nativePromiseReject(
+					toBridgeError('NotAllowedError', 'graft_not_allowed', 'No approved Graft bridge is available for this origin.'),
+				);
+			}
+			const origin = currentOrigin();
+			if (!origin || origin === 'null') {
+				return nativePromiseReject(toBridgeError('NotAllowedError', 'graft_not_allowed', 'Environments require a trustworthy origin.'));
+			}
+			return new NativePromise<EnvHandle>((resolve, reject) => {
+				const channel = new NativeMessageChannel();
+				const port = channel.port1;
+				let connected = false;
+				let revoked = false;
+				let closed = false;
+				let nextId = 1;
+				const pending = new NativeMap<number, PendingCall>();
+
+				const failAllPending = (err: DOMException) => {
+					nativeMapForEach.call(pending, (entry: PendingCall) => {
+						nativeClearTimeout(entry.timer);
+						entry.reject(err);
+					});
+					nativeMapClear.call(pending);
+				};
+
+				const handshakeTimer = nativeSetTimeout(() => {
+					if (connected) {
+						return;
+					}
+					closed = true;
+					try {
+						nativePortClose.call(port);
+					} catch {
+						// Ignore close errors.
+					}
+					reject(toBridgeError('TimeoutError', 'graft_timeout', `Connecting to environment ${labelForError} timed out.`));
+				}, handshakeTimeoutMs);
+
+				port.onmessage = (ev: MessageEvent) => {
+					const msg = ev.data as {
+						__graftEnv?: unknown;
+						handle?: Record<string, unknown>;
+						id?: unknown;
+						value?: unknown;
+						name?: unknown;
+						code?: unknown;
+						message?: unknown;
+					} | null;
+					if (!msg || typeof msg !== 'object') {
+						return;
+					}
+
+					if (!connected) {
+						if (msg.__graftEnv === 'connected' && msg.handle && typeof msg.handle === 'object') {
+							connected = true;
+							nativeClearTimeout(handshakeTimer);
+							const h = msg.handle;
+
+							const call = (method: string, input?: unknown): Promise<unknown> => {
+								if (revoked || closed) {
+									return nativePromiseReject(
+										toBridgeError('NotAllowedError', 'graft_not_allowed', 'Handle closed'),
+									);
+								}
+								if (
+									typeof method !== 'string' ||
+									!nativeRegExpTest.call(ENV_METHOD_RE, method) ||
+									nativeSetHas.call(FORBIDDEN_IDENTIFIERS, method)
+								) {
+									return nativePromiseReject(toBridgeError('DataError', 'graft_invalid_input', 'Invalid environment method name.'));
+								}
+								if (hasForbiddenProtoKey(input)) {
+									return nativePromiseReject(
+										toBridgeError('DataError', 'graft_invalid_input', 'Input contains a forbidden prototype property.'),
+									);
+								}
+								const callId = nextId++;
+								return new NativePromise((res, rej) => {
+									const timer = nativeSetTimeout(() => {
+										nativeMapDelete.call(pending, callId);
+										rej(toBridgeError('TimeoutError', 'graft_timeout', `Environment method "${method}" timed out.`));
+									}, ENV_CALL_TIMEOUT_MS);
+									nativeMapSet.call(pending, callId, { resolve: res, reject: rej, timer });
+									try {
+										nativePortPostMessage.call(port, {
+											__graftEnv: 'call',
+											id: callId,
+											method,
+											input: input === undefined ? {} : input,
+										});
+									} catch {
+										nativeClearTimeout(timer);
+										nativeMapDelete.call(pending, callId);
+										rej(toBridgeError('DataError', 'graft_invalid_input', 'Environment input could not be serialized.'));
+									}
+								});
+							};
+
+							const close = (): void => {
+								if (closed) {
+									return;
+								}
+								closed = true;
+								failAllPending(toBridgeError('NotAllowedError', 'graft_not_allowed', 'Handle closed'));
+								try {
+									nativePortPostMessage.call(port, { __graftEnv: 'close' });
+								} catch {
+									// Ignore close post errors.
+								}
+								try {
+									nativePortClose.call(port);
+								} catch {
+									// Ignore close errors.
+								}
+							};
+
+							const handleObj: EnvHandle = {
+								id: typeof h.id === 'string' ? h.id : '',
+								kind: typeof h.kind === 'string' ? h.kind : '',
+								placement: typeof h.placement === 'string' ? h.placement : typeof h.kind === 'string' ? h.kind : '',
+								label: typeof h.label === 'string' ? h.label : '',
+								...(typeof h.fingerprint === 'string' ? { fingerprint: h.fingerprint } : {}),
+								boundary: h.boundary && typeof h.boundary === 'object' ? nativeFreeze({ ...(h.boundary as Record<string, unknown>) }) : h.boundary,
+								ceilings: h.ceilings && typeof h.ceilings === 'object' ? nativeFreeze({ ...(h.ceilings as Record<string, unknown>) }) : h.ceilings,
+								namespace: typeof h.namespace === 'string' ? h.namespace : '',
+								call,
+								close,
+							};
+							resolve(nativeFreeze(handleObj));
+							return;
+						}
+						if (msg.__graftEnv === 'error' || msg.__graftEnv === 'revoked') {
+							nativeClearTimeout(handshakeTimer);
+							closed = true;
+							try {
+								nativePortClose.call(port);
+							} catch {
+								// Ignore close errors.
+							}
+							reject(
+								toBridgeError(
+									typeof msg.name === 'string' ? msg.name : 'NotAllowedError',
+									typeof msg.code === 'string' ? msg.code : 'graft_not_allowed',
+									typeof msg.message === 'string' ? msg.message : `Environment request ${labelForError} failed.`,
+								),
+							);
+						}
+						return;
+					}
+
+					if (msg.__graftEnv === 'revoked') {
+						revoked = true;
+						closed = true;
+						const err = toBridgeError(
+							typeof msg.name === 'string' ? msg.name : 'NotAllowedError',
+							typeof msg.code === 'string' ? msg.code : 'graft_not_allowed',
+							typeof msg.message === 'string' ? msg.message : 'This environment handle has been revoked.',
+						);
+						failAllPending(err);
+						try {
+							nativePortClose.call(port);
+						} catch {
+							// Ignore close errors.
+						}
+						return;
+					}
+
+					const id = typeof msg.id === 'number' ? msg.id : -1;
+					const entry = nativeMapGet.call(pending, id) as PendingCall | undefined;
+					if (!entry) {
+						return;
+					}
+					nativeMapDelete.call(pending, id);
+					nativeClearTimeout(entry.timer);
+					if (msg.__graftEnv === 'result') {
+						entry.resolve(msg.value);
+					} else if (msg.__graftEnv === 'error') {
+						entry.reject(
+							toBridgeError(
+								typeof msg.name === 'string' ? msg.name : 'OperationError',
+								typeof msg.code === 'string' ? msg.code : 'graft_bridge_error',
+								typeof msg.message === 'string' ? msg.message : 'Environment call failed.',
+							),
+						);
+					}
+				};
+
+				nativePortStart.call(port);
+				try {
+					nativePostMessage(handshakePayload, origin, [channel.port2]);
+				} catch {
+					nativeClearTimeout(handshakeTimer);
+					closed = true;
+					try {
+						nativePortClose.call(port);
+					} catch {
+						// Ignore close errors.
+					}
+					reject(toBridgeError('DataError', 'graft_invalid_input', 'Environment request options could not be serialized.'));
+				}
+			});
+		});
+	}
+
+	function envGet(envId: string, namespace: string): Promise<EnvHandle> {
+		if (typeof envId !== 'string' || envId.length === 0 || envId.length > 128 || nativeSetHas.call(FORBIDDEN_IDENTIFIERS, envId)) {
+			return nativePromiseReject(toBridgeError('DataError', 'graft_invalid_input', 'Invalid environment id.'));
+		}
+		if (
+			typeof namespace !== 'string' ||
+			!nativeRegExpTest.call(NAMESPACE_RE, namespace) ||
+			nativeSetHas.call(FORBIDDEN_IDENTIFIERS, namespace)
+		) {
+			return nativePromiseReject(toBridgeError('NotAllowedError', 'graft_not_allowed', 'Invalid or disallowed namespace.'));
+		}
+		return openEnvHandle({ __graftEnv: 'get', envId, namespace }, `"${envId}"`);
+	}
+
+	function envRequest(options?: unknown): Promise<EnvHandle> {
+		if (options !== undefined) {
+			if (options === null || typeof options !== 'object' || nativeArrayIsArray(options) || !isPlainObject(options)) {
+				return nativePromiseReject(toBridgeError('DataError', 'graft_invalid_input', 'Environment request options must be a plain object.'));
+			}
+			if (hasForbiddenProtoKey(options)) {
+				return nativePromiseReject(
+					toBridgeError('DataError', 'graft_invalid_input', 'Environment request options contain a forbidden prototype property.'),
+				);
+			}
+		}
+		const hasEndpoint =
+			options !== undefined &&
+			options !== null &&
+			typeof options === 'object' &&
+			nativeHasOwn.call(options, 'endpoint') &&
+			(options as { endpoint?: unknown }).endpoint !== undefined;
+		return openEnvHandle(
+			{ __graftEnv: 'request', options: options === undefined ? {} : options },
+			'request',
+			hasEndpoint ? ENV_ENDPOINT_HANDSHAKE_TIMEOUT_MS : HANDSHAKE_TIMEOUT_MS,
+		);
+	}
+
+	if (!nativeHasOwn.call(navigator, 'environments')) {
+		const envApi = nativeFreeze({ list: envList, get: envGet, request: envRequest });
+		const envDesc = nativeObjectCreate(null) as PropertyDescriptor;
+		envDesc.value = envApi;
+		envDesc.writable = false;
+		envDesc.enumerable = true;
+		envDesc.configurable = false;
+		nativeDefineProperty(navigator, 'environments', envDesc);
+	}
 })();

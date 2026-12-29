@@ -69,12 +69,17 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 		permissions.add('scripting');
 		if (target === 'chrome') {
 			permissions.add('sidePanel');
+			permissions.add('offscreen');
 		}
 	}
 	const optionalHostPermissions = browserSurface ? ['http://127.0.0.1/*', 'http://localhost/*', 'https://*/*'] : [];
 	if (surfaces.some((surface) => surface.triggers)) {
 		permissions.add('alarms');
 	}
+	const extensionPagesCsp =
+		browserSurface && target === 'chrome'
+			? "script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types graft-fence"
+			: "script-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 	const base = {
 		manifest_version: 3,
 		name: 'Graft',
@@ -105,7 +110,7 @@ export function extensionManifest(surfaces: Surface[], version: string, options?
 				? { sidebar_action: { default_panel: 'sidepanel.html', default_title: 'Graft' }, action: { default_title: 'Graft' } }
 				: { side_panel: { default_path: 'sidepanel.html' }, action: { default_title: 'Graft' } }
 			: {}),
-		content_security_policy: { extension_pages: "script-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'" },
+		content_security_policy: { extension_pages: extensionPagesCsp },
 	};
 	return base;
 }

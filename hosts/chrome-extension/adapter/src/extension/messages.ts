@@ -4,6 +4,7 @@ import type { Activity } from '../host/activity.ts';
 import type { StagedUpdateReason } from '../host/gateway.ts';
 import type { OfferKind, OfferOrSurfaceErrorCode, OfferProblem, StagedCompileIntent } from '../host/offers.ts';
 import type { Anchor } from '../host/surface.ts';
+import type { EnvDescriptor, EnvHandleMetadata, EnvRequestOptions, ListedEnvironment } from '../host/environments.ts';
 
 /**
  * Messages between the content script, the extension's pages (options,
@@ -20,7 +21,14 @@ export type ContentMessage =
 	| { type: 'anchor'; slot: string; status: 'moved' | 'broken'; reason: string }
 	| { type: 'bridge-list' }
 	| { type: 'bridge-connect'; namespace: string }
-	| { type: 'bridge-call'; namespace: string; method: string; input?: unknown; userActivated: boolean };
+	| { type: 'bridge-call'; namespace: string; method: string; input?: unknown; userActivated: boolean }
+	| { type: 'env-list' }
+	| { type: 'env-get'; envId: string; namespace: string }
+	| { type: 'env-request'; options?: EnvRequestOptions; userActivated: boolean }
+	| { type: 'env-call'; sessionId: string; envId: string; namespace: string; method: string; input?: unknown; userActivated: boolean }
+	| { type: 'env-close'; sessionId: string };
+
+export type { EnvDescriptor, EnvHandleMetadata, EnvRequestOptions, ListedEnvironment };
 
 /** Public descriptor for one method of an approved `page-bridge` namespace (secret-free). */
 export interface BridgeMethodDescriptor {
@@ -189,7 +197,12 @@ export type OptionsMessage =
 	| { type: 'check-site-update'; id: string; incognito?: boolean; stage?: boolean }
 	| { type: 'upgrade-customization'; id: string; incognito?: boolean; bundle?: unknown; expectedSpecHash?: string; expectedBuildHash?: string }
 	| { type: 'build-cache-stats' }
-	| { type: 'clear-build-cache' };
+	| { type: 'clear-build-cache' }
+	| { type: 'environments' }
+	| { type: 'pair-environment'; url: string }
+	| { type: 'unpair-environment'; id: string }
+	| { type: 'probe-environment'; id: string }
+	| { type: 'confirm-environment-tierx'; id: string };
 
 export type PageMessage = PanelMessage | OptionsMessage;
 
@@ -458,6 +471,11 @@ export interface OptionsReplies {
 	'upgrade-customization': UpgradeCustomizationReply;
 	'build-cache-stats': BuildCacheStats;
 	'clear-build-cache': { cleared: number };
+	environments: ListedEnvironment[];
+	'pair-environment': ListedEnvironment;
+	'unpair-environment': null;
+	'probe-environment': ListedEnvironment;
+	'confirm-environment-tierx': ListedEnvironment;
 }
 
 export type Reply<T> = { ok: true; value: T } | { ok: false; error: string; code?: OfferOrSurfaceErrorCode | string; errorName?: string };

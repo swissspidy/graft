@@ -14,6 +14,7 @@ import type {
 	CheckSiteUpdateReply,
 	CustomizationSourceReply,
 	Listed,
+	ListedEnvironment,
 	ListedSiteSurface,
 	ListedTrigger,
 	ManagedPolicy,
@@ -2130,6 +2131,190 @@ function setupAuthoring(): void {
 	window.addEventListener('hashchange', focusAuthoring);
 }
 
+function setupEnvironments(): void {
+	const root = document.getElementById('environments');
+	if (!root) {
+		return;
+	}
+	const section = el('section');
+	section.append(
+		el('h2', 'Environments'),
+		el('p', 'Typed execution environments available to approved page bridges. External environments are verified by Ed25519 challenge-response and empirical sandbox probes.', 'muted'),
+	);
+
+	const form = el('form');
+	form.className = 'field';
+	const label = el('label', 'Environment URL');
+	label.htmlFor = 'env-pair-url';
+	const row = el('div', undefined, 'row');
+	const input = el('input');
+	input.id = 'env-pair-url';
+	input.type = 'url';
+	input.required = true;
+	input.placeholder = 'https://env.example.com or http://127.0.0.1:4495';
+	input.style.flex = '1 1 280px';
+	const submit = el('button', 'Pair environment');
+	submit.type = 'submit';
+	row.append(input, submit);
+	form.append(label, row);
+
+	let busy = false;
+	form.addEventListener('submit', async (event) => {
+		event.preventDefault();
+		if (busy) {
+			return;
+		}
+		const url = input.value.trim();
+		if (!url) {
+			return;
+		}
+		busy = true;
+		const message = document.getElementById('message');
+		if (message) {
+			message.textContent = '';
+			delete message.dataset.code;
+		}
+		let parsedOrigin: string | undefined;
+		try {
+			parsedOrigin = new URL(url).origin;
+		} catch {
+			// Let background validation report the invalid URL.
+		}
+		// Request optional host permission synchronously before the first await to preserve user activation.
+		const permReq = parsedOrigin ? requestHostPermissionInGesture(parsedOrigin) : Promise.resolve(false);
+		try {
+			try {
+				await permReq;
+			} catch {
+				// Proceed even if denied; CORS-enabled endpoints do not require host permission.
+			}
+			await send({ type: 'pair-environment', url });
+			input.value = '';
+			await draw();
+		} catch (error) {
+			if (message) {
+				message.textContent = error instanceof Error ? error.message : String(error);
+				if (error instanceof UiError) {
+					message.dataset.code = error.code;
+				}
+			}
+		} finally {
+			busy = false;
+		}
+	});
+
+	const list = el('div');
+	list.id = 'environments-list';
+	list.className = 'offer-list';
+	list.append(el('p', 'Loading…', 'muted'));
+
+	section.append(form, list);
+	root.replaceChildren(section);
+}
+
+function boundaryPillClass(level: string): string {
+	if (level === 'L1.5' || level === 'L1') {
+		return 'pill ok';
+	}
+	if (level === 'not-earned') {
+		return 'pill warn';
+	}
+	return 'pill error';
+}
+
+function drawEnvironments(loaded: ListedEnvironment[] | Error): void {
+	const list = document.getElementById('environments-list');
+	if (!list) {
+		return;
+	}
+	if (loaded instanceof Error) {
+		list.replaceChildren(el('p', loaded.message, 'error'));
+		return;
+	}
+	if (loaded.length === 0) {
+		list.replaceChildren(el('p', 'No environments available.', 'muted'));
+		return;
+	}
+
+	const cards = loaded.map((env) => {
+		const card = el('article', undefined, 'offer-card');
+		card.dataset.environmentId = env.id;
+		card.dataset.placement = env.kind;
+
+		const head = el('div', undefined, 'offer-head');
+		const title = el('span', env.label, 'offer-title');
+		title.id = `env-title-${env.id}`;
+		const badges = el('span', undefined, 'row');
+		badges.style.margin = '0';
+		badges.append(el('span', env.kind, 'pill'), ' ', el('span', env.boundary.level, boundaryPillClass(env.boundary.level)));
+		head.append(title, ' ', badges);
+		card.append(head, ' ');
+
+		if (env.kind === 'fence') {
+			card.append(el('p', 'Measured via sandbox-probe/1', 'muted'), ' ');
+		} else if (env.builtIn) {
+			card.append(el('p', 'Built-in browser extension capability gateway.', 'muted'), ' ');
+		} else if (env.url) {
+			card.append(el('p', env.url, 'offer-url'), ' ');
+		}
+
+		if (env.fingerprint) {
+			// Render fingerprint exactly once on options.html (no duplicate in toast/#message/title).
+			const fpRow = el('p', undefined, 'muted');
+			fpRow.style.margin = '4px 0';
+			const fpLabel = el('span', 'Fingerprint: ');
+			const fpCode = el('code', env.fingerprint);
+			fpRow.append(fpLabel, fpCode);
+			card.append(fpRow);
+		}
+
+		const isTierX = env.kind === 'client-native' || env.boundary.level === 'not-earned';
+		if (isTierX) {
+			card.append(
+				el(
+					'p',
+					`Warning: not-earned boundary (unsandboxed ${env.kind}, Tier X). This environment is not isolated by a verified sandbox.`,
+					'offer-warning',
+				),
+			);
+			if (env.tierXConfirmed) {
+				card.append(el('p', 'Tier X execution confirmed.', 'muted'));
+			}
+		}
+
+		const actions = el('div', undefined, 'row');
+		if (isTierX && !env.builtIn && !env.tierXConfirmed) {
+			actions.append(
+				button('Confirm Tier X', `env-confirm-${env.id}`, () => send({ type: 'confirm-environment-tierx', id: env.id }), {
+					describedBy: title.id,
+				}),
+			);
+		}
+		if (env.kind === 'fence' || !env.builtIn) {
+			actions.append(
+				button('Re-probe', `env-probe-${env.id}`, () => send({ type: 'probe-environment', id: env.id }), {
+					secondary: true,
+					describedBy: title.id,
+				}),
+			);
+		}
+		if (!env.builtIn) {
+			actions.append(
+				button('Remove', `env-remove-${env.id}`, () => send({ type: 'unpair-environment', id: env.id }), {
+					secondary: true,
+					describedBy: title.id,
+				}),
+			);
+		}
+		if (actions.childElementCount > 0) {
+			card.append(actions);
+		}
+		return card;
+	});
+
+	list.replaceChildren(...cards);
+}
+
 /**
  * Redraws the page. Focus stays on whichever button has it when the
  * controls are replaced (read then, not before the replies came: it may have
@@ -2154,11 +2339,13 @@ async function draw(fallback?: string): Promise<void> {
 	clearTimeout(storageTimer);
 	const mine = ++drawSeq;
 	const hasSiteSurfacesHost = document.getElementById('site-surfaces') !== null;
-	const [list, activity, cacheStats, siteSurfaces] = await Promise.all([
+	const hasEnvironmentsHost = document.getElementById('environments') !== null;
+	const [list, activity, cacheStats, siteSurfaces, environments] = await Promise.all([
 		load({ type: 'list' }),
 		load({ type: 'activity' }),
 		load({ type: 'build-cache-stats' }),
 		hasSiteSurfacesHost ? load({ type: 'site-surfaces' }) : Promise.resolve<ListedSiteSurface[]>([]),
+		hasEnvironmentsHost ? load({ type: 'environments' }) : Promise.resolve<ListedEnvironment[]>([]),
 	]);
 	if (unloading || mine !== drawSeq) {
 		return;
@@ -2169,6 +2356,7 @@ async function draw(fallback?: string): Promise<void> {
 	const active = document.activeElement;
 	const wanted = active instanceof HTMLButtonElement && active.dataset.key ? active.dataset.key : active === null || active === document.body ? fallback : undefined;
 	drawSiteSurfaces(siteSurfaces);
+	drawEnvironments(environments);
 	drawCustomizations(list);
 	drawActivity(activity);
 	drawStorageCache(cacheStats);
@@ -2183,7 +2371,7 @@ browser.storage?.onChanged?.addListener((changes, area) => {
 		return;
 	}
 	if (
-		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache', 'siteSurfaces'].some((key) => key in changes)) ||
+		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache', 'siteSurfaces', 'environments'].some((key) => key in changes)) ||
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {
@@ -2207,6 +2395,7 @@ registerWebMcpTools(modelContext, {
 	onChanged: () => draw(),
 });
 
+setupEnvironments();
 setupInstallBundle();
 setupAuthoring();
 void draw();

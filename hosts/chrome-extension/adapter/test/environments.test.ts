@@ -1,0 +1,2400 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	BRIDGE_CATALOG_ID,
+	BRIDGE_PROTOCOL,
+	canonicalJson,
+	createBundle,
+	createGuardTracker,
+	extractRefs,
+	hashSpec,
+	hashSurface,
+	validateBoundaryReport,
+	validateSpec,
+	validateSurface,
+	verifyChallengeSignature,
+	VOICEBOX_SCHEMA,
+	type BridgeBuild,
+	type Build,
+	type EnvironmentKind,
+	type Surface,
+} from '@swissspidy/graft-core';
+import { extensionManifest } from '../src/extension/manifest.ts';
+import {
+	callHttpEnvironment,
+	EnvironmentError,
+	environmentIdForUrl,
+	fetchEnvironmentJson,
+	fetchVoicebox,
+	MAX_ENV_CONCURRENCY,
+	MAX_ENV_OUTPUT_BYTES,
+	MAX_ENV_TIMEOUT_MS,
+	MAX_VOICEBOX_RESPONSE_BYTES,
+	normalizeEnvironmentUrl,
+	pairHttpEnvironment,
+	pushVoicebox,
+	validateCeilingRequest,
+} from '../src/host/environments.ts';
+import { chromeBridgeFormat } from '../src/host/a2ui.ts';
+import { fromBundle } from '../src/host/gateway.ts';
+import { hasUrlCredentials } from '../src/host/offers.ts';
+import { verifyInChrome } from '../src/node/chrome-sandbox.ts';
+import { createNativeHostHandler } from '../src/node/native-host.ts';
+import { formatHostForOrigin, MAX_VOICEBOX_POST_BODY_BYTES, startEnvironmentsServer } from '../../fixtures/environments/server.ts';
+
+const tasklet = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
+const chrome = JSON.parse(await readFile(new URL('../surfaces/chrome.json', import.meta.url), 'utf8')) as Surface;
+
+function hashSurfaceSync(surface: Record<string, unknown>): string {
+	const contract: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(surface)) {
+		if (k === 'hash' || k === 'hostVersion' || k === 'fingerprint' || k === 'previous' || k === 'migrations') {
+			continue;
+		}
+		contract[k] = v;
+	}
+	return `sha256:${createHash('sha256').update(canonicalJson(contract), 'utf8').digest('hex')}`;
+}
+
+function makeKeypair() {
+	const pair = generateKeyPairSync('ed25519');
+	const spki = pair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+	const publicKey = spki.toString('base64');
+	const hex = createHash('sha256').update(spki).digest('hex');
+	return { ...pair, publicKey, hex, fingerprint: `sha256:${hex}` };
+}
+
+interface MockEnvServerOptions {
+	label?: string;
+	kind?: EnvironmentKind;
+	surfacePath?: '/surface.json' | '/graft/surface.json' | '/.well-known/graft-environment.json';
+	basePath?: string;
+	sandboxedClaim?: boolean;
+	probeMode?: 'earned' | 'not-earned' | 'unmeasured' | 'missing';
+	badSignature?: boolean;
+	slowMs?: number;
+	oversizedBytes?: number;
+	maxConcurrency?: number;
+	maxOutputBytes?: number;
+	timeoutMs?: number;
+	omitPublicKey?: boolean;
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of req) {
+		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+	}
+	return Buffer.concat(chunks).toString('utf8');
+}
+
+async function startMockEnvServer(opts: MockEnvServerOptions = {}) {
+	let keys = makeKeypair();
+	const basePath = (opts.basePath ?? '').replace(/\/+$/, '');
+	const surfacePath = opts.surfacePath ?? '/surface.json';
+	const label = opts.label ?? 'TestRemoteEnv';
+	const kind = opts.kind ?? 'remote';
+	let callHits = 0;
+	let inFlight = 0;
+	let peakConcurrency = 0;
+	let currentSlowMs = opts.slowMs ?? 0;
+	let currentOversizedBytes = opts.oversizedBytes ?? 0;
+
+	const buildSurface = () => {
+		const raw: Record<string, unknown> = {
+			graft: 1,
+			host: 'env-test',
+			hostVersion: '1.0.0',
+			slots: { 'page-bridge': { kind: 'owned', title: 'Bridge' } },
+			capabilities: {
+				'work.run': {
+					kind: 'read',
+					description: 'Run work',
+					input: { type: 'object', additionalProperties: true },
+					output: { type: 'object', additionalProperties: true },
+					scopes: ['work:read'],
+				},
+			},
+			scopes: { 'work:read': { title: 'Run work' } },
+			model: { label, sandboxed: opts.sandboxedClaim ?? kind !== 'client-native' },
+			environment: {
+				kind,
+				...(opts.omitPublicKey ? {} : { publicKey: keys.publicKey }),
+				isolation: { network: kind === 'client-native' ? 'restricted' : 'none', filesystem: kind === 'client-native' ? 'unrestricted' : 'scoped' },
+				ceilings: {
+					timeoutMs: opts.timeoutMs ?? 5_000,
+					maxOutputBytes: opts.maxOutputBytes ?? 16_384,
+					maxConcurrency: opts.maxConcurrency ?? 4,
+				},
+			},
+		};
+		raw.hash = hashSurfaceSync(raw);
+		return raw;
+	};
+
+	const handler = async (req: IncomingMessage, res: ServerResponse) => {
+		const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+		const rel = basePath && pathname.startsWith(basePath) ? pathname.slice(basePath.length) || '/' : basePath ? '' : pathname;
+		const sendJson = (status: number, body: unknown) => {
+			res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+			res.end(JSON.stringify(body));
+		};
+
+		if (req.method === 'GET' && rel === surfacePath) {
+			sendJson(200, buildSurface());
+			return;
+		}
+		if (req.method === 'POST' && rel === '/challenge') {
+			const parsed = JSON.parse(await readBody(req)) as { payload?: string; nonce?: string };
+			const text = parsed.payload ?? parsed.nonce ?? '';
+			const sigBuf = sign(null, Buffer.from(text, 'utf8'), keys.privateKey);
+			if (opts.badSignature) {
+				sigBuf[0] = sigBuf[0]! ^ 0xff;
+			}
+			sendJson(200, { label, publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sigBuf.toString('base64') });
+			return;
+		}
+		if ((req.method === 'GET' || req.method === 'POST') && rel === '/probe') {
+			const mode = opts.probeMode ?? (kind === 'client-native' ? 'not-earned' : 'earned');
+			if (mode === 'missing') {
+				sendJson(404, { error: 'not found' });
+				return;
+			}
+			if (mode === 'unmeasured') {
+				sendJson(200, {
+					schema: 'sandbox-probe/1',
+					level: 'unmeasured',
+					filesystem: 'unknown',
+					processes: 'unknown',
+					network: 'unknown',
+					syscalls: 'unknown',
+					measuredAt: new Date().toISOString(),
+					checks: [],
+				});
+				return;
+			}
+			if (mode === 'not-earned') {
+				sendJson(200, {
+					schema: 'sandbox-probe/1',
+					level: 'not-earned',
+					filesystem: 'writable-root',
+					processes: 'host-visible',
+					network: 'unrestricted',
+					syscalls: 'seccomp-0',
+					measuredAt: new Date().toISOString(),
+					checks: [{ name: 'fs-root-write', passed: false, detail: 'writable' }],
+				});
+				return;
+			}
+			sendJson(200, {
+				schema: 'sandbox-probe/1',
+				level: 'L1.5',
+				filesystem: 'scoped-ro',
+				processes: 'isolated',
+				network: 'none',
+				syscalls: 'seccomp-2',
+				measuredAt: new Date().toISOString(),
+				checks: [{ name: 'seccomp-mode', passed: true, detail: 'filter' }],
+			});
+			return;
+		}
+		if (req.method === 'POST' && rel === '/call') {
+			callHits++;
+			inFlight++;
+			peakConcurrency = Math.max(peakConcurrency, inFlight);
+			try {
+				const parsed = JSON.parse(await readBody(req)) as { input?: { value?: string } };
+				if (currentSlowMs > 0) {
+					await new Promise<void>((resolve) => {
+						const timer = setTimeout(resolve, currentSlowMs);
+						const done = () => {
+							clearTimeout(timer);
+							resolve();
+						};
+						req.once('close', done);
+						res.once('close', done);
+					});
+					if (res.destroyed) {
+						return;
+					}
+				}
+				if (currentOversizedBytes > 0) {
+					res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'transfer-encoding': 'chunked' });
+					res.write('{"ok":true,"data":"');
+					const chunk = 'A'.repeat(4096);
+					let written = 0;
+					while (written < currentOversizedBytes && !res.destroyed) {
+						res.write(chunk);
+						written += chunk.length;
+					}
+					if (!res.destroyed) {
+						res.end('"}');
+					}
+					return;
+				}
+				sendJson(200, { ok: true, echo: parsed.input?.value ?? 'ok', fingerprint: keys.fingerprint });
+			} finally {
+				inFlight--;
+			}
+			return;
+		}
+		sendJson(404, { error: 'not found' });
+	};
+
+	let server = createServer((req, res) => {
+		void handler(req, res);
+	});
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+	const address = server.address() as { port: number };
+	const port = address.port;
+	const url = `http://127.0.0.1:${port}${basePath}`;
+
+	const close = async () => {
+		await new Promise<void>((resolve) => {
+			server.close(() => resolve());
+			server.closeAllConnections();
+		});
+	};
+
+	const swapKeyOnSamePort = async () => {
+		await close();
+		keys = makeKeypair();
+		server = createServer((req, res) => {
+			void handler(req, res);
+		});
+		await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+	};
+
+	return {
+		url,
+		port,
+		get keys() {
+			return keys;
+		},
+		get callHits() {
+			return callHits;
+		},
+		get peakConcurrency() {
+			return peakConcurrency;
+		},
+		resetCallHits() {
+			callHits = 0;
+		},
+		setSlowMs(ms: number) {
+			currentSlowMs = ms;
+		},
+		setOversizedBytes(bytes: number) {
+			currentOversizedBytes = bytes;
+		},
+		swapKeyOnSamePort,
+		close,
+	};
+}
+
+const servers: Array<{ close: () => Promise<void> }> = [];
+afterEach(async () => {
+	vi.unstubAllGlobals();
+	while (servers.length > 0) {
+		await servers.pop()!.close();
+	}
+});
+
+async function expectEnvError(promise: Promise<unknown>, expectedCode: string): Promise<EnvironmentError> {
+	try {
+		await promise;
+		throw new Error(`Expected EnvironmentError(${expectedCode}), but resolved.`);
+	} catch (error) {
+		expect(error).toBeInstanceOf(EnvironmentError);
+		expect((error as EnvironmentError).code).toBe(expectedCode);
+		return error as EnvironmentError;
+	}
+}
+
+describe('pairHttpEnvironment', () => {
+	it('pairs an L1.5 remote environment and pins its Ed25519 fingerprint', async () => {
+		const srv = await startMockEnvServer({ label: 'PinnedRemote', kind: 'remote' });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		expect(paired.label).toBe('PinnedRemote');
+		expect(paired.kind).toBe('remote');
+		expect(paired.fingerprint).toBe(`sha256:${srv.keys.hex}`);
+		expect(paired.publicKey).toBe(srv.keys.publicKey);
+		expect(paired.boundary.level).toBe('L1.5');
+		expect(paired.tierXConfirmed).toBeUndefined();
+	});
+
+	it('pairs a client-native environment with not-earned boundary and tierXConfirmed: false without throwing', async () => {
+		const srv = await startMockEnvServer({ label: 'LocalNativeHost', kind: 'client-native' });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		expect(paired.kind).toBe('client-native');
+		expect(paired.boundary.level).toBe('not-earned');
+		expect(paired.tierXConfirmed).toBe(false);
+	});
+
+	it('records unmeasured when /probe is missing or returns unmeasured', async () => {
+		const missing = await startMockEnvServer({ label: 'MissingProbe', probeMode: 'missing' });
+		const unmeasured = await startMockEnvServer({ label: 'UnprobedEnv', probeMode: 'unmeasured' });
+		servers.push(missing, unmeasured);
+		expect((await pairHttpEnvironment(missing.url)).boundary.level).toBe('unmeasured');
+		expect((await pairHttpEnvironment(unmeasured.url)).boundary.level).toBe('unmeasured');
+	});
+
+	it('never trusts lying model.sandboxed: true over /probe not-earned', async () => {
+		const srv = await startMockEnvServer({ label: 'LyingSandbox', sandboxedClaim: true, probeMode: 'not-earned' });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		expect(paired.boundary.level).toBe('not-earned');
+		expect(paired.tierXConfirmed).toBe(false);
+	});
+
+	it('returns environment-unreachable for a closed loopback port', async () => {
+		const srv = await startMockEnvServer();
+		const closedUrl = srv.url;
+		await srv.close();
+		await expectEnvError(pairHttpEnvironment(closedUrl, { timeoutMs: 1_500 }), 'environment-unreachable');
+	});
+
+	it('rejects bad challenge signature and expectedPublicKey mismatch with environment-key-mismatch', async () => {
+		const badSig = await startMockEnvServer({ badSignature: true });
+		const good = await startMockEnvServer();
+		servers.push(badSig, good);
+		await expectEnvError(pairHttpEnvironment(badSig.url), 'environment-key-mismatch');
+		const otherKey = makeKeypair().publicKey;
+		await expectEnvError(pairHttpEnvironment(good.url, { expectedPublicKey: otherKey }), 'environment-key-mismatch');
+	});
+
+	it('discovers fallback surface paths and supports base paths with trailing slashes', async () => {
+		const graft = await startMockEnvServer({ surfacePath: '/graft/surface.json', label: 'GraftPath' });
+		const wellKnown = await startMockEnvServer({ surfacePath: '/.well-known/graft-environment.json', label: 'WellKnownPath' });
+		const sub = await startMockEnvServer({ basePath: '/env/pinned', label: 'SubPath' });
+		servers.push(graft, wellKnown, sub);
+
+		expect((await pairHttpEnvironment(graft.url)).label).toBe('GraftPath');
+		expect((await pairHttpEnvironment(wellKnown.url)).label).toBe('WellKnownPath');
+		const subPaired = await pairHttpEnvironment(`${sub.url}/`);
+		expect(subPaired.label).toBe('SubPath');
+		expect(subPaired.url).toBe(sub.url);
+	});
+
+	it('rejects insecure non-loopback http:// and credentialed URLs', async () => {
+		await expectEnvError(pairHttpEnvironment('http://example.com'), 'environment-insecure-origin');
+		await expectEnvError(pairHttpEnvironment('http://user:pass@127.0.0.1:4495'), 'environment-invalid-url');
+		await expectEnvError(pairHttpEnvironment('https://token@example.com'), 'environment-invalid-url');
+	});
+});
+
+describe('callHttpEnvironment', () => {
+	it('detects key-swap on the same port with 0 /call hits', async () => {
+		const srv = await startMockEnvServer();
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		const ok = await callHttpEnvironment(paired, { method: 'work.run', namespace: 'workbench', input: { value: 'hello' } });
+		expect(ok).toMatchObject({ ok: true, echo: 'hello' });
+		srv.resetCallHits();
+
+		await srv.swapKeyOnSamePort();
+		await expectEnvError(
+			callHttpEnvironment(paired, { method: 'work.run', namespace: 'workbench', input: { value: 'after-swap' } }),
+			'environment-key-mismatch',
+		);
+		expect(srv.callHits).toBe(0);
+	});
+
+	it('aborts slow responses with graft_timeout', async () => {
+		const srv = await startMockEnvServer({ slowMs: 5_000 });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		await expectEnvError(
+			callHttpEnvironment(paired, { method: 'work.run', namespace: 'workbench', ceilings: { timeoutMs: 200 } }),
+			'graft_timeout',
+		);
+	});
+
+	it('aborts chunked oversized streams without content-length with graft_output_too_large', async () => {
+		const srv = await startMockEnvServer({ oversizedBytes: 128 * 1024 });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		await expectEnvError(
+			callHttpEnvironment(paired, { method: 'work.run', namespace: 'workbench', ceilings: { maxOutputBytes: 4096 } }),
+			'graft_output_too_large',
+		);
+	});
+
+	it('enforces concurrency ceiling with graft_concurrency_limit before fetch', async () => {
+		const srv = await startMockEnvServer({ slowMs: 250, maxConcurrency: 2 });
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		const tracker = createGuardTracker();
+
+		const results = await Promise.allSettled(
+			Array.from({ length: 5 }, () =>
+				callHttpEnvironment(
+					paired,
+					{ method: 'work.run', namespace: 'workbench', ceilings: { maxConcurrency: 2, timeoutMs: 3_000 } },
+					{ guardTracker: tracker, concurrencyKey: 'test-flood' },
+				),
+			),
+		);
+		const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+		expect(rejected.length).toBeGreaterThanOrEqual(3);
+		for (const r of rejected) {
+			expect(r.reason).toBeInstanceOf(EnvironmentError);
+			expect((r.reason as EnvironmentError).code).toBe('graft_concurrency_limit');
+		}
+		expect(srv.peakConcurrency).toBeLessThanOrEqual(2);
+	});
+});
+
+describe('validateCeilingRequest', () => {
+	it('accepts bounded positive values and rejects > max, 0, negative, NaN, and Infinity with unbounded-executor', () => {
+		expect(validateCeilingRequest({ maxWallTimeMs: 500, maxOutputBytes: 4096, maxConcurrency: 2 })).toEqual({
+			timeoutMs: 500,
+			maxOutputBytes: 4096,
+			maxConcurrency: 2,
+		});
+		expect(() => validateCeilingRequest({ maxWallTimeMs: MAX_ENV_TIMEOUT_MS + 1 })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ maxOutputBytes: MAX_ENV_OUTPUT_BYTES + 1 })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ maxConcurrency: MAX_ENV_CONCURRENCY + 1 })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ maxWallTimeMs: 0 })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ timeoutMs: -1 })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ maxOutputBytes: Number.NaN })).toThrow(/unbounded-executor/);
+		expect(() => validateCeilingRequest({ maxWallTimeMs: Number.POSITIVE_INFINITY })).toThrow(/unbounded-executor/);
+	});
+});
+
+describe('manifest invariants for typed environments', () => {
+	it('enables offscreen and graft-fence Trusted Types policy only on Chrome with browser surface', () => {
+		const chromeFull = extensionManifest([tasklet, chrome], '0.1.0', { target: 'chrome' });
+		expect(chromeFull.permissions as string[]).toContain('offscreen');
+		expect((chromeFull.content_security_policy as { extension_pages: string }).extension_pages).toBe(
+			"script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types graft-fence",
+		);
+		expect(chromeFull).not.toHaveProperty('externally_connectable');
+		expect(chromeFull).not.toHaveProperty('web_accessible_resources');
+		expect(JSON.stringify(chromeFull)).not.toContain('<all_urls>');
+		expect(chromeFull.optional_permissions as string[]).toContain('nativeMessaging');
+
+		const firefoxFull = extensionManifest([tasklet, chrome], '0.1.0', { target: 'firefox' });
+		expect(firefoxFull.permissions as string[]).not.toContain('offscreen');
+		expect((firefoxFull.content_security_policy as { extension_pages: string }).extension_pages).toContain("trusted-types 'none'");
+
+		const appOnly = extensionManifest([tasklet], '0.1.0', { target: 'chrome' });
+		expect(appOnly.permissions as string[]).not.toContain('offscreen');
+		expect((appOnly.content_security_policy as { extension_pages: string }).extension_pages).toContain("trusted-types 'none'");
+	});
+});
+
+describe('reference native messaging host handler', () => {
+	it('serves a signed client-native challenge and not-earned sandbox-probe/1 report', async () => {
+		const handle = createNativeHostHandler('LocalNativeHost');
+		const surfaceReply = handle({ id: 1, op: 'surface' }) as { ok: boolean; value: Surface };
+		expect(surfaceReply.ok).toBe(true);
+		expect(surfaceReply.value.environment?.kind).toBe('client-native');
+		const pub = surfaceReply.value.environment!.publicKey!;
+
+		const challengeReply = handle({ id: 2, op: 'challenge', payload: 'test-payload' }) as {
+			ok: boolean;
+			value: { signature: string; fingerprint: string };
+		};
+		expect(challengeReply.ok).toBe(true);
+		expect(await verifyChallengeSignature('test-payload', challengeReply.value.signature, pub)).toBe(true);
+
+		const probeReply = handle({ id: 3, op: 'probe' }) as { ok: boolean; value: unknown };
+		const validated = validateBoundaryReport(probeReply.value);
+		expect(validated.ok).toBe(true);
+		expect(validated.report?.level).toBe('not-earned');
+
+		const pingReply = handle({ id: 4, op: 'call', method: 'ping' }) as { ok: boolean; value: { ok: boolean; pong: boolean } };
+		expect(pingReply.ok).toBe(true);
+		expect(pingReply.value.pong).toBe(true);
+	});
+
+	it('emits a surface that passes validateSurface() and matches native.ping output schema', async () => {
+		const handle = createNativeHostHandler('LocalNativeHost');
+		const surfaceReply = handle({ id: 1, op: 'surface' }) as { ok: boolean; value: Surface };
+		expect(surfaceReply.ok).toBe(true);
+		const surface = surfaceReply.value;
+
+		const validation = await validateSurface(surface);
+		expect(validation.ok, validation.ok ? undefined : JSON.stringify(validation.diagnostics)).toBe(true);
+		expect(surface.hash).toBe(await hashSurface(surface));
+		expect(Object.keys(surface.scopes)).toContain('native:read');
+		expect(Object.keys(surface.scopes)).not.toContain('native:ping');
+		expect(surface.capabilities['native.ping']?.scopes).toEqual(['native:read']);
+
+		const outputSchema = surface.capabilities['native.ping']?.output as {
+			properties?: Record<string, { type?: string }>;
+			additionalProperties?: boolean;
+		};
+		expect(outputSchema.additionalProperties).toBe(false);
+		expect(outputSchema.properties?.placement).toEqual({ type: 'string' });
+
+		const pingReply = handle({ id: 2, op: 'call', method: 'native.ping' }) as { ok: boolean; value: Record<string, unknown> };
+		expect(pingReply.ok).toBe(true);
+		expect(pingReply.value.placement).toBe('client-native');
+		for (const key of Object.keys(pingReply.value)) {
+			expect(Object.hasOwn(outputSchema.properties ?? {}, key), `unexpected ping property "${key}"`).toBe(true);
+		}
+	});
+});
+
+describe('fetchEnvironmentJson transport hardening', () => {
+	it('classifies mid-body stream errors under a long timeout as environment-unreachable, not graft_timeout', async () => {
+		let abortedByClient = false;
+		const fetchFn: typeof fetch = async (_input, init) => {
+			init?.signal?.addEventListener('abort', () => {
+				abortedByClient = true;
+			});
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('{"ok":'));
+					queueMicrotask(() => controller.error(new TypeError('terminated: connection reset')));
+				},
+			});
+			return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+		};
+
+		const err = await expectEnvError(
+			fetchEnvironmentJson('http://127.0.0.1:4495/call', { timeoutMs: 30_000, maxBytes: 4096, fetchFn }),
+			'environment-unreachable',
+		);
+		expect(err.errorName).toBe('NetworkError');
+		expect(abortedByClient).toBe(true);
+	});
+
+	it('rejects synthetic opaqueredirect responses with environment-unreachable and cancels the body', async () => {
+		let cancelled = false;
+		const fetchFn: typeof fetch = async () =>
+			({
+				type: 'opaqueredirect',
+				redirected: false,
+				status: 0,
+				ok: false,
+				body: {
+					cancel: async () => {
+						cancelled = true;
+					},
+				},
+			}) as unknown as Response;
+
+		const err = await expectEnvError(
+			fetchEnvironmentJson('http://127.0.0.1:4495/surface.json', { timeoutMs: 5_000, maxBytes: 4096, fetchFn }),
+			'environment-unreachable',
+		);
+		expect(err.errorName).toBe('NetworkError');
+		expect(cancelled).toBe(true);
+	});
+});
+
+describe('raw endpoint URL credential rejection', () => {
+	it('rejects raw empty-@ credential URLs that new URL() would strip while allowing @ in paths', async () => {
+		const origin = 'http://127.0.0.1:4495';
+		expect(new URL('http://@127.0.0.1:4495/env/pinned', origin).href).toBe('http://127.0.0.1:4495/env/pinned');
+		expect(hasUrlCredentials('http://@127.0.0.1:4495/env/pinned', origin)).toBe(true);
+		expect(hasUrlCredentials('//@127.0.0.1:4495/env/pinned', origin)).toBe(true);
+		expect(hasUrlCredentials('https://:@example.com/env', 'https://example.com')).toBe(true);
+		expect(hasUrlCredentials('/env/pinned', origin)).toBe(false);
+		expect(hasUrlCredentials('http://127.0.0.1:4495/env/@pinned', origin)).toBe(false);
+
+		expect(() => normalizeEnvironmentUrl('http://@127.0.0.1:4495/env/pinned')).toThrow(/environment-invalid-url/);
+		await expectEnvError(pairHttpEnvironment('http://@127.0.0.1:4495/env/pinned'), 'environment-invalid-url');
+	});
+});
+
+describe('CodeRabbit PR #130 remediation regressions', () => {
+	it('rejects keyless HTTP environments in pairHttpEnvironment and callHttpEnvironment', async () => {
+		const srv = await startMockEnvServer({ omitPublicKey: true });
+		servers.push(srv);
+		await expectEnvError(pairHttpEnvironment(srv.url), 'environment-key-mismatch');
+		await expectEnvError(
+			callHttpEnvironment(
+				{
+					id: 'env-keyless',
+					url: srv.url,
+					origin: srv.url,
+					surfaceHash: 'sha256:abc',
+					ceilings: { timeoutMs: 2_000, maxOutputBytes: 4096, maxConcurrency: 2 },
+				},
+				{ method: 'work.run', namespace: 'workbench' },
+			),
+			'environment-key-mismatch',
+		);
+		expect(srv.callHits).toBe(0);
+	});
+
+	it('enforces a single wall-time deadline across /challenge, /call 404, and /graft/call', async () => {
+		const keys = makeKeypair();
+		let graftCallHits = 0;
+		const server = createServer((req, res) => {
+			void (async () => {
+				const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+				if (req.method === 'POST' && pathname === '/challenge') {
+					const parsed = JSON.parse(await readBody(req)) as { payload?: string };
+					await new Promise((r) => setTimeout(r, 35));
+					const sig = sign(null, Buffer.from(parsed.payload ?? '', 'utf8'), keys.privateKey).toString('base64');
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sig }));
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/call') {
+					await new Promise((r) => setTimeout(r, 55));
+					res.writeHead(404, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ error: 'not found' }));
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/graft/call') {
+					graftCallHits += 1;
+					await new Promise((r) => setTimeout(r, 55));
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(404).end();
+			})();
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address() as { port: number };
+		const url = `http://127.0.0.1:${port}`;
+		servers.push({
+			close: () =>
+				new Promise<void>((resolve) => {
+					server.close(() => resolve());
+					server.closeAllConnections();
+				}),
+		});
+
+		await expectEnvError(
+			callHttpEnvironment(
+				{
+					id: 'env-deadline',
+					url,
+					origin: url,
+					surfaceHash: 'sha256:deadline',
+					publicKey: keys.publicKey,
+					ceilings: { timeoutMs: 80, maxOutputBytes: 4096, maxConcurrency: 2 },
+				},
+				{ method: 'work.run', namespace: 'workbench' },
+			),
+			'graft_timeout',
+		);
+		expect(graftCallHits).toBe(0);
+	});
+
+	it('does not dispatch /call when signal aborts or beforeDispatch returns false after /challenge', async () => {
+		const srv = await startMockEnvServer();
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+
+		const controller = new AbortController();
+		const callPromise = callHttpEnvironment(
+			paired,
+			{ method: 'work.run', namespace: 'workbench' },
+			{
+				signal: controller.signal,
+				beforeDispatch: () => {
+					controller.abort(new DOMException('revoked', 'NotAllowedError'));
+					return true;
+				},
+			},
+		);
+		await expect(callPromise).rejects.toSatisfy(
+			(err: unknown) => err instanceof DOMException && err.name === 'NotAllowedError' && err.message.includes('graft_not_allowed'),
+		);
+		expect(srv.callHits).toBe(0);
+
+		const deniedPromise = callHttpEnvironment(
+			paired,
+			{ method: 'work.run', namespace: 'workbench' },
+			{ beforeDispatch: async () => false },
+		);
+		await expect(deniedPromise).rejects.toSatisfy(
+			(err: unknown) => err instanceof DOMException && err.name === 'NotAllowedError' && err.message.includes('graft_not_allowed'),
+		);
+		expect(srv.callHits).toBe(0);
+	});
+
+	it('clears cached fence probe on failed forced refresh and counts offscreen startup against timeoutMs', async () => {
+		vi.resetModules();
+		let createDelayMs = 0;
+		let probeShouldSucceed = true;
+		let probeCalls = 0;
+		let lastSentTimeoutMs = -1;
+
+		const offscreen = {
+			createDocument: vi.fn(async () => {
+				if (createDelayMs > 0) {
+					await new Promise((r) => setTimeout(r, createDelayMs));
+				}
+			}),
+		};
+		vi.stubGlobal('Worker', undefined);
+		vi.stubGlobal('chrome', { offscreen });
+		vi.stubGlobal('browser', {
+			offscreen,
+			runtime: {
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				sendMessage: vi.fn(async (msg: { op?: string; timeoutMs?: number }) => {
+					lastSentTimeoutMs = msg.timeoutMs ?? -1;
+					if (msg.op === 'probe') {
+						probeCalls += 1;
+						if (!probeShouldSucceed) {
+							throw new Error('offscreen unavailable');
+						}
+						return {
+							ok: true,
+							value: {
+								schema: 'sandbox-probe/1',
+								level: 'L1.5',
+								filesystem: 'none',
+								processes: 'isolated',
+								network: 'none',
+								syscalls: 'browser-sandbox',
+								measuredAt: new Date().toISOString(),
+								checks: [{ name: 'fetch-locked', passed: true, detail: 'undefined' }],
+							},
+						};
+					}
+					return { ok: true, value: { ran: true } };
+				}),
+			},
+		});
+
+		const extEnv = await import('../src/extension/environments.ts');
+
+		// 1. Initial probe caches L1.5.
+		expect((await extEnv.probeFenceEnvironment()).level).toBe('L1.5');
+		expect(probeCalls).toBe(1);
+
+		// 2. Failed forced refresh returns unmeasured AND clears cache (no L1.5 bounce).
+		probeShouldSucceed = false;
+		expect((await extEnv.probeFenceEnvironment(true)).level).toBe('unmeasured');
+		expect(probeCalls).toBe(2);
+		expect((await extEnv.probeFenceEnvironment(false)).level).toBe('unmeasured');
+		expect(probeCalls).toBe(3);
+
+		// 3. Offscreen startup delay exceeding timeoutMs rejects with graft_timeout before dispatch.
+		createDelayMs = 60;
+		lastSentTimeoutMs = -1;
+		const { EnvironmentError: FreshEnvError } = await import('../src/host/environments.ts');
+		const timeoutErr = await extEnv.runFenceOperation({ op: 'call', method: 'echo' }, { timeoutMs: 10 }).catch((e: unknown) => e);
+		expect(timeoutErr).toBeInstanceOf(FreshEnvError);
+		expect((timeoutErr as EnvironmentError).code).toBe('graft_timeout');
+		expect(lastSentTimeoutMs).toBe(-1);
+
+		// Wait for in-flight createDocument to clear its singleton promise.
+		await new Promise((r) => setTimeout(r, 70));
+
+		// 4. Offscreen startup delay within timeoutMs subtracts elapsed time from dispatched timeoutMs.
+		createDelayMs = 30;
+		const res = await extEnv.runFenceOperation({ op: 'call', method: 'echo' }, { timeoutMs: 120 });
+		expect(res).toEqual({ ran: true });
+		expect(lastSentTimeoutMs).toBeGreaterThan(0);
+		expect(lastSentTimeoutMs).toBeLessThanOrEqual(100);
+	});
+
+	it('handles Demo 4 /env/slow with delayMs: 0, IPv6 host bracketing, and Voicebox wire-size cap', async () => {
+		expect(formatHostForOrigin('::1')).toBe('[::1]');
+		expect(formatHostForOrigin('[::1]')).toBe('[::1]');
+		expect(formatHostForOrigin('127.0.0.1')).toBe('127.0.0.1');
+		expect(MAX_VOICEBOX_POST_BODY_BYTES).toBeGreaterThanOrEqual(25 * 1024 * 1024);
+
+		const srv = await startEnvironmentsServer({ port: 0, host: '127.0.0.1' });
+		servers.push(srv);
+		const res = await fetch(`${srv.url}/env/slow/call`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ input: { delayMs: 0, value: 'instant' } }),
+		});
+		expect(res.status).toBe(200);
+		const json = (await res.json()) as { ok?: boolean; echo?: string };
+		expect(json.ok).toBe(true);
+		expect(json.echo).toBe('instant');
+	});
+
+	it('persists envSessions across restart, releases via env-close, and prevents probe/confirm resurrection after unpair', async () => {
+		const realFetch = globalThis.fetch.bind(globalThis);
+		const localData: Record<string, unknown> = {};
+		const sessionData: Record<string, unknown> = {};
+		const extId = 'test-env-bg';
+		const extOrigin = `chrome-extension://${extId}`;
+		const optionsSender = { id: extId, url: `${extOrigin}/options.html` } as chrome.runtime.MessageSender;
+
+		let releaseProbe: (() => void) | undefined;
+		let probeStarted: (() => void) | undefined;
+		const probeStartedPromise = new Promise<void>((r) => {
+			probeStarted = r;
+		});
+		const keys = makeKeypair();
+		const surfaceObj: Record<string, unknown> = {
+			graft: 1,
+			host: 'env-bg-test',
+			hostVersion: '1.0.0',
+			slots: { 'page-bridge': { kind: 'owned', title: 'Bridge' } },
+			capabilities: {},
+			scopes: {},
+			model: { label: 'BgRaceEnv', sandboxed: true },
+			environment: {
+				kind: 'remote',
+				publicKey: keys.publicKey,
+				isolation: { network: 'none', filesystem: 'scoped' },
+				ceilings: { timeoutMs: 5_000, maxOutputBytes: 4096, maxConcurrency: 2 },
+			},
+		};
+		surfaceObj.hash = hashSurfaceSync(surfaceObj);
+
+		const server = createServer((req, res) => {
+			void (async () => {
+				const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+				if (req.method === 'GET' && pathname === '/surface.json') {
+					res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(surfaceObj));
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/challenge') {
+					const parsed = JSON.parse(await readBody(req)) as { payload?: string };
+					const sig = sign(null, Buffer.from(parsed.payload ?? '', 'utf8'), keys.privateKey).toString('base64');
+					res.writeHead(200, { 'content-type': 'application/json' }).end(
+						JSON.stringify({ publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sig }),
+					);
+					return;
+				}
+				if (req.method === 'GET' && pathname === '/probe') {
+					if (releaseProbe) {
+						probeStarted?.();
+						await new Promise<void>((r) => {
+							const prev = releaseProbe;
+							releaseProbe = () => {
+								prev?.();
+								r();
+							};
+						});
+					}
+					res.writeHead(200, { 'content-type': 'application/json' }).end(
+						JSON.stringify({
+							schema: 'sandbox-probe/1',
+							level: 'L1.5',
+							filesystem: 'scoped-ro',
+							processes: 'isolated',
+							network: 'none',
+							syscalls: 'seccomp-2',
+							measuredAt: new Date().toISOString(),
+							checks: [{ name: 'ok', passed: true, detail: 'ok' }],
+						}),
+					);
+					return;
+				}
+				res.writeHead(404).end();
+			})();
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address() as { port: number };
+		const envUrl = `http://127.0.0.1:${port}`;
+		servers.push({
+			close: () =>
+				new Promise<void>((resolve) => {
+					server.close(() => resolve());
+					server.closeAllConnections();
+				}),
+		});
+
+		const bootBg = async () => {
+			vi.resetModules();
+			vi.stubGlobal('browser', {
+				runtime: {
+					id: extId,
+					getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+					sendMessage: vi.fn(async () => undefined),
+					onInstalled: { addListener: vi.fn() },
+					onMessage: { addListener: vi.fn() },
+				},
+				storage: {
+					local: {
+						get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+						set: vi.fn(async (items: Record<string, unknown>) => {
+							for (const [k, v] of Object.entries(items)) {
+								localData[k] = structuredClone(v);
+							}
+						}),
+					},
+					session: {
+						get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+						set: vi.fn(async (items: Record<string, unknown>) => {
+							for (const [k, v] of Object.entries(items)) {
+								sessionData[k] = structuredClone(v);
+							}
+						}),
+					},
+				},
+				alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+				tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+				permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+				scripting: { getRegisteredContentScripts: vi.fn(async () => []), registerContentScripts: vi.fn(async () => {}), unregisterContentScripts: vi.fn(async () => {}) },
+			});
+			vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+				const u = String(input);
+				if (u === `${extOrigin}/graft/surfaces.json`) {
+					return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+				}
+				if (u === `${extOrigin}/graft/customizations.json`) {
+					return new Response(JSON.stringify([]), { status: 200 });
+				}
+				return realFetch(input, init);
+			});
+			delete (globalThis as { graft?: unknown }).graft;
+			await import('../src/extension/background.ts');
+			return (globalThis as unknown as { graft: { handle: (m: unknown, s: chrome.runtime.MessageSender) => Promise<{ ok: boolean; value?: unknown; code?: string }> } }).graft;
+		};
+
+		const bg = await bootBg();
+		const pairedReply = await bg.handle({ type: 'pair-environment', url: envUrl }, optionsSender);
+		expect(pairedReply.ok).toBe(true);
+		const envId = (pairedReply.value as { id: string }).id;
+
+		// Pause the next /probe, unpair while it is in flight, then resume probe.
+		releaseProbe = () => {};
+		const probePromise = bg.handle({ type: 'probe-environment', id: envId }, optionsSender);
+		await probeStartedPromise;
+		const unpairReply = await bg.handle({ type: 'unpair-environment', id: envId }, optionsSender);
+		expect(unpairReply.ok).toBe(true);
+		releaseProbe();
+		const probeReply = await probePromise;
+		expect(probeReply.ok).toBe(false);
+		expect(probeReply.code).toBe('environment-not-found');
+		expect((localData.environments as Record<string, unknown>)[envId]).toBeUndefined();
+
+		// confirm-environment-tierx on missing/unpaired record does not resurrect it.
+		const confirmReply = await bg.handle({ type: 'confirm-environment-tierx', id: envId }, optionsSender);
+		expect(confirmReply.ok).toBe(false);
+		expect(confirmReply.code).toBe('environment-not-found');
+
+		// env-close is origin-checked and clears persisted envSessions across SW restart.
+		const sid = 'sess-test-123';
+		sessionData.envSessions = {
+			[sid]: {
+				sessionId: sid,
+				id: 'fence',
+				kind: 'fence',
+				label: 'Fence',
+				origin: 'https://good.example',
+				incognito: false,
+				namespace: 'workbench',
+				ceilings: { timeoutMs: 5000, maxOutputBytes: 4096, maxConcurrency: 2 },
+				boundary: { schema: 'sandbox-probe/1', level: 'L1.5', filesystem: 'none', processes: 'isolated', network: 'none', syscalls: 'browser-sandbox', checks: [] },
+			},
+		};
+		const bg2 = await bootBg();
+		// Cross-origin env-close must NOT delete the session.
+		await bg2.handle(
+			{ type: 'env-close', sessionId: sid },
+			{ id: extId, frameId: 0, url: 'https://evil.example/', tab: { id: 1, url: 'https://evil.example/', incognito: false } } as chrome.runtime.MessageSender,
+		);
+		expect((sessionData.envSessions as Record<string, unknown>)[sid]).toBeDefined();
+
+		// Same-origin env-close deletes the session.
+		await bg2.handle(
+			{ type: 'env-close', sessionId: sid },
+			{ id: extId, frameId: 0, url: 'https://good.example/', tab: { id: 2, url: 'https://good.example/', incognito: false } } as chrome.runtime.MessageSender,
+		);
+		expect((sessionData.envSessions as Record<string, unknown>)[sid]).toBeUndefined();
+	});
+
+	it('skips session writes in clearAllEnvSessions when empty and clears pre-hydration sessions on managed safeMode', async () => {
+		const extId = 'test-env-managed-clear';
+		const extOrigin = `chrome-extension://${extId}`;
+		const localData: Record<string, unknown> = {};
+		const sessionData: Record<string, unknown> = {};
+		const managedData: Record<string, unknown> = { safeMode: false, disableSiteOffers: false };
+		const listeners: Array<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void> = [];
+		const managedGet = vi.fn(async () => ({ ...managedData }));
+		const sessionSet = vi.fn(async (items: Record<string, unknown>) => {
+			for (const [k, v] of Object.entries(items)) {
+				sessionData[k] = structuredClone(v);
+			}
+		});
+		const boot = async () => {
+			listeners.length = 0;
+			vi.resetModules();
+			vi.stubGlobal('browser', {
+				runtime: {
+					id: extId,
+					getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+					sendMessage: vi.fn(async () => undefined),
+					onInstalled: { addListener: vi.fn() },
+					onMessage: { addListener: vi.fn() },
+				},
+				storage: {
+					local: {
+						get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+						set: vi.fn(async (items: Record<string, unknown>) => {
+							for (const [k, v] of Object.entries(items)) {
+								localData[k] = structuredClone(v);
+							}
+						}),
+					},
+					session: {
+						get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+						set: sessionSet,
+					},
+					managed: { get: managedGet },
+					onChanged: {
+						addListener: (fn: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void) => {
+							listeners.push(fn);
+						},
+					},
+				},
+				alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+				tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+				permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			});
+			vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+				const u = String(input);
+				if (u === `${extOrigin}/graft/surfaces.json`) {
+					return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+				}
+				return new Response(JSON.stringify([]), { status: 200 });
+			});
+			delete (globalThis as { graft?: unknown }).graft;
+			await import('../src/extension/background.ts');
+		};
+		const flush = async () => {
+			for (let i = 0; i < 12; i += 1) {
+				await Promise.resolve();
+			}
+		};
+
+		await boot();
+		await flush();
+		managedGet.mockClear();
+		sessionSet.mockClear();
+
+		// No-op safeMode: false -> false must neither fetch managed policy nor write session storage.
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: false } }, 'managed');
+		}
+		await flush();
+		expect(managedGet).not.toHaveBeenCalled();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		// Enabling safeMode when envSessions is absent or already empty must not write session storage.
+		managedData.safeMode = true;
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		sessionData.envSessions = {};
+		for (const fn of listeners) {
+			fn({ disableSiteOffers: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).not.toHaveBeenCalled();
+
+		// Pre-hydration restart with persisted envSessions must clear them when managed safeMode flips true.
+		const sid = 'sess-pre-hydration';
+		sessionData.envSessions = {
+			[sid]: {
+				sessionId: sid,
+				id: 'fence',
+				kind: 'fence',
+				label: 'Fence',
+				origin: 'https://good.example',
+				incognito: false,
+				namespace: 'workbench',
+				ceilings: { timeoutMs: 5000, maxOutputBytes: 4096, maxConcurrency: 2 },
+				boundary: { schema: 'sandbox-probe/1', level: 'L1.5', filesystem: 'none', processes: 'isolated', network: 'none', syscalls: 'browser-sandbox', checks: [] },
+			},
+		};
+		await boot();
+		sessionSet.mockClear();
+		for (const fn of listeners) {
+			fn({ safeMode: { oldValue: false, newValue: true } }, 'managed');
+		}
+		await flush();
+		expect(sessionSet).toHaveBeenCalledTimes(1);
+		expect(sessionData.envSessions).toEqual({});
+	});
+
+	async function makeApprovedBridgeInstalled(origin: string, specId: string, namespace: string) {
+		const specSource = `---
+graft: 1
+id: ${specId}
+host: chrome
+mount:
+  slot: page-bridge
+  title: Test bridge (${namespace})
+  namespace: ${namespace}
+permissions:
+  - tabs:read
+  - ai:read
+---
+
+# Test bridge (${namespace})
+
+Minimal verified page bridge for environment regression tests.
+
+## Acceptance criteria
+
+- Ping returns tab count {#ping}
+- Classify requires user activation {#classify}
+`;
+		const parsed = validateSpec(specSource, { surface: chrome });
+		if (!parsed.spec) {
+			throw new Error(parsed.diagnostics.map((d) => d.message).join('; '));
+		}
+		const spec = parsed.spec;
+		const specHash = await hashSpec(specSource);
+		const rawBuild: BridgeBuild = {
+			graft: 1,
+			spec: { id: spec.manifest.id, hash: specHash },
+			surface: { host: chrome.host, hostVersion: chrome.hostVersion, hash: chrome.hash! },
+			mount: { slot: 'page-bridge', title: `Test bridge (${namespace})`, namespace },
+			ui: {
+				protocol: BRIDGE_PROTOCOL,
+				catalogId: BRIDGE_CATALOG_ID,
+				methods: {
+					ping: {
+						description: 'Count same-origin tabs without method guards.',
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: {
+							type: 'object',
+							properties: { count: { type: 'integer' } },
+							required: ['count'],
+							additionalProperties: false,
+						},
+						calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+						return: { count: { $count: { $call: 'tabs.tabs' } } },
+					},
+					classify: {
+						description: 'User-activated classify.',
+						input: {
+							type: 'object',
+							properties: { text: { type: 'string', minLength: 1 } },
+							required: ['text'],
+							additionalProperties: false,
+						},
+						output: {
+							type: 'object',
+							properties: { label: { type: 'string' } },
+							required: ['label'],
+							additionalProperties: false,
+						},
+						guards: { userActivation: true },
+						calls: [
+							{
+								as: 'ai',
+								call: 'ai.classify',
+								input: { text: { $input: 'text' }, instruction: 'Classify.', labels: ['action', 'note'] },
+							},
+						],
+						return: { label: { $call: 'ai.label' } },
+					},
+				},
+			},
+			events: {},
+			data: {},
+			checks: [
+				{
+					criterion: 'ping',
+					fixtures: { tabs: [{ title: 'App', url: `${origin}/`, active: true }] },
+					steps: [{ invoke: 'ping', input: {} }],
+					expect: [{ returnedMatches: { count: 1 } }],
+				},
+				{
+					criterion: 'classify',
+					fixtures: { ai_classify: [{ contains: 'hi', label: 'note', reason: 'test' }] },
+					steps: [{ invoke: 'classify', input: { text: 'hi' }, userActivation: false }],
+					expect: [{ invokeRefused: 'classify', code: 'graft_user_activation_required' }],
+				},
+			],
+			refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test', strategy: 'handwritten' },
+		};
+		rawBuild.refs = extractRefs(rawBuild as Build, chrome, chromeBridgeFormat);
+		const [verification] = await verifyInChrome([{ build: rawBuild as Build, spec, surface: chrome }]);
+		expect(verification?.passed).toBe(true);
+		const bundle = await createBundle(specSource, spec, [{ build: rawBuild as Build, verification: verification! }]);
+		const bundleResult = await fromBundle(bundle, chrome, `site:${origin}`);
+		expect(bundleResult.problems).toEqual([]);
+		if (!bundleResult.installed) {
+			throw new Error(bundleResult.problems.join('; '));
+		}
+		const id = `site:${origin}#${specId}`;
+		return {
+			id,
+			record: {
+				...bundleResult.installed,
+				id,
+				from: `site:${origin}`,
+				origin,
+				grant: ['tabs:read', 'ai:read'],
+				approvedAt: new Date().toISOString(),
+				grantScope: 'persistent' as const,
+			},
+		};
+	}
+
+	it('aborts and blocks HTTP env-call while bridge revocation waits on syncDynamicContentScripts', async () => {
+		const extId = 'test-env-revoke-race';
+		const extOrigin = `chrome-extension://${extId}`;
+		const siteOrigin = 'https://app.example';
+		const namespace = 'envRace';
+		const envUrl = 'https://env-race.example';
+		const keys = makeKeypair();
+		const bridge = await makeApprovedBridgeInstalled(siteOrigin, 'env-race-bridge', namespace);
+		const sid = 'sess-revoke-race';
+		const localData: Record<string, unknown> = {
+			customizations: { [bridge.id]: bridge.record },
+		};
+		const sessionData: Record<string, unknown> = {
+			envSessions: {
+				[sid]: {
+					sessionId: sid,
+					id: 'ep:envRace',
+					kind: 'remote',
+					label: 'Race Remote',
+					origin: siteOrigin,
+					incognito: false,
+					namespace,
+					ceilings: { timeoutMs: 5_000, maxOutputBytes: 4_096, maxConcurrency: 2 },
+					boundary: {
+						schema: 'sandbox-probe/1',
+						level: 'L1.5',
+						filesystem: 'scoped-ro',
+						processes: 'isolated',
+						network: 'none',
+						syscalls: 'seccomp-2',
+						checks: [],
+					},
+					endpointEnv: {
+						id: 'ep:envRace',
+						url: envUrl,
+						origin: envUrl,
+						surfaceHash: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+						publicKey: keys.publicKey,
+						ceilings: { timeoutMs: 5_000, maxOutputBytes: 4_096, maxConcurrency: 2 },
+					},
+				},
+			},
+		};
+
+		let challengeStarted!: () => void;
+		const challengeStartedPromise = new Promise<void>((r) => {
+			challengeStarted = r;
+		});
+		let releaseChallenge!: () => void;
+		const releaseChallengePromise = new Promise<void>((r) => {
+			releaseChallenge = r;
+		});
+		let challengeSignal: AbortSignal | undefined;
+		let callDispatches = 0;
+
+		let syncStarted!: () => void;
+		const syncStartedPromise = new Promise<void>((r) => {
+			syncStarted = r;
+		});
+		let releaseSync!: () => void;
+		const releaseSyncPromise = new Promise<void>((r) => {
+			releaseSync = r;
+		});
+		let pauseNextSync = false;
+
+		vi.resetModules();
+		vi.stubGlobal('browser', {
+			runtime: {
+				id: extId,
+				getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+				sendMessage: vi.fn(async () => undefined),
+				onInstalled: { addListener: vi.fn() },
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				local: {
+					get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							localData[k] = structuredClone(v);
+						}
+					}),
+				},
+				session: {
+					get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							sessionData[k] = structuredClone(v);
+						}
+					}),
+				},
+			},
+			alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+			tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+			permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			scripting: {
+				getRegisteredContentScripts: vi.fn(async () => {
+					if (pauseNextSync) {
+						pauseNextSync = false;
+						syncStarted();
+						await releaseSyncPromise;
+					}
+					return [];
+				}),
+				registerContentScripts: vi.fn(async () => {}),
+				unregisterContentScripts: vi.fn(async () => {}),
+			},
+		});
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const u = String(input);
+			if (u === `${extOrigin}/graft/surfaces.json`) {
+				return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+			}
+			if (u === `${extOrigin}/graft/customizations.json`) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			if (u === `${envUrl}/challenge`) {
+				challengeSignal = init?.signal ?? undefined;
+				const parsed = JSON.parse(String(init?.body ?? '{}')) as { payload?: string };
+				const sig = sign(null, Buffer.from(parsed.payload ?? '', 'utf8'), keys.privateKey).toString('base64');
+				challengeStarted();
+				await releaseChallengePromise;
+				return new Response(JSON.stringify({ publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sig }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			if (u === `${envUrl}/call` || u === `${envUrl}/graft/call`) {
+				callDispatches += 1;
+				return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+			}
+			return new Response('', { status: 404 });
+		});
+		delete (globalThis as { graft?: unknown }).graft;
+		await import('../src/extension/background.ts');
+		const bg = (
+			globalThis as unknown as {
+				graft: {
+					handle: (
+						m: unknown,
+						s: chrome.runtime.MessageSender,
+					) => Promise<{ ok: boolean; value?: unknown; code?: string; error?: string; errorName?: string }>;
+				};
+			}
+		).graft;
+
+		const optionsSender = { id: extId, url: `${extOrigin}/options.html` } as chrome.runtime.MessageSender;
+		const pageSender = {
+			id: extId,
+			frameId: 0,
+			url: `${siteOrigin}/`,
+			tab: { id: 10, url: `${siteOrigin}/`, incognito: false },
+		} as chrome.runtime.MessageSender;
+
+		// Start env-call and pause after resolveApprovedBridges holds an approved snapshot (mid-/challenge).
+		const envCallPromise = bg.handle(
+			{ type: 'env-call', sessionId: sid, envId: 'ep:envRace', namespace, method: 'ping', input: {} },
+			pageSender,
+		);
+		await challengeStartedPromise;
+
+		// Revoke the bridge while pausing syncDynamicContentScripts().
+		pauseNextSync = true;
+		const revokePromise = bg.handle({ type: 'revoke', id: bridge.id }, optionsSender);
+		await syncStartedPromise;
+
+		// Even while syncDynamicContentScripts() is still pending, grant is null and session is already aborted/removed.
+		expect(((localData.customizations as Record<string, { grant: unknown }>)[bridge.id])?.grant).toBeNull();
+		expect((sessionData.envSessions as Record<string, unknown>)[sid]).toBeUndefined();
+		expect(challengeSignal?.aborted).toBe(true);
+
+		// Resume /challenge during the syncDynamicContentScripts() wait: /call must NEVER be dispatched.
+		releaseChallenge();
+		const callReply = await envCallPromise;
+		expect(callReply.ok).toBe(false);
+		expect(callDispatches).toBe(0);
+		expect(
+			callReply.code === 'graft_not_allowed' ||
+				callReply.errorName === 'NotAllowedError' ||
+				Boolean(callReply.error?.includes('graft_not_allowed')),
+		).toBe(true);
+
+		// A new env-call fired during the same syncDynamicContentScripts() wait is also rejected without dispatching /call.
+		const lateReply = await bg.handle(
+			{ type: 'env-call', sessionId: sid, envId: 'ep:envRace', namespace, method: 'ping', input: {} },
+			pageSender,
+		);
+		expect(lateReply.ok).toBe(false);
+		expect(callDispatches).toBe(0);
+
+		releaseSync();
+		expect((await revokePromise).ok).toBe(true);
+	});
+
+	it('propagates AbortSignal through bridgeCall and retains env:browser concurrency slot until settlement', async () => {
+		const extId = 'test-env-browser-slot';
+		const extOrigin = `chrome-extension://${extId}`;
+		const siteOrigin = 'https://app.example';
+		const namespace = 'envBrowser';
+		const bridge = await makeApprovedBridgeInstalled(siteOrigin, 'env-browser-slot', namespace);
+		const sid = 'sess-browser-slot';
+		const localData: Record<string, unknown> = {
+			customizations: { [bridge.id]: bridge.record },
+		};
+		const sessionData: Record<string, unknown> = {
+			envSessions: {
+				[sid]: {
+					sessionId: sid,
+					id: 'browser',
+					kind: 'browser',
+					label: 'Browser',
+					origin: siteOrigin,
+					incognito: false,
+					namespace,
+					ceilings: { timeoutMs: 80, maxOutputBytes: 4_096, maxConcurrency: 1 },
+					boundary: {
+						schema: 'sandbox-probe/1',
+						level: 'L2',
+						filesystem: 'none',
+						processes: 'isolated',
+						network: 'none',
+						syscalls: 'browser-sandbox',
+						checks: [],
+					},
+				},
+			},
+		};
+
+		let aiFetchStarted!: () => void;
+		const aiFetchStartedPromise = new Promise<void>((r) => {
+			aiFetchStarted = r;
+		});
+		let rejectAiFetch!: (err: Error) => void;
+		let capturedAiSignal: AbortSignal | undefined;
+
+		vi.resetModules();
+		vi.stubGlobal('browser', {
+			runtime: {
+				id: extId,
+				getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+				sendMessage: vi.fn(async () => undefined),
+				onInstalled: { addListener: vi.fn() },
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				local: {
+					get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							localData[k] = structuredClone(v);
+						}
+					}),
+				},
+				session: {
+					get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							sessionData[k] = structuredClone(v);
+						}
+					}),
+				},
+			},
+			alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+			tabs: {
+				query: vi.fn(async () => [{ id: 10, url: `${siteOrigin}/`, active: true, title: 'App', pinned: false, windowId: 1, incognito: false }]),
+				sendMessage: vi.fn(async () => undefined),
+			},
+			tabGroups: { query: vi.fn(async () => []) },
+			permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			scripting: {
+				getRegisteredContentScripts: vi.fn(async () => []),
+				registerContentScripts: vi.fn(async () => {}),
+				unregisterContentScripts: vi.fn(async () => {}),
+			},
+		});
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const u = String(input);
+			if (u === `${extOrigin}/graft/surfaces.json`) {
+				return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+			}
+			if (u === `${extOrigin}/graft/customizations.json`) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			if (u.startsWith('http://127.0.0.1:4499/')) {
+				capturedAiSignal = init?.signal ?? undefined;
+				aiFetchStarted();
+				return new Promise<Response>((_, reject) => {
+					rejectAiFetch = reject;
+				});
+			}
+			return new Response('', { status: 404 });
+		});
+		delete (globalThis as { graft?: unknown }).graft;
+		await import('../src/extension/background.ts');
+		const bg = (
+			globalThis as unknown as {
+				graft: {
+					handle: (
+						m: unknown,
+						s: chrome.runtime.MessageSender,
+					) => Promise<{ ok: boolean; value?: unknown; code?: string; error?: string; errorName?: string }>;
+				};
+			}
+		).graft;
+
+		const optionsSender = { id: extId, url: `${extOrigin}/options.html` } as chrome.runtime.MessageSender;
+		const pageSender = {
+			id: extId,
+			frameId: 0,
+			url: `${siteOrigin}/`,
+			tab: { id: 10, url: `${siteOrigin}/`, incognito: false },
+		} as chrome.runtime.MessageSender;
+
+		const savedAi = await bg.handle(
+			{
+				type: 'save-authoring-config',
+				config: { provider: 'openai', model: 'mock-gpt', apiKey: 'sk-test-slot', baseUrl: 'http://127.0.0.1:4499' },
+			},
+			optionsSender,
+		);
+		expect(savedAi.ok).toBe(true);
+
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			// Call 1 hangs past timeoutMs (40ms) and ignores abort until we manually reject the underlying fetch.
+			const call1Promise = bg.handle(
+				{
+					type: 'env-call',
+					sessionId: sid,
+					envId: 'browser',
+					namespace,
+					method: 'classify',
+					input: { text: 'hello' },
+					userActivated: true,
+				},
+				pageSender,
+			);
+			await aiFetchStartedPromise;
+			const call1Reply = await call1Promise;
+			expect(call1Reply.ok).toBe(false);
+			expect(call1Reply.code).toBe('graft_timeout');
+			expect(capturedAiSignal?.aborted).toBe(true);
+
+			// While Call 1's underlying bridgeCall promise is still unsettled, env:browser slot remains held.
+			// Use `ping` (tabs.list, no capability-level concurrency limit or cooldown) to prove the env:browser slot blocks it.
+			const call2Reply = await bg.handle(
+				{ type: 'env-call', sessionId: sid, envId: 'browser', namespace, method: 'ping', input: {} },
+				pageSender,
+			);
+			expect(call2Reply.ok).toBe(false);
+			expect(call2Reply.code).toBe('graft_concurrency_limit');
+
+			// Settle the underlying promise (with a rejection to ensure no unhandled rejection) and verify slot release.
+			rejectAiFetch(new Error('late downstream failure'));
+			await new Promise((r) => setTimeout(r, 15));
+
+			const call3Reply = await bg.handle(
+				{ type: 'env-call', sessionId: sid, envId: 'browser', namespace, method: 'ping', input: {} },
+				pageSender,
+			);
+			expect(call3Reply).toEqual({ ok: true, value: { count: 1 } });
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+	it('bounds beforeDispatch by remaining deadline and AbortSignal without leaking slots or unhandled rejections', async () => {
+		const srv = await startMockEnvServer();
+		servers.push(srv);
+		const paired = await pairHttpEnvironment(srv.url);
+		const tracker = createGuardTracker();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			// 1. Timeout while beforeDispatch is pending releases concurrency slot promptly and never dispatches /call.
+			let resolveLateTimeout!: (v: boolean) => void;
+			const t0 = Date.now();
+			const timeoutPromise = callHttpEnvironment(
+				paired,
+				{ method: 'work.run', namespace: 'workbench', ceilings: { timeoutMs: 50, maxConcurrency: 1 } },
+				{
+					guardTracker: tracker,
+					concurrencyKey: 'test-bd-timeout',
+					beforeDispatch: () =>
+						new Promise<boolean>((resolve) => {
+							resolveLateTimeout = resolve;
+						}),
+				},
+			);
+			const timeoutErr = await timeoutPromise.catch((e: unknown) => e);
+			expect(Date.now() - t0).toBeLessThan(1_000);
+			expect(timeoutErr).toBeInstanceOf(EnvironmentError);
+			expect((timeoutErr as EnvironmentError).code).toBe('graft_timeout');
+			expect(srv.callHits).toBe(0);
+
+			// Slot is immediately reusable even before the old beforeDispatch settles.
+			const followUp = await callHttpEnvironment(
+				paired,
+				{ method: 'work.run', namespace: 'workbench', ceilings: { timeoutMs: 2_000, maxConcurrency: 1 } },
+				{ guardTracker: tracker, concurrencyKey: 'test-bd-timeout' },
+			);
+			expect(followUp).toBeDefined();
+			expect(srv.callHits).toBe(1);
+
+			// Late resolution must not trigger an extra /call.
+			resolveLateTimeout(true);
+			await new Promise((r) => setTimeout(r, 15));
+			expect(srv.callHits).toBe(1);
+
+			// 2. Abort while beforeDispatch is pending rejects immediately, releases slot, and suppresses late rejection.
+			let rejectLateAbort!: (err: Error) => void;
+			const controller = new AbortController();
+			const abortPromise = callHttpEnvironment(
+				paired,
+				{ method: 'work.run', namespace: 'workbench', ceilings: { timeoutMs: 5_000, maxConcurrency: 1 } },
+				{
+					guardTracker: tracker,
+					concurrencyKey: 'test-bd-abort',
+					signal: controller.signal,
+					beforeDispatch: () =>
+						new Promise<boolean>((_, reject) => {
+							rejectLateAbort = reject;
+						}),
+				},
+			);
+			setTimeout(() => controller.abort(new DOMException('revoked', 'NotAllowedError')), 15);
+			const abortErr = await abortPromise.catch((e: unknown) => e);
+			expect(abortErr).toBeInstanceOf(DOMException);
+			expect((abortErr as DOMException).name).toBe('NotAllowedError');
+			expect((abortErr as DOMException).message).toContain('graft_not_allowed');
+			expect(srv.callHits).toBe(1);
+
+			rejectLateAbort(new Error('late beforeDispatch failure'));
+			await new Promise((r) => setTimeout(r, 15));
+			expect(unhandled).toEqual([]);
+
+			// Slot is immediately reusable after abort.
+			await expect(
+				callHttpEnvironment(
+					paired,
+					{ method: 'work.run', namespace: 'workbench', ceilings: { timeoutMs: 2_000, maxConcurrency: 1 } },
+					{ guardTracker: tracker, concurrencyKey: 'test-bd-abort' },
+				),
+			).resolves.toBeDefined();
+
+			// 3. When remaining budget is already exhausted after /challenge, beforeDispatch is skipped.
+			let beforeDispatchCalled = false;
+			const keys = makeKeypair();
+			const slowChallengeEnv = {
+				id: 'env-slow-chal',
+				url: 'https://slow-chal.example',
+				origin: 'https://slow-chal.example',
+				surfaceHash: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+				publicKey: keys.publicKey,
+				ceilings: { timeoutMs: 25, maxOutputBytes: 4_096, maxConcurrency: 1 },
+			};
+			const exhaustedErr = await callHttpEnvironment(
+				slowChallengeEnv,
+				{ method: 'work.run', namespace: 'workbench' },
+				{
+					guardTracker: tracker,
+					concurrencyKey: 'test-bd-exhausted',
+					fetchFn: async (input, init) => {
+						const u = String(input);
+						if (u.endsWith('/challenge')) {
+							const parsed = JSON.parse(String(init?.body ?? '{}')) as { payload?: string };
+							const sig = sign(null, Buffer.from(parsed.payload ?? '', 'utf8'), keys.privateKey).toString('base64');
+							await new Promise((r) => setTimeout(r, 40));
+							return new Response(JSON.stringify({ publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sig }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						return new Response('', { status: 404 });
+					},
+					beforeDispatch: () => {
+						beforeDispatchCalled = true;
+						return true;
+					},
+				},
+			).catch((e: unknown) => e);
+			expect(exhaustedErr).toBeInstanceOf(EnvironmentError);
+			expect((exhaustedErr as EnvironmentError).code).toBe('graft_timeout');
+			expect(beforeDispatchCalled).toBe(false);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('allows 4 MiB newline-heavy Voicebox bundles up to 25 MiB raw while rejecting >25 MiB raw and >4 MiB decoded', async () => {
+		expect(MAX_VOICEBOX_RESPONSE_BYTES).toBe(25 * 1024 * 1024);
+		expect(MAX_VOICEBOX_RESPONSE_BYTES).toBe(MAX_VOICEBOX_POST_BODY_BYTES);
+
+		const fourMiBNewlines = '\n'.repeat(4 * 1024 * 1024);
+		const sha = createHash('sha256').update(fourMiBNewlines, 'utf8').digest('hex');
+		const bundle = {
+			schema: VOICEBOX_SCHEMA,
+			files: [{ path: 'notes.txt', bytes: 4 * 1024 * 1024, sha256: sha, content: fourMiBNewlines }],
+		};
+		const serialized = JSON.stringify(bundle);
+		expect(Buffer.byteLength(serialized, 'utf8')).toBeGreaterThan(6 * 1024 * 1024);
+
+		const fetched = await fetchVoicebox('https://vb.example', {
+			fetchFn: async () => new Response(serialized, { status: 200, headers: { 'content-type': 'application/json' } }),
+		});
+		expect(fetched.files[0]?.bytes).toBe(4 * 1024 * 1024);
+		expect(fetched.files[0]?.content.length).toBe(4 * 1024 * 1024);
+
+		// Raw response > 25 MiB is rejected with graft_output_too_large.
+		const overWire = new Uint8Array(MAX_VOICEBOX_RESPONSE_BYTES + 1);
+		overWire.fill(0x20);
+		const wireErr = await fetchVoicebox('https://vb.example', {
+			fetchFn: async () => new Response(overWire, { status: 200, headers: { 'content-type': 'application/json' } }),
+		}).catch((e: unknown) => e);
+		expect(wireErr).toBeInstanceOf(EnvironmentError);
+		expect((wireErr as EnvironmentError).code).toBe('graft_output_too_large');
+
+		// Decoded content > 4 MiB is still rejected by validateVoiceboxBundle.
+		const overDecoded = 'a'.repeat(4 * 1024 * 1024 + 1);
+		const overBundle = {
+			schema: VOICEBOX_SCHEMA,
+			files: [
+				{
+					path: 'big.txt',
+					bytes: overDecoded.length,
+					sha256: createHash('sha256').update(overDecoded, 'utf8').digest('hex'),
+					content: overDecoded,
+				},
+			],
+		};
+		const decodedErr = await fetchVoicebox('https://vb.example', {
+			fetchFn: async () => new Response(JSON.stringify(overBundle), { status: 200, headers: { 'content-type': 'application/json' } }),
+		}).catch((e: unknown) => e);
+		expect(decodedErr).toBeInstanceOf(EnvironmentError);
+	});
+
+	it('validates Voicebox push receipt shape and rejects malformed receipts with EnvironmentError', async () => {
+		const content = 'hello';
+		const validBundle = {
+			schema: VOICEBOX_SCHEMA,
+			files: [
+				{
+					path: 'a.txt',
+					bytes: 5,
+					sha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+					content,
+				},
+			],
+		};
+
+		const okReceipt = await pushVoicebox('https://vb.example', validBundle, {
+			fetchFn: async () =>
+				new Response(JSON.stringify({ ok: true, receivedFiles: 1, totalBytes: 5, extra: 'ignored' }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				}),
+		});
+		expect(okReceipt).toEqual({ ok: true, receivedFiles: 1, totalBytes: 5 });
+
+		const invalidPayloads: Array<{ body: unknown; expectedDetail?: string }> = [
+			{ body: null },
+			{ body: [] },
+			{ body: {} },
+			{ body: { ok: false, error: 'not stored' }, expectedDetail: 'not stored' },
+			{ body: { ok: 'true', receivedFiles: 1, totalBytes: 5 } },
+			{ body: { ok: true, receivedFiles: -1, totalBytes: 5 } },
+			{ body: { ok: true, receivedFiles: 1.5, totalBytes: 5 } },
+			{ body: { ok: true, receivedFiles: '1', totalBytes: 5 } },
+			{ body: { ok: true, receivedFiles: 1 } },
+			{ body: { ok: true, receivedFiles: 1, totalBytes: -2 } },
+			{ body: { ok: true, receivedFiles: 1, totalBytes: Number.MAX_SAFE_INTEGER + 1 } },
+		];
+		for (const { body, expectedDetail } of invalidPayloads) {
+			const err = await pushVoicebox('https://vb.example', validBundle, {
+				fetchFn: async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }),
+			}).catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(EnvironmentError);
+			expect((err as EnvironmentError).code).toBe('environment-invalid-response');
+			expect((err as EnvironmentError).errorName).toBe('DataError');
+			if (expectedDetail) {
+				expect((err as EnvironmentError).message).toContain(expectedDetail);
+			}
+		}
+	});
+
+	it('shares concurrency counter between get() and request({ endpoint }) when addressing the same paired environment', async () => {
+		const extId = 'test-env-shared-conc';
+		const extOrigin = `chrome-extension://${extId}`;
+		const siteOrigin = 'https://app.example';
+		const envUrl = `${siteOrigin}/env`;
+		const envId = environmentIdForUrl(envUrl);
+		const unpairedUrl = `${siteOrigin}/other-env`;
+		const namespace = 'sharedConc';
+		const keys = makeKeypair();
+		const bridge = await makeApprovedBridgeInstalled(siteOrigin, 'shared-conc-bridge', namespace);
+		const boundary = {
+			schema: 'sandbox-probe/1',
+			level: 'L1.5',
+			filesystem: 'scoped-ro',
+			processes: 'isolated',
+			network: 'none',
+			syscalls: 'seccomp-2',
+			checks: [],
+		};
+		const ceilings = { timeoutMs: 5_000, maxOutputBytes: 4_096, maxConcurrency: 1 };
+		const surfaceHash = 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+		const localData: Record<string, unknown> = {
+			customizations: { [bridge.id]: bridge.record },
+			environments: {
+				[envId]: {
+					id: envId,
+					url: envUrl,
+					origin: siteOrigin,
+					label: 'Paired Env',
+					kind: 'remote',
+					publicKey: keys.publicKey,
+					fingerprint: keys.fingerprint,
+					surfaceHash,
+					ceilings,
+					boundary,
+					pairedAt: '2026-01-01T00:00:00.000Z',
+					updatedAt: '2026-01-01T00:00:00.000Z',
+				},
+			},
+		};
+		const sessionData: Record<string, unknown> = {
+			envSessions: {
+				'sess-paired': {
+					sessionId: 'sess-paired',
+					id: envId,
+					kind: 'remote',
+					label: 'Paired Env',
+					origin: siteOrigin,
+					incognito: false,
+					namespace,
+					ceilings,
+					boundary,
+				},
+				'sess-endpoint': {
+					sessionId: 'sess-endpoint',
+					id: envId,
+					kind: 'remote',
+					label: 'Paired Env (Endpoint)',
+					origin: siteOrigin,
+					incognito: false,
+					namespace,
+					ceilings,
+					boundary,
+					endpointEnv: {
+						id: envId,
+						url: `${envUrl}/`,
+						origin: siteOrigin,
+						surfaceHash,
+						publicKey: keys.publicKey,
+						ceilings,
+					},
+				},
+				'sess-unpaired': {
+					sessionId: 'sess-unpaired',
+					id: environmentIdForUrl(unpairedUrl),
+					kind: 'remote',
+					label: 'Unpaired Env',
+					origin: siteOrigin,
+					incognito: false,
+					namespace,
+					ceilings,
+					boundary,
+					endpointEnv: {
+						id: environmentIdForUrl(unpairedUrl),
+						url: unpairedUrl,
+						origin: siteOrigin,
+						surfaceHash,
+						publicKey: keys.publicKey,
+						ceilings,
+					},
+				},
+			},
+		};
+
+		let callStarted!: () => void;
+		const callStartedPromise = new Promise<void>((r) => {
+			callStarted = r;
+		});
+		let releaseCall!: () => void;
+		const releaseCallPromise = new Promise<void>((r) => {
+			releaseCall = r;
+		});
+		let envCallCount = 0;
+
+		vi.resetModules();
+		vi.stubGlobal('browser', {
+			runtime: {
+				id: extId,
+				getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+				sendMessage: vi.fn(async () => undefined),
+				onInstalled: { addListener: vi.fn() },
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				local: {
+					get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							localData[k] = structuredClone(v);
+						}
+					}),
+				},
+				session: {
+					get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							sessionData[k] = structuredClone(v);
+						}
+					}),
+				},
+			},
+			alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+			tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+			permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			scripting: {
+				getRegisteredContentScripts: vi.fn(async () => []),
+				registerContentScripts: vi.fn(async () => {}),
+				unregisterContentScripts: vi.fn(async () => {}),
+			},
+		});
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const u = String(input);
+			if (u === `${extOrigin}/graft/surfaces.json`) {
+				return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+			}
+			if (u === `${extOrigin}/graft/customizations.json`) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			if (u.endsWith('/challenge')) {
+				const parsed = JSON.parse(String(init?.body ?? '{}')) as { payload?: string };
+				const sig = sign(null, Buffer.from(parsed.payload ?? '', 'utf8'), keys.privateKey).toString('base64');
+				return new Response(JSON.stringify({ publicKey: keys.publicKey, fingerprint: keys.fingerprint, signature: sig }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			if (u === `${envUrl}/call`) {
+				envCallCount += 1;
+				if (envCallCount === 1) {
+					callStarted();
+					await releaseCallPromise;
+				}
+				return new Response(JSON.stringify({ ok: true, count: envCallCount }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			if (u === `${unpairedUrl}/call`) {
+				return new Response(JSON.stringify({ ok: true, unpaired: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			return new Response('', { status: 404 });
+		});
+		delete (globalThis as { graft?: unknown }).graft;
+		await import('../src/extension/background.ts');
+		const bg = (
+			globalThis as unknown as {
+				graft: {
+					handle: (
+						m: unknown,
+						s: chrome.runtime.MessageSender,
+					) => Promise<{ ok: boolean; value?: unknown; code?: string; error?: string }>;
+				};
+			}
+		).graft;
+
+		const pageSender = {
+			id: extId,
+			frameId: 0,
+			url: `${siteOrigin}/`,
+			tab: { id: 10, url: `${siteOrigin}/`, incognito: false },
+		} as chrome.runtime.MessageSender;
+
+		// Hold the single concurrency slot via the paired session.
+		const firstCall = bg.handle(
+			{ type: 'env-call', sessionId: 'sess-paired', envId, namespace, method: 'ping', input: {} },
+			pageSender,
+		);
+		await callStartedPromise;
+
+		// Concurrent call via the endpoint session (with trailing slash) targeting the same paired environment is blocked.
+		const secondCall = await bg.handle(
+			{ type: 'env-call', sessionId: 'sess-endpoint', envId, namespace, method: 'ping', input: {} },
+			pageSender,
+		);
+		expect(secondCall.ok).toBe(false);
+		expect(secondCall.code).toBe('graft_concurrency_limit');
+
+		// An unpaired endpoint still gets its own env-ep:* concurrency key and succeeds.
+		const unpairedCall = await bg.handle(
+			{
+				type: 'env-call',
+				sessionId: 'sess-unpaired',
+				envId: environmentIdForUrl(unpairedUrl),
+				namespace,
+				method: 'ping',
+				input: {},
+			},
+			pageSender,
+		);
+		expect(unpairedCall.ok).toBe(true);
+
+		releaseCall();
+		expect((await firstCall).ok).toBe(true);
+	});
+
+	it('rejects invalidated envGet and envRequest acquisitions before inserting or persisting sessions', async () => {
+		const extId = 'test-env-acq-race';
+		const extOrigin = `chrome-extension://${extId}`;
+		const siteOrigin = 'https://app.example';
+		const envUrl = 'https://remote-a.example';
+		const envId = environmentIdForUrl(envUrl);
+		const namespace = 'acqRace';
+		const keys = makeKeypair();
+		const bridge = await makeApprovedBridgeInstalled(siteOrigin, 'acq-race-bridge', namespace);
+		const boundary = {
+			schema: 'sandbox-probe/1',
+			level: 'L1.5',
+			filesystem: 'scoped-ro',
+			processes: 'isolated',
+			network: 'none',
+			syscalls: 'seccomp-2',
+			checks: [],
+		};
+		const localData: Record<string, unknown> = {
+			customizations: { [bridge.id]: bridge.record },
+			environments: {
+				[envId]: {
+					id: envId,
+					url: envUrl,
+					origin: envUrl,
+					label: 'Remote A',
+					kind: 'remote',
+					publicKey: keys.publicKey,
+					fingerprint: keys.fingerprint,
+					surfaceHash: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+					ceilings: { timeoutMs: 5_000, maxOutputBytes: 4_096, maxConcurrency: 2 },
+					boundary,
+					pairedAt: '2026-01-01T00:00:00.000Z',
+					updatedAt: '2026-01-01T00:00:00.000Z',
+				},
+			},
+		};
+		const sessionData: Record<string, unknown> = {};
+
+		const pendingEnvReads: Array<() => void> = [];
+		let onEnvReadPaused: (() => void) | undefined;
+		let pauseEnvReads = 0;
+
+		vi.resetModules();
+		vi.stubGlobal('browser', {
+			runtime: {
+				id: extId,
+				getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+				sendMessage: vi.fn(async () => undefined),
+				onInstalled: { addListener: vi.fn() },
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				local: {
+					get: vi.fn(async (key: string) => {
+						const snapshot = key in localData ? { [key]: structuredClone(localData[key]) } : {};
+						if (key === 'environments' && pauseEnvReads > 0) {
+							pauseEnvReads -= 1;
+							await new Promise<void>((resolve) => {
+								pendingEnvReads.push(resolve);
+								onEnvReadPaused?.();
+							});
+						}
+						return snapshot;
+					}),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							localData[k] = structuredClone(v);
+						}
+					}),
+				},
+				session: {
+					get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							sessionData[k] = structuredClone(v);
+						}
+					}),
+				},
+			},
+			alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+			tabs: { query: vi.fn(async () => []), sendMessage: vi.fn(async () => undefined) },
+			permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			scripting: {
+				getRegisteredContentScripts: vi.fn(async () => []),
+				registerContentScripts: vi.fn(async () => {}),
+				unregisterContentScripts: vi.fn(async () => {}),
+			},
+		});
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+			const u = String(input);
+			if (u === `${extOrigin}/graft/surfaces.json`) {
+				return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+			}
+			if (u === `${extOrigin}/graft/customizations.json`) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			return new Response('', { status: 404 });
+		});
+		delete (globalThis as { graft?: unknown }).graft;
+		await import('../src/extension/background.ts');
+		const bg = (
+			globalThis as unknown as {
+				graft: {
+					handle: (
+						m: unknown,
+						s: chrome.runtime.MessageSender,
+					) => Promise<{ ok: boolean; value?: { sessionId?: string }; code?: string; error?: string }>;
+				};
+			}
+		).graft;
+
+		const optionsSender = { id: extId, url: `${extOrigin}/options.html` } as chrome.runtime.MessageSender;
+		const pageSender = {
+			id: extId,
+			frameId: 0,
+			url: `${siteOrigin}/`,
+			tab: { id: 10, url: `${siteOrigin}/`, incognito: false },
+		} as chrome.runtime.MessageSender;
+
+		const waitForPaused = (count: number) =>
+			new Promise<void>((resolve) => {
+				const check = () => {
+					if (pendingEnvReads.length >= count) {
+						onEnvReadPaused = undefined;
+						resolve();
+					}
+				};
+				onEnvReadPaused = check;
+				check();
+			});
+
+		// 1. Safe Mode clears sessions while both env-get and env-request are awaiting environment listing.
+		pauseEnvReads = 2;
+		const pausedTwo = waitForPaused(2);
+		const getDuringSafe = bg.handle({ type: 'env-get', envId: 'browser', namespace }, pageSender);
+		const reqDuringSafe = bg.handle({ type: 'env-request', options: { placements: ['browser'] }, userActivated: true }, pageSender);
+		await pausedTwo;
+
+		expect((await bg.handle({ type: 'safe-mode', on: true }, optionsSender)).ok).toBe(true);
+		while (pendingEnvReads.length > 0) {
+			pendingEnvReads.shift()!();
+		}
+		const getRes = await getDuringSafe;
+		const reqRes = await reqDuringSafe;
+		expect(getRes.ok).toBe(false);
+		expect(getRes.code).toBe('graft_not_allowed');
+		expect(reqRes.ok).toBe(false);
+		expect(reqRes.code).toBe('graft_not_allowed');
+		expect(Object.keys((sessionData.envSessions as Record<string, unknown> | undefined) ?? {})).toEqual([]);
+
+		// 2. Scoped unpair-environment rejects the matching env-get while allowing an unrelated browser env-get.
+		expect((await bg.handle({ type: 'safe-mode', on: false }, optionsSender)).ok).toBe(true);
+		pauseEnvReads = 2;
+		const pausedScoped = waitForPaused(2);
+		const getRemote = bg.handle({ type: 'env-get', envId, namespace }, pageSender);
+		const getBrowser = bg.handle({ type: 'env-get', envId: 'browser', namespace }, pageSender);
+		await pausedScoped;
+
+		expect((await bg.handle({ type: 'unpair-environment', id: envId }, optionsSender)).ok).toBe(true);
+		while (pendingEnvReads.length > 0) {
+			pendingEnvReads.shift()!();
+		}
+		const remoteRes = await getRemote;
+		const browserRes = await getBrowser;
+		expect(remoteRes.ok).toBe(false);
+		expect(remoteRes.code).toBe('graft_not_allowed');
+		expect(browserRes.ok).toBe(true);
+		const persistedIds = Object.keys((sessionData.envSessions as Record<string, unknown> | undefined) ?? {});
+		expect(persistedIds).toEqual([browserRes.value?.sessionId]);
+	});
+
+	it('content.ts keeps unrelated pending env acquisitions alive on scoped revocation and sends env-close on discard', async () => {
+		vi.resetModules();
+		const windowListeners = new Map<string, Array<(e: unknown) => void>>();
+		let runtimeOnMessageListener: ((msg: unknown) => void) | undefined;
+		const sentMessages: unknown[] = [];
+		const pendingReplies = new Map<string, Array<(reply: unknown) => void>>();
+
+		const mockWindow = {
+			location: { origin: 'https://notes.example', href: 'https://notes.example/' },
+			addEventListener: (type: string, fn: (e: unknown) => void) => {
+				const list = windowListeners.get(type) ?? [];
+				list.push(fn);
+				windowListeners.set(type, list);
+			},
+			postMessage: vi.fn(),
+		} as unknown as Window & typeof globalThis;
+		(mockWindow as unknown as { top: unknown }).top = mockWindow;
+
+		vi.stubGlobal('window', mockWindow);
+		vi.stubGlobal('location', mockWindow.location);
+		vi.stubGlobal('document', { documentElement: null, addEventListener: vi.fn() });
+		vi.stubGlobal(
+			'MutationObserver',
+			class {
+				observe() {}
+			},
+		);
+		vi.stubGlobal('navigator', { userActivation: { isActive: true } });
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage: vi.fn((msg: { type?: string }) => {
+					sentMessages.push(msg);
+					if (msg.type === 'env-get' || msg.type === 'env-request') {
+						return new Promise((resolve) => {
+							const list = pendingReplies.get(msg.type!) ?? [];
+							list.push(resolve);
+							pendingReplies.set(msg.type!, list);
+						});
+					}
+					return Promise.resolve({ ok: true, value: null });
+				}),
+				onMessage: {
+					addListener: (fn: (msg: unknown) => void) => {
+						runtimeOnMessageListener = fn;
+					},
+				},
+			},
+		});
+
+		const makeMockPort = () => {
+			const posted: unknown[] = [];
+			let closed = false;
+			const port = {
+				onmessage: null as ((ev: { data: unknown }) => void) | null,
+				start: vi.fn(),
+				postMessage: vi.fn((m: unknown) => {
+					posted.push(m);
+				}),
+				close: vi.fn(() => {
+					closed = true;
+				}),
+			};
+			return { port, posted, isClosed: () => closed };
+		};
+		const makeMeta = (id: string, namespace: string, sessionId: string) => ({
+			sessionId,
+			id,
+			kind: 'browser',
+			placement: 'browser',
+			label: id,
+			boundary: { level: 'L2', schema: 'sandbox-probe/1', status: 'L2' },
+			ceilings: { timeoutMs: 5_000, maxOutputBytes: 4_096, maxConcurrency: 2 },
+			namespace,
+		});
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+
+		delete (globalThis as { __graftContentActive?: unknown }).__graftContentActive;
+		await import('../src/extension/content.ts');
+		const onWindowMessage = windowListeners.get('message')![0]!;
+
+		// 1. Scoped envId revocation does not reject an unrelated pending browser acquisition.
+		const browserPort = makeMockPort();
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'get', envId: 'browser', namespace: 'app' },
+			ports: [browserPort.port],
+		});
+		runtimeOnMessageListener?.({ type: 'graft-env-revoked', envId: 'remote-1' });
+		pendingReplies.get('env-get')!.shift()!({ ok: true, value: makeMeta('browser', 'app', 's-browser') });
+		await flush();
+		expect((browserPort.posted[0] as { __graftEnv?: string })?.__graftEnv).toBe('connected');
+		expect(browserPort.isClosed()).toBe(false);
+		expect(sentMessages.some((m) => (m as { type?: string }).type === 'env-close')).toBe(false);
+
+		// 2. Matching scoped envId revocation rejects pending acquisition and sends env-close.
+		const remotePort = makeMockPort();
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'get', envId: 'remote-1', namespace: 'app' },
+			ports: [remotePort.port],
+		});
+		runtimeOnMessageListener?.({ type: 'graft-env-revoked', envId: 'remote-1' });
+		pendingReplies.get('env-get')!.shift()!({ ok: true, value: makeMeta('remote-1', 'app', 's-remote-1') });
+		await flush();
+		expect(remotePort.posted).toEqual([
+			{ __graftEnv: 'error', name: 'NotAllowedError', code: 'graft_not_allowed', message: 'This environment handle has been revoked.' },
+		]);
+		expect(remotePort.isClosed()).toBe(true);
+		expect(sentMessages).toContainEqual({ type: 'env-close', sessionId: 's-remote-1' });
+
+		// 3. Combined filter with non-matching namespace does not reject pending acquisition.
+		const combinedPort = makeMockPort();
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'get', envId: 'remote-1', namespace: 'app' },
+			ports: [combinedPort.port],
+		});
+		runtimeOnMessageListener?.({ type: 'graft-env-revoked', envId: 'remote-1', namespace: 'other' });
+		pendingReplies.get('env-get')!.shift()!({ ok: true, value: makeMeta('remote-1', 'app', 's-combined') });
+		await flush();
+		expect((combinedPort.posted[0] as { __graftEnv?: string })?.__graftEnv).toBe('connected');
+
+		// 4. Scoped graft-bridge-revoked rejects matching namespace and preserves unrelated namespace.
+		const nsKeepPort = makeMockPort();
+		const nsDropPort = makeMockPort();
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'get', envId: 'browser', namespace: 'keepNs' },
+			ports: [nsKeepPort.port],
+		});
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'get', envId: 'browser', namespace: 'dropNs' },
+			ports: [nsDropPort.port],
+		});
+		runtimeOnMessageListener?.({ type: 'graft-bridge-revoked', namespace: 'dropNs' });
+		pendingReplies.get('env-get')!.shift()!({ ok: true, value: makeMeta('browser', 'keepNs', 's-keep') });
+		pendingReplies.get('env-get')!.shift()!({ ok: true, value: makeMeta('browser', 'dropNs', 's-drop') });
+		await flush();
+		expect((nsKeepPort.posted[0] as { __graftEnv?: string })?.__graftEnv).toBe('connected');
+		expect((nsDropPort.posted[0] as { __graftEnv?: string })?.__graftEnv).toBe('error');
+		expect(sentMessages).toContainEqual({ type: 'env-close', sessionId: 's-drop' });
+
+		// 5. Global (unfiltered) revocation rejects pending env-request and sends env-close.
+		const reqPort = makeMockPort();
+		onWindowMessage({
+			origin: 'https://notes.example',
+			source: mockWindow,
+			data: { __graftEnv: 'request', options: { placements: ['browser'] } },
+			ports: [reqPort.port],
+		});
+		runtimeOnMessageListener?.({ type: 'graft-env-revoked' });
+		pendingReplies.get('env-request')!.shift()!({ ok: true, value: makeMeta('browser', 'app', 's-req-global') });
+		await flush();
+		expect((reqPort.posted[0] as { __graftEnv?: string })?.__graftEnv).toBe('error');
+		expect(reqPort.isClosed()).toBe(true);
+		expect(sentMessages).toContainEqual({ type: 'env-close', sessionId: 's-req-global' });
+	});
+});
