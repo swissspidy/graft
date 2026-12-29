@@ -5,7 +5,7 @@
  * hosts/wordpress/adapter/src/playground.ts.
  */
 
-require '/wordpress/wp-load.php';
+require getenv( 'GRAFT_ROOT' ) . '/wordpress/wp-load.php';
 
 if ( ! function_exists( 'Graft\host_surface' ) ) {
 	fwrite( STDERR, "The Graft plugin is not active.\n" );

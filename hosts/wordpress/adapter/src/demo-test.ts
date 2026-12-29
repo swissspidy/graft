@@ -18,7 +18,16 @@ const site = 9401;
 const out = await mkdtemp(join(tmpdir(), 'graft-demo-'));
 const base = `http://127.0.0.1:${files}/`;
 
-await run('npx', ['tsx', new URL('./demo.ts', import.meta.url).pathname, '--out', out, '--base-url', base]);
+// Installs Playground's CLI meanwhile, for the server below. Both finish before a failure of either ends the test.
+const prepared = await Promise.allSettled([
+	run('npx', ['tsx', new URL('./demo.ts', import.meta.url).pathname, '--out', out, '--base-url', base]),
+	run('npx', ['--yes', '--package', PLAYGROUND_CLI, '--', 'node', '--version']),
+]);
+for (const result of prepared) {
+	if (result.status === 'rejected') {
+		throw result.reason;
+	}
+}
 
 const types: Record<string, string> = { '.json': 'application/json', '.zip': 'application/zip', '.php': 'text/plain', '.html': 'text/html' };
 const server = createServer(async (req, res) => {

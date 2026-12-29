@@ -1,4 +1,4 @@
-import { SandboxCallError, type Sandbox, type TriggerRun } from '@swissspidy/graft-core';
+import { SandboxCallError, type ArrangedFixtures, type Sandbox, type TriggerRun } from '@swissspidy/graft-core';
 import type { HostDump } from './surface-types.ts';
 
 /**
@@ -30,6 +30,9 @@ export function protocolSandbox(send: SandboxTransport): ProtocolSandbox {
 		},
 		async scopes(user, scopes) {
 			return (await op<{ scopes: Record<string, boolean> }>({ op: 'scopes', as: user, scopes })).scopes;
+		},
+		async arrange(fixtures, scopes) {
+			return op<ArrangedFixtures>({ op: 'arrange', fixtures, scopes });
 		},
 		async call(user, capability, input) {
 			const data = await op<{ result?: unknown; error?: { code: string; message: string } }>({ op: 'call', as: user, capability, input });

@@ -10,7 +10,7 @@ defined( 'ABSPATH' ) || exit;
 add_filter(
 	'graft_pre_generate',
 	static function ( $response, array $args ) {
-		$answers = json_decode( (string) file_get_contents( '/graft-fixtures/model.json' ), true );
+		$answers = json_decode( (string) file_get_contents( getenv( 'GRAFT_ROOT' ) . '/graft-fixtures/model.json' ), true );
 		if ( ! isset( $answers[ $args['purpose'] ] ) ) {
 			return new WP_Error( 'graft_no_scripted_answer', 'No scripted answer.', array( 'status' => 500 ) );
 		}

@@ -19,6 +19,12 @@ concurrency:
 permissions:
   contents: read
 
+# Jobs with GRAFT_PHP=native run WordPress on the runner's own PHP with opcache instead of
+# Playground's WebAssembly PHP, about 20 times as fast (see
+# hosts/wordpress/adapter/src/native.ts). The setup action installs the PHP 8.6 it needs;
+# another version fails rather than falling back. Playground itself is covered by wordpress-playground*
+# and wordpress-demo. Jobs are split so that none takes much longer than its setup.
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -26,36 +32,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - uses: $/.github/actions/setup
       - run: pnpm typecheck
-      - run: pnpm test
       - run: pnpm validate:examples
       - name: The example and canary builds and bundles are up to date with their specs and surfaces
         run: pnpm check:builds
       - name: The npm packages install and import outside the workspace
         run: pnpm test:packages
 
-  wordpress:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
+      - run: pnpm test
+
+  wordpress:
+    runs-on: ubuntu-latest
+    env:
+      GRAFT_PHP: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          php: true
       - name: Lint PHP
-        run: find hosts/wordpress/plugin hosts/wordpress/playground -name '*.php' -print0 | xargs -0 -n1 php -l
-      - name: Smoke test the plugin in Playground (WordPress 7.1, PHP 7.4 and 8.4)
-        run: pnpm test:wp
+        run: find hosts/wordpress/plugin hosts/wordpress/playground -name '*.php' -print0 | xargs -0 -n1 -P4 php -l
       - name: Check the checked-in surface is up to date
         run: pnpm surface:generate --check
       - name: Verify the example builds against their criteria
@@ -67,21 +73,57 @@ jobs:
       - name: Compile pipeline with a scripted model against WordPress
         run: pnpm test:compile
 
-  wordpress-demo:
+  wordpress-canary:
+    runs-on: ubuntu-latest
+    env:
+      GRAFT_PHP: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          php: true
+      - name: Every synthetic host change reaches its expected rung
+        run: pnpm test:canary
+
+  wordpress-playground:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.4']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - name: Smoke test the plugin in Playground (WordPress 7.1)
+        run: pnpm test:wp --php ${{ matrix.php }}
+
+  wordpress-playground-sandbox:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
+      - name: The verification sandbox in Playground, as people use it (native PHP covers every example)
+        run: pnpm graft verify --surface hosts/wordpress/plugin/surfaces/7.1.json --spec examples/specs examples/builds/waiting-posts.json
+
+  wordpress-demo:
+    runs-on: ubuntu-latest
+    env:
+      GRAFT_PHP: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          chromium: headless-shell
+          php: true
       - run: pnpm build
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
       - name: The Playground demo boots from its blueprint and shows the examples
         run: pnpm test:demo
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -93,50 +135,45 @@ jobs:
 
   wordpress-e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      GRAFT_PHP: native
+      GRAFT_E2E_BROWSER_VERIFY: '1' # Runners can reach playground.wordpress.net: verify in the browser.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
+          chromium: headless-shell
+          php: true
       - name: End-to-end tests in wp-admin
-        run: pnpm test:e2e
-        env:
-          CI: '1'
-          # Runners can reach playground.wordpress.net: verify in the browser.
-          GRAFT_E2E_BROWSER_VERIFY: '1'
+        run: pnpm test:e2e --shard ${{ matrix.shard }}/3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: e2e-results
+          name: e2e-results-${{ matrix.shard }}
           path: test-results/
           if-no-files-found: ignore
 
   wordpress-e2e-agency:
     runs-on: ubuntu-latest
+    env:
+      GRAFT_PHP: native
+      GRAFT_E2E_BROWSER_VERIFY: '1' # Runners can reach playground.wordpress.net: verify in the browser.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
+          chromium: headless-shell
+          php: true
       - name: End-to-end tests on an agency-built client site
         run: pnpm test:e2e:agency
-        env:
-          CI: '1'
-          GRAFT_E2E_BROWSER_VERIFY: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -150,12 +187,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - uses: $/.github/actions/setup
       - name: Check the checked-in surface and plugin manifest are up to date
         run: pnpm surface:emdash --check && pnpm manifest:emdash --check
       - name: Validate the plugin manifest with EmDash's plugin CLI
@@ -166,20 +198,34 @@ jobs:
         run: pnpm test:emdash
       - name: The same, with the plugin in EmDash's plugin sandbox (workerd)
         run: pnpm test:emdash:sandboxed
-      - name: Writing a customization in the admin, with a stubbed Claude API (both formats)
-        run: pnpm test:author:emdash
       - name: Compile pipeline with a scripted model against EmDash
         run: pnpm test:compile:emdash
       - name: Every synthetic EmDash change reaches its expected rung
         run: pnpm test:canary:emdash
+
+  emdash-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - name: Writing a customization in the admin, with a stubbed Claude API (both formats)
+        run: pnpm test:author:emdash
       - name: graft site against a live EmDash (install, verify, pull)
         run: pnpm test:site:emdash
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
+
+  emdash-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          chromium: headless-shell
       - name: End-to-end tests in the EmDash admin
         run: pnpm test:e2e:emdash
-        env:
-          CI: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -193,46 +239,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
+          chromium: headless-shell
       - name: Check the checked-in Tasklet surface is up to date (fingerprinted against the fixture app)
         run: pnpm surface:extension --check
       - name: Verify the example build against a copy of the app
         run: pnpm verify:extension
       - name: Build the Firefox extension
         run: pnpm build:extension:firefox
-      - name: The unpacked extension in Chromium, and drift detection feeding the upgrade ladder
-        run: pnpm test:e2e:extension
-        env:
-          CI: '1'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: chrome-extension-e2e-results
-          path: test-results/
-          if-no-files-found: ignore
 
-  canary:
+  chrome-extension-e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: $/.github/actions/setup
         with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Every synthetic host change reaches its expected rung
-        run: pnpm test:canary
-
+          chromium: full
+      - name: The unpacked extension in Chromium, and drift detection feeding the upgrade ladder
+        run: pnpm test:e2e:extension --shard ${{ matrix.shard }}/3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: chrome-extension-e2e-results-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore
 
   nightly-canary:
     # An early warning about the next WordPress: does every customization in
@@ -245,12 +282,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - uses: $/.github/actions/setup
       - name: Generate the WordPress nightly surface
         run: pnpm surface:generate --wp nightly --out-dir "$RUNNER_TEMP/surfaces"
       - name: Upgrade the corpus to nightly
