@@ -340,7 +340,7 @@ second per request. With PHP 8.3 (and its SQLite extension) installed, set
 `GRAFT_PHP=native` to run them on it instead, some 20 times as fast, with the
 same WordPress release and SQLite driver:
 `GRAFT_PHP=native pnpm verify:examples`. CI does; the PHP 7.4 and 8.4 smoke
-tests, `test:compile` and the demo still run in Playground there.
+tests, one example's verification and the demo still run in Playground there.
 
 CI runs all of these, plus a weekly canary against WordPress nightly. As of
 WordPress 7.3-alpha the surface is unchanged (same hash as 7.1) and every

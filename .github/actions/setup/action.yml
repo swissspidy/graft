@@ -5,7 +5,7 @@ inputs:
   chromium:
     description: >-
       Chromium to install: "headless-shell" for ordinary browser tests, "full"
-      for ones that load an extension. Without --with-deps, which takes longer than the
+      adds the whole browser, which loads extensions. Without --with-deps, which takes longer than the
       download: runners have the libraries, and it only adds fonts.
     default: ''
 
@@ -23,5 +23,5 @@ runs:
       run: pnpm exec playwright install --only-shell chromium
       shell: bash
     - if: inputs.chromium == 'full'
-      run: pnpm exec playwright install --no-shell chromium
+      run: pnpm exec playwright install chromium
       shell: bash

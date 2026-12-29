@@ -18,7 +18,11 @@ const site = 9401;
 const out = await mkdtemp(join(tmpdir(), 'graft-demo-'));
 const base = `http://127.0.0.1:${files}/`;
 
+// Installs Playground's CLI meanwhile, for the server below.
+const installed = run('npx', ['--yes', '--package', PLAYGROUND_CLI, '--', 'node', '--version']);
 await run('npx', ['tsx', new URL('./demo.ts', import.meta.url).pathname, '--out', out, '--base-url', base]);
+
+await installed;
 
 const types: Record<string, string> = { '.json': 'application/json', '.zip': 'application/zip', '.php': 'text/plain', '.html': 'text/html' };
 const server = createServer(async (req, res) => {
