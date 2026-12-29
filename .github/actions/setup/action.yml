@@ -1,5 +1,5 @@
 name: Set up
-description: Node.js, pnpm, the workspace's dependencies and optionally Chromium. Check out the repository first.
+description: Node.js, pnpm, the workspace's dependencies and optionally Chromium. The repository has to be checked out.
 
 inputs:
   chromium:
