@@ -1568,6 +1568,7 @@ function setupAuthoring(): void {
 	let configLoaded = false;
 	let configSaved = false;
 	const dirty = { provider: false, model: false, apiKey: false, baseUrl: false };
+	let apiKeyEditGen = 0;
 	let modelLoadToken = 0;
 	const currentBaseUrl = (): string | undefined => baseUrlInput.value.trim() || undefined;
 
@@ -1632,6 +1633,7 @@ function setupAuthoring(): void {
 	};
 	keyInput.addEventListener('input', () => {
 		dirty.apiKey = true;
+		apiKeyEditGen++;
 		refreshProviderBadge();
 	});
 	modelInput.addEventListener('input', () => {
@@ -1703,11 +1705,14 @@ function setupAuthoring(): void {
 	});
 
 	clearKeyBtn.addEventListener('click', async () => {
+		const editGen = apiKeyEditGen;
 		try {
 			currentConfig = await send({ type: 'save-authoring-config', config: { apiKey: '' } });
 			configSaved = true;
 			dirty.apiKey = true;
-			keyInput.value = '';
+			if (apiKeyEditGen === editGen) {
+				keyInput.value = '';
+			}
 			configStatus.textContent = 'API key cleared.';
 			refreshProviderBadge();
 		} catch (error) {

@@ -827,14 +827,10 @@ browser.tabs.onUpdated.addListener((_id, change) => {
 	}
 });
 browser.tabs.onActivated.addListener(() => {
-	if (pinnedTabId() === undefined) {
-		refresh();
-	}
+	scheduleRefresh(pinnedTabId() === undefined, true);
 });
 browser.windows?.onFocusChanged?.addListener(() => {
-	if (pinnedTabId() === undefined) {
-		refresh();
-	}
+	scheduleRefresh(pinnedTabId() === undefined, true);
 });
 browser.bookmarks?.onCreated?.addListener(refresh);
 browser.bookmarks?.onRemoved?.addListener(refresh);

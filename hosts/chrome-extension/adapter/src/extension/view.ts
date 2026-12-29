@@ -59,6 +59,8 @@ export class CustomizationView {
 	private generation = 0;
 	/** Each drawn button's key, to give focus back to the same button after a redraw. */
 	private readonly keys = new WeakMap<HTMLButtonElement, string>();
+	/** Last notice from an executed action, preserved across the next notice-less render (e.g. mismatch recovery). */
+	private pendingActNotice: RenderReply['notice'];
 
 	constructor(
 		readonly id: string,
@@ -78,14 +80,25 @@ export class CustomizationView {
 		}
 		const mine = ++this.generation;
 		let reply: RenderReply | undefined;
+		let failed = false;
 		try {
 			reply = await this.transport.render(this.state);
 		} catch (error) {
+			failed = true;
 			reply = { view: [{ type: 'notice', tone: 'error', text: (error as Error).message }], state: this.state };
 		}
 		// A click (or a later render) answered meanwhile, or the transport discarded a stale version mismatch.
 		if (mine === this.generation && reply !== undefined) {
-			this.show(reply);
+			if (failed || reply.notice) {
+				this.pendingActNotice = undefined;
+				this.show(reply);
+			} else if (this.pendingActNotice) {
+				const notice = this.pendingActNotice;
+				this.pendingActNotice = undefined;
+				this.show({ ...reply, notice });
+			} else {
+				this.show(reply);
+			}
 		}
 	}
 
@@ -96,9 +109,11 @@ export class CustomizationView {
 		}
 		this.busy = true;
 		++this.generation;
+		this.pendingActNotice = undefined;
 		try {
 			const reply = await this.transport.act(button.key, this.state);
 			if (reply !== undefined) {
+				this.pendingActNotice = reply.notice;
 				this.show(reply);
 			}
 		} catch (error) {

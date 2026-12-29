@@ -244,10 +244,20 @@ function runFenceInDirectWorker(
 	});
 }
 
+export interface FenceOperationOptions {
+	/**
+	 * Invoked once an offscreen `fence-offscreen` message is dispatched, with a
+	 * promise that resolves only when the underlying offscreen operation settles
+	 * (even if `signal` aborts and rejects the returned promise early).
+	 */
+	onOffscreenPending?: (settled: Promise<void>) => void;
+}
+
 export async function runFenceOperation(
 	operation: FenceOperation,
 	requestedCeilings?: Partial<EnvironmentCeilings>,
 	signal?: AbortSignal,
+	options?: FenceOperationOptions,
 ): Promise<unknown> {
 	if (signal?.aborted) {
 		throw fenceAbortError(signal);
@@ -319,7 +329,7 @@ export async function runFenceOperation(
 		throw new EnvironmentError('graft_timeout', `Fence execution timed out after ${ceilings.timeoutMs}ms.`, 'TimeoutError');
 	}
 	const id = nextFenceOpId++;
-	const reply = (await raceWithAbort(
+	const dispatchPromise = Promise.resolve(
 		browser.runtime.sendMessage({
 			target: 'fence-offscreen',
 			id,
@@ -327,7 +337,16 @@ export async function runFenceOperation(
 			timeoutMs: Math.max(1, remainingMs),
 			maxOutputBytes: ceilings.maxOutputBytes,
 		}),
-	)) as FenceOffscreenReply | undefined;
+	);
+	if (options?.onOffscreenPending) {
+		options.onOffscreenPending(
+			dispatchPromise.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+	}
+	const reply = (await raceWithAbort(dispatchPromise)) as FenceOffscreenReply | undefined;
 
 	if (!reply || typeof reply !== 'object') {
 		throw new EnvironmentError('environment-unreachable', 'Fence offscreen host did not respond.', 'OperationError');

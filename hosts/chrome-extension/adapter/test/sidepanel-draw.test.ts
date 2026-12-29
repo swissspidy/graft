@@ -789,4 +789,249 @@ describe('sidepanel draw rerender preservation (F4)', () => {
 
 		window.dispatchEvent(new Event('pagehide'));
 	});
+
+	it('CR-T3: preserves mismatched panel-act notice across a matching recovery panel-render until the next action', async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main id="panel"></main>
+			<section id="offers"></section>
+			<footer id="panel-actions"></footer>
+		`;
+
+		const v1Mount = { ...MOUNT, id: 'site:https://app.example#demo', title: 'Open pages', buildHash: 'sha256:v1' };
+		const mountsResolvers: Array<(reply: unknown) => void> = [];
+		const renderResolvers: Array<(reply: unknown) => void> = [];
+		const actResolvers: Array<(reply: unknown) => void> = [];
+
+		const sendMessage = vi.fn((msg: { type?: string }) => {
+			if (msg.type === 'panel-mounts') {
+				return new Promise((resolve) => mountsResolvers.push(resolve));
+			}
+			if (msg.type === 'panel-render') {
+				return new Promise((resolve) => renderResolvers.push(resolve));
+			}
+			if (msg.type === 'panel-act') {
+				return new Promise((resolve) => actResolvers.push(resolve));
+			}
+			if (msg.type === 'panel-offers') {
+				return Promise.resolve(EMPTY_OFFERS);
+			}
+			return Promise.resolve({ ok: true, value: null });
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				openOptionsPage: vi.fn(),
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: { onChanged: { addListener: vi.fn() } },
+			tabs: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+				onActivated: { addListener: vi.fn() },
+			},
+			windows: { onFocusChanged: { addListener: vi.fn() } },
+			bookmarks: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onChanged: { addListener: vi.fn() },
+			},
+			tabGroups: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+			},
+		});
+
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+
+		const clickListeners = new WeakMap<EventTarget, EventListener>();
+		const origAddEventListener = EventTarget.prototype.addEventListener;
+		const addListenerSpy = vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
+			this: EventTarget,
+			type: string,
+			listener: EventListenerOrEventListenerObject | null,
+			options?: boolean | AddEventListenerOptions,
+		) {
+			if (type === 'click' && typeof listener === 'function') {
+				clickListeners.set(this, listener);
+			}
+			return origAddEventListener.call(this, type, listener, options);
+		});
+
+		try {
+			await import('../src/extension/sidepanel.ts');
+			await flush();
+			mountsResolvers.shift()!({ ok: true, value: { mounts: [v1Mount], activeOrigin: 'https://app.example' } });
+			await flush();
+			renderResolvers.shift()!({
+				ok: true,
+				value: {
+					view: [
+						{ type: 'text', variant: 'h2', text: 'Open pages v1' },
+						{ type: 'button', button: { key: 'bookmark', label: 'Bookmark' } },
+					],
+					state: {},
+					buildHash: 'sha256:v1',
+				},
+			});
+			await flush();
+
+			const v1Host = document.querySelector(`graft-customization[data-graft="${v1Mount.id}"]`)!;
+			clickListeners.get(v1Host.shadowRoot!.querySelector('button')!)!({ isTrusted: true } as MouseEvent);
+			await flush();
+			actResolvers.shift()!({
+				ok: true,
+				value: {
+					view: [{ type: 'text', variant: 'h2', text: 'Open pages v2' }],
+					state: { saved: true },
+					notice: { tone: 'success', text: 'Saved to bookmarks (v2)' },
+					buildHash: 'sha256:v2',
+				},
+			});
+			await flush();
+			expect(v1Host.shadowRoot?.textContent).toContain('Saved to bookmarks (v2)');
+
+			// Recovery refresh returns a matching v1 render with NO notice: notice must stay visible.
+			await vi.advanceTimersByTimeAsync(350);
+			mountsResolvers.shift()!({ ok: true, value: { mounts: [v1Mount], activeOrigin: 'https://app.example' } });
+			await flush();
+			renderResolvers.shift()!({
+				ok: true,
+				value: {
+					view: [
+						{ type: 'text', variant: 'h2', text: 'Fresh v1 render' },
+						{ type: 'button', button: { key: 'next', label: 'Next' } },
+					],
+					state: {},
+					buildHash: 'sha256:v1',
+				},
+			});
+			await flush();
+			expect(v1Host.shadowRoot?.textContent).toContain('Fresh v1 render');
+			expect(v1Host.shadowRoot?.textContent).toContain('Saved to bookmarks (v2)');
+
+			// Subsequent user action clears the old notice.
+			clickListeners.get(v1Host.shadowRoot!.querySelector('button')!)!({ isTrusted: true } as MouseEvent);
+			await flush();
+			actResolvers.shift()!({
+				ok: true,
+				value: {
+					view: [{ type: 'text', variant: 'h2', text: 'After next action' }],
+					state: {},
+					buildHash: 'sha256:v1',
+				},
+			});
+			await flush();
+			expect(v1Host.shadowRoot?.textContent).toContain('After next action');
+			expect(v1Host.shadowRoot?.textContent).not.toContain('Saved to bookmarks (v2)');
+		} finally {
+			addListenerSpy.mockRestore();
+			window.dispatchEvent(new Event('pagehide'));
+		}
+	});
+
+	it('CR-T4: pinned panel redraws customizations on tab activation and window focus without re-scanning offers', async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+		window.history.replaceState({}, '', '/sidepanel.html?tab=42');
+		document.body.innerHTML = `
+			<main id="panel"></main>
+			<section id="offers"></section>
+			<footer id="panel-actions"></footer>
+		`;
+
+		let mountsCalls = 0;
+		let offersCalls = 0;
+		let onActivated: (() => void) | undefined;
+		let onFocusChanged: (() => void) | undefined;
+
+		const sendMessage = vi.fn((msg: { type?: string }) => {
+			if (msg.type === 'panel-mounts') {
+				mountsCalls++;
+				return Promise.resolve({ ok: true, value: { mounts: [MOUNT], activeOrigin: 'https://app.example' } });
+			}
+			if (msg.type === 'panel-render') {
+				return Promise.resolve({ ok: true, value: { view: [{ type: 'text', text: 'ok' }], state: {}, buildHash: MOUNT.buildHash } });
+			}
+			if (msg.type === 'panel-offers') {
+				offersCalls++;
+				return Promise.resolve(EMPTY_OFFERS);
+			}
+			return Promise.resolve({ ok: true, value: null });
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				openOptionsPage: vi.fn(),
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: { onChanged: { addListener: vi.fn() } },
+			tabs: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+				onActivated: {
+					addListener: vi.fn((fn: () => void) => {
+						onActivated = fn;
+					}),
+				},
+			},
+			windows: {
+				onFocusChanged: {
+					addListener: vi.fn((fn: () => void) => {
+						onFocusChanged = fn;
+					}),
+				},
+			},
+			bookmarks: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onChanged: { addListener: vi.fn() },
+			},
+			tabGroups: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+			},
+		});
+
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+
+		try {
+			await import('../src/extension/sidepanel.ts');
+			await flush();
+			expect(mountsCalls).toBe(1);
+			expect(offersCalls).toBe(1);
+
+			onActivated!();
+			await vi.advanceTimersByTimeAsync(350);
+			await flush();
+			expect(mountsCalls).toBe(2);
+			expect(offersCalls).toBe(1);
+
+			onFocusChanged!();
+			await vi.advanceTimersByTimeAsync(350);
+			await flush();
+			expect(mountsCalls).toBe(3);
+			expect(offersCalls).toBe(1);
+		} finally {
+			window.dispatchEvent(new Event('pagehide'));
+			window.history.replaceState({}, '', '/');
+		}
+	});
 });

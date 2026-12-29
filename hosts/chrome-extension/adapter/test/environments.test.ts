@@ -3115,4 +3115,265 @@ Test bridge for env:browser vs page.context slot lifecycle.
 			vi.useRealTimers();
 		}
 	});
+
+	it('CR-T1: retains env:fence concurrency slot after offscreen abort until the underlying offscreen reply settles', async () => {
+		const extId = 'test-env-fence-abort';
+		const extOrigin = `chrome-extension://${extId}`;
+		const siteOrigin = 'https://app.example';
+		const namespace = 'fenceAbort';
+		const specSource = `---
+graft: 1
+id: fence-abort-bridge
+host: chrome
+mount:
+  slot: page-bridge
+  title: Fence Abort Bridge
+  namespace: ${namespace}
+permissions:
+  - tabs:read
+---
+
+# Fence Abort Bridge
+
+Test bridge for offscreen fence abort slot retention.
+
+## Acceptance criteria
+
+- Ping returns tab count {#ping}
+`;
+		const parsed = validateSpec(specSource, { surface: chrome });
+		if (!parsed.spec) {
+			throw new Error(parsed.diagnostics.map((d) => d.message).join('; '));
+		}
+		const spec = parsed.spec!;
+		const specHash = await hashSpec(specSource);
+		const rawBuild: BridgeBuild = {
+			graft: 1,
+			spec: { id: spec.manifest.id, hash: specHash },
+			surface: { host: chrome.host, hostVersion: chrome.hostVersion, hash: chrome.hash! },
+			mount: { slot: 'page-bridge', title: 'Fence Abort Bridge', namespace },
+			ui: {
+				protocol: BRIDGE_PROTOCOL,
+				catalogId: BRIDGE_CATALOG_ID,
+				methods: {
+					ping: {
+						description: 'Count same-origin tabs.',
+						input: { type: 'object', properties: {}, additionalProperties: false },
+						output: { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'], additionalProperties: false },
+						calls: [{ as: 'tabs', call: 'tabs.list', input: {} }],
+						return: { count: { $count: { $call: 'tabs.tabs' } } },
+					},
+				},
+			},
+			events: {},
+			data: {},
+			checks: [
+				{
+					criterion: 'ping',
+					fixtures: { tabs: [{ title: 'App', url: `${siteOrigin}/`, active: true }] },
+					steps: [{ invoke: 'ping', input: {} }],
+					expect: [{ returnedMatches: { count: 1 } }],
+				},
+			],
+			refs: { slot: 'page-bridge', capabilities: [], scopes: [], catalog: {} },
+			provenance: { compiler: 'test', strategy: 'handwritten' },
+		};
+		rawBuild.refs = extractRefs(rawBuild as Build, chrome, chromeBridgeFormat);
+		const [verification] = await verifyInChrome([{ build: rawBuild as Build, spec, surface: chrome }]);
+		expect(verification?.passed).toBe(true);
+		const bundle = await createBundle(specSource, spec, [{ build: rawBuild as Build, verification: verification! }]);
+		const bundleResult = await fromBundle(bundle, chrome, `site:${siteOrigin}`);
+		expect(bundleResult.problems).toEqual([]);
+		const bridgeId = `site:${siteOrigin}#fence-abort-bridge`;
+		const sid1 = 'sess-fence-1';
+		const sid2 = 'sess-fence-2';
+		const makeFenceSession = (sessionId: string) => ({
+			sessionId,
+			id: 'fence',
+			kind: 'fence',
+			label: 'Fence',
+			origin: siteOrigin,
+			incognito: false,
+			namespace,
+			ceilings: { timeoutMs: 5_000, maxOutputBytes: 65_536, maxConcurrency: 1 },
+			boundary: {
+				schema: 'sandbox-probe/1',
+				level: 'L1.5',
+				filesystem: 'none',
+				processes: 'isolated',
+				network: 'none',
+				syscalls: 'browser-sandbox',
+				checks: [],
+			},
+		});
+		const localData: Record<string, unknown> = {
+			customizations: {
+				[bridgeId]: {
+					...bundleResult.installed!,
+					id: bridgeId,
+					from: `site:${siteOrigin}`,
+					origin: siteOrigin,
+					grant: ['tabs:read'],
+					approvedAt: new Date().toISOString(),
+					grantScope: 'persistent' as const,
+				},
+			},
+		};
+		const sessionData: Record<string, unknown> = {
+			envSessions: {
+				[sid1]: makeFenceSession(sid1),
+				[sid2]: makeFenceSession(sid2),
+			},
+		};
+		const offscreenResolvers: Array<(reply: unknown) => void> = [];
+		let firstDispatched!: () => void;
+		const firstDispatchedPromise = new Promise<void>((r) => {
+			firstDispatched = r;
+		});
+		const offscreen = { createDocument: vi.fn(async () => {}) };
+		const activeTab = {
+			id: 10,
+			url: `${siteOrigin}/`,
+			title: 'App',
+			active: true,
+			incognito: false,
+			windowId: 1,
+			pinned: false,
+			groupId: -1,
+			lastAccessed: 1,
+		};
+
+		vi.resetModules();
+		vi.stubGlobal('Worker', undefined);
+		vi.stubGlobal('chrome', { offscreen });
+		vi.stubGlobal('browser', {
+			offscreen,
+			runtime: {
+				id: extId,
+				getURL: (p: string) => `${extOrigin}/${p.replace(/^\/+/, '')}`,
+				sendMessage: vi.fn((msg: { target?: string; op?: string }) => {
+					if (msg?.target === 'fence-offscreen' && msg.op === 'probe') {
+						return Promise.resolve({
+							ok: true,
+							value: {
+								schema: 'sandbox-probe/1',
+								level: 'L1.5',
+								filesystem: 'none',
+								processes: 'isolated',
+								network: 'none',
+								syscalls: 'browser-sandbox',
+								checks: [{ name: 'fetch-locked', passed: true, detail: 'undefined' }],
+							},
+						});
+					}
+					if (msg?.target === 'fence-offscreen' && msg.op === 'call') {
+						return new Promise((resolve) => {
+							offscreenResolvers.push(resolve);
+							if (offscreenResolvers.length === 1) {
+								firstDispatched();
+							}
+						});
+					}
+					return Promise.resolve(undefined);
+				}),
+				onInstalled: { addListener: vi.fn() },
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				local: {
+					get: vi.fn(async (key: string) => (key in localData ? { [key]: structuredClone(localData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							localData[k] = structuredClone(v);
+						}
+					}),
+				},
+				session: {
+					get: vi.fn(async (key: string) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {})),
+					set: vi.fn(async (items: Record<string, unknown>) => {
+						for (const [k, v] of Object.entries(items)) {
+							sessionData[k] = structuredClone(v);
+						}
+					}),
+				},
+			},
+			alarms: { get: vi.fn(async () => undefined), create: vi.fn(async () => {}), onAlarm: { addListener: vi.fn() } },
+			tabs: {
+				query: vi.fn(async () => [activeTab]),
+				get: vi.fn(async () => activeTab),
+				sendMessage: vi.fn(async () => undefined),
+			},
+			permissions: { contains: vi.fn(async () => true), onRemoved: { addListener: vi.fn() }, onAdded: { addListener: vi.fn() } },
+			scripting: {
+				executeScript: vi.fn(async () => []),
+				getRegisteredContentScripts: vi.fn(async () => []),
+				registerContentScripts: vi.fn(async () => {}),
+				unregisterContentScripts: vi.fn(async () => {}),
+			},
+		});
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+			const u = String(input);
+			if (u === `${extOrigin}/graft/surfaces.json`) {
+				return new Response(JSON.stringify([chrome, tasklet]), { status: 200 });
+			}
+			if (u === `${extOrigin}/graft/customizations.json`) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			return new Response('', { status: 404 });
+		});
+		delete (globalThis as { graft?: unknown }).graft;
+		await import('../src/extension/background.ts');
+		const bg = (
+			globalThis as unknown as {
+				graft: {
+					handle: (
+						m: unknown,
+						s: chrome.runtime.MessageSender,
+					) => Promise<{ ok: boolean; value?: unknown; code?: string; error?: string }>;
+					guardTracker: { activeConcurrency: (key: string) => number };
+				};
+			}
+		).graft;
+		const pageSender = {
+			id: extId,
+			frameId: 0,
+			url: `${siteOrigin}/`,
+			tab: activeTab,
+		} as chrome.runtime.MessageSender;
+
+		// Start first offscreen fence call (fills maxConcurrency: 1).
+		const call1Promise = bg.handle({ type: 'env-call', sessionId: sid1, method: 'echo', input: { n: 1 } }, pageSender);
+		await firstDispatchedPromise;
+
+		// Close session 1 -> aborts and rejects caller immediately, while offscreen Worker is still pending.
+		await bg.handle({ type: 'env-close', sessionId: sid1 }, pageSender);
+		const call1Res = await call1Promise;
+		expect(call1Res.ok).toBe(false);
+
+		// Second session is blocked with graft_concurrency_limit until the original offscreen reply settles.
+		const blockedRes = await bg.handle({ type: 'env-call', sessionId: sid2, method: 'echo', input: { n: 2 } }, pageSender);
+		expect(blockedRes.ok).toBe(false);
+		expect(blockedRes.code).toBe('graft_concurrency_limit');
+		expect(offscreenResolvers.length).toBe(1);
+
+		// Once the underlying offscreen operation settles (even with a late timeout/reply), the slot releases.
+		offscreenResolvers[0]!({ ok: false, code: 'graft_timeout', error: 'timed out' });
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// Subsequent call on session 2 can now dispatch and succeed, then releases the slot synchronously for a follow-up call.
+		const call2Promise = bg.handle({ type: 'env-call', sessionId: sid2, method: 'echo', input: { n: 3 } }, pageSender);
+		await vi.waitFor(() => {
+			expect(offscreenResolvers.length).toBe(2);
+		});
+		offscreenResolvers[1]!({ ok: true, value: { n: 3 } });
+		expect(await call2Promise).toEqual({ ok: true, value: { n: 3 } });
+
+		const call3Promise = bg.handle({ type: 'env-call', sessionId: sid2, method: 'echo', input: { n: 4 } }, pageSender);
+		await vi.waitFor(() => {
+			expect(offscreenResolvers.length).toBe(3);
+		});
+		offscreenResolvers[2]!({ ok: true, value: { n: 4 } });
+		expect(await call3Promise).toEqual({ ok: true, value: { n: 4 } });
+	});
 });

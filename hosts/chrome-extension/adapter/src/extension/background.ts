@@ -3288,6 +3288,15 @@ async function envCall(
 					'QuotaExceededError',
 				);
 			}
+			let released = false;
+			const releaseOnce = () => {
+				if (!released) {
+					released = true;
+					envGuardTracker.releaseConcurrency(concurrencyKey);
+				}
+			};
+			let deferredRelease = false;
+			let offscreenSettled = false;
 			try {
 				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
 					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
@@ -3302,6 +3311,15 @@ async function envCall(
 					{ op: 'call', method: rawMethod, input: normalizedInput },
 					session.ceilings,
 					callController.signal,
+					{
+						onOffscreenPending: (settled) => {
+							deferredRelease = true;
+							void settled.then(() => {
+								offscreenSettled = true;
+								releaseOnce();
+							});
+						},
+					},
 				);
 				if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
 					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
@@ -3312,7 +3330,9 @@ async function envCall(
 				}
 				throw error;
 			} finally {
-				envGuardTracker.releaseConcurrency(concurrencyKey);
+				if (!deferredRelease || offscreenSettled || !callController.signal.aborted) {
+					releaseOnce();
+				}
 			}
 		} else if (session.id === 'browser') {
 			const concurrencyKey = 'env:browser';
