@@ -46,8 +46,8 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: st
 
 /** How a view reaches the service worker. */
 export interface Transport {
-	render(state: Record<string, unknown>): Promise<RenderReply>;
-	act(key: string, state: Record<string, unknown>): Promise<RenderReply>;
+	render(state: Record<string, unknown>): Promise<RenderReply | undefined>;
+	act(key: string, state: Record<string, unknown>): Promise<RenderReply | undefined>;
 }
 
 export class CustomizationView {
@@ -77,14 +77,14 @@ export class CustomizationView {
 			return;
 		}
 		const mine = ++this.generation;
-		let reply: RenderReply;
+		let reply: RenderReply | undefined;
 		try {
 			reply = await this.transport.render(this.state);
 		} catch (error) {
 			reply = { view: [{ type: 'notice', tone: 'error', text: (error as Error).message }], state: this.state };
 		}
-		// A click (or a later render) answered meanwhile: this older reply would put back older state.
-		if (mine === this.generation) {
+		// A click (or a later render) answered meanwhile, or the transport discarded a stale version mismatch.
+		if (mine === this.generation && reply !== undefined) {
 			this.show(reply);
 		}
 	}
@@ -97,7 +97,10 @@ export class CustomizationView {
 		this.busy = true;
 		++this.generation;
 		try {
-			this.show(await this.transport.act(button.key, this.state));
+			const reply = await this.transport.act(button.key, this.state);
+			if (reply !== undefined) {
+				this.show(reply);
+			}
 		} catch (error) {
 			this.show({ view: [{ type: 'notice', tone: 'error', text: (error as Error).message }], state: this.state });
 		} finally {

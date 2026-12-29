@@ -3684,12 +3684,14 @@ async function fromPanel(type: string, message: Extract<PageMessage, { type: `pa
 	const userActivated = type === 'panel-act' && (message as { userActivated?: unknown }).userActivated === true;
 	const context = panelContext(found.surface, mount.installed, tabCtx, userActivated);
 	const state = stateOf(rawState);
+	const buildHashValue = mount.installed.verification.build;
 	if (type === 'panel-render') {
 		const rendered = await renderMount(context, mount, state);
-		return { view: rendered.view, state: rendered.state };
+		return { view: rendered.view, state: rendered.state, ...(buildHashValue ? { buildHash: buildHashValue } : {}) };
 	}
 	if (type === 'panel-act' && typeof key === 'string') {
-		return act(context, mount, key, state);
+		const result = await act(context, mount, key, state);
+		return { ...result, ...(buildHashValue ? { buildHash: buildHashValue } : {}) };
 	}
 	throw new Error('Unknown message.');
 }

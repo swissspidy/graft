@@ -58,6 +58,12 @@ function pinnedTabId(): number | undefined {
 const views = new Map<string, CustomizationView>();
 /** The latest draw started: an older one whose reply arrives late must not overwrite it. */
 let drawing = 0;
+/** Monotonic dirty markers per customization ID so ABA swaps inside the debounce window still re-render without forcing unchanged views to re-render. */
+let dirtySeq = 0;
+const pendingDirty = new Map<string, number>();
+const markDirty = (id: string): void => {
+	pendingDirty.set(id, ++dirtySeq);
+};
 
 /** Persistent containers so opening "Other sites" survives 300ms refreshes and focus stays intact. */
 const primaryContainer = el('div', 'panel-primary');
@@ -73,6 +79,18 @@ let latestTabId: number | undefined;
 
 const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}:${info.incognito ? 'inc' : 'std'}`;
 
+function acceptReply(key: string, view: CustomizationView, info: PanelInfo, reply: RenderReply): RenderReply | undefined {
+	if (views.get(key) !== view) {
+		return undefined;
+	}
+	if ((reply.buildHash ?? '') !== (info.buildHash ?? '')) {
+		markDirty(info.id);
+		scheduleRefresh(false, false);
+		return undefined;
+	}
+	return reply;
+}
+
 function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: CustomizationView; created: boolean } {
 	const id = viewKey(info);
 	let view = views.get(id);
@@ -83,11 +101,15 @@ function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: Cu
 			info.id,
 			info.title,
 			{
-				render: (state) => send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state }),
-				act: (key, state) => {
+				render: async (state) => {
+					const reply = await send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state });
+					return acceptReply(id, view!, info, reply);
+				},
+				act: async (key, state) => {
 					const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
 					const userActivated = ua ? ua.isActive === true : true;
-					return send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
+					const reply = await send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
+					return acceptReply(id, view!, info, reply);
 				},
 			},
 			info.origin ? `From ${info.origin}` : undefined,
@@ -97,7 +119,7 @@ function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: Cu
 	return { view, created };
 }
 
-function renderOtherSites(rerenderExisting = true): void {
+function renderOtherSites(rerenderExisting = true, dirtyIds?: ReadonlyMap<string, number>): void {
 	if (!otherDetails.open) {
 		otherList.replaceChildren();
 		return;
@@ -106,7 +128,7 @@ function renderOtherSites(rerenderExisting = true): void {
 	for (const info of latestOther) {
 		const { view, created } = getOrCreateView(info, latestTabId);
 		hosts.push(view.host);
-		if (created || rerenderExisting) {
+		if (created || rerenderExisting || dirtyIds?.has(info.id)) {
 			void view.render();
 		}
 	}
@@ -549,6 +571,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 		pendingDrawRerender = true;
 	}
 	const mine = ++drawing;
+	const dirtySnapshot = new Map(pendingDirty);
 	const tabId = pinnedTabId();
 	let reply: PanelMountsReply;
 	try {
@@ -565,6 +588,11 @@ async function draw(rerenderExisting = true): Promise<void> {
 	}
 	const shouldRerender = pendingDrawRerender;
 	pendingDrawRerender = false;
+	for (const [id, seq] of dirtySnapshot) {
+		if (pendingDirty.get(id) === seq) {
+			pendingDirty.delete(id);
+		}
+	}
 	latestTabId = tabId;
 	const infos = reply.mounts;
 	const activeOrigin = reply.activeOrigin;
@@ -602,7 +630,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 		for (const info of primary) {
 			const { view, created } = getOrCreateView(info, tabId);
 			primaryHosts.push(view.host);
-			if (created || shouldRerender) {
+			if (created || shouldRerender || dirtySnapshot.has(info.id)) {
 				void view.render();
 			}
 		}
@@ -614,7 +642,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 	if (other.length > 0) {
 		otherSummary.textContent = `Other sites (${other.length})`;
 		if (otherDetails.open) {
-			renderOtherSites(shouldRerender);
+			renderOtherSites(shouldRerender, dirtySnapshot);
 		} else {
 			otherList.replaceChildren();
 		}
@@ -663,15 +691,101 @@ window.addEventListener('pagehide', () => {
 	clearTimeout(timer);
 });
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function customizationChanged(prev: unknown, next: unknown): boolean {
+	if (prev === next) {
+		return false;
+	}
+	if (!isRecord(prev) || !isRecord(next)) {
+		return true;
+	}
+	const sig = (entry: Record<string, unknown>): string => {
+		const verification = isRecord(entry.verification) ? entry.verification : undefined;
+		const build = isRecord(entry.build) ? entry.build : undefined;
+		const staged = isRecord(entry.staged) ? entry.staged : undefined;
+		const stagedVerification = staged && isRecord(staged.verification) ? staged.verification : undefined;
+		const previous = isRecord(entry.previous) ? entry.previous : undefined;
+		const previousVerification = previous && isRecord(previous.verification) ? previous.verification : undefined;
+		return JSON.stringify([
+			entry.title,
+			entry.specHash,
+			verification?.build,
+			verification?.passed,
+			entry.buildHash,
+			build?.hash,
+			entry.buildSource,
+			entry.grant,
+			entry.grantScope,
+			entry.triggerGrants,
+			entry.approvedAt,
+			entry.paused,
+			entry.enabled,
+			entry.origin,
+			staged?.specHash,
+			stagedVerification?.build,
+			previous?.specHash,
+			previousVerification?.build,
+		]);
+	};
+	return sig(prev) !== sig(next);
+}
+
+function recordEntryChanged(prev: unknown, next: unknown): boolean {
+	if (prev === next) {
+		return false;
+	}
+	try {
+		return JSON.stringify(prev) !== JSON.stringify(next);
+	} catch {
+		return true;
+	}
+}
+
+/** Marks IDs added, removed, or modified in a storage record change; returns false when a non-record forces a full rerender. */
+function collectDirtyIds(change: { oldValue?: unknown; newValue?: unknown }, changed: (a: unknown, b: unknown) => boolean): boolean {
+	const { oldValue, newValue } = change;
+	if ((oldValue !== undefined && !isRecord(oldValue)) || (newValue !== undefined && !isRecord(newValue))) {
+		return false;
+	}
+	const prev = oldValue ?? {};
+	const next = newValue ?? {};
+	for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+		if (!Object.hasOwn(prev, id) || !Object.hasOwn(next, id) || changed(prev[id], next[id])) {
+			markDirty(id);
+		}
+	}
+	return true;
+}
+
 // What is shown changes with approvals, session grants, incognito installs, previews, policy, safe mode, tabs, bookmarks, and tab groups.
 browser.storage.onChanged.addListener((changes, area) => {
-	if (
+	const relevant =
 		(area === 'local' && ['customizations', 'previews', 'safeMode', 'siteSurfaces'].some((key) => key in changes)) ||
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
-		area === 'managed'
-	) {
-		scheduleRefresh(true, false);
+		area === 'managed';
+	if (!relevant) {
+		return;
 	}
+	let rerenderAll = false;
+	if (area === 'local') {
+		if ('customizations' in changes && !collectDirtyIds(changes.customizations!, customizationChanged)) {
+			rerenderAll = true;
+		}
+		if ('previews' in changes && !collectDirtyIds(changes.previews!, recordEntryChanged)) {
+			rerenderAll = true;
+		}
+	} else if (area === 'session') {
+		if ('incognitoCustomizations' in changes && !collectDirtyIds(changes.incognitoCustomizations!, customizationChanged)) {
+			rerenderAll = true;
+		}
+		for (const key of ['incognitoPreviews', 'sessionGrants'] as const) {
+			if (key in changes && !collectDirtyIds(changes[key]!, recordEntryChanged)) {
+				rerenderAll = true;
+			}
+		}
+	}
+	scheduleRefresh(true, rerenderAll);
 });
 browser.runtime.onMessage?.addListener((message: unknown) => {
 	if (!unloading && typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'panel-rescan') {
