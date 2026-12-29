@@ -1497,16 +1497,61 @@ test.describe('[@tier2] Gap 3 — Page Bridge Attack Vectors & Refusals', { tag:
 			await approveCustomization(options, bridgeId);
 
 			await page.addInitScript(() => {
-				const captured: string[] = [];
-				(window as unknown as { __capturedPortFrames: string[] }).__capturedPortFrames = captured;
+				const captured: Array<{ dir: 'out' | 'in'; raw: string; bridgeType?: string }> = [];
+				(window as unknown as { __capturedPortFrames: typeof captured }).__capturedPortFrames = captured;
+				const record = (dir: 'out' | 'in', message: unknown) => {
+					let raw: string;
+					try {
+						raw = JSON.stringify(message);
+					} catch {
+						raw = String(message);
+					}
+					const bridgeType =
+						message !== null && typeof message === 'object' && typeof (message as { __graftBridge?: unknown }).__graftBridge === 'string'
+							? (message as { __graftBridge: string }).__graftBridge
+							: undefined;
+					captured.push({ dir, raw, bridgeType });
+				};
 				const origPost = MessagePort.prototype.postMessage;
 				MessagePort.prototype.postMessage = function (message: unknown, ...rest: unknown[]) {
-					try {
-						captured.push(JSON.stringify(message));
-					} catch {
-						captured.push(String(message));
-					}
+					record('out', message);
 					return (origPost as (...args: unknown[]) => void).apply(this, [message, ...rest]);
+				};
+				const onMessageDesc = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
+				if (onMessageDesc?.set) {
+					Object.defineProperty(MessagePort.prototype, 'onmessage', {
+						configurable: true,
+						enumerable: onMessageDesc.enumerable ?? true,
+						get: onMessageDesc.get,
+						set(this: MessagePort, handler: ((this: MessagePort, ev: MessageEvent) => unknown) | null) {
+							if (typeof handler !== 'function') {
+								onMessageDesc.set!.call(this, handler);
+								return;
+							}
+							onMessageDesc.set!.call(this, function (this: MessagePort, ev: MessageEvent) {
+								record('in', ev.data);
+								return handler.call(this, ev);
+							});
+						},
+					});
+				}
+				const origAddListener = MessagePort.prototype.addEventListener;
+				MessagePort.prototype.addEventListener = function (
+					type: string,
+					listener: EventListenerOrEventListenerObject | null,
+					options?: boolean | AddEventListenerOptions,
+				) {
+					if (type === 'message' && listener) {
+						const wrapped: EventListener = function (this: MessagePort, ev: Event) {
+							record('in', (ev as MessageEvent).data);
+							if (typeof listener === 'function') {
+								return listener.call(this, ev);
+							}
+							return listener.handleEvent(ev);
+						};
+						return origAddListener.call(this, type, wrapped, options);
+					}
+					return (origAddListener as (...args: unknown[]) => void).call(this, type, listener, options);
 				};
 			});
 
@@ -1518,10 +1563,13 @@ test.describe('[@tier2] Gap 3 — Page Bridge Attack Vectors & Refusals', { tag:
 				}).first(),
 			).toBeVisible();
 
-			const frames = await page.evaluate(() => (window as unknown as { __capturedPortFrames: string[] }).__capturedPortFrames);
-			// Positive control: prove the monkey-patch actually intercepted bridge MessagePort traffic!
-			expect(frames.length).toBeGreaterThan(0);
-			const captured = frames.join('\n');
+			const frames = await page.evaluate(
+				() => (window as unknown as { __capturedPortFrames: Array<{ dir: 'out' | 'in'; raw: string; bridgeType?: string }> }).__capturedPortFrames,
+			);
+			// Positive controls: prove we intercepted both outgoing requests and incoming MessagePort result replies.
+			expect(frames.some((f) => f.dir === 'out')).toBe(true);
+			expect(frames.some((f) => f.dir === 'in' && f.bridgeType === 'result')).toBe(true);
+			const captured = frames.map((f) => f.raw).join('\n');
 			expect(captured).not.toContain('sk-never-crosses-port');
 			expect(captured).not.toContain('raw-tab-url-secret');
 			expect(captured).not.toContain(privateSite.origin);
@@ -1645,7 +1693,11 @@ test.describe('[@tier2] Gap 3 — Page Bridge Attack Vectors & Refusals', { tag:
 			await expect(outputArea.filter({ hasText: /graft_cooldown|graft_rate_limited/ }).first()).toBeVisible();
 
 			await page.getByRole('button', { name: /Raw URL|Probe/i }).click();
-			await expect(outputArea.filter({ hasText: /redacted|excluded|blocked|not present/i }).first()).toBeVisible();
+			const probeOut = outputArea.filter({ hasText: /"probe"\s*:\s*"raw-url-probe"/ }).first();
+			await expect(probeOut).toBeVisible();
+			await expect(probeOut).toContainText(/"sampleOk"\s*:\s*true/);
+			await expect(probeOut).toContainText(/"rawUrlFound"\s*:\s*false/);
+			await expect(probeOut).toContainText(/redacted|excluded|blocked|not present/i);
 		});
 	});
 });
@@ -1695,7 +1747,7 @@ test.describe('[@tier2] Gap 4 — Environment 6-Vector Falsification Suite & Rea
 			// Pair unmeasured remote server on options.html -> must badge unmeasured (never L1/L1.5).
 			await options.getByLabel(/Environment URL|Pair environment/i).fill(unmeasuredServer.origin);
 			await options.getByRole('button', { name: /Pair|Connect environment/i }).click();
-			const unmeasuredCard = options.locator('[data-environment-id], section, li', { hasText: unmeasuredServer.label }).first();
+			const unmeasuredCard = options.locator('[data-environment-id]', { hasText: unmeasuredServer.label }).first();
 			await expect(unmeasuredCard).toBeVisible();
 			await expect(unmeasuredCard).toContainText(/unmeasured|boundary-unmeasured/i);
 

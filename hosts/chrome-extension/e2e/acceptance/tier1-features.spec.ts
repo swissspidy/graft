@@ -1057,7 +1057,7 @@ test.describe('[@tier1] Gap 4 — Typed Environments & navigator.environments (F
 			const options = await openOptions(ext.context, ext.extensionId);
 			const envSection = options.locator('#environments, section', { hasText: /Environments/i }).first();
 			await expect(envSection).toBeVisible();
-			const fenceCard = envSection.locator('[data-placement="fence"], li, article', { hasText: /fence/i }).first();
+			const fenceCard = envSection.locator('[data-environment-id][data-placement="fence"]', { hasText: /fence/i }).first();
 			await expect(fenceCard).toBeVisible();
 			await expect(fenceCard).toContainText(/\bL1\.5\b/);
 			await expect(fenceCard).toContainText(/sandbox-probe\/1|probed|measured/i);
@@ -1075,7 +1075,7 @@ test.describe('[@tier1] Gap 4 — Typed Environments & navigator.environments (F
 			await pairInput.fill(envServer.origin);
 			await options.getByRole('button', { name: /Pair|Connect environment/i }).click();
 
-			const card = options.locator('[data-environment-id], section, li', { hasText: envServer.label }).first();
+			const card = options.locator('[data-environment-id]', { hasText: envServer.label }).first();
 			await expect(card).toBeVisible();
 			const fpDigest = envServer.fingerprint().replace(/^sha256:/, '');
 			await expect(card).toContainText(fpDigest.slice(0, 12));
@@ -1093,7 +1093,7 @@ test.describe('[@tier1] Gap 4 — Typed Environments & navigator.environments (F
 			await pairInput.fill(nativeServer.origin);
 			await options.getByRole('button', { name: /Pair|Connect environment/i }).click();
 
-			const card = options.locator('[data-environment-id], section, li', { hasText: nativeServer.label }).first();
+			const card = options.locator('[data-environment-id]', { hasText: nativeServer.label }).first();
 			await expect(card).toBeVisible();
 			await expect(card).toContainText(/not-earned/i);
 			await expect(card).toContainText(/unsandboxed|client-native|warning|Tier X/i);

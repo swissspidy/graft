@@ -103,15 +103,7 @@ describe('[@tier3] Core Cross-Contract Combinations', () => {
 
 		const aiGuards = surface.capabilities['ai.classify']!.guards!;
 		const { sandbox, calls } = createMockSandbox({
-			'ai.classify': () => {
-				const refusedCode = guardRefusalCode(() =>
-					tracker.checkGuards('verifier::ai.classify', { cooldownMs: aiGuards.cooldownMs }, { now: clock.now(), userActivated: true }),
-				);
-				if (refusedCode !== undefined) {
-					throw new core.SandboxCallError(refusedCode, 'Cooldown active');
-				}
-				return { label: 'urgent', reason: 'mentions release deadline' };
-			},
+			'ai.classify': () => ({ label: 'urgent', reason: 'mentions release deadline' }),
 		});
 
 		const verification = await core.verifyBuild({
@@ -123,10 +115,14 @@ describe('[@tier3] Core Cross-Contract Combinations', () => {
 			createCan: core.createCan,
 		});
 		expect(verification.passed, JSON.stringify(verification.results)).toBe(true);
-		// Step 1 of check 1 made 0 calls; check 2 made 1 succeeded call and 1 cooldown-refused attempt.
-		expect(calls.length).toBeGreaterThanOrEqual(1);
+		// Step 1 of check 1 is refused before dispatch; check 2 dispatches once and the verifier itself refuses the second call with graft_cooldown.
+		expect(calls.length).toBe(1);
 
-		// Advancing past cooldownMs lets the next activated call pass cleanly.
+		// Deterministic clock tracker records an activated call, refuses inside cooldownMs, and recovers once cooldownMs elapses.
+		assertGuardAllowed(tracker.checkGuards('verifier::ai.classify', aiGuards, { now: clock.now(), userActivated: true }));
+		expect(guardRefusalCode(() => tracker.checkGuards('verifier::ai.classify', aiGuards, { now: clock.now(), userActivated: true }))).toBe(
+			'graft_cooldown',
+		);
 		clock.advance(aiGuards.cooldownMs!);
 		assertGuardAllowed(tracker.checkGuards('verifier::ai.classify', aiGuards, { now: clock.now(), userActivated: true }));
 	});

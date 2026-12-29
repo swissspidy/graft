@@ -562,8 +562,8 @@ describe('[@tier2] Core Boundary & Security Acceptance', () => {
 
 				const schemaOk = validate(build);
 				const buildValidation = await core.validateBuild(build, surface, { format, spec: { spec, hash: build.spec.hash } });
-				expect(schemaOk && buildValidation.ok, `Expected rejection for operator ${JSON.stringify(badExpr)}`).toBe(false);
-				expect(buildValidation.ok).toBe(false);
+				expect(schemaOk, `Expected schema rejection for operator ${JSON.stringify(badExpr)}`).toBe(false);
+				expect(buildValidation.ok, `Expected build validation rejection for operator ${JSON.stringify(badExpr)}`).toBe(false);
 			}
 		});
 
@@ -837,7 +837,8 @@ describe('[@tier2] Core Boundary & Security Acceptance', () => {
 				format,
 				spec: { spec, hash: validBuild.spec.hash },
 			});
-			expect(validate(missingMethods) && missingValidation.ok).toBe(false);
+			expect(validate(missingMethods), 'Expected schema rejection for missing methods').toBe(false);
+			expect(missingValidation.ok, 'Expected build validation rejection for missing methods').toBe(false);
 		});
 	});
 
