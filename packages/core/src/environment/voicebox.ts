@@ -64,17 +64,20 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 	if (!isPlainRecord(value)) {
 		return fail('invalid-transport-bundle', '/', 'Transport bundle must be an object.');
 	}
-	if (value.schema !== VOICEBOX_SCHEMA) {
+	const schema = value.schema;
+	if (schema !== VOICEBOX_SCHEMA) {
 		return fail('invalid-transport-bundle', '/schema', `Transport bundle schema must be "${VOICEBOX_SCHEMA}".`);
 	}
-	if (!Array.isArray(value.files)) {
+	const rawFiles = value.files;
+	if (!Array.isArray(rawFiles)) {
 		return fail('invalid-transport-bundle', '/files', 'Transport bundle "files" must be an array.');
 	}
-	if (value.files.length > MAX_VOICEBOX_FILES) {
+	const fileCount = rawFiles.length;
+	if (fileCount > MAX_VOICEBOX_FILES) {
 		return fail(
 			'too-many-files',
 			'/files',
-			`Transport bundle contains ${value.files.length} files, exceeding the maximum of ${MAX_VOICEBOX_FILES}.`,
+			`Transport bundle contains ${fileCount} files, exceeding the maximum of ${MAX_VOICEBOX_FILES}.`,
 		);
 	}
 
@@ -83,34 +86,61 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 		throw new Error('Web Crypto API (crypto.subtle) is unavailable in this runtime.');
 	}
 
+	// Snapshot the array and every primitive field synchronously once before the first `await`
+	// so getters or concurrent caller mutations (e.g. changing `content` or pushing files) cannot
+	// alter validated fields, file count, or the returned bundle.
+	type SnapshotEntry =
+		| { valid: true; path: string; bytes: number; content: string; sha256: string }
+		| { valid: false; failure: VoiceboxValidation };
+	const snapshot: SnapshotEntry[] = new Array(fileCount);
+	for (let i = 0; i < fileCount; i += 1) {
+		const entry = rawFiles[i];
+		const entryPath = `/files/${i}`;
+		if (!isPlainRecord(entry)) {
+			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', entryPath, 'Each transport file entry must be an object.') };
+			continue;
+		}
+		const filePath = entry.path;
+		if (typeof filePath !== 'string') {
+			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/path`, 'Transport file "path" must be a string.') };
+			continue;
+		}
+		const fileBytes = entry.bytes;
+		if (typeof fileBytes !== 'number' || !Number.isSafeInteger(fileBytes) || fileBytes < 0) {
+			snapshot[i] = {
+				valid: false,
+				failure: fail(
+					'invalid-transport-bundle',
+					`${entryPath}/bytes`,
+					'Transport file "bytes" must be a non-negative safe integer.',
+				),
+			};
+			continue;
+		}
+		const fileContent = entry.content;
+		if (typeof fileContent !== 'string') {
+			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/content`, 'Transport file "content" must be a string.') };
+			continue;
+		}
+		const fileSha256 = entry.sha256;
+		if (typeof fileSha256 !== 'string') {
+			snapshot[i] = { valid: false, failure: fail('invalid-transport-bundle', `${entryPath}/sha256`, 'Transport file "sha256" must be a string.') };
+			continue;
+		}
+		snapshot[i] = { valid: true, path: filePath, bytes: fileBytes, content: fileContent, sha256: fileSha256 };
+	}
+
 	const seenPaths = new Set<string>();
 	const validatedFiles: VoiceboxFileEntry[] = [];
 	let totalBytes = 0;
 
-	for (let i = 0; i < value.files.length; i += 1) {
-		const entry = value.files[i];
+	for (let i = 0; i < snapshot.length; i += 1) {
+		const item = snapshot[i]!;
+		if (!item.valid) {
+			return item.failure;
+		}
 		const entryPath = `/files/${i}`;
-		if (!isPlainRecord(entry)) {
-			return fail('invalid-transport-bundle', entryPath, 'Each transport file entry must be an object.');
-		}
-		if (typeof entry.path !== 'string') {
-			return fail('invalid-transport-bundle', `${entryPath}/path`, 'Transport file "path" must be a string.');
-		}
-		if (typeof entry.bytes !== 'number' || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) {
-			return fail(
-				'invalid-transport-bundle',
-				`${entryPath}/bytes`,
-				'Transport file "bytes" must be a non-negative safe integer.',
-			);
-		}
-		if (typeof entry.content !== 'string') {
-			return fail('invalid-transport-bundle', `${entryPath}/content`, 'Transport file "content" must be a string.');
-		}
-		if (typeof entry.sha256 !== 'string') {
-			return fail('invalid-transport-bundle', `${entryPath}/sha256`, 'Transport file "sha256" must be a string.');
-		}
-
-		const filePath = entry.path;
+		const { path: filePath, bytes: fileBytes, content: fileContent, sha256: fileSha256 } = item;
 		if (
 			filePath.length === 0 ||
 			CONTROL_CHAR_RE.test(filePath) ||
@@ -155,7 +185,7 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 		seenPaths.add(filePath);
 
 		// UTF-8 byte length is always >= UTF-16 code unit length; reject obviously huge strings before encoding.
-		if (totalBytes + entry.content.length > MAX_VOICEBOX_TOTAL_BYTES) {
+		if (totalBytes + fileContent.length > MAX_VOICEBOX_TOTAL_BYTES) {
 			return fail(
 				'bundle-too-large',
 				`${entryPath}/content`,
@@ -163,7 +193,7 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 			);
 		}
 
-		const encoded = toArrayBufferBytes(encoder.encode(entry.content));
+		const encoded = toArrayBufferBytes(encoder.encode(fileContent));
 		totalBytes += encoded.byteLength;
 		if (totalBytes > MAX_VOICEBOX_TOTAL_BYTES) {
 			return fail(
@@ -173,7 +203,7 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 			);
 		}
 
-		if (!SHA256_HEX_RE.test(entry.sha256)) {
+		if (!SHA256_HEX_RE.test(fileSha256)) {
 			return fail(
 				'sha256-mismatch',
 				`${entryPath}/sha256`,
@@ -182,7 +212,7 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 		}
 
 		const actualSha256 = bytesToHex(new Uint8Array(await subtle.digest('SHA-256', encoded)));
-		if (actualSha256 !== entry.sha256.toLowerCase()) {
+		if (actualSha256 !== fileSha256.toLowerCase()) {
 			return fail(
 				'sha256-mismatch',
 				`${entryPath}/sha256`,
@@ -190,19 +220,19 @@ export async function validateVoiceboxBundle(value: unknown): Promise<VoiceboxVa
 			);
 		}
 
-		if (entry.bytes !== encoded.byteLength) {
+		if (fileBytes !== encoded.byteLength) {
 			return fail(
 				'byte-length-mismatch',
 				`${entryPath}/bytes`,
-				`Transport file "${filePath}" declares ${entry.bytes} bytes, but content is ${encoded.byteLength} UTF-8 bytes.`,
+				`Transport file "${filePath}" declares ${fileBytes} bytes, but content is ${encoded.byteLength} UTF-8 bytes.`,
 			);
 		}
 
 		validatedFiles.push({
 			path: filePath,
-			bytes: entry.bytes,
-			sha256: entry.sha256,
-			content: entry.content,
+			bytes: fileBytes,
+			sha256: fileSha256,
+			content: fileContent,
 		});
 	}
 

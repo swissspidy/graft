@@ -25,7 +25,8 @@ export type ContentMessage =
 	| { type: 'env-list' }
 	| { type: 'env-get'; envId: string; namespace: string }
 	| { type: 'env-request'; options?: EnvRequestOptions; userActivated: boolean }
-	| { type: 'env-call'; sessionId: string; envId: string; namespace: string; method: string; input?: unknown; userActivated: boolean };
+	| { type: 'env-call'; sessionId: string; envId: string; namespace: string; method: string; input?: unknown; userActivated: boolean }
+	| { type: 'env-close'; sessionId: string };
 
 export type { EnvDescriptor, EnvHandleMetadata, EnvRequestOptions, ListedEnvironment };
 

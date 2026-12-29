@@ -2174,7 +2174,20 @@ function setupEnvironments(): void {
 			message.textContent = '';
 			delete message.dataset.code;
 		}
+		let parsedOrigin: string | undefined;
 		try {
+			parsedOrigin = new URL(url).origin;
+		} catch {
+			// Let background validation report the invalid URL.
+		}
+		// Request optional host permission synchronously before the first await to preserve user activation.
+		const permReq = parsedOrigin ? requestHostPermissionInGesture(parsedOrigin) : Promise.resolve(false);
+		try {
+			try {
+				await permReq;
+			} catch {
+				// Proceed even if denied; CORS-enabled endpoints do not require host permission.
+			}
 			await send({ type: 'pair-environment', url });
 			input.value = '';
 			await draw();

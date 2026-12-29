@@ -85,6 +85,7 @@
 	const READY_TIMEOUT_MS = 4_000;
 	const READY_PING_INTERVAL_MS = 50;
 	const HANDSHAKE_TIMEOUT_MS = 10_000;
+	const ENV_ENDPOINT_HANDSHAKE_TIMEOUT_MS = 35_000;
 	const CALL_TIMEOUT_MS = 35_000;
 	const ENV_CALL_TIMEOUT_MS = 65_000;
 
@@ -593,7 +594,11 @@
 		});
 	}
 
-	function openEnvHandle(handshakePayload: Record<string, unknown>, labelForError: string): Promise<EnvHandle> {
+	function openEnvHandle(
+		handshakePayload: Record<string, unknown>,
+		labelForError: string,
+		handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+	): Promise<EnvHandle> {
 		return promiseThen(ensureReady(), (ready) => {
 			if (!ready) {
 				return nativePromiseReject(
@@ -632,7 +637,7 @@
 						// Ignore close errors.
 					}
 					reject(toBridgeError('TimeoutError', 'graft_timeout', `Connecting to environment ${labelForError} timed out.`));
-				}, HANDSHAKE_TIMEOUT_MS);
+				}, handshakeTimeoutMs);
 
 				port.onmessage = (ev: MessageEvent) => {
 					const msg = ev.data as {
@@ -825,7 +830,17 @@
 				);
 			}
 		}
-		return openEnvHandle({ __graftEnv: 'request', options: options === undefined ? {} : options }, 'request');
+		const hasEndpoint =
+			options !== undefined &&
+			options !== null &&
+			typeof options === 'object' &&
+			nativeHasOwn.call(options, 'endpoint') &&
+			(options as { endpoint?: unknown }).endpoint !== undefined;
+		return openEnvHandle(
+			{ __graftEnv: 'request', options: options === undefined ? {} : options },
+			'request',
+			hasEndpoint ? ENV_ENDPOINT_HANDSHAKE_TIMEOUT_MS : HANDSHAKE_TIMEOUT_MS,
+		);
 	}
 
 	if (!nativeHasOwn.call(navigator, 'environments')) {

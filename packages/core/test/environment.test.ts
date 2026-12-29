@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	BOUNDARY_SCHEMA,
 	buildChallengePayload,
@@ -510,5 +510,69 @@ describe('voicebox-transport/1 bundle validation', () => {
 				files: [{ path: 'a.txt', bytes: 0, sha256: 123, content: '' }],
 			}),
 		).toMatchObject({ ok: false, code: 'invalid-transport-bundle' });
+	});
+
+	it('snapshots files and primitive fields before the first await against mutation, push, and getters', async () => {
+		const original = await makeFile('a.txt', 'a');
+		const mutableEntry = { ...original };
+		const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+		let mutated = false;
+		const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation(async (algo, data) => {
+			if (!mutated) {
+				mutated = true;
+				mutableEntry.content = 'changed-after-encode';
+				mutableEntry.bytes = 999;
+				mutableEntry.path = '.evil';
+				mutableEntry.sha256 = '0'.repeat(64);
+			}
+			return origDigest(algo, data);
+		});
+		try {
+			const res = await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: [mutableEntry] });
+			expect(res.ok).toBe(true);
+			expect(res.totalBytes).toBe(1);
+			expect(res.bundle?.files).toEqual([original]);
+		} finally {
+			digestSpy.mockRestore();
+		}
+
+		// Pushing a 101st file during async digest does not expand the validated bundle.
+		const hundred = await Promise.all(Array.from({ length: MAX_VOICEBOX_FILES }, (_, i) => makeFile(`f${i}.txt`, 'x')));
+		const extra = await makeFile('f100.txt', 'x');
+		let pushed = false;
+		const pushSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation(async (algo, data) => {
+			if (!pushed) {
+				pushed = true;
+				hundred.push(extra);
+			}
+			return origDigest(algo, data);
+		});
+		try {
+			const res = await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: hundred });
+			expect(res.ok).toBe(true);
+			expect(res.bundle?.files).toHaveLength(MAX_VOICEBOX_FILES);
+		} finally {
+			pushSpy.mockRestore();
+		}
+
+		// Getter that flips on a second read is evaluated exactly once.
+		const good = await makeFile('once.txt', 'hello');
+		let reads = 0;
+		const getterEntry: Record<string, unknown> = {
+			path: good.path,
+			bytes: good.bytes,
+			sha256: good.sha256,
+		};
+		Object.defineProperty(getterEntry, 'content', {
+			enumerable: true,
+			get() {
+				reads += 1;
+				return reads === 1 ? 'hello' : 'tampered';
+			},
+		});
+		const getterRes = await validateVoiceboxBundle({ schema: VOICEBOX_SCHEMA, files: [getterEntry] });
+		expect(reads).toBe(1);
+		expect(getterRes.ok).toBe(true);
+		expect(getterRes.bundle?.files[0]?.content).toBe('hello');
 	});
 });

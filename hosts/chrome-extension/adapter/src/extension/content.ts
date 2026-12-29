@@ -181,6 +181,7 @@ if (g.__graftContentActive) {
 			}
 			if (payload.__graftEnv === 'close') {
 				envPorts.delete(tracked);
+				void sendRaw<null>({ type: 'env-close', sessionId: tracked.sessionId }).catch(() => {});
 				try {
 					port.close();
 				} catch {
@@ -246,6 +247,7 @@ if (g.__graftContentActive) {
 			port.postMessage({ __graftEnv: 'connected', handle: meta });
 		} catch {
 			envPorts.delete(tracked);
+			void sendRaw<null>({ type: 'env-close', sessionId: tracked.sessionId }).catch(() => {});
 		}
 	};
 

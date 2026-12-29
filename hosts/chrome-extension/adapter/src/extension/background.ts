@@ -5,6 +5,7 @@ import {
 	createGuardTracker,
 	describeChange,
 	describeCheck,
+	enforceCeilings,
 	extractRefs,
 	GuardError,
 	hashSpec,
@@ -412,7 +413,13 @@ if (hasManagedOnChanged) {
 				.then(() => syncDynamicContentScripts())
 				.catch(() => {});
 			void Promise.resolve()
-				.then(() => notifyOriginTabsMountsChanged())
+				.then(async () => {
+					const policy = await readManagedPolicy();
+					if (policy.safeMode || policy.disableSiteOffers) {
+						await notifyAllTabsBridgeAndEnvRevoked();
+					}
+					await notifyOriginTabsMountsChanged();
+				})
 				.catch(() => {});
 		}
 	});
@@ -1137,18 +1144,12 @@ async function injectBridgeIntoOriginTabs(origin: string, incognito?: boolean): 
 }
 
 async function notifyOriginTabsBridgeRevoked(origin: string, namespace?: string, incognito?: boolean): Promise<void> {
-	for (const [sessionId, session] of envSessions) {
-		if (session.origin !== origin) {
-			continue;
-		}
-		if (namespace && session.namespace !== namespace) {
-			continue;
-		}
-		if (incognito !== undefined && session.incognito !== incognito) {
-			continue;
-		}
-		envSessions.delete(sessionId);
-	}
+	await deleteEnvSessions(
+		(session) =>
+			session.origin === origin &&
+			(!namespace || session.namespace === namespace) &&
+			(incognito === undefined || session.incognito === incognito),
+	);
 	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
 		return;
 	}
@@ -1200,7 +1201,7 @@ async function notifyTabsEnvRevoked(filter?: { envId?: string; namespace?: strin
 }
 
 async function notifyAllTabsBridgeAndEnvRevoked(): Promise<void> {
-	envSessions.clear();
+	await clearAllEnvSessions();
 	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
 		return;
 	}
@@ -1388,11 +1389,18 @@ browser.runtime.onInstalled.addListener(() => {
 });
 
 async function notifyRevokedBridgeOriginPatterns(removedOrigins: string[]): Promise<void> {
-	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
-		return;
-	}
 	const patterns = new Set(removedOrigins);
 	if (patterns.size === 0) {
+		return;
+	}
+	await deleteEnvSessions((session) => {
+		try {
+			return patterns.has(originPermissionPattern(session.origin));
+		} catch {
+			return false;
+		}
+	});
+	if (typeof browser.tabs?.query !== 'function' || typeof browser.tabs?.sendMessage !== 'function') {
 		return;
 	}
 	try {
@@ -2009,6 +2017,7 @@ const CONTENT_MESSAGES = new Set([
 	'env-get',
 	'env-request',
 	'env-call',
+	'env-close',
 ]);
 const MAX_BRIDGE_OUTPUT_BYTES = 65_536;
 const ENV_METHOD_RE = /^[a-z][a-zA-Z0-9_.-]{0,63}$/;
@@ -2027,9 +2036,218 @@ interface EnvSession {
 	endpointEnv?: CallableHttpEnvironment;
 }
 
+const ENV_SESSIONS_STORAGE_KEY = 'envSessions';
+const SAME_ORIGIN_PINS_STORAGE_KEY = 'sameOriginPinnedKeys';
+
 const envSessions = new Map<string, EnvSession>();
+const envSessionControllers = new Map<string, AbortController>();
 const sameOriginPinnedKeys = new Map<string, string>();
 const envGuardTracker = createGuardTracker();
+
+let envStateHydrated: Promise<void> | undefined;
+let envStateHydrating = false;
+let envStateGeneration = 0;
+let pendingEnvRevokePredicates: Array<(session: EnvSession) => boolean> = [];
+
+function getOrCreateEnvSessionController(sessionId: string): AbortController {
+	let controller = envSessionControllers.get(sessionId);
+	if (!controller) {
+		controller = new AbortController();
+		envSessionControllers.set(sessionId, controller);
+	}
+	return controller;
+}
+
+function abortEnvSession(sessionId: string): void {
+	const controller = envSessionControllers.get(sessionId);
+	if (controller) {
+		envSessionControllers.delete(sessionId);
+		if (!controller.signal.aborted) {
+			controller.abort(new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError'));
+		}
+	}
+}
+
+function isValidPersistedEnvSession(value: unknown, expectedId: string): value is EnvSession {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) {
+		return false;
+	}
+	const s = value as Record<string, unknown>;
+	if (
+		s.sessionId !== expectedId ||
+		typeof s.id !== 'string' ||
+		s.id.length === 0 ||
+		typeof s.kind !== 'string' ||
+		typeof s.label !== 'string' ||
+		typeof s.origin !== 'string' ||
+		!isTrustworthyOrigin(s.origin) ||
+		typeof s.incognito !== 'boolean' ||
+		typeof s.namespace !== 'string' ||
+		!BRIDGE_NAMESPACE_RE.test(s.namespace) ||
+		!s.ceilings ||
+		typeof s.ceilings !== 'object' ||
+		Array.isArray(s.ceilings) ||
+		!s.boundary ||
+		typeof s.boundary !== 'object' ||
+		Array.isArray(s.boundary)
+	) {
+		return false;
+	}
+	if (s.endpointEnv !== undefined) {
+		if (!s.endpointEnv || typeof s.endpointEnv !== 'object' || Array.isArray(s.endpointEnv)) {
+			return false;
+		}
+		const ep = s.endpointEnv as Record<string, unknown>;
+		if (
+			typeof ep.id !== 'string' ||
+			typeof ep.url !== 'string' ||
+			typeof ep.origin !== 'string' ||
+			typeof ep.surfaceHash !== 'string' ||
+			!ep.ceilings ||
+			typeof ep.ceilings !== 'object' ||
+			Array.isArray(ep.ceilings)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function ensureEnvStateHydrated(): Promise<void> {
+	if (envStateHydrated) {
+		return envStateHydrated;
+	}
+	const epoch = envStateGeneration;
+	envStateHydrating = true;
+	pendingEnvRevokePredicates = [];
+	envStateHydrated = (async () => {
+		const policy = await readManagedPolicy();
+		await withStateLock(async (tx) => {
+			const [localSafe, rawSessions, rawPins] = await Promise.all([
+				tx.readLocal<boolean>('safeMode', false),
+				tx.readSession<Record<string, unknown>>(ENV_SESSIONS_STORAGE_KEY, {}),
+				tx.readSession<Record<string, unknown>>(SAME_ORIGIN_PINS_STORAGE_KEY, {}),
+			]);
+			if (rawPins && typeof rawPins === 'object' && !Array.isArray(rawPins)) {
+				for (const [pinKey, pinVal] of Object.entries(rawPins)) {
+					if (Object.hasOwn(rawPins, pinKey) && isSafeRecordKey(pinKey) && typeof pinVal === 'string' && pinVal.length > 0 && !sameOriginPinnedKeys.has(pinKey)) {
+						sameOriginPinnedKeys.set(pinKey, pinVal);
+					}
+				}
+			}
+			if (epoch !== envStateGeneration) {
+				return;
+			}
+			if (policy.safeMode || policy.disableSiteOffers || localSafe) {
+				if (rawSessions && typeof rawSessions === 'object' && Object.keys(rawSessions).length > 0) {
+					await tx.writeSession(ENV_SESSIONS_STORAGE_KEY, {});
+				}
+				return;
+			}
+			if (!rawSessions || typeof rawSessions !== 'object' || Array.isArray(rawSessions)) {
+				return;
+			}
+			let pruned = false;
+			const kept: Record<string, EnvSession> = {};
+			for (const [id, raw] of Object.entries(rawSessions)) {
+				if (!Object.hasOwn(rawSessions, id) || !isSafeRecordKey(id) || !isValidPersistedEnvSession(raw, id)) {
+					pruned = true;
+					continue;
+				}
+				if (pendingEnvRevokePredicates.some((pred) => pred(raw))) {
+					pruned = true;
+					continue;
+				}
+				kept[id] = raw;
+				if (!envSessions.has(id)) {
+					envSessions.set(id, raw);
+				}
+			}
+			if (pruned) {
+				await tx.writeSession(ENV_SESSIONS_STORAGE_KEY, kept);
+			}
+		});
+	})()
+		.catch((error) => {
+			if (epoch === envStateGeneration) {
+				envStateHydrated = undefined;
+			}
+			throw error;
+		})
+		.finally(() => {
+			if (epoch === envStateGeneration) {
+				envStateHydrating = false;
+				pendingEnvRevokePredicates = [];
+			}
+		});
+	return envStateHydrated;
+}
+
+async function setEnvSession(session: EnvSession): Promise<void> {
+	envSessions.set(session.sessionId, session);
+	getOrCreateEnvSessionController(session.sessionId);
+	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, (current) => {
+		if (!envSessions.has(session.sessionId)) {
+			return current;
+		}
+		return { ...current, [session.sessionId]: session };
+	});
+}
+
+async function deleteEnvSessions(predicate: (session: EnvSession) => boolean): Promise<void> {
+	for (const [sessionId, session] of envSessions) {
+		if (predicate(session)) {
+			envSessions.delete(sessionId);
+			abortEnvSession(sessionId);
+		}
+	}
+	if (envStateHydrating) {
+		pendingEnvRevokePredicates.push(predicate);
+	}
+	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, (current) => {
+		if (!current || typeof current !== 'object' || Array.isArray(current)) {
+			return {};
+		}
+		let changed = false;
+		const next: Record<string, EnvSession> = {};
+		for (const [id, raw] of Object.entries(current)) {
+			if (!Object.hasOwn(current, id) || !isSafeRecordKey(id) || !isValidPersistedEnvSession(raw, id)) {
+				changed = true;
+				continue;
+			}
+			if (predicate(raw)) {
+				changed = true;
+				abortEnvSession(id);
+				continue;
+			}
+			next[id] = raw;
+		}
+		return changed ? next : current;
+	});
+}
+
+async function deleteEnvSessionById(sessionId: string): Promise<void> {
+	await deleteEnvSessions((session) => session.sessionId === sessionId);
+}
+
+async function clearAllEnvSessions(): Promise<void> {
+	envStateGeneration += 1;
+	envSessions.clear();
+	for (const controller of envSessionControllers.values()) {
+		if (!controller.signal.aborted) {
+			controller.abort(new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError'));
+		}
+	}
+	envSessionControllers.clear();
+	await updateSession<Record<string, EnvSession>>(ENV_SESSIONS_STORAGE_KEY, {}, () => ({}));
+}
+
+async function persistSameOriginPin(pinKey: string, publicKey: string): Promise<void> {
+	await updateSession<Record<string, string>>(SAME_ORIGIN_PINS_STORAGE_KEY, {}, (current) => ({
+		...current,
+		[pinKey]: publicKey,
+	}));
+}
 
 async function localEnvironments(): Promise<Record<string, StoredEnvironment>> {
 	const raw = await read<Record<string, StoredEnvironment>>('environments', {});
@@ -2540,7 +2758,8 @@ async function envGet(origin: string, incognito: boolean, rawEnvId: unknown, raw
 		...(match.fingerprint ? { fingerprint: match.fingerprint } : {}),
 		boundary: match.boundary,
 	};
-	envSessions.set(session.sessionId, session);
+	await ensureEnvStateHydrated();
+	await setEnvSession(session);
 	return toEnvHandleMetadata(session);
 }
 
@@ -2624,6 +2843,7 @@ async function envRequest(
 				'NotAllowedError',
 			);
 		}
+		await ensureEnvStateHydrated();
 		const normalized = normalizeEnvironmentUrl(resolved.href);
 		const pinKey = `${incognito ? '1' : '0'}\0${origin}\0${normalized.baseUrl}`;
 		const pinnedKey = sameOriginPinnedKeys.get(pinKey);
@@ -2636,6 +2856,7 @@ async function envRequest(
 		}
 		if (existing === undefined && paired.publicKey) {
 			sameOriginPinnedKeys.set(pinKey, paired.publicKey);
+			await persistSameOriginPin(pinKey, paired.publicKey);
 		}
 		// 5. Boundary admission.
 		if (minBoundary) {
@@ -2662,7 +2883,7 @@ async function envRequest(
 				ceilings,
 			},
 		};
-		envSessions.set(session.sessionId, session);
+		await setEnvSession(session);
 		return toEnvHandleMetadata(session);
 	}
 
@@ -2701,8 +2922,20 @@ async function envRequest(
 		...(chosen.fingerprint ? { fingerprint: chosen.fingerprint } : {}),
 		boundary: chosen.boundary,
 	};
-	envSessions.set(session.sessionId, session);
+	await ensureEnvStateHydrated();
+	await setEnvSession(session);
 	return toEnvHandleMetadata(session);
+}
+
+async function envClose(origin: string, incognito: boolean, rawSessionId: unknown): Promise<null> {
+	if (typeof rawSessionId !== 'string' || rawSessionId.length === 0 || rawSessionId.length > 128) {
+		return null;
+	}
+	await ensureEnvStateHydrated();
+	await deleteEnvSessions(
+		(session) => session.sessionId === rawSessionId && session.origin === origin && session.incognito === incognito,
+	);
+	return null;
 }
 
 async function envCall(
@@ -2716,6 +2949,7 @@ async function envCall(
 	userActivated: boolean,
 ): Promise<unknown> {
 	const isIncognito = Boolean(tabCtx.incognito);
+	await ensureEnvStateHydrated();
 	const session = typeof rawSessionId === 'string' ? envSessions.get(rawSessionId) : undefined;
 	if (
 		!session ||
@@ -2731,8 +2965,11 @@ async function envCall(
 	const { surface, entries } = await resolveApprovedBridges(origin, isIncognito);
 	const bridgeMatch = entries.find((entry) => entry.namespace === session.namespace);
 	if (!bridgeMatch) {
-		envSessions.delete(session.sessionId);
+		await deleteEnvSessionById(session.sessionId);
 		throw new BridgeError('NotAllowedError', 'graft_not_allowed', `Namespace "${session.namespace}" is no longer approved for this origin.`);
+	}
+	if (!envSessions.has(session.sessionId)) {
+		throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
 	}
 
 	if (typeof rawMethod !== 'string' || !ENV_METHOD_RE.test(rawMethod) || !isSafeRecordKey(rawMethod)) {
@@ -2745,7 +2982,11 @@ async function envCall(
 
 	const logEnvActivity = (outcome: 'ok' | 'refused' | 'failed', error?: unknown) => {
 		const code =
-			error instanceof EnvironmentError || error instanceof BridgeError ? error.code : undefined;
+			error instanceof EnvironmentError || error instanceof BridgeError || error instanceof GuardError
+				? error.code
+				: error instanceof DOMException && error.message.includes('graft_not_allowed')
+					? 'graft_not_allowed'
+					: undefined;
 		const message = error instanceof Error ? error.message.slice(0, 300) : error !== undefined ? String(error).slice(0, 300) : undefined;
 		const safeInput =
 			typeof normalizedInput === 'object' && normalizedInput !== null && !Array.isArray(normalizedInput)
@@ -2772,9 +3013,63 @@ async function envCall(
 		}).catch(() => {});
 	};
 
+	const sessionController = getOrCreateEnvSessionController(session.sessionId);
+	const callController = new AbortController();
+	const onSessionAbort = () => {
+		callController.abort(sessionController.signal.reason);
+	};
+	if (sessionController.signal.aborted) {
+		throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+	}
+	sessionController.signal.addEventListener('abort', onSessionAbort, { once: true });
+
+	const isAuthorizedBeforeDispatch = async (): Promise<boolean> => {
+		if (callController.signal.aborted || !envSessions.has(session.sessionId)) {
+			return false;
+		}
+		try {
+			const live = await resolveApprovedBridges(origin, isIncognito);
+			if (!live.entries.some((entry) => entry.namespace === session.namespace)) {
+				await deleteEnvSessionById(session.sessionId);
+				return false;
+			}
+		} catch {
+			return false;
+		}
+		if (session.endpointEnv === undefined && session.id !== 'fence' && session.id !== 'browser') {
+			const liveEnvs = await localEnvironments();
+			if (!Object.hasOwn(liveEnvs, session.id)) {
+				await deleteEnvSessionById(session.sessionId);
+				return false;
+			}
+		}
+		return envSessions.has(session.sessionId) && !callController.signal.aborted;
+	};
+
 	try {
 		let result: unknown;
 		if (session.endpointEnv) {
+			if (session.kind === 'client-native' || session.boundary.level === 'not-earned') {
+				const ep = session.endpointEnv;
+				const envs = await localEnvironments();
+				const confirmed =
+					typeof ep.publicKey === 'string' &&
+					ep.publicKey.length > 0 &&
+					Object.values(envs).some(
+						(stored) =>
+							stored.origin === ep.origin &&
+							stored.url === ep.url &&
+							stored.publicKey === ep.publicKey &&
+							stored.tierXConfirmed === true,
+					);
+				if (!confirmed) {
+					throw new EnvironmentError(
+						'tier-x-unconfirmed',
+						'This unsandboxed environment requires Tier X confirmation on the options page before running.',
+						'NotAllowedError',
+					);
+				}
+			}
 			result = await callHttpEnvironment(
 				session.endpointEnv,
 				{
@@ -2786,6 +3081,8 @@ async function envCall(
 				{
 					guardTracker: envGuardTracker,
 					concurrencyKey: `env-ep:${origin}:${session.endpointEnv.url}`,
+					signal: callController.signal,
+					beforeDispatch: isAuthorizedBeforeDispatch,
 				},
 			);
 		} else if (session.id === 'fence') {
@@ -2804,13 +3101,44 @@ async function envCall(
 				envGuardTracker.releaseConcurrency(concurrencyKey);
 			}
 		} else if (session.id === 'browser') {
-			result = await bridgeCall(origin, tabCtx, session.namespace, rawMethod, normalizedInput, userActivated);
+			const concurrencyKey = 'env:browser';
+			const refusal = envGuardTracker.acquireConcurrency(concurrencyKey, session.ceilings.maxConcurrency);
+			if (refusal) {
+				throw new EnvironmentError(
+					'graft_concurrency_limit',
+					`Browser environment exceeded its concurrency ceiling of ${session.ceilings.maxConcurrency}.`,
+					'QuotaExceededError',
+				);
+			}
+			try {
+				if (callController.signal.aborted) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+				result = await enforceCeilings(
+					() => bridgeCall(origin, tabCtx, session.namespace, rawMethod, normalizedInput, userActivated),
+					{
+						timeoutMs: session.ceilings.timeoutMs,
+						maxOutputBytes: session.ceilings.maxOutputBytes,
+						signal: callController.signal,
+					},
+				);
+				if (callController.signal.aborted) {
+					throw new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
+				}
+			} catch (error) {
+				if (error instanceof GuardError) {
+					throw new EnvironmentError(error.code, error.message, bridgeErrorNameForCode(error.code));
+				}
+				throw error;
+			} finally {
+				envGuardTracker.releaseConcurrency(concurrencyKey);
+			}
 			return result;
 		} else {
 			const envs = await localEnvironments();
 			const stored = Object.hasOwn(envs, session.id) ? envs[session.id] : undefined;
 			if (!stored) {
-				envSessions.delete(session.sessionId);
+				await deleteEnvSessionById(session.sessionId);
 				throw new BridgeError('NotAllowedError', 'graft_not_allowed', 'Environment is no longer paired.');
 			}
 			if ((stored.kind === 'client-native' || stored.boundary.level === 'not-earned') && stored.tierXConfirmed !== true) {
@@ -2831,6 +3159,8 @@ async function envCall(
 				{
 					guardTracker: envGuardTracker,
 					concurrencyKey: `env:${stored.id}`,
+					signal: callController.signal,
+					beforeDispatch: isAuthorizedBeforeDispatch,
 				},
 			);
 		}
@@ -2839,9 +3169,12 @@ async function envCall(
 	} catch (error) {
 		const isRefusal =
 			(error instanceof EnvironmentError && (error.errorName === 'NotAllowedError' || error.errorName === 'QuotaExceededError')) ||
-			(error instanceof BridgeError && (error.errorName === 'NotAllowedError' || error.errorName === 'QuotaExceededError'));
+			(error instanceof BridgeError && (error.errorName === 'NotAllowedError' || error.errorName === 'QuotaExceededError')) ||
+			(error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'QuotaExceededError'));
 		logEnvActivity(isRefusal ? 'refused' : 'failed', error);
 		throw error;
+	} finally {
+		sessionController.signal.removeEventListener('abort', onSessionAbort);
 	}
 }
 
@@ -2879,7 +3212,7 @@ async function fromContent(rawType: unknown, message: ContentMessage, url: strin
 			(message as { userActivated?: unknown }).userActivated === true,
 		);
 	}
-	if (type === 'env-list' || type === 'env-get' || type === 'env-request' || type === 'env-call') {
+	if (type === 'env-list' || type === 'env-get' || type === 'env-request' || type === 'env-call' || type === 'env-close') {
 		const origin = parseWebOrigin(url);
 		if (!origin) {
 			if (type === 'env-list') {
@@ -2900,6 +3233,9 @@ async function fromContent(rawType: unknown, message: ContentMessage, url: strin
 				(message as { options?: unknown }).options,
 				(message as { userActivated?: unknown }).userActivated === true,
 			);
+		}
+		if (type === 'env-close') {
+			return envClose(origin, senderIncognito, (message as { sessionId?: unknown }).sessionId);
 		}
 		const tabCtx: TabContext = {
 			...(typeof senderTab.id === 'number' ? { tabId: senderTab.id } : {}),
@@ -8613,7 +8949,7 @@ const optionsHandlers: OptionsHandlers = {
 		});
 		void notifyOriginTabsMountsChanged().catch(() => {});
 		if (on) {
-			void notifyAllTabsBridgeAndEnvRevoked().catch(() => {});
+			await notifyAllTabsBridgeAndEnvRevoked().catch(() => {});
 		}
 		return null;
 	},
@@ -8903,11 +9239,7 @@ const optionsHandlers: OptionsHandlers = {
 			delete next[id];
 			return next;
 		});
-		for (const [sessionId, session] of envSessions) {
-			if (session.id === id) {
-				envSessions.delete(sessionId);
-			}
-		}
+		await deleteEnvSessions((session) => session.id === id);
 		await notifyTabsEnvRevoked({ envId: id });
 		if (removedOrigin) {
 			void maybeRevokeUnusedOriginPermission(removedOrigin).catch(() => {});
@@ -8936,40 +9268,54 @@ const optionsHandlers: OptionsHandlers = {
 			await verifyEnvironmentChallenge(stored.url, stored.origin, stored.surfaceHash, stored.publicKey);
 		}
 		const boundary = await probeHttpEnvironment(stored.url);
-		const updated: StoredEnvironment = {
-			...stored,
-			boundary,
-			updatedAt: new Date().toISOString(),
-			...(stored.kind === 'client-native' || boundary.level === 'not-earned'
-				? { tierXConfirmed: stored.tierXConfirmed === true }
-				: {}),
-		};
-		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
-			...current,
-			[updated.id]: updated,
-		}));
-		return storedToListedEnvironment(updated);
+		let committed: StoredEnvironment | undefined;
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => {
+			const live = Object.hasOwn(current, id) ? current[id] : undefined;
+			if (!live) {
+				throw new EnvironmentError('environment-not-found', `Environment "${id}" is no longer paired.`, 'NotFoundError');
+			}
+			if (
+				live.url !== stored.url ||
+				live.origin !== stored.origin ||
+				live.publicKey !== stored.publicKey ||
+				live.surfaceHash !== stored.surfaceHash ||
+				live.kind !== stored.kind
+			) {
+				throw new EnvironmentError('environment-changed', `Environment "${id}" changed while probing.`, 'InvalidStateError');
+			}
+			const next: StoredEnvironment = {
+				...live,
+				boundary,
+				updatedAt: new Date().toISOString(),
+				...(live.kind === 'client-native' || boundary.level === 'not-earned'
+					? { tierXConfirmed: live.tierXConfirmed === true }
+					: {}),
+			};
+			committed = next;
+			return { ...current, [id]: next };
+		});
+		return storedToListedEnvironment(committed!);
 	},
 	'confirm-environment-tierx': async (message): Promise<ListedEnvironment> => {
 		const id = (message as { id?: unknown }).id;
 		if (typeof id !== 'string' || !isSafeRecordKey(id)) {
 			throw new EnvironmentError('environment-not-found', 'Invalid environment id.', 'DataError');
 		}
-		const envs = await localEnvironments();
-		const stored = Object.hasOwn(envs, id) ? envs[id] : undefined;
-		if (!stored) {
-			throw new EnvironmentError('environment-not-found', `Environment "${id}" is not paired.`, 'NotFoundError');
-		}
-		const updated: StoredEnvironment = {
-			...stored,
-			tierXConfirmed: true,
-			updatedAt: new Date().toISOString(),
-		};
-		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => ({
-			...current,
-			[updated.id]: updated,
-		}));
-		return storedToListedEnvironment(updated);
+		let committed: StoredEnvironment | undefined;
+		await update<Record<string, StoredEnvironment>>('environments', {}, (current) => {
+			const live = Object.hasOwn(current, id) ? current[id] : undefined;
+			if (!live) {
+				throw new EnvironmentError('environment-not-found', `Environment "${id}" is not paired.`, 'NotFoundError');
+			}
+			const next: StoredEnvironment = {
+				...live,
+				tierXConfirmed: true,
+				updatedAt: new Date().toISOString(),
+			};
+			committed = next;
+			return { ...current, [id]: next };
+		});
+		return storedToListedEnvironment(committed!);
 	},
 };
 
@@ -9086,9 +9432,16 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 				? { code: error.code, errorName: error.errorName }
 				: error instanceof EnvironmentError
 					? { code: error.code, errorName: error.errorName ?? bridgeErrorNameForCode(error.code) }
-					: error instanceof OfferError
-						? { code: error.code }
-						: {}),
+					: error instanceof GuardError
+						? { code: error.code, errorName: bridgeErrorNameForCode(error.code) }
+						: error instanceof DOMException
+							? {
+									...(error.message.includes('graft_not_allowed') ? { code: 'graft_not_allowed' } : {}),
+									errorName: error.name,
+								}
+							: error instanceof OfferError
+								? { code: error.code }
+								: {}),
 		};
 	}
 }

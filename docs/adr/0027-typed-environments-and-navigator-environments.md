@@ -133,11 +133,13 @@ enforce three runtime ceilings with hard extension maximums
    The worker self-probes via `{ op: 'probe' }` and earns `L1.5` only when all
    locked globals remain absent; the host terminates it on `timeoutMs`
    (`graft_timeout`) or UTF-8 JSON `maxOutputBytes` (`graft_output_too_large`).
-3. **`client-native`**: paired native messaging hosts (guarded by optional
-   `nativeMessaging` permission; reference length-prefixed handler in
-   `hosts/chrome-extension/adapter/src/node/native-host.ts`). Native hosts report
-   `level: 'not-earned'` and are displayed on `options.html` with an explicit
-   unsandboxed Tier X warning and `Confirm Tier X` action.
+3. **`client-native`**: currently paired and invoked over key-pinned HTTP
+   (`pairHttpEnvironment` / `callHttpEnvironment`). The `connectNativeEnvironment`
+   helper (guarded by optional `nativeMessaging` permission) and length-prefixed
+   handler in `hosts/chrome-extension/adapter/src/node/native-host.ts` are
+   reference scaffolding rather than an integrated paired transport. Native hosts
+   report `level: 'not-earned'` and are displayed on `options.html` with an
+   explicit unsandboxed Tier X warning and `Confirm Tier X` action.
 4. **`remote`**: key-pinned HTTP environments. Pairing uses `credentials: 'omit'`,
    `redirect: 'error'`, and trustworthy origins only (`https:` or loopback
    `http:`). Execution acquires a per-environment concurrency slot

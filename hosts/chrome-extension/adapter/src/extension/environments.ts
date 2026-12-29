@@ -234,13 +234,40 @@ export async function runFenceOperation(
 		return runFenceInDirectWorker(operation, ceilings);
 	}
 
-	await ensureOffscreenDocument();
+	const deadline = Date.now() + ceilings.timeoutMs;
+	let setupTimer: ReturnType<typeof setTimeout> | undefined;
+	const setupPromise = ensureOffscreenDocument();
+	try {
+		await Promise.race([
+			setupPromise,
+			new Promise<never>((_, reject) => {
+				setupTimer = setTimeout(() => {
+					setupPromise.catch(() => {});
+					reject(
+						new EnvironmentError(
+							'graft_timeout',
+							`Fence execution timed out after ${ceilings.timeoutMs}ms.`,
+							'TimeoutError',
+						),
+					);
+				}, ceilings.timeoutMs);
+			}),
+		]);
+	} finally {
+		if (setupTimer !== undefined) {
+			clearTimeout(setupTimer);
+		}
+	}
+	const remainingMs = deadline - Date.now();
+	if (remainingMs <= 0) {
+		throw new EnvironmentError('graft_timeout', `Fence execution timed out after ${ceilings.timeoutMs}ms.`, 'TimeoutError');
+	}
 	const id = nextFenceOpId++;
 	const reply = (await browser.runtime.sendMessage({
 		target: 'fence-offscreen',
 		id,
 		...operation,
-		timeoutMs: ceilings.timeoutMs,
+		timeoutMs: Math.max(1, remainingMs),
 		maxOutputBytes: ceilings.maxOutputBytes,
 	})) as FenceOffscreenReply | undefined;
 
@@ -271,6 +298,7 @@ export async function probeFenceEnvironment(forceRefresh = false): Promise<Bound
 	} catch {
 		// Fall through to unmeasured report when worker/offscreen cannot run (e.g. unit-test mocks).
 	}
+	cachedFenceProbe = undefined;
 	return unmeasuredBoundaryReport();
 }
 

@@ -41,10 +41,13 @@ import {
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'";
 const MAX_POST_BODY_BYTES = 5 * 1024 * 1024;
+/** Accommodates worst-case JSON escaping (e.g. 4 MiB of `\\u0000`) plus JSON envelope; decoded 4 MiB cap stays in `validateVoiceboxBundle`. */
+export const MAX_VOICEBOX_POST_BODY_BYTES = 25 * 1024 * 1024;
 const OVERSIZED_TOTAL_BYTES = 128 * 1024;
 const OVERSIZED_CHUNK_BYTES = 4096;
 
 const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const formatHostForOrigin = (host: string): string => (host.includes(':') && !host.startsWith('[') ? `[${host}]` : host);
 const sri384 = (bytes: Uint8Array): string => `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
 const sha256Hex = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
@@ -297,9 +300,16 @@ async function readBody(req: IncomingMessage, maxBytes = MAX_POST_BODY_BYTES): P
 	return Buffer.concat(chunks).toString('utf8');
 }
 
-function sleepDisconnectSafe(ms: number, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+function isResponseOpen(res: ServerResponse): boolean {
+	return !res.destroyed && !res.writableEnded && !(res.socket?.destroyed ?? false);
+}
+
+function sleepDisconnectSafe(ms: number, res: ServerResponse): Promise<boolean> {
+	if (!isResponseOpen(res)) {
+		return Promise.resolve(false);
+	}
 	if (ms <= 0) {
-		return Promise.resolve(!req.destroyed && !res.destroyed);
+		return Promise.resolve(true);
 	}
 	return new Promise<boolean>((resolve) => {
 		let settled = false;
@@ -309,13 +319,15 @@ function sleepDisconnectSafe(ms: number, req: IncomingMessage, res: ServerRespon
 			}
 			settled = true;
 			clearTimeout(timer);
-			req.off('close', onClose);
 			res.off('close', onClose);
 			resolve(completed);
 		};
-		const onClose = () => done(false);
-		const timer = setTimeout(() => done(true), ms);
-		req.once('close', onClose);
+		const onClose = () => {
+			if (!res.writableEnded) {
+				done(false);
+			}
+		};
+		const timer = setTimeout(() => done(isResponseOpen(res)), ms);
 		res.once('close', onClose);
 	});
 }
@@ -817,7 +829,7 @@ export async function startEnvironmentsServer(options: EnvironmentsServerOptions
 			if (profile.mode === 'slow') {
 				const requestedDelay = typeof parsed.input?.delayMs === 'number' && Number.isFinite(parsed.input.delayMs) ? parsed.input.delayMs : 5_000;
 				const delayMs = Math.max(0, Math.min(30_000, Math.floor(requestedDelay)));
-				const completed = await sleepDisconnectSafe(delayMs, req, res);
+				const completed = await sleepDisconnectSafe(delayMs, res);
 				if (!completed || res.destroyed || res.writableEnded) {
 					return;
 				}
@@ -861,7 +873,7 @@ export async function startEnvironmentsServer(options: EnvironmentsServerOptions
 			if (method === 'POST') {
 				let parsed: unknown;
 				try {
-					parsed = JSON.parse(await readBody(req, MAX_POST_BODY_BYTES));
+					parsed = JSON.parse(await readBody(req, MAX_VOICEBOX_POST_BODY_BYTES));
 				} catch {
 					sendEnvJson(res, 400, { ok: false, code: 'invalid-voicebox-bundle', error: 'Invalid JSON voicebox bundle.' });
 					return;
@@ -952,7 +964,7 @@ export async function startEnvironmentsServer(options: EnvironmentsServerOptions
 		server.listen(options.port ?? 0, host, () => resolve());
 	});
 	const { port } = server.address() as AddressInfo;
-	const origin = `http://${host}:${port}`;
+	const origin = `http://${formatHostForOrigin(host)}:${port}`;
 
 	return {
 		url: origin,
