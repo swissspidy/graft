@@ -12,7 +12,7 @@ import { extractFile, formatExtractResult } from './extract.ts';
 import { geminiModel } from './gemini.ts';
 import { emdashSiteInstall, emdashSitePull, emdashSiteVerify } from './site-emdash.ts';
 import { siteDiscover, sitePull, siteVerify, type Site } from './site.ts';
-import { formatCanaryReport, formatDiscoveryGuide, type ModelClient } from '@swissspidy/graft-core';
+import { formatCanaryReport, formatDiscoveryGuide, formatUpgradeDrift, type ModelClient } from '@swissspidy/graft-core';
 import { formatBuildDiagnostic } from './format.ts';
 import { formatVerification, verifyFiles } from './verify.ts';
 import { formatResults, loadSurface, validateFiles } from './validate.ts';
@@ -39,6 +39,7 @@ Commands:
                        and checks still match its content and the spec
     --surface <file>   A surface to check builds against (repeatable; surfaces
                        under the paths are found on their own)
+    --audit            Also audit check strength across every build and bundle
     --json             Print results as JSON
   verify <file...>     Run builds' checks in a sandbox of their host
     --surface <file>   Surface the builds target (required)
@@ -73,6 +74,7 @@ Commands:
     --to <file>        Surface of the next host version, or:
     --scenario <name>  A synthetic host change (hosts/wordpress/adapter/src/canary.ts,
                        hosts/emdash/adapter/src/node/canary.ts)
+    --diff             Capture baseline and candidate snapshots to detect unasserted upgrade drift
     --regenerate       Let a model regenerate builds nothing else can save (needs a key)
     --model <id>       Model for --regenerate (default: ${DEFAULT_MODEL})
     --out <dir>        Write upgraded builds and report.json
@@ -168,6 +170,7 @@ export async function main(argv: string[]): Promise<number> {
 			options: {
 				help: { type: 'boolean', short: 'h', default: false },
 				surface: { type: 'string', multiple: true },
+				audit: { type: 'boolean', default: false },
 				json: { type: 'boolean', default: false },
 			},
 		});
@@ -179,7 +182,7 @@ export async function main(argv: string[]): Promise<number> {
 			console.error('graft check: pass at least one file or directory.');
 			return 2;
 		}
-		const result = await checkFiles(positionals, { surfaces: values.surface ?? [] });
+		const result = await checkFiles(positionals, { surfaces: values.surface ?? [], audit: values.audit });
 		console.log(values.json ? JSON.stringify(result, null, 2) : formatCheck(result, process.cwd()));
 		return result.ok ? 0 : 1;
 	}
@@ -345,6 +348,7 @@ export async function main(argv: string[]): Promise<number> {
 				from: { type: 'string' },
 				to: { type: 'string' },
 				scenario: { type: 'string' },
+				diff: { type: 'boolean', default: false },
 				regenerate: { type: 'boolean', default: false },
 				model: { type: 'string', default: DEFAULT_MODEL },
 				out: { type: 'string' },
@@ -377,11 +381,21 @@ export async function main(argv: string[]): Promise<number> {
 			from: values.from,
 			...(values.to ? { to: values.to } : {}),
 			...(values.scenario ? { scenario: values.scenario } : {}),
+			...(values.diff ? { diff: true } : {}),
 			...(model ? { model } : {}),
 			...(values.out ? { out: values.out } : {}),
 			log: (line) => console.error(line),
 		});
-		console.log(values.json ? JSON.stringify({ ...report, entries: report.entries.map(({ build: _b, ...e }) => e) }, null, 2) : formatCanaryReport(report));
+		if (values.json) {
+			console.log(JSON.stringify({ ...report, entries: report.entries.map(({ build: _b, ...e }) => e) }, null, 2));
+		} else {
+			console.log(formatCanaryReport(report));
+			for (const entry of report.entries) {
+				if (entry.drift?.hasDrift) {
+					console.log(`\n${entry.tenant} / ${entry.spec}: ${formatUpgradeDrift(entry.drift)}`);
+				}
+			}
+		}
 		return report.counts.failed > 0 ? 1 : 0;
 	}
 	if (command === 'site') {

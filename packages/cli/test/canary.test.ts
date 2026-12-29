@@ -95,4 +95,36 @@ describe('graft canary', () => {
 			}),
 		).rejects.toThrow('Surface host mismatch: --from is "wordpress" but --to is "emdash".');
 	});
+
+	it('forwards diff: true to the host canary runner when --diff is enabled', async () => {
+		const report: CanaryReport = {
+			from: { host: 'wordpress', hostVersion: '7.1', hash: 'sha256:a' },
+			to: { host: 'wordpress', hostVersion: '7.2', hash: 'sha256:b' },
+			counts: { total: 1, unchanged: 1, reanchored: 0, regenerated: 0, failed: 0 },
+			entries: [
+				{
+					tenant: 'acme',
+					spec: 'q',
+					outcome: 'unchanged',
+					drift: {
+						hasDrift: true,
+						compared: 1,
+						checks: [{ criterion: 'lists-items', check: 0, changes: [{ kind: 'texts-changed', detail: 'Text changed' }] }],
+						summary: ['lists-items: Text changed'],
+					},
+				},
+			],
+		} as unknown as CanaryReport;
+		canaryMock.mockResolvedValueOnce(report);
+
+		const result = await canaryCommand({
+			corpus: join(root, 'fixtures/canary'),
+			from: wpSurface,
+			scenario: 'rename-slot',
+			diff: true,
+		});
+
+		expect(canaryMock).toHaveBeenCalledWith(expect.objectContaining({ diff: true }));
+		expect(result.entries[0]?.drift?.hasDrift).toBe(true);
+	});
 });

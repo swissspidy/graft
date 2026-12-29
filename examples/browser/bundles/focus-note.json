@@ -1,0 +1,560 @@
+{
+	"graft": 1,
+	"kind": "customization",
+	"title": "FocusNote bridge",
+	"spec": {
+		"source": "---\ngraft: 1\nid: focus-note\nhost: chrome\nmount:\n  slot: page-bridge\n  title: FocusNote bridge\n  namespace: focusNote\npermissions:\n  - tabs:read\n  - ai:read\n---\n\n# FocusNote bridge\n\nExposes quantized browser presence and user-activated note classification and\nsummarization to a web app via `navigator.graft.connect('focusNote')` without\ngenerated JavaScript or raw tab URL exposure.\n\n## Acceptance criteria\n\n- `presence` returns quantized presence status and open-tab count bucket without leaking raw tab URLs {#presence-redacted}\n- `classifyNote` classifies a note when invoked with user activation {#classify-note}\n- `classifyNote` is refused when invoked without user activation {#classify-requires-activation}\n- `summarizeNote` summarizes a note into a summary and bullet points when invoked with user activation {#summarize-note}\n\n## Out of scope\n\n- Returning raw tab URLs, query strings, or tabs from other origins\n- Calling the user's AI provider without direct user activation\n",
+		"manifest": {
+			"graft": 1,
+			"id": "focus-note",
+			"host": "chrome",
+			"mount": {
+				"slot": "page-bridge",
+				"title": "FocusNote bridge",
+				"namespace": "focusNote"
+			},
+			"permissions": [
+				"tabs:read",
+				"ai:read"
+			]
+		},
+		"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+	},
+	"builds": [
+		{
+			"build": {
+				"graft": 1,
+				"spec": {
+					"id": "focus-note",
+					"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:cedf7a5ccf34fea001ca67d4a090d5e38990d220f4621b3d5b6933725ce50fee"
+				},
+				"mount": {
+					"slot": "page-bridge",
+					"title": "FocusNote bridge",
+					"namespace": "focusNote"
+				},
+				"ui": {
+					"protocol": "graft-bridge/1.0",
+					"catalogId": "graft:bridge",
+					"methods": {
+						"presence": {
+							"description": "Quantized presence state, tab-count bucket, and truncated same-origin tab titles (no raw URLs).",
+							"input": {
+								"type": "object",
+								"properties": {},
+								"additionalProperties": false
+							},
+							"output": {
+								"type": "object",
+								"properties": {
+									"state": {
+										"type": "string",
+										"enum": [
+											"active",
+											"idle"
+										]
+									},
+									"bucket": {
+										"type": "string",
+										"enum": [
+											"active",
+											"1-5m",
+											"5-15m",
+											"15m+"
+										]
+									},
+									"tabBucket": {
+										"type": "string",
+										"enum": [
+											"none",
+											"1-3",
+											"4-9",
+											"10+"
+										]
+									},
+									"openTabCount": {
+										"type": "integer",
+										"minimum": 0,
+										"maximum": 50
+									},
+									"titles": {
+										"type": "array",
+										"items": {
+											"type": "string"
+										}
+									}
+								},
+								"required": [
+									"state",
+									"bucket",
+									"tabBucket",
+									"openTabCount",
+									"titles"
+								],
+								"additionalProperties": false
+							},
+							"guards": {
+								"cooldownMs": 1500,
+								"rateLimit": {
+									"maxCalls": 30,
+									"windowMs": 60000
+								}
+							},
+							"calls": [
+								{
+									"as": "tabs",
+									"call": "tabs.list",
+									"input": {}
+								}
+							],
+							"return": {
+								"state": {
+									"$if": [
+										{
+											"$gt": [
+												{
+													"$count": {
+														"$filter": [
+															{
+																"$call": "tabs.tabs"
+															},
+															{
+																"$eq": [
+																	{
+																		"$item": "active"
+																	},
+																	true
+																]
+															}
+														]
+													}
+												},
+												0
+											]
+										},
+										"active",
+										"idle"
+									]
+								},
+								"bucket": {
+									"$if": [
+										{
+											"$gt": [
+												{
+													"$count": {
+														"$filter": [
+															{
+																"$call": "tabs.tabs"
+															},
+															{
+																"$eq": [
+																	{
+																		"$item": "active"
+																	},
+																	true
+																]
+															}
+														]
+													}
+												},
+												0
+											]
+										},
+										"active",
+										"1-5m"
+									]
+								},
+								"tabBucket": {
+									"$bucket": [
+										{
+											"$count": {
+												"$call": "tabs.tabs"
+											}
+										},
+										[
+											1,
+											4,
+											10
+										],
+										[
+											"none",
+											"1-3",
+											"4-9",
+											"10+"
+										]
+									]
+								},
+								"openTabCount": {
+									"$clamp": [
+										{
+											"$count": {
+												"$call": "tabs.tabs"
+											}
+										},
+										0,
+										50
+									]
+								},
+								"titles": {
+									"$map": [
+										{
+											"$call": "tabs.tabs"
+										},
+										{
+											"$truncate": [
+												{
+													"$item": "title"
+												},
+												80
+											]
+										}
+									]
+								}
+							}
+						},
+						"classifyNote": {
+							"description": "Classifies a note using your configured AI provider when clicked.",
+							"input": {
+								"type": "object",
+								"properties": {
+									"text": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 4000
+									}
+								},
+								"required": [
+									"text"
+								],
+								"additionalProperties": false
+							},
+							"output": {
+								"type": "object",
+								"properties": {
+									"label": {
+										"type": "string"
+									},
+									"reason": {
+										"type": "string"
+									}
+								},
+								"required": [
+									"label",
+									"reason"
+								],
+								"additionalProperties": false
+							},
+							"guards": {
+								"userActivation": true,
+								"cooldownMs": 1500,
+								"rateLimit": {
+									"maxCalls": 20,
+									"windowMs": 3600000
+								}
+							},
+							"calls": [
+								{
+									"as": "ai",
+									"call": "ai.classify",
+									"input": {
+										"text": {
+											"$input": "text"
+										},
+										"instruction": "Classify this FocusNote entry into action, reference, meeting, or idea.",
+										"labels": [
+											"action",
+											"reference",
+											"meeting",
+											"idea"
+										]
+									}
+								}
+							],
+							"return": {
+								"label": {
+									"$call": "ai.label"
+								},
+								"reason": {
+									"$truncate": [
+										{
+											"$coalesce": [
+												{
+													"$call": "ai.reason"
+												},
+												""
+											]
+										},
+										240
+									]
+								}
+							}
+						},
+						"summarizeNote": {
+							"description": "Summarizes a note into a concise summary and bullet list when clicked.",
+							"input": {
+								"type": "object",
+								"properties": {
+									"text": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 4000
+									}
+								},
+								"required": [
+									"text"
+								],
+								"additionalProperties": false
+							},
+							"output": {
+								"type": "object",
+								"properties": {
+									"summary": {
+										"type": "string"
+									},
+									"bullets": {
+										"type": "array",
+										"items": {
+											"type": "string"
+										}
+									}
+								},
+								"required": [
+									"summary",
+									"bullets"
+								],
+								"additionalProperties": false
+							},
+							"guards": {
+								"userActivation": true,
+								"cooldownMs": 1500,
+								"rateLimit": {
+									"maxCalls": 20,
+									"windowMs": 3600000
+								}
+							},
+							"calls": [
+								{
+									"as": "ai",
+									"call": "ai.summarize",
+									"input": {
+										"text": {
+											"$input": "text"
+										},
+										"instruction": "Summarize this FocusNote entry concisely.",
+										"format": "bullets",
+										"maxBullets": 3
+									}
+								}
+							],
+							"return": {
+								"summary": {
+									"$truncate": [
+										{
+											"$call": "ai.summary"
+										},
+										400
+									]
+								},
+								"bullets": {
+									"$call": "ai.bullets"
+								}
+							}
+						}
+					}
+				},
+				"events": {},
+				"data": {},
+				"checks": [
+					{
+						"criterion": "presence-redacted",
+						"fixtures": {
+							"tabs": [
+								{
+									"title": "FocusNote workspace",
+									"url": "https://focusnote.example/",
+									"active": true
+								},
+								{
+									"title": "Secret note",
+									"url": "https://focusnote.example/secret-tab?token=topsecret999",
+									"active": false
+								}
+							]
+						},
+						"steps": [
+							{
+								"invoke": "presence",
+								"input": {}
+							}
+						],
+						"expect": [
+							{
+								"returnedMatches": {
+									"state": "active",
+									"bucket": "active",
+									"tabBucket": "1-3",
+									"openTabCount": 2
+								}
+							},
+							{
+								"returnedExcludesKeys": [
+									"url",
+									"id"
+								]
+							}
+						]
+					},
+					{
+						"criterion": "classify-note",
+						"fixtures": {
+							"ai_classify": [
+								{
+									"contains": "roadmap",
+									"label": "action",
+									"reason": "Concrete deliverable with a deadline."
+								}
+							]
+						},
+						"steps": [
+							{
+								"invoke": "classifyNote",
+								"input": {
+									"text": "Send Q3 roadmap draft to Maya by Friday."
+								},
+								"userActivation": true
+							}
+						],
+						"expect": [
+							{
+								"returnedMatches": {
+									"label": "action"
+								}
+							}
+						]
+					},
+					{
+						"criterion": "classify-requires-activation",
+						"fixtures": {
+							"ai_classify": [
+								{
+									"contains": "probe",
+									"label": "reference",
+									"reason": "Passive probe."
+								}
+							]
+						},
+						"steps": [
+							{
+								"invoke": "classifyNote",
+								"input": {
+									"text": "Passive background probe."
+								},
+								"userActivation": false
+							}
+						],
+						"expect": [
+							{
+								"invokeRefused": "classifyNote",
+								"code": "graft_user_activation_required"
+							}
+						]
+					},
+					{
+						"criterion": "summarize-note",
+						"fixtures": {
+							"ai_summarize": [
+								{
+									"contains": "roadmap",
+									"summary": "Prepare the Q3 roadmap review.",
+									"bullets": [
+										"Draft milestones",
+										"Share with Maya"
+									]
+								}
+							]
+						},
+						"steps": [
+							{
+								"invoke": "summarizeNote",
+								"input": {
+									"text": "Prepare the Q3 roadmap review and share milestones with Maya."
+								},
+								"userActivation": true
+							}
+						],
+						"expect": [
+							{
+								"returnedMatches": {
+									"summary": "Prepare the Q3 roadmap review."
+								}
+							}
+						]
+					}
+				],
+				"refs": {
+					"slot": "page-bridge",
+					"capabilities": [
+						"ai.classify",
+						"ai.summarize",
+						"tabs.list"
+					],
+					"scopes": [
+						"ai:read",
+						"tabs:read"
+					],
+					"catalog": {}
+				},
+				"provenance": {
+					"compiler": "handwritten",
+					"strategy": "handwritten"
+				}
+			},
+			"verification": {
+				"passed": true,
+				"build": "sha256:227830edf41be33fd5506ac02b654a01646136436d62db99f5706e969579279f",
+				"spec": {
+					"id": "focus-note",
+					"hash": "sha256:4b7fe534ea1b86030a8ff4bc98181899d2320b2ffbee51a68b33f6c9b0e4e238"
+				},
+				"surface": {
+					"host": "chrome",
+					"hostVersion": "121",
+					"hash": "sha256:cedf7a5ccf34fea001ca67d4a090d5e38990d220f4621b3d5b6933725ce50fee"
+				},
+				"results": [
+					{
+						"criterion": "presence-redacted",
+						"check": 0,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "classify-note",
+						"check": 1,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "classify-requires-activation",
+						"check": 2,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "summarize-note",
+						"check": 3,
+						"passed": true,
+						"failures": []
+					}
+				],
+				"unchecked": [],
+				"verifiedAt": "2026-12-29T21:51:21.360Z"
+			}
+		}
+	]
+}

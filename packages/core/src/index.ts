@@ -193,9 +193,10 @@ export {
 	type SnapshotInput,
 	type SnapshotTable,
 } from './verifier/snapshot.ts';
-export { expectationProblem, matchesRecord, verificationProblem, verifyBuild, type CheckResult, type Verification, type VerifyOptions } from './verifier/run.ts';
+export { expectationProblem, matchesRecord, verificationProblem, verifyBuild, type CheckResult, type InvokeRecord, type Verification, type VerifyOptions } from './verifier/run.ts';
 export { auditChecks, isVacuousCheck, type AuditChecksOptions } from './verifier/strength.ts';
 export {
+	diffInvocations,
 	diffSnapshots,
 	diffVerifications,
 	formatUpgradeDrift,

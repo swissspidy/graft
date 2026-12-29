@@ -1,5 +1,6 @@
 import { draftSpec, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
+import { isNativeEnvironmentUrl } from '../host/environments.ts';
 import { isLoopbackOrigin, type StagedCompileIntent } from '../host/offers.ts';
 import { originPermissionPattern } from '../host/site-surfaces.ts';
 import { HOST } from '../host/surface.ts';
@@ -919,6 +920,15 @@ function drawCustomizations(loaded: Listed[] | Error): void {
 			section.append(el('p', 'This extension built this and wrote its checks from the site’s spec, then ran them in its own sandbox.', 'muted'));
 		}
 		section.append(drawCriteriaList(item.criteria));
+		if (item.checkAudit && item.checkAudit.length > 0) {
+			const auditBox = el('div', undefined, 'upgrade-banner');
+			auditBox.dataset.graftCheckAudit = 'true';
+			auditBox.append(el('p', 'Check coverage warnings:', 'status'));
+			const ul = el('ul');
+			item.checkAudit.forEach((warning) => ul.append(el('li', `[${warning.code}] ${warning.message}`)));
+			auditBox.append(ul);
+			section.append(auditBox);
+		}
 
 		// ADR 0019 / surface-hash upgrade banner.
 		if (item.upgrade) {
@@ -2204,7 +2214,7 @@ function setupEnvironments(): void {
 	input.id = 'env-pair-url';
 	input.type = 'url';
 	input.required = true;
-	input.placeholder = 'https://env.example.com or http://127.0.0.1:4495';
+	input.placeholder = 'https://env.example.com, http://127.0.0.1:4495, or native://com.example.graft';
 	input.style.flex = '1 1 280px';
 	const submit = el('button', 'Pair environment');
 	submit.type = 'submit';
@@ -2227,14 +2237,23 @@ function setupEnvironments(): void {
 			message.textContent = '';
 			delete message.dataset.code;
 		}
+		const isNative = isNativeEnvironmentUrl(url);
 		let parsedOrigin: string | undefined;
-		try {
-			parsedOrigin = new URL(url).origin;
-		} catch {
-			// Let background validation report the invalid URL.
+		if (!isNative) {
+			try {
+				parsedOrigin = new URL(url).origin;
+			} catch {
+				// Let background validation report the invalid URL.
+			}
 		}
-		// Request optional host permission synchronously before the first await to preserve user activation.
-		const permReq = parsedOrigin ? requestHostPermissionInGesture(parsedOrigin) : Promise.resolve(false);
+		// Request optional permission synchronously before the first await to preserve user activation.
+		const permReq = isNative
+			? typeof browser.permissions?.request === 'function'
+				? browser.permissions.request({ permissions: ['nativeMessaging'] })
+				: Promise.resolve(false)
+			: parsedOrigin
+				? requestHostPermissionInGesture(parsedOrigin)
+				: Promise.resolve(false);
 		try {
 			try {
 				await permReq;

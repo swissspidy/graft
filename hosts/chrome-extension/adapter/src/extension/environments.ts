@@ -1,17 +1,40 @@
 import {
 	BOUNDARY_SCHEMA,
+	buildChallengePayload,
+	createGuardTracker,
+	fingerprintPublicKey,
+	hashSurface,
 	validateBoundaryReport,
+	validateSurface,
+	verifyChallengeSignature,
 	type BoundaryReport,
 	type EnvironmentCeilings,
+	type GuardTracker,
+	type Surface,
 } from '@swissspidy/graft-core';
 import {
+	awaitBeforeDispatch,
+	createSessionRevokedError,
+	createTimeoutError,
+	DEFAULT_CONTROL_TIMEOUT_MS,
 	DEFAULT_ENV_CEILINGS,
 	effectiveCeilings,
 	EnvironmentError,
+	environmentIdForUrl,
+	formatFingerprint,
+	MAX_CONTROL_RESPONSE_BYTES,
+	MAX_SURFACE_RESPONSE_BYTES,
+	normalizeFingerprintHex,
+	normalizeNativeEnvironmentUrl,
+	parseNativeHostUrl,
+	randomBase64UrlNonce,
 	toBoundarySummary,
 	unmeasuredBoundaryReport,
 	utf8JsonByteLength,
+	type CallableHttpEnvironment,
+	type ChallengeVerificationResult,
 	type EnvDescriptor,
+	type HttpEnvironmentCallRequest,
 	type ListedEnvironment,
 	type StoredEnvironment,
 } from '../host/environments.ts';
@@ -391,6 +414,456 @@ export async function connectNativeEnvironment(hostName: string): Promise<chrome
 		throw new EnvironmentError('environment-unreachable', 'Native messaging is unavailable in this browser context.', 'NotSupportedError');
 	}
 	return browser.runtime.connectNative(hostName);
+}
+
+let nextNativeOpId = 1;
+const defaultNativeConcurrencyTracker = createGuardTracker();
+
+interface NativeRequestOptions {
+	timeoutMs: number;
+	maxOutputBytes: number;
+	signal?: AbortSignal;
+}
+
+interface NativeReplyMessage {
+	id?: unknown;
+	ok?: unknown;
+	value?: unknown;
+	code?: unknown;
+	error?: unknown;
+	errorName?: unknown;
+}
+
+function nativeDisconnectReason(port: chrome.runtime.Port): string | undefined {
+	const portError = (port as { error?: { message?: unknown } }).error?.message;
+	if (typeof portError === 'string' && portError.trim().length > 0) {
+		return portError.trim();
+	}
+	const runtimeError = (browser.runtime as { lastError?: { message?: unknown } }).lastError?.message;
+	if (typeof runtimeError === 'string' && runtimeError.trim().length > 0) {
+		return runtimeError.trim();
+	}
+	return undefined;
+}
+
+async function sendNativeRequest(
+	hostName: string,
+	payload: Record<string, unknown>,
+	options: NativeRequestOptions,
+): Promise<unknown> {
+	if (options.signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+	if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+		throw createTimeoutError(options.timeoutMs);
+	}
+	const deadline = Date.now() + options.timeoutMs;
+	const port = await connectNativeEnvironment(hostName);
+	if (options.signal?.aborted) {
+		try {
+			port.disconnect();
+		} catch {
+			// Ignore disconnect errors.
+		}
+		throw createSessionRevokedError();
+	}
+	const remainingMs = deadline - Date.now();
+	if (remainingMs <= 0) {
+		try {
+			port.disconnect();
+		} catch {
+			// Ignore disconnect errors.
+		}
+		throw createTimeoutError(options.timeoutMs);
+	}
+	const id = nextNativeOpId++;
+
+	return new Promise<unknown>((resolve, reject) => {
+		let settled = false;
+		const cleanup = () => {
+			clearTimeout(timer);
+			options.signal?.removeEventListener('abort', onAbort);
+			try {
+				port.onMessage.removeListener(onMessage);
+			} catch {
+				// Ignore listener cleanup errors.
+			}
+			try {
+				port.onDisconnect.removeListener(onDisconnect);
+			} catch {
+				// Ignore listener cleanup errors.
+			}
+			try {
+				port.disconnect();
+			} catch {
+				// Ignore disconnect errors.
+			}
+		};
+		const finish = (fn: () => void) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			fn();
+		};
+		const onAbort = () => {
+			finish(() => reject(createSessionRevokedError()));
+		};
+		const onDisconnect = () => {
+			const detail = nativeDisconnectReason(port);
+			finish(() =>
+				reject(
+					new EnvironmentError(
+						'environment-unreachable',
+						detail ? `Native host "${hostName}" disconnected: ${detail}` : `Native host "${hostName}" disconnected before replying.`,
+						'NetworkError',
+					),
+				),
+			);
+		};
+		const onMessage = (raw: unknown) => {
+			if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+				return;
+			}
+			const reply = raw as NativeReplyMessage;
+			if (reply.id !== undefined && reply.id !== id) {
+				return;
+			}
+			if (reply.ok === true) {
+				let bytes = 0;
+				try {
+					bytes = utf8JsonByteLength(reply.value);
+				} catch {
+					finish(() =>
+						reject(new EnvironmentError('environment-invalid-response', 'Native host output could not be serialized.', 'DataError')),
+					);
+					return;
+				}
+				if (bytes > options.maxOutputBytes) {
+					finish(() =>
+						reject(
+							new EnvironmentError(
+								'graft_output_too_large',
+								`Native host output (${bytes} bytes) exceeded the ${options.maxOutputBytes}-byte ceiling.`,
+								'QuotaExceededError',
+							),
+						),
+					);
+					return;
+				}
+				finish(() => resolve(reply.value));
+				return;
+			}
+			finish(() =>
+				reject(
+					new EnvironmentError(
+						typeof reply.code === 'string' ? reply.code : 'environment-call-failed',
+						typeof reply.error === 'string' ? reply.error : `Native host "${hostName}" returned an error.`,
+						typeof reply.errorName === 'string' ? reply.errorName : 'OperationError',
+					),
+				),
+			);
+		};
+
+		const timer = setTimeout(() => {
+			finish(() => reject(createTimeoutError(options.timeoutMs)));
+		}, remainingMs);
+
+		if (options.signal) {
+			if (options.signal.aborted) {
+				onAbort();
+				return;
+			}
+			options.signal.addEventListener('abort', onAbort, { once: true });
+		}
+
+		port.onMessage.addListener(onMessage);
+		port.onDisconnect.addListener(onDisconnect);
+
+		try {
+			port.postMessage({ id, ...payload });
+		} catch (error) {
+			finish(() =>
+				reject(
+					new EnvironmentError(
+						'graft_invalid_input',
+						error instanceof Error ? error.message : 'Native host message could not be sent.',
+						'DataError',
+					),
+				),
+			);
+		}
+	});
+}
+
+function resolveNativeHostName(rawUrlOrHost: string): string {
+	return parseNativeHostUrl(rawUrlOrHost)?.hostName ?? normalizeNativeEnvironmentUrl(`native://${rawUrlOrHost}`).hostName;
+}
+
+export async function verifyNativeEnvironmentChallenge(
+	rawUrlOrHost: string,
+	origin: string,
+	surfaceHash: string,
+	expectedPublicKey: string,
+	options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<ChallengeVerificationResult> {
+	if (options.signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+	const hostName = resolveNativeHostName(rawUrlOrHost);
+	const timeoutMs = options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
+
+	let expectedHex: string;
+	try {
+		expectedHex = await fingerprintPublicKey(expectedPublicKey);
+	} catch {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment public key is not a valid Ed25519 SPKI key.', 'NotAllowedError');
+	}
+
+	const nonce = randomBase64UrlNonce(32);
+	const payload = buildChallengePayload({ nonce, origin, surfaceHash });
+
+	let rawReply: unknown;
+	try {
+		rawReply = await sendNativeRequest(
+			hostName,
+			{ op: 'challenge', payload, nonce },
+			{
+				timeoutMs,
+				maxOutputBytes: MAX_CONTROL_RESPONSE_BYTES,
+				...(options.signal ? { signal: options.signal } : {}),
+			},
+		);
+	} catch (error) {
+		if (
+			error instanceof DOMException ||
+			(error instanceof EnvironmentError && (error.code === 'graft_timeout' || error.code === 'host_permission_missing'))
+		) {
+			throw error;
+		}
+		throw new EnvironmentError(
+			'environment-key-mismatch',
+			`Native host "${hostName}" challenge failed: ${error instanceof Error ? error.message : String(error)}`,
+			'NotAllowedError',
+		);
+	}
+
+	if (!rawReply || typeof rawReply !== 'object' || Array.isArray(rawReply)) {
+		throw new EnvironmentError('environment-key-mismatch', 'Native environment challenge reply was invalid.', 'NotAllowedError');
+	}
+	const record = rawReply as { label?: unknown; publicKey?: unknown; fingerprint?: unknown; signature?: unknown };
+	if (typeof record.publicKey === 'string' && record.publicKey !== expectedPublicKey) {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment returned a different Ed25519 public key.', 'NotAllowedError');
+	}
+	if (typeof record.fingerprint === 'string' && normalizeFingerprintHex(record.fingerprint) !== expectedHex) {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment fingerprint does not match pinned key.', 'NotAllowedError');
+	}
+	if (typeof record.signature !== 'string' || record.signature.length === 0) {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment challenge reply is missing a signature.', 'NotAllowedError');
+	}
+
+	const valid = await verifyChallengeSignature(payload, record.signature, expectedPublicKey);
+	if (!valid) {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment challenge signature verification failed.', 'NotAllowedError');
+	}
+
+	return {
+		publicKey: expectedPublicKey,
+		fingerprint: formatFingerprint(expectedHex),
+		...(typeof record.label === 'string' && record.label.trim().length > 0 ? { label: record.label.trim() } : {}),
+	};
+}
+
+export async function probeNativeEnvironment(
+	rawUrlOrHost: string,
+	options: { timeoutMs?: number } = {},
+): Promise<BoundaryReport> {
+	const hostName = resolveNativeHostName(rawUrlOrHost);
+	const timeoutMs = options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
+	try {
+		const raw = await sendNativeRequest(hostName, { op: 'probe' }, { timeoutMs, maxOutputBytes: MAX_CONTROL_RESPONSE_BYTES });
+		const validation = validateBoundaryReport(raw);
+		if (validation.ok && validation.report) {
+			return validation.report;
+		}
+	} catch {
+		// Fall through to unmeasured report when probe fails or is invalid.
+	}
+	return unmeasuredBoundaryReport();
+}
+
+export interface PairNativeEnvironmentOptions {
+	timeoutMs?: number;
+	existingId?: string;
+	expectedPublicKey?: string;
+	now?: Date;
+}
+
+export async function pairNativeEnvironment(
+	rawUrl: string,
+	options: PairNativeEnvironmentOptions = {},
+): Promise<StoredEnvironment> {
+	const normalized = normalizeNativeEnvironmentUrl(rawUrl);
+	const timeoutMs = options.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
+
+	const rawSurface = await sendNativeRequest(
+		normalized.hostName,
+		{ op: 'surface' },
+		{ timeoutMs, maxOutputBytes: MAX_SURFACE_RESPONSE_BYTES },
+	);
+
+	const surfaceValidation = await validateSurface(rawSurface);
+	if (!surfaceValidation.ok) {
+		const detail = surfaceValidation.diagnostics[0]?.message ?? 'Invalid surface schema.';
+		throw new EnvironmentError('environment-invalid-surface', `Environment surface is invalid: ${detail}`, 'DataError');
+	}
+
+	const surface = rawSurface as Surface;
+	if (!surface.environment) {
+		throw new EnvironmentError('environment-invalid-surface', 'Environment surface is missing the "environment" block.', 'DataError');
+	}
+	if (surface.environment.kind !== 'client-native') {
+		throw new EnvironmentError(
+			'environment-invalid-surface',
+			`Native messaging environment must declare kind "client-native" (got "${surface.environment.kind}").`,
+			'DataError',
+		);
+	}
+
+	const computedHash = await hashSurface(surface);
+	if (surface.hash !== computedHash) {
+		throw new EnvironmentError(
+			'environment-invalid-surface',
+			`Environment surface hash mismatch (expected ${computedHash}).`,
+			'DataError',
+		);
+	}
+
+	const declaredKey = surface.environment.publicKey;
+	if (options.expectedPublicKey !== undefined && declaredKey !== options.expectedPublicKey) {
+		throw new EnvironmentError('environment-key-mismatch', 'Environment public key does not match the pinned identity.', 'NotAllowedError');
+	}
+	const keyToVerify = options.expectedPublicKey ?? declaredKey;
+	if (typeof keyToVerify !== 'string' || keyToVerify.trim().length === 0) {
+		throw new EnvironmentError(
+			'environment-key-mismatch',
+			'Native environment surface must declare an Ed25519 publicKey.',
+			'NotAllowedError',
+		);
+	}
+
+	const verified = await verifyNativeEnvironmentChallenge(normalized.hostName, normalized.origin, surface.hash, keyToVerify, {
+		timeoutMs,
+	});
+	const boundary = await probeNativeEnvironment(normalized.baseUrl, { timeoutMs });
+	const modelLabel =
+		surface.model && typeof surface.model === 'object' && typeof (surface.model as { label?: unknown }).label === 'string'
+			? (surface.model as { label: string }).label.trim()
+			: undefined;
+	const label = (modelLabel && modelLabel.length > 0 ? modelLabel : undefined) ?? verified.label ?? normalized.hostName;
+	const ceilings = effectiveCeilings(surface.environment.ceilings);
+	const nowIso = (options.now ?? new Date()).toISOString();
+
+	return {
+		id: options.existingId ?? environmentIdForUrl(normalized.baseUrl),
+		url: normalized.baseUrl,
+		origin: normalized.origin,
+		label,
+		kind: 'client-native',
+		publicKey: verified.publicKey,
+		fingerprint: verified.fingerprint,
+		surfaceHash: surface.hash,
+		ceilings,
+		boundary,
+		tierXConfirmed: false,
+		loopback: true,
+		pairedAt: nowIso,
+		updatedAt: nowIso,
+	};
+}
+
+export async function callNativeEnvironment(
+	env: CallableHttpEnvironment,
+	request: HttpEnvironmentCallRequest,
+	options: {
+		guardTracker?: GuardTracker;
+		concurrencyKey?: string;
+		signal?: AbortSignal;
+		beforeDispatch?: () => boolean | void | Promise<boolean | void>;
+	} = {},
+): Promise<unknown> {
+	if (options.signal?.aborted) {
+		throw createSessionRevokedError();
+	}
+	const normalized = normalizeNativeEnvironmentUrl(env.url);
+	if (typeof env.publicKey !== 'string' || env.publicKey.trim().length === 0) {
+		throw new EnvironmentError(
+			'environment-key-mismatch',
+			'Native environment surface must declare an Ed25519 publicKey.',
+			'NotAllowedError',
+		);
+	}
+	const ceilings = effectiveCeilings(env.ceilings, request.ceilings);
+	const tracker = options.guardTracker ?? defaultNativeConcurrencyTracker;
+	const concurrencyKey = options.concurrencyKey ?? `env:${env.id}`;
+
+	const refusal = tracker.acquireConcurrency(concurrencyKey, ceilings.maxConcurrency);
+	if (refusal) {
+		throw new EnvironmentError(
+			'graft_concurrency_limit',
+			`Environment "${env.id}" exceeded its concurrency ceiling of ${ceilings.maxConcurrency}.`,
+			'QuotaExceededError',
+		);
+	}
+
+	try {
+		const deadline = Date.now() + ceilings.timeoutMs;
+		if (options.signal?.aborted) {
+			throw createSessionRevokedError();
+		}
+		const challengeRemaining = deadline - Date.now();
+		if (challengeRemaining <= 0) {
+			throw createTimeoutError(ceilings.timeoutMs);
+		}
+		await verifyNativeEnvironmentChallenge(normalized.hostName, env.origin, env.surfaceHash, env.publicKey, {
+			timeoutMs: Math.min(challengeRemaining, DEFAULT_CONTROL_TIMEOUT_MS),
+			...(options.signal ? { signal: options.signal } : {}),
+		});
+
+		const beforeRemaining = deadline - Date.now();
+		if (beforeRemaining <= 0) {
+			throw createTimeoutError(ceilings.timeoutMs);
+		}
+		if (options.beforeDispatch) {
+			const allowed = await awaitBeforeDispatch(options.beforeDispatch, beforeRemaining, ceilings.timeoutMs, options.signal);
+			if (allowed === false || options.signal?.aborted) {
+				throw createSessionRevokedError();
+			}
+		}
+
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			throw createTimeoutError(ceilings.timeoutMs);
+		}
+		return await sendNativeRequest(
+			normalized.hostName,
+			{
+				op: 'call',
+				capability: request.capability ?? request.method,
+				method: request.method,
+				namespace: request.namespace,
+				input: request.input === undefined ? {} : request.input,
+			},
+			{
+				timeoutMs: remaining,
+				maxOutputBytes: ceilings.maxOutputBytes,
+				...(options.signal ? { signal: options.signal } : {}),
+			},
+		);
+	} finally {
+		tracker.releaseConcurrency(concurrencyKey);
+	}
 }
 
 export function browserBoundaryReport(): BoundaryReport {

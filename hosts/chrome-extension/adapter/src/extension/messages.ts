@@ -392,6 +392,8 @@ export interface Listed {
 	/** Subset of `optionalPermissions` not yet granted by the browser. */
 	missingOptionalPermissions?: string[];
 	criteria: Array<{ text: string; checks: string[] }>;
+	/** Non-blocking check-strength audit warnings surfaced to the reviewer before approval (ADR 0025). */
+	checkAudit?: Array<{ code: string; message: string }>;
 	approved: boolean;
 	/** Why it is not served, if it is not. */
 	blocked?: string;

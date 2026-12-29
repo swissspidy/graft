@@ -24,6 +24,8 @@ export interface HostCanaryOptions {
 	to?: Surface;
 	/** A scenario name from `scenarios`. */
 	scenario?: string;
+	/** Capture incumbent and candidate snapshots to report semantic upgrade drift (ADR 0025). */
+	diff?: boolean;
 	regenerate?: CanaryOptions['regenerate'];
 	onEntry?: CanaryOptions['onEntry'];
 }
@@ -45,6 +47,7 @@ function canaryOptions(options: HostCanaryOptions) {
 		corpus: options.corpus,
 		from: options.from,
 		...(options.to ? { to: options.to } : {}),
+		...(options.diff ? { diff: true } : {}),
 		...(options.regenerate ? { regenerate: options.regenerate } : {}),
 		...(options.onEntry ? { onEntry: options.onEntry } : {}),
 	};

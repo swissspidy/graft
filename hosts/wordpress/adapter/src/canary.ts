@@ -1,5 +1,8 @@
 import {
+	canonicalJson,
+	hashSpec,
 	runCanary,
+	validateSpec,
 	verifyBuild,
 	type CanaryOptions,
 	type CanaryReport,
@@ -7,6 +10,7 @@ import {
 	type Migration,
 	type Surface,
 	type UpgradeOutcome,
+	type Verification,
 } from '@swissspidy/graft-core';
 import { createCan } from './can.ts';
 import { playgroundVersion } from './playground.ts';
@@ -89,6 +93,8 @@ export interface WordPressCanaryOptions {
 	to?: Surface;
 	/** ...or a synthetic change applied to the `from` host. */
 	scenario?: Scenario;
+	/** Capture incumbent and candidate snapshots to report semantic upgrade drift (ADR 0025). */
+	diff?: boolean;
 	regenerate?: CanaryOptions['regenerate'];
 	chooseSlot?: CanaryOptions['chooseSlot'];
 	onEntry?: CanaryOptions['onEntry'];
@@ -104,16 +110,83 @@ export async function runWordPressCanary(options: WordPressCanaryOptions): Promi
 	if (!options.to && !options.scenario) {
 		throw new Error('Pass a target surface or a scenario.');
 	}
-	const version = playgroundVersion((options.to ?? from).hostVersion);
-	const sandbox = options.sandbox ?? (await startSandbox({ wp: version }));
+	const toVersion = playgroundVersion((options.to ?? from).hostVersion);
+	const fromVersion = playgroundVersion(from.hostVersion);
+	const sandbox = options.sandbox ?? (await startSandbox({ wp: toVersion }));
+	let baselineSandbox: WordPressSandbox | undefined;
 	try {
+		const baselines = new Map<string, Verification>();
+		if (options.diff) {
+			const needsSeparateBaseline = Boolean(!options.scenario && !options.sandbox && fromVersion !== toVersion);
+			if (needsSeparateBaseline) {
+				baselineSandbox = await startSandbox({ wp: fromVersion });
+			}
+			const sourceSandbox = baselineSandbox ?? sandbox;
+			for (const item of options.corpus) {
+				const specHash = await hashSpec(item.source);
+				const key = canonicalJson({ specHash, build: item.build, grant: [...item.grant].sort() });
+				if (baselines.has(key)) {
+					continue;
+				}
+				const { spec } = validateSpec(item.source);
+				if (!spec) {
+					continue;
+				}
+				baselines.set(
+					key,
+					await verifyBuild({
+						build: item.build,
+						spec,
+						surface: from,
+						format: wordpressA2UIFormat,
+						sandbox: sourceSandbox,
+						createCan,
+						grant: item.grant,
+						captureSnapshots: true,
+					}),
+				);
+			}
+		}
 		const to = options.scenario ? await scenarioSurface(sandbox, from, options.scenario) : options.to!;
 		const report = await runCanary({
 			corpus: options.corpus,
 			from,
 			to,
 			format: wordpressA2UIFormat,
-			verify: (build, spec, grant, triggerGrant) => verifyBuild({ build, spec, surface: to, format: wordpressA2UIFormat, sandbox, createCan, grant, ...(triggerGrant ? { triggerGrant } : {}) }),
+			verify: (build, spec, grant, triggerGrant) =>
+				verifyBuild({
+					build,
+					spec,
+					surface: to,
+					format: wordpressA2UIFormat,
+					sandbox,
+					createCan,
+					grant,
+					...(triggerGrant ? { triggerGrant } : {}),
+					...(options.diff ? { captureSnapshots: true } : {}),
+				}),
+			...(options.diff
+				? {
+						baselineVerify: async (build, spec, grant) => {
+							const item = options.corpus.find((entry) => entry.build === build);
+							const specHash = item ? await hashSpec(item.source) : build.spec.hash;
+							const cached = baselines.get(canonicalJson({ specHash, build, grant: [...grant].sort() }));
+							if (cached) {
+								return cached;
+							}
+							return verifyBuild({
+								build,
+								spec,
+								surface: from,
+								format: wordpressA2UIFormat,
+								sandbox: baselineSandbox ?? sandbox,
+								createCan,
+								grant,
+								captureSnapshots: true,
+							});
+						},
+					}
+				: {}),
 			...(options.regenerate ? { regenerate: options.regenerate } : {}),
 			...(options.chooseSlot ? { chooseSlot: options.chooseSlot } : {}),
 			...(options.onEntry ? { onEntry: options.onEntry } : {}),
@@ -126,6 +199,9 @@ export async function runWordPressCanary(options: WordPressCanaryOptions): Promi
 				await sandbox.patch({});
 			}
 		} finally {
+			if (baselineSandbox) {
+				await baselineSandbox.close();
+			}
 			if (!options.sandbox) {
 				await sandbox.close();
 			}

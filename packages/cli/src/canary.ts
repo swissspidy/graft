@@ -10,6 +10,8 @@ export interface CanaryCommandOptions {
 	from: string;
 	to?: string;
 	scenario?: string;
+	/** Capture incumbent and candidate snapshots to report semantic upgrade drift (ADR 0025). */
+	diff?: boolean;
 	/** Model for the regenerate rung; without one, regeneration does not apply. */
 	model?: ModelClient;
 	/** Write the upgraded builds here, per tenant. */
@@ -40,6 +42,7 @@ export async function canaryCommand(options: CanaryCommandOptions): Promise<Cana
 		from,
 		...(to ? { to } : {}),
 		...(options.scenario ? { scenario: options.scenario } : {}),
+		...(options.diff ? { diff: true } : {}),
 		...(model
 			? {
 					regenerate: async ({ spec, specHash, previous, checks, surface }: { spec: Spec; specHash: string; previous: Build; checks: Build['checks']; surface: Surface }) => {

@@ -504,6 +504,62 @@ describe('contextual authoring (ADR 0022)', () => {
 		expect(buildBtn).toBeDefined();
 		expect(buildBtn?.disabled).toBe(true);
 	});
+
+	it('imports a legacy PHP snippet into a valid spec and displays extracted stateContracts and surface gaps', async () => {
+		const model = {
+			generate: vi.fn().mockResolvedValue({
+				output: {
+					spec: TEMPLATE,
+					stateContracts: [
+						{
+							kind: 'meta',
+							name: '_editorial_notes',
+							format: 'Plain text reviewer feedback string on draft posts.',
+						},
+					],
+					gaps: [
+						{
+							behavior: 'Send Slack notification on approval',
+							reason: 'Surface has no outbound webhook capability.',
+						},
+					],
+				},
+				model: 'stub-model',
+			}),
+		};
+		const el = render(<Authoring surface={minimalSurface} model={model} onSaved={vi.fn()} onCancel={vi.fn()} />);
+
+		const importModeBtn = el.querySelector<HTMLButtonElement>('[data-graft-extract-tab]');
+		expect(importModeBtn).not.toBeNull();
+		act(() => {
+			importModeBtn!.click();
+		});
+
+		const codeInput = el.querySelector<HTMLTextAreaElement>('#graft-legacy-code');
+		expect(codeInput).not.toBeNull();
+		act(() => {
+			const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+			setter.call(codeInput!, "<?php add_action('wp_dashboard_setup', function() { echo get_post_meta(1, '_editorial_notes', true); });");
+			codeInput!.dispatchEvent(new Event('input', { bubbles: true }));
+		});
+
+		const extractBtn = el.querySelector<HTMLButtonElement>('[data-graft-extract-submit]');
+		expect(extractBtn).not.toBeNull();
+		await act(async () => {
+			extractBtn!.click();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(model.generate).toHaveBeenCalledTimes(1);
+		expect(el.querySelector('[data-graft-spec-summary]')).not.toBeNull();
+		const report = el.querySelector('[data-graft-extract-report]');
+		expect(report).not.toBeNull();
+		expect(report?.textContent).toContain('_editorial_notes');
+		expect(report?.textContent).toContain('Send Slack notification on approval');
+		expect(report?.textContent).toContain('Surface has no outbound webhook capability.');
+	});
 });
 
 

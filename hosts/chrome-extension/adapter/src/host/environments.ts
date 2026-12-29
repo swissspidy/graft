@@ -37,12 +37,14 @@ export const DEFAULT_ENV_CEILINGS: EnvironmentCeilings = {
 	maxConcurrency: 4,
 };
 
-const MAX_SURFACE_RESPONSE_BYTES = 512 * 1024;
-const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
+export const MAX_SURFACE_RESPONSE_BYTES = 512 * 1024;
+export const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
 // Matches MAX_VOICEBOX_POST_BODY_BYTES for worst-case JSON escaping + metadata; decoded cap stays 4 MiB in validateVoiceboxBundle.
 export const MAX_VOICEBOX_RESPONSE_BYTES = 25 * 1024 * 1024;
-const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
+export const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const NATIVE_SCHEME_RE = /^native:\/\//i;
+const NATIVE_HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const SHA256_PREFIX_RE = /^sha256:/i;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -62,15 +64,15 @@ export class EnvironmentError extends Error {
 	}
 }
 
-function createSessionRevokedError(): DOMException {
+export function createSessionRevokedError(): DOMException {
 	return new DOMException('Environment session revoked (graft_not_allowed)', 'NotAllowedError');
 }
 
-function createTimeoutError(timeoutMs: number): EnvironmentError {
+export function createTimeoutError(timeoutMs: number): EnvironmentError {
 	return new EnvironmentError('graft_timeout', `Environment request timed out after ${timeoutMs}ms.`, 'TimeoutError');
 }
 
-async function awaitBeforeDispatch(
+export async function awaitBeforeDispatch(
 	beforeDispatch: () => boolean | void | Promise<boolean | void>,
 	remainingMs: number,
 	totalTimeoutMs: number,
@@ -307,6 +309,47 @@ export function normalizeEnvironmentUrl(rawUrl: string): NormalizedEnvironmentUr
 	};
 }
 
+export interface NormalizedNativeEnvironmentUrl {
+	hostName: string;
+	baseUrl: string;
+	origin: string;
+}
+
+/** Returns true when `rawUrl` uses the `native://` Native Messaging scheme. */
+export function isNativeEnvironmentUrl(rawUrl: string): boolean {
+	return typeof rawUrl === 'string' && NATIVE_SCHEME_RE.test(rawUrl.trim());
+}
+
+/** Parses a `native://<hostName>` URL, returning `undefined` if it is not a valid native host URL. */
+export function parseNativeHostUrl(rawUrl: string): NormalizedNativeEnvironmentUrl | undefined {
+	if (typeof rawUrl !== 'string') {
+		return undefined;
+	}
+	const trimmed = rawUrl.trim();
+	if (!NATIVE_SCHEME_RE.test(trimmed) || CONTROL_CHAR_RE.test(trimmed)) {
+		return undefined;
+	}
+	const hostName = trimmed.replace(NATIVE_SCHEME_RE, '');
+	if (!NATIVE_HOST_NAME_RE.test(hostName) || hostName.endsWith('.') || hostName.includes('..')) {
+		return undefined;
+	}
+	const baseUrl = `native://${hostName}`;
+	return { hostName, baseUrl, origin: baseUrl };
+}
+
+/** Validates and normalizes a `native://<hostName>` environment URL. */
+export function normalizeNativeEnvironmentUrl(rawUrl: string): NormalizedNativeEnvironmentUrl {
+	const parsed = parseNativeHostUrl(rawUrl);
+	if (!parsed) {
+		throw new EnvironmentError(
+			'environment-invalid-url',
+			'Native environment URL must use native://<host-name> with a valid native messaging host name.',
+			'DataError',
+		);
+	}
+	return parsed;
+}
+
 function assertBoundedPositiveNumber(name: string, value: unknown, max: number): number {
 	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > max) {
 		throw new EnvironmentError(
@@ -502,7 +545,7 @@ export async function fetchEnvironmentJson(url: string, options: FetchJsonOption
 	}
 }
 
-function randomBase64UrlNonce(byteLength = 32): string {
+export function randomBase64UrlNonce(byteLength = 32): string {
 	const bytes = new Uint8Array(byteLength);
 	globalThis.crypto.getRandomValues(bytes);
 	let binary = '';

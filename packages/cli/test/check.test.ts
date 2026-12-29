@@ -263,4 +263,22 @@ describe('graft build --fix-refs', () => {
 		const output = log.mock.calls.map((c) => String(c[0])).join('\n');
 		expect(output).toMatch(/bad\.md:\d+/);
 	});
+
+	it('emits advisory check-strength warnings when --audit is enabled without failing valid builds', async () => {
+		const dir = copyAgency();
+		const plain = await checkFiles([dir]);
+		expect(plain.ok).toBe(true);
+		expect(plain.files.every((f) => f.diagnostics.length === 0)).toBe(true);
+
+		const audited = await checkFiles([dir], { audit: true });
+		expect(audited.ok).toBe(true);
+		expect(codes(audited, 'builds/family-friendly.json')).toContain('check-vacuous');
+		expect(codes(audited, 'builds/upcoming-events.json')).toContain('check-audience-gap');
+		expect(codes(audited, 'managed/upcoming-events.json')).toContain('check-audience-gap');
+
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const code = await main(['check', '--audit', dir]);
+		expect(code).toBe(0);
+		expect(String(log.mock.calls[0]?.[0])).toContain('[check-vacuous]');
+	});
 });
