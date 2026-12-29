@@ -294,7 +294,7 @@ async function closeContextSafely(context: BrowserContext, userDataDir: string, 
 		// Chromium 1255 intermittently hangs on Browser.close with MV3 extensions + tracing.
 		// Terminate only the browser processes belonging to this exact temporary userDataDir.
 		const escapedDir = userDataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-		const pattern = `--user-data-dir=${escapedDir}`;
+		const pattern = `--user-data-dir=${escapedDir}([[:space:]]|$)`;
 		await new Promise<void>((resolve) => {
 			execFile('pkill', ['-TERM', '-f', '--', pattern], () => resolve());
 		});

@@ -411,4 +411,382 @@ describe('sidepanel draw rerender preservation (F4)', () => {
 
 		window.dispatchEvent(new Event('pagehide'));
 	});
+
+	it('preserves mismatched panel-act reply and schedules dirty refresh while still discarding mismatched panel-render', async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main id="panel"></main>
+			<section id="offers"></section>
+			<footer id="panel-actions"></footer>
+		`;
+
+		const v1Mount = { ...MOUNT, id: 'site:https://app.example#demo', title: 'Open pages', buildHash: 'sha256:v1' };
+		const otherMount = { ...MOUNT, id: 'site:https://app.example#other', title: 'Other', buildHash: 'sha256:other' };
+		const mountsResolvers: Array<(reply: unknown) => void> = [];
+		const renderResolvers: Array<{ id: string; resolve: (reply: unknown) => void }> = [];
+		const actResolvers: Array<(reply: unknown) => void> = [];
+		const renderCounts = new Map<string, number>();
+
+		const sendMessage = vi.fn((msg: { type?: string; id?: string }) => {
+			if (msg.type === 'panel-mounts') {
+				return new Promise((resolve) => mountsResolvers.push(resolve));
+			}
+			if (msg.type === 'panel-render' && msg.id) {
+				renderCounts.set(msg.id, (renderCounts.get(msg.id) ?? 0) + 1);
+				return new Promise((resolve) => renderResolvers.push({ id: msg.id!, resolve }));
+			}
+			if (msg.type === 'panel-act') {
+				return new Promise((resolve) => actResolvers.push(resolve));
+			}
+			if (msg.type === 'panel-offers') {
+				return Promise.resolve(EMPTY_OFFERS);
+			}
+			return Promise.resolve({ ok: true, value: null });
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				openOptionsPage: vi.fn(),
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: { onChanged: { addListener: vi.fn() } },
+			tabs: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+				onActivated: { addListener: vi.fn() },
+			},
+			windows: { onFocusChanged: { addListener: vi.fn() } },
+			bookmarks: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onChanged: { addListener: vi.fn() },
+			},
+			tabGroups: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+			},
+		});
+
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+
+		const clickListeners = new WeakMap<EventTarget, EventListener>();
+		const origAddEventListener = EventTarget.prototype.addEventListener;
+		const addListenerSpy = vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
+			this: EventTarget,
+			type: string,
+			listener: EventListenerOrEventListenerObject | null,
+			options?: boolean | AddEventListenerOptions,
+		) {
+			if (type === 'click' && typeof listener === 'function') {
+				clickListeners.set(this, listener);
+			}
+			return origAddEventListener.call(this, type, listener, options);
+		});
+
+		try {
+			await import('../src/extension/sidepanel.ts');
+			await flush();
+			mountsResolvers.shift()!({ ok: true, value: { mounts: [v1Mount, otherMount], activeOrigin: 'https://app.example' } });
+			await flush();
+
+			expect(renderResolvers.length).toBe(2);
+			for (const entry of renderResolvers.splice(0)) {
+				if (entry.id === v1Mount.id) {
+					entry.resolve({
+						ok: true,
+						value: {
+							view: [
+								{ type: 'text', variant: 'h2', text: 'Open pages v1' },
+								{ type: 'button', button: { key: 'bookmark', label: 'Bookmark' } },
+							],
+							state: {},
+							buildHash: 'sha256:v1',
+						},
+					});
+				} else {
+					entry.resolve({ ok: true, value: { view: [], state: {}, buildHash: 'sha256:other' } });
+				}
+			}
+			await flush();
+
+			const v1Host = document.querySelector(`graft-customization[data-graft="${v1Mount.id}"]`)!;
+			const btn = v1Host.shadowRoot!.querySelector('button')!;
+			const onClick = clickListeners.get(btn)!;
+			expect(onClick).toBeTypeOf('function');
+
+			// Simulate a trusted click on v1View right after v2 took over in background.ts.
+			onClick({ isTrusted: true } as MouseEvent);
+			await flush();
+			expect(actResolvers.length).toBe(1);
+
+			actResolvers.shift()!({
+				ok: true,
+				value: {
+					view: [{ type: 'text', variant: 'h2', text: 'Open pages v2' }],
+					state: { saved: true },
+					notice: { tone: 'success', text: 'Saved to bookmarks (v2)' },
+					buildHash: 'sha256:v2',
+				},
+			});
+			await flush();
+
+			// The already-executed panel-act reply and its notice must be displayed rather than swallowed.
+			expect(v1Host.shadowRoot?.textContent).toContain('Saved to bookmarks (v2)');
+			expect(v1Host.shadowRoot?.textContent).toContain('Open pages v2');
+			expect(v1Host.shadowRoot?.querySelector('.notice.success')).not.toBeNull();
+
+			// The mismatch still marks only v1Mount.id dirty and schedules a refresh.
+			await vi.advanceTimersByTimeAsync(350);
+			expect(mountsResolvers.length).toBe(1);
+			mountsResolvers.shift()!({ ok: true, value: { mounts: [v1Mount, otherMount], activeOrigin: 'https://app.example' } });
+			await flush();
+			expect(renderCounts.get(v1Mount.id)).toBe(2);
+			expect(renderCounts.get(otherMount.id)).toBe(1);
+
+			// Meanwhile a mismatched panel-render reply is still strictly discarded.
+			expect(renderResolvers.length).toBe(1);
+			renderResolvers.shift()!.resolve({
+				ok: true,
+				value: {
+					view: [{ type: 'text', variant: 'h2', text: 'Stale v2 render' }],
+					state: { poisoned: true },
+					buildHash: 'sha256:v2',
+				},
+			});
+			await flush();
+			expect(v1Host.shadowRoot?.textContent).not.toContain('Stale v2 render');
+			expect(v1Host.shadowRoot?.textContent).toContain('Saved to bookmarks (v2)');
+		} finally {
+			addListenerSpy.mockRestore();
+			window.dispatchEvent(new Event('pagehide'));
+		}
+	});
+
+	it('caps consecutive mismatch refresh retries for wrong hash and undefined buildHash and resets on storage.onChanged, rerenderAll, or match', async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main id="panel"></main>
+			<section id="offers"></section>
+			<footer id="panel-actions"></footer>
+		`;
+
+		const v1Mount = { ...MOUNT, id: 'site:https://app.example#demo', buildHash: 'sha256:v1' };
+		let onMessage: ((msg: unknown) => void) | undefined;
+		let onStorageChanged: ((changes: Record<string, unknown>, area: string) => void) | undefined;
+		let mountCalls = 0;
+		let renderCalls = 0;
+		let nextRenderHash: string | undefined = 'sha256:v2';
+
+		const sendMessage = vi.fn((msg: { type?: string }) => {
+			if (msg.type === 'panel-mounts') {
+				mountCalls += 1;
+				return Promise.resolve({ ok: true, value: { mounts: [v1Mount], activeOrigin: 'https://app.example' } });
+			}
+			if (msg.type === 'panel-render') {
+				renderCalls += 1;
+				return Promise.resolve({
+					ok: true,
+					value: {
+						view: [{ type: 'text', text: `render-${renderCalls}` }],
+						state: {},
+						...(nextRenderHash !== undefined ? { buildHash: nextRenderHash } : {}),
+					},
+				});
+			}
+			if (msg.type === 'panel-offers') {
+				return Promise.resolve(EMPTY_OFFERS);
+			}
+			return Promise.resolve({ ok: true, value: null });
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				openOptionsPage: vi.fn(),
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				onMessage: { addListener: (fn: (msg: unknown) => void) => { onMessage = fn; } },
+			},
+			storage: {
+				onChanged: { addListener: (fn: (changes: Record<string, unknown>, area: string) => void) => { onStorageChanged = fn; } },
+			},
+			tabs: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+				onActivated: { addListener: vi.fn() },
+			},
+			windows: { onFocusChanged: { addListener: vi.fn() } },
+			bookmarks: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onChanged: { addListener: vi.fn() },
+			},
+			tabGroups: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+			},
+		});
+
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+		const settle = async () => {
+			for (let i = 0; i < 8; i += 1) {
+				await vi.advanceTimersByTimeAsync(350);
+				await flush();
+			}
+		};
+
+		await import('../src/extension/sidepanel.ts');
+		await flush();
+		expect(mountCalls).toBe(1);
+		expect(renderCalls).toBe(1);
+
+		// 1. Repeated mismatched hash stops after MAX_MISMATCH_RETRIES (3 retries => 4 total renders).
+		await settle();
+		expect(mountCalls).toBe(4);
+		expect(renderCalls).toBe(4);
+
+		// 2. storage.onChanged for info.id resets the retry counter (1 + 3 = 4 more renders).
+		onStorageChanged!(
+			{ customizations: { oldValue: { [v1Mount.id]: { grant: ['tabs:read'] } }, newValue: { [v1Mount.id]: { grant: ['tabs:read', 'bookmarks:read'] } } } },
+			'local',
+		);
+		await settle();
+		expect(mountCalls).toBe(8);
+		expect(renderCalls).toBe(8);
+
+		// 3. A matching reply resets the retry counter and schedules no retry.
+		nextRenderHash = 'sha256:v1';
+		onMessage!({ type: 'panel-rescan' });
+		await flush();
+		await settle();
+		expect(mountCalls).toBe(9);
+		expect(renderCalls).toBe(9);
+
+		// 4. Repeated buildHash: undefined also stops after 3 retries (1 + 3 = 4 more renders).
+		nextRenderHash = undefined;
+		onMessage!({ type: 'panel-rescan' });
+		await flush();
+		await settle();
+		expect(mountCalls).toBe(13);
+		expect(renderCalls).toBe(13);
+
+		// 5. Non-record storage change (rerenderAll) also clears mismatchRetries.
+		nextRenderHash = 'sha256:v3';
+		onStorageChanged!({ customizations: { oldValue: null, newValue: {} } }, 'local');
+		await settle();
+		expect(mountCalls).toBe(17);
+		expect(renderCalls).toBe(17);
+
+		window.dispatchEvent(new Event('pagehide'));
+	});
+
+	it('handles BigInt values in customizationChanged without throwing and refreshes the changed view', async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main id="panel"></main>
+			<section id="offers"></section>
+			<footer id="panel-actions"></footer>
+		`;
+
+		const v1Mount = { ...MOUNT, id: 'site:https://app.example#demo', buildHash: 'sha256:v1' };
+		const otherMount = { ...MOUNT, id: 'site:https://app.example#other', title: 'Other', buildHash: 'sha256:other' };
+		let onStorageChanged: ((changes: Record<string, unknown>, area: string) => void) | undefined;
+		const renderCounts = new Map<string, number>();
+
+		const sendMessage = vi.fn((msg: { type?: string; id?: string }) => {
+			if (msg.type === 'panel-mounts') {
+				return Promise.resolve({ ok: true, value: { mounts: [v1Mount, otherMount], activeOrigin: 'https://app.example' } });
+			}
+			if (msg.type === 'panel-render' && msg.id) {
+				renderCounts.set(msg.id, (renderCounts.get(msg.id) ?? 0) + 1);
+				return Promise.resolve({
+					ok: true,
+					value: {
+						view: [],
+						state: {},
+						buildHash: msg.id === v1Mount.id ? 'sha256:v1' : 'sha256:other',
+					},
+				});
+			}
+			if (msg.type === 'panel-offers') {
+				return Promise.resolve(EMPTY_OFFERS);
+			}
+			return Promise.resolve({ ok: true, value: null });
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: {
+				sendMessage,
+				openOptionsPage: vi.fn(),
+				getURL: (p: string) => `chrome-extension://test/${p}`,
+				onMessage: { addListener: vi.fn() },
+			},
+			storage: {
+				onChanged: { addListener: (fn: (changes: Record<string, unknown>, area: string) => void) => { onStorageChanged = fn; } },
+			},
+			tabs: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+				onActivated: { addListener: vi.fn() },
+			},
+			windows: { onFocusChanged: { addListener: vi.fn() } },
+			bookmarks: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onChanged: { addListener: vi.fn() },
+			},
+			tabGroups: {
+				onCreated: { addListener: vi.fn() },
+				onRemoved: { addListener: vi.fn() },
+				onUpdated: { addListener: vi.fn() },
+			},
+		});
+
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+
+		await import('../src/extension/sidepanel.ts');
+		await flush();
+		expect(renderCounts.get(v1Mount.id)).toBe(1);
+		expect(renderCounts.get(otherMount.id)).toBe(1);
+
+		expect(() => {
+			onStorageChanged!(
+				{
+					customizations: {
+						oldValue: { [v1Mount.id]: { id: v1Mount.id, approvedAt: 1n }, [otherMount.id]: { id: otherMount.id, approvedAt: 10 } },
+						newValue: { [v1Mount.id]: { id: v1Mount.id, approvedAt: 2n }, [otherMount.id]: { id: otherMount.id, approvedAt: 10 } },
+					},
+				},
+				'local',
+			);
+		}).not.toThrow();
+
+		await vi.advanceTimersByTimeAsync(350);
+		await flush();
+		expect(renderCounts.get(v1Mount.id)).toBe(2);
+		expect(renderCounts.get(otherMount.id)).toBe(1);
+
+		window.dispatchEvent(new Event('pagehide'));
+	});
 });

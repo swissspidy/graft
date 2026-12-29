@@ -79,15 +79,32 @@ let latestTabId: number | undefined;
 
 const viewKey = (info: PanelInfo) => `${info.id}:${info.buildHash ?? ''}:${info.preview ? 'preview' : 'live'}:${info.incognito ? 'inc' : 'std'}`;
 
-function acceptReply(key: string, view: CustomizationView, info: PanelInfo, reply: RenderReply): RenderReply | undefined {
+const MAX_MISMATCH_RETRIES = 3;
+const mismatchRetries = new Map<string, number>();
+
+function clearMismatchRetries(id: string): void {
+	for (const key of [...mismatchRetries.keys()]) {
+		const view = views.get(key);
+		if (!view || view.id === id) {
+			mismatchRetries.delete(key);
+		}
+	}
+}
+
+function acceptReply(key: string, view: CustomizationView, info: PanelInfo, reply: RenderReply, kind: 'render' | 'act'): RenderReply | undefined {
 	if (views.get(key) !== view) {
 		return undefined;
 	}
 	if ((reply.buildHash ?? '') !== (info.buildHash ?? '')) {
-		markDirty(info.id);
-		scheduleRefresh(false, false);
-		return undefined;
+		const retries = (mismatchRetries.get(key) ?? 0) + 1;
+		mismatchRetries.set(key, retries);
+		if (retries <= MAX_MISMATCH_RETRIES) {
+			markDirty(info.id);
+			scheduleRefresh(false, false);
+		}
+		return kind === 'act' ? reply : undefined;
 	}
+	mismatchRetries.delete(key);
 	return reply;
 }
 
@@ -103,13 +120,13 @@ function getOrCreateView(info: PanelInfo, tabId: number | undefined): { view: Cu
 			{
 				render: async (state) => {
 					const reply = await send<RenderReply>({ type: 'panel-render', id: info.id, ...(tabId !== undefined ? { tabId } : {}), state });
-					return acceptReply(id, view!, info, reply);
+					return acceptReply(id, view!, info, reply, 'render');
 				},
 				act: async (key, state) => {
 					const ua = typeof navigator !== 'undefined' ? (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation : undefined;
 					const userActivated = ua ? ua.isActive === true : true;
 					const reply = await send<RenderReply>({ type: 'panel-act', id: info.id, key, ...(tabId !== undefined ? { tabId } : {}), state, userActivated });
-					return acceptReply(id, view!, info, reply);
+					return acceptReply(id, view!, info, reply, 'act');
 				},
 			},
 			info.origin ? `From ${info.origin}` : undefined,
@@ -608,6 +625,7 @@ async function draw(rerenderExisting = true): Promise<void> {
 	}
 	for (const key of [...views.keys()].filter((k) => !keepKeys.has(k))) {
 		views.delete(key);
+		mismatchRetries.delete(key);
 	}
 
 	if (primary.length === 0 && other.length === 0) {
@@ -728,7 +746,11 @@ function customizationChanged(prev: unknown, next: unknown): boolean {
 			previousVerification?.build,
 		]);
 	};
-	return sig(prev) !== sig(next);
+	try {
+		return sig(prev) !== sig(next);
+	} catch {
+		return true;
+	}
 }
 
 function recordEntryChanged(prev: unknown, next: unknown): boolean {
@@ -753,6 +775,7 @@ function collectDirtyIds(change: { oldValue?: unknown; newValue?: unknown }, cha
 	for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
 		if (!Object.hasOwn(prev, id) || !Object.hasOwn(next, id) || changed(prev[id], next[id])) {
 			markDirty(id);
+			clearMismatchRetries(id);
 		}
 	}
 	return true;
@@ -784,6 +807,9 @@ browser.storage.onChanged.addListener((changes, area) => {
 				rerenderAll = true;
 			}
 		}
+	}
+	if (rerenderAll) {
+		mismatchRetries.clear();
 	}
 	scheduleRefresh(true, rerenderAll);
 });
