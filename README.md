@@ -369,6 +369,7 @@ records an earlier pre-A2UI run against the tree format.
 | [0024](docs/adr/0024-site-declared-app-surfaces.md) | Site-declared app surfaces (`<link rel="graft-surface">`), Contract 3 boundary validation, optional host permissions and dynamic content scripts, zero-network `ContractSandbox`, mandatory locked areas, and SPA route remounting |
 | [0025](docs/adr/0025-check-strength-diff-oracle-and-extraction.md) | Check-strength auditing, differential snapshot comparison on upgrades, and legacy code spec extraction (`graft extract`) |
 | [0026](docs/adr/0026-page-consumable-declarative-bridge-builds.md) | Page-consumable declarative bridge builds (`graft-bridge/1.0`), pure projection/redaction/quantization expressions, verifier `invoke` checks, static `bridge-main.js` (`navigator.graft`), and `ISOLATED`-world `MessagePort` enforcement |
+| [0027](docs/adr/0027-typed-environments-and-navigator-environments.md) | Typed execution environments (`Surface.environment`), Ed25519 key-pinned identity, `sandbox-probe/1` boundary reports, `voicebox-transport/1` bilateral validation, static `fence` worker, enforced runtime ceilings, and `navigator.environments` |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) records a full code audit and
 compares Graft with [Extensible Web Apps](https://extensibleweb.app/).

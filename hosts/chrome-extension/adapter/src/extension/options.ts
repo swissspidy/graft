@@ -2233,16 +2233,16 @@ function drawEnvironments(loaded: ListedEnvironment[] | Error): void {
 		title.id = `env-title-${env.id}`;
 		const badges = el('span', undefined, 'row');
 		badges.style.margin = '0';
-		badges.append(el('span', env.kind, 'pill'), el('span', env.boundary.level, boundaryPillClass(env.boundary.level)));
-		head.append(title, badges);
-		card.append(head);
+		badges.append(el('span', env.kind, 'pill'), ' ', el('span', env.boundary.level, boundaryPillClass(env.boundary.level)));
+		head.append(title, ' ', badges);
+		card.append(head, ' ');
 
 		if (env.kind === 'fence') {
-			card.append(el('p', 'Measured via sandbox-probe/1', 'muted'));
+			card.append(el('p', 'Measured via sandbox-probe/1', 'muted'), ' ');
 		} else if (env.builtIn) {
-			card.append(el('p', 'Built-in browser extension capability gateway.', 'muted'));
+			card.append(el('p', 'Built-in browser extension capability gateway.', 'muted'), ' ');
 		} else if (env.url) {
-			card.append(el('p', env.url, 'offer-url'));
+			card.append(el('p', env.url, 'offer-url'), ' ');
 		}
 
 		if (env.fingerprint) {
