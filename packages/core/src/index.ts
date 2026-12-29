@@ -10,7 +10,22 @@ export type { Criterion, Section, Spec, SpecManifest, SpecTrigger } from './spec
 export { createBundle, type CustomizationBundle } from './bundle.ts';
 export { validateSurface, type SurfaceValidation } from './surface/validate.ts';
 export { canonicalJson, hashSurface, sha256 } from './surface/hash.ts';
-export type { Capability, CapabilityGuards, CapabilityRateLimit, JsonSchema, Migration, Scope, Slot, Surface, SurfaceTriggers, TriggerEvent } from './surface/types.ts';
+export type {
+	Capability,
+	CapabilityGuards,
+	CapabilityRateLimit,
+	EnvironmentCeilings,
+	EnvironmentIsolation,
+	EnvironmentKind,
+	JsonSchema,
+	Migration,
+	Scope,
+	Slot,
+	Surface,
+	SurfaceEnvironment,
+	SurfaceTriggers,
+	TriggerEvent,
+} from './surface/types.ts';
 export { hashSpec, normalizeSpecSource } from './spec/hash.ts';
 export type {
 	AndExpr,
@@ -135,6 +150,33 @@ export {
 	type GuardTrackerOptions,
 	type PersistedGuardEntry,
 } from './gateway/guards.ts';
+export {
+	buildChallengePayload,
+	fingerprintPublicKey,
+	signChallenge,
+	verifyChallengeSignature,
+	type ChallengePayloadInput,
+} from './environment/identity.ts';
+export {
+	BOUNDARY_SCHEMA,
+	checkBoundaryAdmission,
+	validateBoundaryReport,
+	type BoundaryAdmissionOptions,
+	type BoundaryLevel,
+	type BoundaryReport,
+	type BoundaryValidation,
+	type ProbeCheck,
+	type RequiredBoundaryLevel,
+} from './environment/boundary.ts';
+export {
+	MAX_VOICEBOX_FILES,
+	MAX_VOICEBOX_TOTAL_BYTES,
+	validateVoiceboxBundle,
+	VOICEBOX_SCHEMA,
+	type VoiceboxBundle,
+	type VoiceboxFileEntry,
+	type VoiceboxValidation,
+} from './environment/voicebox.ts';
 export { extractRefs } from './build/refs.ts';
 export { validateBuild, type BuildValidation, type ValidateBuildOptions } from './build/validate.ts';
 export { nextSpecState, specEvents, specLifecycle, type SpecEvent, type SpecState } from './lifecycle/spec.ts';

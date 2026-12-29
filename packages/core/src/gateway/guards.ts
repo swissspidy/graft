@@ -66,6 +66,8 @@ export interface GuardTracker {
 	 * mutating cooldown, rate-limit, or concurrency state when blocked.
 	 */
 	checkGuards(key: string, guards: CapabilityGuards | undefined, options?: GuardCheckOptions): GuardRefusal | undefined;
+	/** Acquires one in-flight concurrency slot for `key` if fewer than `maxConcurrency` are active. */
+	acquireConcurrency(key: string, maxConcurrency: number): GuardRefusal | undefined;
 	/** Releases one in-flight concurrency slot for `key`, floored at 0. */
 	releaseConcurrency(key: string): void;
 	/** Returns the current in-flight count for `key`. */
@@ -113,94 +115,106 @@ export function createGuardTracker(options?: GuardTrackerOptions): GuardTracker 
 	const clock = options?.now ?? (() => Date.now());
 	const states = new Map<string, KeyState>();
 
-	return {
-		checkGuards(key: string, guards: CapabilityGuards | undefined, checkOptions?: GuardCheckOptions): GuardRefusal | undefined {
-			if (!guards) {
-				return undefined;
-			}
+	const checkGuards = (key: string, guards: CapabilityGuards | undefined, checkOptions?: GuardCheckOptions): GuardRefusal | undefined => {
+		if (!guards) {
+			return undefined;
+		}
 
-			const isPreview = Boolean(checkOptions?.preview || checkOptions?.isPreview || checkOptions?.readOnly);
-			if (isPreview && guards.previewable === false) {
+		const isPreview = Boolean(checkOptions?.preview || checkOptions?.isPreview || checkOptions?.readOnly);
+		if (isPreview && guards.previewable === false) {
+			return {
+				code: 'graft_preview_not_allowed',
+				message: 'This capability cannot be called during a preview.',
+			};
+		}
+
+		const activated =
+			checkOptions?.userActivated !== false &&
+			checkOptions?.userActivation !== false &&
+			Boolean(checkOptions?.userActivated || checkOptions?.userActivation);
+		if (guards.userActivation === true && !activated) {
+			return {
+				code: 'graft_user_activation_required',
+				message: 'This capability requires a direct user click or gesture.',
+			};
+		}
+
+		const now = checkOptions?.now ?? clock();
+		const existing = states.get(key);
+		const currentActive = existing?.active ?? 0;
+
+		if (guards.maxConcurrency !== undefined && currentActive >= guards.maxConcurrency) {
+			return {
+				code: 'graft_concurrency_limit',
+				message: `At most ${guards.maxConcurrency} concurrent ${guards.maxConcurrency === 1 ? 'call is' : 'calls are'} allowed for this capability.`,
+			};
+		}
+
+		if (
+			guards.cooldownMs !== undefined &&
+			guards.cooldownMs > 0 &&
+			existing?.lastCall !== undefined &&
+			now - existing.lastCall < guards.cooldownMs
+		) {
+			const retryAfterMs = Math.max(0, guards.cooldownMs - (now - existing.lastCall));
+			return {
+				code: 'graft_cooldown',
+				message: `Wait ${retryAfterMs} ms before calling this capability again.`,
+				retryAfterMs,
+			};
+		}
+
+		let activeTimestamps: number[] | undefined;
+		if (guards.rateLimit !== undefined) {
+			const { maxCalls, windowMs } = guards.rateLimit;
+			activeTimestamps = (existing?.timestamps ?? []).filter((ts) => now - ts < windowMs);
+			if (activeTimestamps.length >= maxCalls) {
+				const oldest = activeTimestamps[0];
+				const retryAfterMs = oldest !== undefined ? Math.max(0, oldest + windowMs - now) : Math.max(0, windowMs);
 				return {
-					code: 'graft_preview_not_allowed',
-					message: 'This capability cannot be called during a preview.',
-				};
-			}
-
-			const activated =
-				checkOptions?.userActivated !== false &&
-				checkOptions?.userActivation !== false &&
-				Boolean(checkOptions?.userActivated || checkOptions?.userActivation);
-			if (guards.userActivation === true && !activated) {
-				return {
-					code: 'graft_user_activation_required',
-					message: 'This capability requires a direct user click or gesture.',
-				};
-			}
-
-			const now = checkOptions?.now ?? clock();
-			const existing = states.get(key);
-			const currentActive = existing?.active ?? 0;
-
-			if (guards.maxConcurrency !== undefined && currentActive >= guards.maxConcurrency) {
-				return {
-					code: 'graft_concurrency_limit',
-					message: `At most ${guards.maxConcurrency} concurrent ${guards.maxConcurrency === 1 ? 'call is' : 'calls are'} allowed for this capability.`,
-				};
-			}
-
-			if (
-				guards.cooldownMs !== undefined &&
-				guards.cooldownMs > 0 &&
-				existing?.lastCall !== undefined &&
-				now - existing.lastCall < guards.cooldownMs
-			) {
-				const retryAfterMs = Math.max(0, guards.cooldownMs - (now - existing.lastCall));
-				return {
-					code: 'graft_cooldown',
-					message: `Wait ${retryAfterMs} ms before calling this capability again.`,
+					code: 'graft_rate_limited',
+					message: `Rate limit reached (${maxCalls} calls per ${windowMs} ms).`,
 					retryAfterMs,
 				};
 			}
+		}
 
-			let activeTimestamps: number[] | undefined;
-			if (guards.rateLimit !== undefined) {
-				const { maxCalls, windowMs } = guards.rateLimit;
-				activeTimestamps = (existing?.timestamps ?? []).filter((ts) => now - ts < windowMs);
-				if (activeTimestamps.length >= maxCalls) {
-					const oldest = activeTimestamps[0];
-					const retryAfterMs = oldest !== undefined ? Math.max(0, oldest + windowMs - now) : Math.max(0, windowMs);
-					return {
-						code: 'graft_rate_limited',
-						message: `Rate limit reached (${maxCalls} calls per ${windowMs} ms).`,
-						retryAfterMs,
-					};
-				}
-			}
-
-			// Atomic commit: only reached once every check passes.
-			const trackCooldown = guards.cooldownMs !== undefined && guards.cooldownMs > 0;
-			if (guards.maxConcurrency === undefined && !trackCooldown && activeTimestamps === undefined) {
-				return undefined;
-			}
-			let state = existing;
-			if (!state) {
-				state = { active: 0, lastCall: undefined, cooldownUntil: undefined, timestamps: [], windowMs: undefined };
-				states.set(key, state);
-			}
-			if (guards.maxConcurrency !== undefined) {
-				state.active += 1;
-			}
-			if (trackCooldown) {
-				const until = now + guards.cooldownMs!;
-				state.lastCall = now;
-				state.cooldownUntil = state.cooldownUntil !== undefined ? Math.max(state.cooldownUntil, until) : until;
-			}
-			if (activeTimestamps !== undefined && guards.rateLimit !== undefined) {
-				state.timestamps = [...activeTimestamps, now];
-				state.windowMs = state.windowMs !== undefined ? Math.max(state.windowMs, guards.rateLimit.windowMs) : guards.rateLimit.windowMs;
-			}
+		// Atomic commit: only reached once every check passes.
+		const trackCooldown = guards.cooldownMs !== undefined && guards.cooldownMs > 0;
+		if (guards.maxConcurrency === undefined && !trackCooldown && activeTimestamps === undefined) {
 			return undefined;
+		}
+		let state = existing;
+		if (!state) {
+			state = { active: 0, lastCall: undefined, cooldownUntil: undefined, timestamps: [], windowMs: undefined };
+			states.set(key, state);
+		}
+		if (guards.maxConcurrency !== undefined) {
+			state.active += 1;
+		}
+		if (trackCooldown) {
+			const until = now + guards.cooldownMs!;
+			state.lastCall = now;
+			state.cooldownUntil = state.cooldownUntil !== undefined ? Math.max(state.cooldownUntil, until) : until;
+		}
+		if (activeTimestamps !== undefined && guards.rateLimit !== undefined) {
+			state.timestamps = [...activeTimestamps, now];
+			state.windowMs = state.windowMs !== undefined ? Math.max(state.windowMs, guards.rateLimit.windowMs) : guards.rateLimit.windowMs;
+		}
+		return undefined;
+	};
+
+	return {
+		checkGuards,
+
+		acquireConcurrency(key: string, maxConcurrency: number): GuardRefusal | undefined {
+			if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
+				return {
+					code: 'graft_concurrency_limit',
+					message: 'Concurrency limit must be a positive integer.',
+				};
+			}
+			return checkGuards(key, { maxConcurrency });
 		},
 
 		releaseConcurrency(key: string): void {

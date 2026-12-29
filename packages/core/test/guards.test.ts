@@ -780,3 +780,79 @@ describe('createGuardTracker and enforceCeilings', () => {
 		}
 	});
 });
+
+describe('GuardTracker.acquireConcurrency', () => {
+	it('acquires slots up to maxConcurrency, refuses overflow, and recovers after release', () => {
+		const tracker = createGuardTracker();
+		expect(tracker.acquireConcurrency('env:fence', 2)).toBeUndefined();
+		expect(tracker.acquireConcurrency('env:fence', 2)).toBeUndefined();
+		expect(tracker.activeConcurrency('env:fence')).toBe(2);
+
+		const refused = tracker.acquireConcurrency('env:fence', 2);
+		expect(refused).toMatchObject({ code: 'graft_concurrency_limit' });
+		expect(tracker.activeConcurrency('env:fence')).toBe(2);
+
+		tracker.releaseConcurrency('env:fence');
+		expect(tracker.activeConcurrency('env:fence')).toBe(1);
+		expect(tracker.acquireConcurrency('env:fence', 2)).toBeUndefined();
+		expect(tracker.activeConcurrency('env:fence')).toBe(2);
+
+		// Different keys remain independent.
+		expect(tracker.acquireConcurrency('env:remote', 1)).toBeUndefined();
+		expect(tracker.acquireConcurrency('env:remote', 1)).toMatchObject({ code: 'graft_concurrency_limit' });
+
+		tracker.releaseConcurrency('env:fence');
+		tracker.releaseConcurrency('env:fence');
+		tracker.releaseConcurrency('env:remote');
+		expect(tracker.activeConcurrency('env:fence')).toBe(0);
+		expect(tracker.activeConcurrency('env:remote')).toBe(0);
+	});
+
+	it('fails closed on non-positive, fractional, NaN, or infinite maxConcurrency', () => {
+		const tracker = createGuardTracker();
+		for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			const refusal = tracker.acquireConcurrency('env:bad', bad);
+			expect(refusal).toMatchObject({ code: 'graft_concurrency_limit' });
+			expect(tracker.activeConcurrency('env:bad')).toBe(0);
+		}
+	});
+
+	it('works when destructured and from the runtime entrypoint', () => {
+		const { acquireConcurrency, releaseConcurrency, activeConcurrency } = runtimeCreateGuardTracker();
+		expect(acquireConcurrency('k', 1)).toBeUndefined();
+		expect(acquireConcurrency('k', 1)).toMatchObject({ code: 'graft_concurrency_limit' });
+		expect(activeConcurrency('k')).toBe(1);
+		releaseConcurrency('k');
+		expect(activeConcurrency('k')).toBe(0);
+	});
+
+	it('recovers concurrency slot in finally block after enforceCeilings timeout or overflow', async () => {
+		const tracker = createGuardTracker();
+		const run = async (fn: (signal: AbortSignal) => Promise<string>, opts: { timeoutMs?: number; maxOutputBytes?: number }) => {
+			const refusal = tracker.acquireConcurrency('env:op', 1);
+			if (refusal) {
+				throw new GuardError(refusal.code, refusal.message);
+			}
+			try {
+				return await enforceCeilings(fn, opts);
+			} finally {
+				tracker.releaseConcurrency('env:op');
+			}
+		};
+
+		await expect(run(async () => 'x'.repeat(100), { maxOutputBytes: 10 })).rejects.toMatchObject({
+			code: 'graft_output_too_large',
+		});
+		expect(tracker.activeConcurrency('env:op')).toBe(0);
+
+		await expect(
+			run((signal) => new Promise<string>((_, reject) => {
+				signal.addEventListener('abort', () => reject(new Error('aborted')));
+			}), { timeoutMs: 15 }),
+		).rejects.toMatchObject({ code: 'graft_timeout' });
+		expect(tracker.activeConcurrency('env:op')).toBe(0);
+
+		expect(await run(async () => 'ok', { timeoutMs: 1000, maxOutputBytes: 100 })).toBe('ok');
+	});
+});
+
