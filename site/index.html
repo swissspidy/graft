@@ -272,29 +272,26 @@ Display board tasks reactively in the board sidebar and let members mark open ta
 									<span class="panel-tag">A2UI v1.0 &middot; Zero JS</span>
 								</div>
 								<pre class="code-block"><code>{
-  "format": "a2ui/1.0",
   "data": {
-    "tasks": {
+    "queue": {
       "call": "tasks.list",
-      "input": { "boardId": { "$prop": "board.id" } },
-      "subscribe": true
+      "input": { "boardId": { "$slot": "board.id" } },
+      "live": true
     }
   },
   "events": {
     "mark_done": {
       "call": "tasks.update_status",
-      "input": {
-        "id": { "$context": "id" },
-        "status": "done",
-        "expectedVersion": { "$context": "version" }
-      },
+      "input": { "id": { "$context": "id" }, "status": "done" },
+      "then": ["refresh:queue"],
       "notice": "Task marked done."
     }
-  }
+  },
+  "ui": { "protocol": "a2ui/v1.0", "catalogId": "graft:web" }
 }</code></pre>
 								<p class="panel-caption">
-									No executable script ever lands in the host. Reactive subscriptions keep open tabs synchronized, while
-									<code>expectedVersion</code> enforces optimistic concurrency on every write.
+									No executable script ever lands in the host. Declarative <code>live: true</code> subscriptions keep
+									open tabs synchronized while every action flows through the capability gateway.
 								</p>
 							</article>
 

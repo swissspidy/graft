@@ -37,8 +37,9 @@ one host-agnostic contract across every environment:
    slots, capabilities, scopes, guards, and optional environment contracts.
 3. **Frozen checks first.** Acceptance criteria are compiled into executable
    checks *before* any build exists, so the model never grades its own
-   homework. Subjective criteria and vacuous suites are rejected before
-   freezing (`graft check --audit`).
+   homework. Subjective criteria and all-vacuous generated suites are rejected
+   by the compiler before freezing, and `graft check --audit` flags coverage
+   blind spots as advisory warnings on existing suites.
 4. **Declarative builds—zero generated code.** Builds compile strictly to
    declarative data: **[A2UI](https://a2ui.org/) v1.0** for rendered UI (with
    live reactive read subscriptions) or **`graft-bridge/1.0`** for
@@ -249,10 +250,12 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
 | `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations, quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), 4-tier browser acceptance suites (`e2e/acceptance/`), and the unified demo showcase smoke test |
 
-For WordPress suites, with PHP 8.6 (and its SQLite extension) installed, prefix
-commands with `GRAFT_PHP=native` to run on native PHP instead of Playground's
-WebAssembly PHP (~20× faster): `GRAFT_PHP=native pnpm verify:examples`. CI runs
-all of these, plus a weekly canary against WordPress nightly.
+For compatible WordPress suites, with PHP 8.6 (and its SQLite extension)
+installed, prefix commands with `GRAFT_PHP=native` to run on native PHP instead
+of Playground's WebAssembly PHP (~20× faster):
+`GRAFT_PHP=native pnpm verify:examples`. Suites targeting PHP 7.4 or 8.4 (such
+as `pnpm test:wp`) still run in Playground, because native mode requires PHP
+8.6. CI runs all of these, plus a weekly canary against WordPress nightly.
 
 ## Design and status
 

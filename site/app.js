@@ -47,15 +47,17 @@
 	// Copy-to-clipboard buttons for quickstart snippets.
 	const copyButtons = document.querySelectorAll('[data-copy]');
 	for (const btn of copyButtons) {
+		const defaultLabel = btn.textContent;
+		let resetTimer;
 		btn.addEventListener('click', async () => {
 			const text = btn.getAttribute('data-copy');
 			if (!text) return;
 			try {
 				await navigator.clipboard.writeText(text);
-				const prev = btn.textContent;
+				window.clearTimeout(resetTimer);
 				btn.textContent = 'Copied';
-				window.setTimeout(() => {
-					btn.textContent = prev;
+				resetTimer = window.setTimeout(() => {
+					btn.textContent = defaultLabel;
 				}, 1600);
 			} catch {
 				// Clipboard API unavailable (non-HTTPS context or denied).
