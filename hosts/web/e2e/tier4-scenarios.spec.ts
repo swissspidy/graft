@@ -127,7 +127,11 @@ test.describe('[@tier4] Real-world end-to-end application workflows', { tag: ['@
 		const report = await readHealthReport(page);
 		assertValidHealthReportShape(report);
 		expect(report.safeMode).toBe(false);
-		expect(report.customizations.some((c) => c.serving)).toBe(true);
+		const servedFork = report.customizations.find(
+			(c) => c.id === forked.spec.manifest.id && c.specHash === forked.spec.hash,
+		);
+		expect(servedFork).toBeDefined();
+		expect(servedFork?.serving).toBe(true);
 		expect(totalRefusals(report)).toBe(beforeActivateRefusals);
 		assertValidHealthReportText(await readHealthReportText(page), report);
 

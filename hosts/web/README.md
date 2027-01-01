@@ -16,11 +16,12 @@ A lightweight, zero-extension, zero-CMS embeddable Graft host that any browser f
 
 ## Embedding Examples
 
-### React
+### 1. Create the Host and Install a Verified Customization
 
-```tsx
-import { createDemoBoardSurface, createWebHost } from '@graft/web';
-import { GraftSlot, GraftWebProvider, useGraftHealth } from '@graft/web/react';
+`createWebHost()` starts with an empty customization registry. Before mounting a slot, verify a customization bundle in `ContractSandbox` (or pass a pre-verified build) and explicitly approve its required scopes:
+
+```ts
+import { createDemoBoardSurface, createWebHost, importBundle } from '@graft/web';
 
 const surface = await createDemoBoardSurface();
 const host = createWebHost({
@@ -32,6 +33,27 @@ const host = createWebHost({
 	},
 });
 
+const imported = await importBundle(surface, bundleJson);
+if (imported.ok && imported.bundle && imported.build && imported.verification) {
+	await host.install({
+		id: imported.bundle.spec.manifest.id,
+		title: imported.bundle.title,
+		source: imported.bundle.spec.source,
+		manifest: imported.bundle.spec.manifest,
+		specHash: imported.bundle.spec.hash,
+		build: imported.build,
+		verification: imported.verification,
+		grant: ['tasks:read', 'tasks:write'],
+		status: 'active',
+	});
+}
+```
+
+### 2. Mount in React
+
+```tsx
+import { GraftSlot, GraftWebProvider, useGraftHealth } from '@graft/web/react';
+
 function App() {
 	return (
 		<GraftWebProvider host={host}>
@@ -41,13 +63,11 @@ function App() {
 }
 ```
 
-### Vanilla JS (Shadow DOM)
+### 3. Mount in Vanilla JS (Shadow DOM)
 
 ```ts
-import { createDemoBoardSurface, createWebHost, mountSlot } from '@graft/web';
+import { mountSlot } from '@graft/web';
 
-const surface = await createDemoBoardSurface();
-const host = createWebHost({ surface, handlers });
 const handle = mountSlot(document.getElementById('sidebar')!, host, 'board.sidebar', {
 	props: { board: { id: 'main' } },
 	shadow: true,

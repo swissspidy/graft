@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
 	activateStagedFork,
@@ -38,6 +38,7 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 	const [remixJson, setRemixJson] = useState('');
 	const [remixStatus, setRemixStatus] = useState('Ready to export, fork, verify, or activate a bundle.');
 	const [stagedFork, setStagedFork] = useState<StagedFork | null>(null);
+	const editorRevRef = useRef(0);
 	const [concurrencyStatus, setConcurrencyStatus] = useState('Click to test stale-version write rejection.');
 	const [undoStatus, setUndoStatus] = useState('Mark a task done to record an undoable write.');
 
@@ -58,7 +59,13 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 
 	const tasks = runtime.getTasks();
 	const activity = host.getActivity();
-	const latestUndoable = useMemo(() => activity.find((a) => a.undo !== undefined), [activity]);
+	const latestUndoable = useMemo(
+		() =>
+			activity.find(
+				(a) => a.undo !== undefined && a.undo.status !== 'done' && a.undo.status !== 'applied_drift',
+			),
+		[activity],
+	);
 
 	const handleAddTask = () => {
 		const trimmed = taskTitle.trim();
@@ -85,7 +92,12 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 	};
 
 	const handleExport = async () => {
+		const rev = ++editorRevRef.current;
+		setStagedFork(null);
 		const bundle = await exportBundle(host, 'live-task-queue');
+		if (editorRevRef.current !== rev) {
+			return;
+		}
 		setRemixJson(JSON.stringify(bundle, null, 2));
 		setRemixStatus(`Exported bundle for "${bundle.spec.manifest.id}" (hash: ${bundle.spec.hash.slice(0, 19)}…).`);
 	};
@@ -100,10 +112,14 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 				return;
 			}
 		}
+		const rev = ++editorRevRef.current;
 		const forked = await forkCustomization(host, sourceInput, {
 			id: 'live-task-queue-remix',
 			title: 'Live Task Queue (Remix)',
 		});
+		if (editorRevRef.current !== rev) {
+			return;
+		}
 		setStagedFork(forked);
 		setRemixJson(JSON.stringify(forked.bundle, null, 2));
 		if (!forked.ok) {
@@ -123,7 +139,11 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 			setRemixStatus('Paste or export a bundle JSON first.');
 			return;
 		}
+		const rev = editorRevRef.current;
 		const result = await importBundle(host.surface, remixJson);
+		if (editorRevRef.current !== rev) {
+			return;
+		}
 		if (!result.ok || !result.bundle || !result.verification || !result.build) {
 			setStagedFork(null);
 			const codes = result.diagnostics.map((d) => d.code).join(', ');
@@ -299,7 +319,11 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 						data-testid="remix-json-textarea"
 						rows={8}
 						value={remixJson}
-						onChange={(e) => setRemixJson(e.target.value)}
+						onChange={(e) => {
+							editorRevRef.current += 1;
+							setStagedFork(null);
+							setRemixJson(e.target.value);
+						}}
 						placeholder="Exported or pasted CustomizationBundle JSON..."
 					/>
 					<p data-testid="remix-status" className="status-box">

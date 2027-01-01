@@ -265,11 +265,23 @@ export function createWebGateway(options: WebGatewayOptions): WebLiveGateway {
 			})
 		: undefined;
 
+	let disposed = false;
+
 	const call = async (capability: string, rawInput: unknown, callOptions?: WebGatewayCallOptions): Promise<unknown> => {
 		const declared = Object.hasOwn(options.surface.capabilities, capability)
 			? options.surface.capabilities[capability]
 			: undefined;
 		const kind = declared?.kind ?? 'unknown';
+
+		if (disposed) {
+			throw recordRefusal(
+				capability,
+				kind,
+				rawInput,
+				'graft_not_granted',
+				'This gateway has been disposed; capability calls are refused.',
+			);
+		}
 
 		// Safe mode hard stop
 		if (safeMode) {
@@ -521,28 +533,36 @@ export function createWebGateway(options: WebGatewayOptions): WebLiveGateway {
 				}
 			}
 
-			options.onCall?.({
-				customizationId: options.customizationId,
-				capability,
-				kind,
-				input: value,
-				output: projected,
-				outcome: 'ok',
-			});
-
-			return projected;
-		} catch (error) {
-			if (!(error instanceof GatewayRefusalError)) {
-				const message = error instanceof Error ? error.message : String(error);
+			try {
 				options.onCall?.({
 					customizationId: options.customizationId,
 					capability,
 					kind,
 					input: value,
-					outcome: 'failed',
-					code: 'host_error',
-					message,
+					output: projected,
+					outcome: 'ok',
 				});
+			} catch {
+				// Isolate observer failures so a completed capability call is never reported as failed.
+			}
+
+			return projected;
+		} catch (error) {
+			if (!(error instanceof GatewayRefusalError)) {
+				const message = error instanceof Error ? error.message : String(error);
+				try {
+					options.onCall?.({
+						customizationId: options.customizationId,
+						capability,
+						kind,
+						input: value,
+						outcome: 'failed',
+						code: 'host_error',
+						message,
+					});
+				} catch {
+					// Isolate observer failures.
+				}
 			}
 			throw error;
 		} finally {
@@ -558,6 +578,9 @@ export function createWebGateway(options: WebGatewayOptions): WebLiveGateway {
 		onUpdate: (update: SubscriptionUpdate) => void,
 		subOptions?: { mode?: SubscriptionMode; initialData?: unknown },
 	): Promise<Unsubscribe> => {
+		if (disposed) {
+			throw refuseSubscription(capability, 'graft_not_granted', 'This gateway has been disposed; live subscriptions are refused.');
+		}
 		if (!subscriptionGateway) {
 			throw new SubscriptionError(
 				'graft_not_subscribable',
@@ -679,6 +702,9 @@ export function createWebGateway(options: WebGatewayOptions): WebLiveGateway {
 	};
 
 	const updatePolicy = (next: WebGatewayPolicyUpdate): void => {
+		if (disposed) {
+			return;
+		}
 		if (Object.hasOwn(next, 'grant')) {
 			grant = next.grant ?? null;
 		}
@@ -706,6 +732,8 @@ export function createWebGateway(options: WebGatewayOptions): WebLiveGateway {
 		updatePolicy,
 		activeSubscriptions: (capability?: string) => subscriptionGateway?.activeCount(capability) ?? 0,
 		dispose: () => {
+			disposed = true;
+			grant = null;
 			subscriptionGateway?.dispose();
 		},
 	};

@@ -33,26 +33,8 @@ function createMockWebStorage(): Storage {
 	};
 }
 
-function createMockIdbFactory(): IDBFactory {
+function createMockIdbFactory(options?: { abortAfterSuccess?: boolean }): IDBFactory {
 	const stores = new Map<string, Map<string, unknown>>();
-	const makeRequest = <T>(executor: () => T): IDBRequest<T> => {
-		const req = {
-			result: undefined as unknown as T,
-			error: null as DOMException | null,
-			onsuccess: null as ((ev: Event) => void) | null,
-			onerror: null as ((ev: Event) => void) | null,
-		};
-		queueMicrotask(() => {
-			try {
-				req.result = executor();
-				req.onsuccess?.(new Event('success'));
-			} catch (err) {
-				req.error = err as DOMException;
-				req.onerror?.(new Event('error'));
-			}
-		});
-		return req as unknown as IDBRequest<T>;
-	};
 
 	return {
 		open(name: string) {
@@ -77,29 +59,58 @@ function createMockIdbFactory(): IDBFactory {
 					transaction: (storeName: string) => {
 						const bucket = stores.get(`${name}:${storeName}`) ?? new Map<string, unknown>();
 						stores.set(`${name}:${storeName}`, bucket);
-						return {
-							onabort: null,
-							error: null,
+						const tx = {
+							oncomplete: null as ((ev: Event) => void) | null,
+							onerror: null as ((ev: Event) => void) | null,
+							onabort: null as ((ev: Event) => void) | null,
+							error: null as DOMException | null,
 							objectStore: () => ({
-								get: (key: string) => makeRequest(() => bucket.get(key)),
+								get: (key: string) => makeTxRequest(() => bucket.get(key)),
 								put: (value: unknown, key: string) =>
-									makeRequest(() => {
+									makeTxRequest(() => {
 										bucket.set(key, value);
 										return key;
 									}),
 								delete: (key: string) =>
-									makeRequest(() => {
+									makeTxRequest(() => {
 										bucket.delete(key);
 										return undefined;
 									}),
-								getAllKeys: () => makeRequest(() => [...bucket.keys()]),
+								getAllKeys: () => makeTxRequest(() => [...bucket.keys()]),
 								clear: () =>
-									makeRequest(() => {
+									makeTxRequest(() => {
 										bucket.clear();
 										return undefined;
 									}),
 							}),
 						};
+						const makeTxRequest = <T>(executor: () => T): IDBRequest<T> => {
+							const r = {
+								result: undefined as unknown as T,
+								error: null as DOMException | null,
+								onsuccess: null as ((ev: Event) => void) | null,
+								onerror: null as ((ev: Event) => void) | null,
+							};
+							queueMicrotask(() => {
+								try {
+									r.result = executor();
+									r.onsuccess?.(new Event('success'));
+									if (options?.abortAfterSuccess) {
+										tx.error = new Error('Simulated transaction abort') as unknown as DOMException;
+										tx.onabort?.(new Event('abort'));
+									} else {
+										tx.oncomplete?.(new Event('complete'));
+									}
+								} catch (err) {
+									r.error = err as DOMException;
+									r.onerror?.(new Event('error'));
+									tx.error = err as DOMException;
+									tx.onerror?.(new Event('error'));
+								}
+							});
+							return r as unknown as IDBRequest<T>;
+						};
+						return tx;
 					},
 				} as unknown as IDBDatabase;
 				req.result = db;

@@ -60,7 +60,7 @@ export interface WebContractSandbox extends Sandbox {
 	 * Implements `Sandbox.push` for `{ push }` verifier steps: validates,
 	 * projects, updates backing state on `snapshot`, and delivers to matching subscribers.
 	 */
-	push(capability: string, event: SubscriptionEvent): Promise<void>;
+	push(capability: string, event: SubscriptionEvent, input?: unknown): Promise<void>;
 	/**
 	 * Simulates a live subscription push for `capability`, returning structured
 	 * delivery details or refusal code without throwing.
@@ -191,6 +191,8 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 	const sequenceCursor = new Map<string, number>();
 	const subscribers = new Set<SandboxSubscriber>();
 	const lastOutputByCapability = new Map<string, unknown>();
+	const lastOutputByKey = new Map<string, unknown>();
+	const pushedOutputByKey = new Map<string, unknown>();
 	let nextAutoId = 1;
 
 	const resolveCapabilityName = (name: string): string => {
@@ -280,8 +282,15 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		}
 
 		if (verb === 'create' || verb === 'add') {
+			let generatedId = typeof input.id === 'string' && input.id.length > 0 ? input.id : '';
+			if (!generatedId) {
+				const existingIds = new Set(items.map((item) => item.id));
+				do {
+					generatedId = `${resource}-${nextAutoId++}`;
+				} while (existingIds.has(generatedId));
+			}
 			const created: Record<string, unknown> = {
-				id: typeof input.id === 'string' && input.id.length > 0 ? input.id : `${resource}-${nextAutoId++}`,
+				id: generatedId,
 				...cloneJson(input),
 			};
 			if (created.status === undefined && isRecord(declared.output) && isRecord(declared.output.properties) && Object.hasOwn(declared.output.properties, 'status')) {
@@ -333,6 +342,8 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		sequenceCursor.clear();
 		subscribers.clear();
 		lastOutputByCapability.clear();
+		lastOutputByKey.clear();
+		pushedOutputByKey.clear();
 		nextAutoId = 1;
 	};
 
@@ -370,8 +381,8 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			}
 		}
 
-		// Default implicit viewer when no audiences are defined and no users seeded
-		if (Object.keys(users).length === 0 && (!surface.audiences || surface.audiences.length === 0)) {
+		// Always provide implicit viewer when no audiences are defined unless explicitly seeded
+		if ((!surface.audiences || surface.audiences.length === 0) && !Object.hasOwn(users, 'viewer')) {
 			users.viewer = [];
 		}
 
@@ -514,10 +525,17 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			}
 		}
 
-		// 2. Check explicit responses fixture
+		const inputKey = canonicalJson(value ?? null);
+		const capInputKey = `${capability}\0${inputKey}`;
+
+		// 2. Check targeted pushed response, then explicit responses fixture
 		let rawOutput: unknown;
 		let resolved = false;
-		const responseMatch = lookupFixtureKey(responses, capability);
+		if (pushedOutputByKey.has(capInputKey)) {
+			rawOutput = cloneJson(pushedOutputByKey.get(capInputKey));
+			resolved = true;
+		}
+		const responseMatch = !resolved ? lookupFixtureKey(responses, capability) : undefined;
 		if (responseMatch) {
 			const entry = responseMatch.value;
 			if (isResponseEnvelope(entry)) {
@@ -593,13 +611,13 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			output: cloneJson(projected),
 		});
 
-		// Track latest projected read output so `{ push, mode: 'patch' }` verifier steps have a patch base
+		// Track latest projected read output so `{ push, mode: 'patch' }` verifier steps have an input-scoped patch base
 		if (declared.kind === 'read') {
 			lastOutputByCapability.set(capability, cloneJson(projected));
+			lastOutputByKey.set(capInputKey, cloneJson(projected));
 		}
 
 		// Update cached value for any matching live subscribers
-		const inputKey = canonicalJson(value ?? null);
 		for (const sub of subscribers) {
 			if (sub.capability === capability && sub.inputKey === inputKey) {
 				sub.currentValue = cloneJson(projected);
@@ -665,6 +683,8 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 					if (typeof rawSpec.count === 'number' ? matching.length !== rawSpec.count : matching.length < minCount) {
 						return { ok: false, actual: callEntries };
 					}
+				} else {
+					return { ok: false, actual: `Malformed "called" assertion operand: ${JSON.stringify(rawSpec)}` };
 				}
 			}
 			return { ok: true, actual: callEntries };
@@ -673,11 +693,12 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		if (kind === 'not_called' || kind === 'notCalled') {
 			const names = Array.isArray(expected) ? expected : [expected];
 			for (const name of names) {
-				if (typeof name === 'string') {
-					const target = resolveCapabilityName(name);
-					if (callEntries.some((c) => c.capability === target)) {
-						return { ok: false, actual: callEntries };
-					}
+				if (typeof name !== 'string') {
+					return { ok: false, actual: `Malformed "${kind}" assertion operand: ${JSON.stringify(name)}` };
+				}
+				const target = resolveCapabilityName(name);
+				if (callEntries.some((c) => c.capability === target)) {
+					return { ok: false, actual: callEntries };
 				}
 			}
 			return { ok: true, actual: callEntries };
@@ -689,19 +710,27 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			if (writes.length < specs.length) {
 				return { ok: false, actual: writes };
 			}
+			let cursor = 0;
 			for (const spec of specs) {
 				if (!isRecord(spec) || typeof spec.capability !== 'string') {
-					continue;
+					return { ok: false, actual: `Malformed "mutations" assertion operand: ${JSON.stringify(spec)}` };
 				}
 				const target = resolveCapabilityName(spec.capability);
-				const found = writes.some(
-					(w) =>
+				let matchedIdx = -1;
+				for (let idx = cursor; idx < writes.length; idx += 1) {
+					const w = writes[idx]!;
+					if (
 						w.capability === target &&
-						(!isRecord(spec.input) || (isRecord(w.input) && matchesRecord(spec.input, w.input))),
-				);
-				if (!found) {
+						(!isRecord(spec.input) || (isRecord(w.input) && matchesRecord(spec.input, w.input)))
+					) {
+						matchedIdx = idx;
+						break;
+					}
+				}
+				if (matchedIdx === -1) {
 					return { ok: false, actual: writes };
 				}
+				cursor = matchedIdx + 1;
 			}
 			return { ok: true, actual: writes };
 		}
@@ -710,7 +739,7 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			const specs = Array.isArray(expected) ? expected : [expected];
 			for (const spec of specs) {
 				if (!isRecord(spec) || typeof spec.capability !== 'string') {
-					continue;
+					return { ok: false, actual: `Malformed "calls" assertion operand: ${JSON.stringify(spec)}` };
 				}
 				const target = resolveCapabilityName(spec.capability);
 				const found = callEntries.some(
@@ -730,10 +759,11 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			const items = collections[kind]!;
 			const expectedList = Array.isArray(expected) ? expected : [expected];
 			for (const spec of expectedList) {
-				if (isRecord(spec)) {
-					if (!items.some((item) => matchesRecord(spec, item))) {
-						return { ok: false, actual: cloneJson(items) };
-					}
+				if (!isRecord(spec)) {
+					return { ok: false, actual: `Malformed "${kind}" collection assertion operand: ${JSON.stringify(spec)}` };
+				}
+				if (!items.some((item) => matchesRecord(spec, item))) {
+					return { ok: false, actual: cloneJson(items) };
 				}
 			}
 			return { ok: true, actual: cloneJson(items) };
@@ -748,10 +778,19 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		if (!sanitized.ok) {
 			throw new SandboxCallError('graft_invalid_input', `Invalid subscription input for "${canonical}": ${sanitized.message}`);
 		}
+		const inputKey = canonicalJson(sanitized.value ?? null);
+		const capInputKey = `${canonical}\0${inputKey}`;
+		const cached = pushedOutputByKey.has(capInputKey)
+			? pushedOutputByKey.get(capInputKey)
+			: lastOutputByKey.has(capInputKey)
+				? lastOutputByKey.get(capInputKey)
+				: lastOutputByCapability.has(canonical)
+					? lastOutputByCapability.get(canonical)
+					: undefined;
 		const entry: SandboxSubscriber = {
 			capability: canonical,
-			inputKey: canonicalJson(sanitized.value ?? null),
-			currentValue: lastOutputByCapability.has(canonical) ? cloneJson(lastOutputByCapability.get(canonical)) : undefined,
+			inputKey,
+			currentValue: cached !== undefined ? cloneJson(cached) : undefined,
 			listener,
 		};
 		subscribers.add(entry);
@@ -790,7 +829,12 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		const matching = [...subscribers].filter(
 			(s) => s.capability === capability && (targetInputKey === undefined || s.inputKey === targetInputKey),
 		);
-		const sampleCurrent = matching[0]?.currentValue ?? lastOutputByCapability.get(capability);
+		const capInputKey = targetInputKey !== undefined ? `${capability}\0${targetInputKey}` : undefined;
+		const sampleCurrent =
+			matching[0]?.currentValue ??
+			(capInputKey !== undefined
+				? (pushedOutputByKey.get(capInputKey) ?? lastOutputByKey.get(capInputKey))
+				: lastOutputByCapability.get(capability));
 		const processed = processSubscriptionEvent(declared, sampleCurrent, event, {
 			allowedModes: options?.allowedModes ?? declared.subscription.modes,
 			maxOutputBytes: declared.guards?.maxOutputBytes,
@@ -804,8 +848,18 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		}
 		if ((processed.event.type === 'snapshot' || processed.event.type === 'patch') && processed.nextValue !== undefined) {
 			const nextClone = cloneJson(processed.nextValue);
-			lastOutputByCapability.set(capability, nextClone);
-			responses[capability] = cloneJson(nextClone);
+			if (capInputKey !== undefined) {
+				pushedOutputByKey.set(capInputKey, nextClone);
+				lastOutputByKey.set(capInputKey, cloneJson(nextClone));
+			} else {
+				lastOutputByCapability.set(capability, nextClone);
+				responses[capability] = cloneJson(nextClone);
+				for (const key of [...pushedOutputByKey.keys()]) {
+					if (key.startsWith(`${capability}\0`)) {
+						pushedOutputByKey.delete(key);
+					}
+				}
+			}
 		}
 		let delivered = 0;
 		for (const sub of matching) {
@@ -817,14 +871,17 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 				return { ok: false, code: perSub.error.code, message: perSub.error.message };
 			}
 			sub.currentValue = perSub.nextValue;
+			if (perSub.nextValue !== undefined) {
+				lastOutputByKey.set(`${capability}\0${sub.inputKey}`, cloneJson(perSub.nextValue));
+			}
 			sub.listener(perSub.event);
 			delivered += 1;
 		}
 		return { ok: true, event: processed.event, delivered };
 	};
 
-	const push = async (rawCapability: string, event: SubscriptionEvent): Promise<void> => {
-		const result = emitSubscription(rawCapability, event);
+	const push = async (rawCapability: string, event: SubscriptionEvent, input?: unknown): Promise<void> => {
+		const result = emitSubscription(rawCapability, event, input);
 		if (!result.ok) {
 			throw new SandboxCallError(result.code, result.message);
 		}

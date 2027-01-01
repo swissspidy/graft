@@ -274,5 +274,42 @@ describe('web ContractSandbox & browser bundle verification', () => {
 			code: 'graft_invalid_input',
 		});
 	});
+
+	it('enforces ordered mutations, rejects malformed assertion operands, scopes push by input, and avoids auto-ID collisions', async () => {
+		const surface = await createDemoBoardSurface();
+		const sandbox = createWebContractSandbox(surface);
+		await sandbox.seed({
+			users: { alice: 'member' },
+			tasks: [{ id: 'tasks-1', title: 'Seeded', status: 'open', priority: 'low' }],
+		});
+
+		// Auto-ID skips existing 'tasks-1'
+		const created = (await sandbox.call('alice', 'tasks.create', { title: 'New' })) as { id: string };
+		expect(created.id).not.toBe('tasks-1');
+		await sandbox.call('alice', 'tasks.update_status', { id: created.id, status: 'done' });
+
+		// Mutations assertion enforces recorded order
+		expect((await sandbox.assert('mutations', [{ capability: 'tasks.create' }, { capability: 'tasks.update_status' }])).ok).toBe(true);
+		expect((await sandbox.assert('mutations', [{ capability: 'tasks.update_status' }, { capability: 'tasks.create' }])).ok).toBe(false);
+
+		// Malformed assertion operands fail instead of silently passing
+		expect((await sandbox.assert('called', { capabilty: 'tasks.create' })).ok).toBe(false);
+		expect((await sandbox.assert('mutations', [{ capabilty: 'tasks.create' }])).ok).toBe(false);
+
+		// Targeted push(cap, event, input) isolates subscribers and cached responses by input
+		const openEvents: unknown[] = [];
+		const doneEvents: unknown[] = [];
+		sandbox.subscribe('tasks.list', { status: 'open' }, (ev) => openEvents.push(ev));
+		sandbox.subscribe('tasks.list', { status: 'done' }, (ev) => doneEvents.push(ev));
+		await sandbox.push(
+			'tasks.list',
+			{ type: 'snapshot', data: { tasks: [{ id: 'tasks-1', title: 'Seeded', status: 'open', priority: 'low' }] } },
+			{ status: 'open' },
+		);
+		expect(openEvents).toHaveLength(1);
+		expect(doneEvents).toHaveLength(0);
+		const doneList = (await sandbox.call('alice', 'tasks.list', { status: 'done' })) as { tasks: Array<{ status: string }> };
+		expect(doneList.tasks.every((t) => t.status === 'done')).toBe(true);
+	});
 });
 

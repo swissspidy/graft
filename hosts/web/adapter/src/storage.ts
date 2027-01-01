@@ -199,12 +199,29 @@ export function createIndexedDbStorage(
 	const withStore = async <T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
 		const db = await openDb();
 		return new Promise<T>((resolve, reject) => {
+			let settled = false;
+			let result: T | undefined;
+			const fail = (error: unknown) => {
+				if (!settled) {
+					settled = true;
+					reject(error);
+				}
+			};
 			const tx = db.transaction(storeName, mode);
 			const store = tx.objectStore(storeName);
 			const request = run(store);
-			request.onsuccess = () => resolve(request.result);
-			request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed.'));
-			tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
+			request.onsuccess = () => {
+				result = request.result;
+			};
+			request.onerror = () => fail(request.error ?? new Error('IndexedDB request failed.'));
+			tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction failed.'));
+			tx.onabort = () => fail(tx.error ?? new Error('IndexedDB transaction aborted.'));
+			tx.oncomplete = () => {
+				if (!settled) {
+					settled = true;
+					resolve(result as T);
+				}
+			};
 		});
 	};
 

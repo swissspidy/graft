@@ -103,7 +103,13 @@ function cloneJson<T>(value: T): T {
 function rewriteSpecIdAndTitle(source: string, nextId?: string, nextTitle?: string): string {
 	let updated = source;
 	if (nextId !== undefined) {
-		updated = updated.replace(/^id:\s*.+$/m, `id: ${nextId}`);
+		const fmMatch = updated.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+		if (fmMatch && fmMatch[1] !== undefined) {
+			const rewrittenFm = fmMatch[1].replace(/^(['"]?)id\1\s*:\s*.+$/m, `id: ${nextId}`);
+			updated = updated.replace(fmMatch[0], `---\n${rewrittenFm}\n---`);
+		} else {
+			updated = updated.replace(/^(['"]?)id\1\s*:\s*.+$/m, `id: ${nextId}`);
+		}
 	}
 	if (nextTitle !== undefined) {
 		updated = updated.replace(/^#\s+.+$/m, `# ${nextTitle}`);
@@ -116,6 +122,11 @@ export async function exportBundle(host: WebHost, id: string): Promise<Customiza
 	const item = host.get(id);
 	if (!item) {
 		throw new Error(`Customization "${id}" is not installed on this host.`);
+	}
+	if (item.staleBuild || item.specHash !== item.build.spec.hash) {
+		throw new Error(
+			`Cannot export customization "${id}": spec source has uncompiled draft edits that do not match the verified build.`,
+		);
 	}
 	return createBundle(
 		item.source,
@@ -250,6 +261,29 @@ export async function forkCustomization(
 	edits: ForkEdits = {},
 ): Promise<StagedFork> {
 	const upstreamBundle = typeof bundleOrId === 'string' ? await exportBundle(host, bundleOrId) : bundleOrId;
+	if (
+		!upstreamBundle ||
+		typeof upstreamBundle !== 'object' ||
+		!Array.isArray(upstreamBundle.builds) ||
+		!upstreamBundle.spec ||
+		typeof upstreamBundle.spec !== 'object' ||
+		typeof upstreamBundle.spec.source !== 'string' ||
+		!upstreamBundle.spec.manifest ||
+		typeof upstreamBundle.spec.manifest.id !== 'string'
+	) {
+		return {
+			ok: false,
+			bundle: upstreamBundle,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-invalid',
+					message: 'Invalid customization bundle: expected a bundle object with spec and builds.',
+				},
+			],
+			staged: true,
+		};
+	}
 	const upstreamMatch =
 		upstreamBundle.builds.find((entry) => entry.build?.surface?.hash === host.surface.hash) ?? upstreamBundle.builds[0];
 	if (!upstreamMatch?.build) {
@@ -281,6 +315,20 @@ export async function forkCustomization(
 			ok: false,
 			bundle: upstreamBundle,
 			diagnostics: specErrors.length > 0 ? specErrors : specValidation.diagnostics,
+			staged: true,
+		};
+	}
+	if (edits.source === undefined && specValidation.spec.manifest.id !== defaultForkId) {
+		return {
+			ok: false,
+			bundle: upstreamBundle,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'remix-id-rewrite-failed',
+					message: `Failed to rewrite forked spec ID to "${defaultForkId}" (parsed "${specValidation.spec.manifest.id}").`,
+				},
+			],
 			staged: true,
 		};
 	}
@@ -426,29 +474,35 @@ export async function activateStagedFork(
 		};
 	}
 
+	// Snapshot caller-owned inputs before verification so mutations or host listeners cannot skew verification vs installation.
+	const snapshotBundle = cloneJson(staged.bundle);
+	const expectedBuildHash = staged.verification.build;
+	const approvedScopesSnapshot = [...approval.approvedScopes];
+	const aiAllowanceSnapshot = approval.enableAiAllowance ? { ...approval.enableAiAllowance } : undefined;
+
 	// Re-verify right before activation so tampered staged forks cannot slip through.
-	const recheck = await verifyBundleInBrowser(staged.bundle, host.surface);
+	const recheck = await verifyBundleInBrowser(snapshotBundle, host.surface);
 	if (!recheck.ok || !recheck.build || !recheck.verification || !recheck.spec) {
 		return {
 			ok: false,
 			diagnostics: recheck.diagnostics,
 		};
 	}
-	if (recheck.verification.build !== staged.verification.build) {
+	if (recheck.verification.build !== expectedBuildHash) {
 		return {
 			ok: false,
 			diagnostics: [
 				{
 					severity: 'error',
 					code: 'bundle-build-hash-mismatch',
-					message: `Staged fork build hash changed after verification (${recheck.verification.build} !== ${staged.verification.build}).`,
+					message: `Staged fork build hash changed after verification (${recheck.verification.build} !== ${expectedBuildHash}).`,
 				},
 			],
 		};
 	}
 
 	const requiredScopes = extractRefs(recheck.build, host.surface, webA2UIFormat).scopes;
-	const missingScopes = requiredScopes.filter((s) => !approval.approvedScopes.includes(s));
+	const missingScopes = requiredScopes.filter((s) => !approvedScopesSnapshot.includes(s));
 	if (missingScopes.length > 0) {
 		return {
 			ok: false,
@@ -462,22 +516,22 @@ export async function activateStagedFork(
 		};
 	}
 
-	if (approval.enableAiAllowance) {
-		host.setAiAllowance(approval.enableAiAllowance);
-	}
-
 	const installed = await host.install({
 		id: recheck.spec.manifest.id,
-		title: staged.bundle.title,
-		source: staged.bundle.spec.source,
+		title: snapshotBundle.title,
+		source: snapshotBundle.spec.source,
 		manifest: recheck.spec.manifest,
-		specHash: staged.bundle.spec.hash,
+		specHash: snapshotBundle.spec.hash,
 		build: recheck.build,
 		verification: recheck.verification,
-		grant: [...approval.approvedScopes],
+		grant: approvedScopesSnapshot,
 		status: 'active',
-		provenance: staged.bundle.provenance,
+		provenance: snapshotBundle.provenance,
 	});
+
+	if (aiAllowanceSnapshot) {
+		host.setAiAllowance(aiAllowanceSnapshot);
+	}
 
 	return {
 		ok: true,

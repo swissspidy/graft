@@ -384,15 +384,8 @@ function MountedReactCustomization({
 
 	// Stabilize `build` reference across `host.getActiveForSlot()` clones so activity
 	// notifications do not re-create GraftRoot's activation and cause a reload loop.
-	const stableBuildRef = useRef<{ key: string; build: InstalledWebCustomization['build'] }>({
-		key: `${item.id}:${item.specHash}:${item.version}`,
-		build: item.build,
-	});
 	const buildKey = `${item.id}:${item.specHash}:${item.version}`;
-	if (stableBuildRef.current.key !== buildKey) {
-		stableBuildRef.current = { key: buildKey, build: item.build };
-	}
-	const stableBuild = stableBuildRef.current.build;
+	const stableBuild = useMemo(() => item.build, [host, buildKey]);
 
 	const slotPropsKey = JSON.stringify(slotProps ?? {});
 	const stableSlotProps = useMemo(() => slotProps, [slotPropsKey]);

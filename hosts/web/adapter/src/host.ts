@@ -38,6 +38,7 @@ import {
 import { webA2UIFormat } from './a2ui.ts';
 import {
 	createWebGateway,
+	isAiCapability,
 	type AiAllowance,
 	type CapabilityHandler,
 	type WebGatewayCallRecord,
@@ -72,6 +73,8 @@ export interface InstalledWebCustomization {
 	/** Explicitly approved scopes; `null` until approved. */
 	grant: string[] | null;
 	status: 'active' | 'staged' | 'inactive';
+	/** True when `updateSpec()` updated `source` without supplying a matching recompiled build/verification. */
+	staleBuild?: boolean;
 	provenance?: BundleProvenance;
 	installedAt: string;
 	updatedAt: string;
@@ -79,7 +82,7 @@ export interface InstalledWebCustomization {
 
 export interface WebActivityUndoState {
 	call: UndoCall;
-	status: 'available' | 'done' | 'conflict' | 'failed';
+	status: 'available' | 'done' | 'applied_drift' | 'conflict' | 'failed';
 	at?: string;
 	code?: string;
 	message?: string;
@@ -263,6 +266,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 	let disposed = false;
 
 	const customizations = new Map<string, InstalledWebCustomization>();
+	const lifecycleRevs = new Map<string, number>();
 	const activity: WebActivityEntry[] = [];
 	const driftEvents: HealthDriftEvent[] = [];
 	const refusalsByCustomization = new Map<string, Record<string, number>>();
@@ -270,6 +274,12 @@ export function createWebHost(options: WebHostOptions): WebHost {
 	const activeGateways = new Set<{ customizationId: string; gateway: WebLiveGateway; readOnly: boolean; grantOverride?: string[] | null }>();
 	const hostListeners = new Set<() => void>();
 	const undoingIds = new Set<string>();
+
+	const bumpLifecycleRev = (id: string): number => {
+		const next = (lifecycleRevs.get(id) ?? 0) + 1;
+		lifecycleRevs.set(id, next);
+		return next;
+	};
 
 	const nowIso = (): string => new Date(now()).toISOString();
 
@@ -375,8 +385,14 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		}
 		const specHash = input.specHash ?? (await hashSpec(input.source));
 		const status = input.status ?? (input.grant ? 'active' : 'staged');
+		const staleBuild = specHash !== input.build.spec.hash;
 
 		if (status === 'active') {
+			if (staleBuild) {
+				throw new Error(
+					`Cannot activate customization "${id}": build spec hash does not match spec source.`,
+				);
+			}
 			const problem = await verificationProblem(input.verification, input.build);
 			if (problem) {
 				throw new Error(`Cannot activate unverified customization "${id}": ${problem}`);
@@ -407,11 +423,13 @@ export function createWebHost(options: WebHostOptions): WebHost {
 			verification: cloneJson(input.verification),
 			grant: input.grant ? [...input.grant] : null,
 			status,
+			...(staleBuild ? { staleBuild: true } : {}),
 			...(input.provenance ? { provenance: cloneJson(input.provenance) } : {}),
 			installedAt: existing?.installedAt ?? timestamp,
 			updatedAt: timestamp,
 		};
 		customizations.set(id, record);
+		bumpLifecycleRev(id);
 		syncAllGateways();
 		notify();
 		return cloneJson(record);
@@ -422,7 +440,13 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		if (!item) {
 			throw new Error(`Customization "${id}" is not installed.`);
 		}
+		if (item.staleBuild || item.specHash !== item.build.spec.hash) {
+			throw new Error(
+				`Cannot activate customization "${id}": spec source has uncompiled draft edits that do not match the verified build.`,
+			);
+		}
 		const initialVersion = item.version;
+		const startRev = lifecycleRevs.get(id) ?? 0;
 		const problem = await verificationProblem(item.verification, item.build);
 		if (problem) {
 			throw new Error(`Cannot activate unverified customization "${id}": ${problem}`);
@@ -438,13 +462,18 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		if (missing.length > 0) {
 			throw new Error(`Cannot activate "${id}" without approved scope(s): ${missing.join(', ')}.`);
 		}
-		// Re-check installation identity and version synchronously AFTER all awaits.
-		if (customizations.get(id) !== item || item.version !== initialVersion) {
+		// Re-check installation identity, version, and lifecycle revision synchronously AFTER all awaits.
+		if (
+			customizations.get(id) !== item ||
+			item.version !== initialVersion ||
+			(lifecycleRevs.get(id) ?? 0) !== startRev
+		) {
 			throw new Error(`Customization "${id}" was removed or modified during activation.`);
 		}
 		item.grant = grant;
 		item.status = 'active';
 		item.updatedAt = nowIso();
+		bumpLifecycleRev(id);
 		syncAllGateways();
 		notify();
 		return cloneJson(item);
@@ -457,6 +486,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		}
 		item.status = 'inactive';
 		item.updatedAt = nowIso();
+		bumpLifecycleRev(id);
 		syncAllGateways();
 		notify();
 		return true;
@@ -465,6 +495,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 	const remove = (id: string): boolean => {
 		const existed = customizations.delete(id);
 		if (existed) {
+			bumpLifecycleRev(id);
 			for (const tracked of [...activeGateways]) {
 				if (tracked.customizationId === id) {
 					tracked.gateway.dispose();
@@ -630,8 +661,12 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		if (hasBuild && hasVerification) {
 			latest.build = cloneJson(updateOptions.build!);
 			latest.verification = cloneJson(updateOptions.verification!);
+			latest.staleBuild = undefined;
+		} else {
+			latest.staleBuild = nextHash !== latest.build.spec.hash ? true : undefined;
 		}
 		latest.updatedAt = nowIso();
+		bumpLifecycleRev(id);
 		syncAllGateways();
 		notify();
 		return {
@@ -690,6 +725,35 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		return { ok: true };
 	};
 
+	const checkUndoAiAllowance = (
+		customizationId: string,
+		capabilityName: string,
+		cap: Capability,
+	): { ok: true; isAi: boolean } | { ok: false; code: string; message: string } => {
+		if (!isAiCapability(capabilityName, cap)) {
+			return { ok: true, isAi: false };
+		}
+		if (!aiAllowance.enabled) {
+			recordRefusalCount(customizationId, 'graft_ai_not_allowed');
+			notify();
+			return {
+				ok: false,
+				code: 'graft_ai_not_allowed',
+				message: `AI capability "${capabilityName}" is disabled by host AI allowance (zero-spend default).`,
+			};
+		}
+		if (aiCallCount >= aiAllowance.maxCalls) {
+			recordRefusalCount(customizationId, 'graft_ai_limit_reached');
+			notify();
+			return {
+				ok: false,
+				code: 'graft_ai_limit_reached',
+				message: `AI capability "${capabilityName}" exceeded host allowance (${aiAllowance.maxCalls} calls).`,
+			};
+		}
+		return { ok: true, isAi: true };
+	};
+
 	const undoActivity = async (activityId: string): Promise<UndoActivityResult> => {
 		const entry = activity.find((item) => item.id === activityId);
 		if (safeMode) {
@@ -724,6 +788,13 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				message: `Activity "${activityId}" was already undone.`,
 			};
 		}
+		if (entry.undo.status === 'applied_drift') {
+			return {
+				ok: false,
+				code: 'undo-already-applied',
+				message: `Activity "${activityId}" reverse write already executed (with output schema drift) and cannot be retried.`,
+			};
+		}
 
 		undoingIds.add(activityId);
 		try {
@@ -755,10 +826,14 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				return { ok: false, code: 'host_handler_missing', message: entry.undo.message };
 			}
 
-			// Enforce viewer audience, active customization grant, and scopes BEFORE running any handler
+			// Enforce viewer audience, active customization grant, scopes, and AI allowance BEFORE running any handler
 			const preReverseAuth = authorizeUndoCapability(entry.customizationId, validatedCall.capability, reverseCap);
 			if (!preReverseAuth.ok) {
 				return preReverseAuth;
+			}
+			const preReverseAi = checkUndoAiAllowance(entry.customizationId, validatedCall.capability, reverseCap);
+			if (!preReverseAi.ok) {
+				return preReverseAi;
 			}
 
 			// Evaluate WS1 conflict-aware precondition BEFORE executing the reverse write!
@@ -779,6 +854,13 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				const readAuth = authorizeUndoCapability(entry.customizationId, pre.capability, readCap);
 				if (!readAuth.ok) {
 					return readAuth;
+				}
+				const readAi = checkUndoAiAllowance(entry.customizationId, pre.capability, readCap);
+				if (!readAi.ok) {
+					return readAi;
+				}
+				if (readAi.isAi) {
+					aiCallCount += 1;
 				}
 				let currentOutput: unknown;
 				try {
@@ -828,13 +910,20 @@ export function createWebHost(options: WebHostOptions): WebHost {
 					};
 				}
 
-				// Re-check safeMode, viewer roles, and grant AFTER awaiting precondition read
+				// Re-check safeMode, viewer roles, grant, and AI allowance AFTER awaiting precondition read
 				const postReadAuth = authorizeUndoCapability(entry.customizationId, validatedCall.capability, reverseCap);
 				if (!postReadAuth.ok) {
 					return postReadAuth;
 				}
+				const postReadAi = checkUndoAiAllowance(entry.customizationId, validatedCall.capability, reverseCap);
+				if (!postReadAi.ok) {
+					return postReadAi;
+				}
 			}
 
+			if (preReverseAi.isAi) {
+				aiCallCount += 1;
+			}
 			try {
 				const rawReverse = await reverseHandler(validatedCall.input, {
 					capability: validatedCall.capability,
@@ -847,7 +936,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 					const details = formatSchemaErrors(validateReverseOutput.errors);
 					recordDrift(entry.customizationId, validatedCall.capability, details);
 					recordRefusalCount(entry.customizationId, 'graft_drift');
-					entry.undo.status = 'failed';
+					entry.undo.status = 'applied_drift';
 					entry.undo.code = 'graft_drift';
 					entry.undo.message = `Reverse capability "${validatedCall.capability}" output violated declared schema: ${details[0]}`;
 					entry.undo.at = nowIso();

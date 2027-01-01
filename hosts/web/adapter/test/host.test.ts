@@ -484,6 +484,166 @@ describe('createWebHost controller (WS1 concurrency, conflict-aware undo, Health
 
 		host.dispose();
 	});
+
+	it('blocks calls and subscriptions on disposed gateways after customization removal or host disposal', async () => {
+		const surface = await createDemoBoardSurface();
+		const { liveTaskQueue } = await createDemoCustomizations(surface);
+		let calls = 0;
+
+		const host = createWebHost({
+			surface,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: {
+				'tasks.list': () => {
+					calls += 1;
+					return { tasks: [] };
+				},
+			},
+		});
+
+		await host.install({
+			id: liveTaskQueue.id,
+			title: liveTaskQueue.title,
+			source: liveTaskQueue.source,
+			manifest: liveTaskQueue.bundle.spec.manifest,
+			specHash: liveTaskQueue.bundle.spec.hash,
+			build: liveTaskQueue.build,
+			verification: liveTaskQueue.verification,
+			grant: ['tasks:read', 'tasks:write'],
+			status: 'active',
+		});
+
+		const gw1 = host.createGateway('live-task-queue');
+		expect(await gw1.call('tasks.list', {})).toEqual({ tasks: [] });
+		expect(calls).toBe(1);
+
+		// Removing the customization disposes its gateways and blocks subsequent calls/subscriptions
+		host.remove('live-task-queue');
+		await expect(gw1.call('tasks.list', {})).rejects.toMatchObject({ code: 'graft_not_granted' });
+		await expect(gw1.subscribe('tasks.list', {}, () => undefined)).rejects.toMatchObject({
+			code: 'graft_not_granted',
+		});
+		expect(calls).toBe(1);
+
+		// Re-install and dispose the entire host -> retained gateway is also blocked
+		await host.install({
+			id: liveTaskQueue.id,
+			title: liveTaskQueue.title,
+			source: liveTaskQueue.source,
+			manifest: liveTaskQueue.bundle.spec.manifest,
+			specHash: liveTaskQueue.bundle.spec.hash,
+			build: liveTaskQueue.build,
+			verification: liveTaskQueue.verification,
+			grant: ['tasks:read', 'tasks:write'],
+			status: 'active',
+		});
+		const gw2 = host.createGateway('live-task-queue');
+		host.dispose();
+		await expect(gw2.call('tasks.list', {})).rejects.toMatchObject({ code: 'graft_not_granted' });
+		await expect(gw2.subscribe('tasks.list', {}, () => undefined)).rejects.toMatchObject({
+			code: 'graft_not_granted',
+		});
+		expect(calls).toBe(1);
+	});
+
+	it('aborts in-flight activate() when deactivate() runs concurrently and blocks exporting stale source-only edits', async () => {
+		const surface = await createDemoBoardSurface();
+		const { liveTaskQueue } = await createDemoCustomizations(surface);
+
+		const host = createWebHost({
+			surface,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: {},
+		});
+
+		await host.install({
+			id: liveTaskQueue.id,
+			title: liveTaskQueue.title,
+			source: liveTaskQueue.source,
+			manifest: liveTaskQueue.bundle.spec.manifest,
+			specHash: liveTaskQueue.bundle.spec.hash,
+			build: liveTaskQueue.build,
+			verification: liveTaskQueue.verification,
+			status: 'staged',
+		});
+
+		// Start activate(), then synchronously deactivate() before activate() finishes awaiting verification
+		const activatePromise = host.activate('live-task-queue', ['tasks:read', 'tasks:write']);
+		host.deactivate('live-task-queue');
+		await expect(activatePromise).rejects.toThrow(/removed or modified during activation/);
+		expect(host.get('live-task-queue')?.status).toBe('inactive');
+
+		// Activate cleanly, then perform a source-only updateSpec() -> staleBuild blocks exportBundle()
+		await host.activate('live-task-queue', ['tasks:read', 'tasks:write']);
+		const before = host.get('live-task-queue')!;
+		const updated = await host.updateSpec('live-task-queue', `${before.source}\n<!-- draft-only -->\n`, {
+			baseVersion: before.version,
+			baseHash: before.specHash,
+			requireBase: true,
+		});
+		expect(updated.ok).toBe(true);
+		expect(updated.customization?.staleBuild).toBe(true);
+		await expect(exportBundle(host, 'live-task-queue')).rejects.toThrow(/uncompiled draft edits/);
+
+		host.dispose();
+	});
+
+	it('marks post-write reverse output drift as applied_drift so non-idempotent reverse writes cannot retry', async () => {
+		const surface = await createDemoBoardSurface();
+		const { liveTaskQueue } = await createDemoCustomizations(surface);
+		const tasks = [{ id: 't1', title: 'Task 1', status: 'open', priority: 'high' }];
+		let reverseCalls = 0;
+
+		const host = createWebHost({
+			surface,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: {
+				'tasks.get': () => ({ ...tasks[0]! }),
+				'tasks.update_status': (input) => {
+					const { id, status } = input as { id: string; status: string };
+					if (status === 'done') {
+						tasks[0]!.status = 'done';
+						return { id, status: 'done', previous_status: 'open' };
+					}
+					reverseCalls += 1;
+					tasks[0]!.status = status;
+					// Return schema-violating output AFTER applying the write
+					return { id: 99999, status: null };
+				},
+			},
+		});
+
+		await host.install({
+			id: liveTaskQueue.id,
+			title: liveTaskQueue.title,
+			source: liveTaskQueue.source,
+			manifest: liveTaskQueue.bundle.spec.manifest,
+			specHash: liveTaskQueue.bundle.spec.hash,
+			build: liveTaskQueue.build,
+			verification: liveTaskQueue.verification,
+			grant: ['tasks:read', 'tasks:write'],
+			status: 'active',
+		});
+
+		const gw = host.createGateway('live-task-queue');
+		await gw.call('tasks.update_status', { id: 't1', status: 'done' });
+		await new Promise((r) => setTimeout(r, 10));
+		const entry = host.getActivity().find((a) => a.capability === 'tasks.update_status')!;
+
+		const firstUndo = await host.undoActivity(entry.id);
+		expect(firstUndo.ok).toBe(false);
+		expect(firstUndo.code).toBe('graft_drift');
+		expect(reverseCalls).toBe(1);
+
+		// Retrying must be blocked without invoking reverseHandler a second time
+		const secondUndo = await host.undoActivity(entry.id);
+		expect(secondUndo.ok).toBe(false);
+		expect(secondUndo.code).toBe('undo-already-applied');
+		expect(reverseCalls).toBe(1);
+
+		gw.dispose();
+		host.dispose();
+	});
 });
 
 

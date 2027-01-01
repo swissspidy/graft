@@ -151,8 +151,19 @@ async function boot() {
 	remixPanel.append(remixButtons, remixTextarea, remixStatus);
 	layout.append(remixPanel);
 
+	let editorRev = 0;
+	remixTextarea.addEventListener('input', () => {
+		editorRev += 1;
+		stagedFork = null;
+	});
+
 	exportBtn.addEventListener('click', async () => {
+		const rev = ++editorRev;
+		stagedFork = null;
 		const bundle = await exportBundle(host, 'live-task-queue');
+		if (editorRev !== rev) {
+			return;
+		}
 		remixTextarea.value = JSON.stringify(bundle, null, 2);
 		remixStatus.textContent = `Exported bundle for "${bundle.spec.manifest.id}" (hash: ${bundle.spec.hash.slice(0, 19)}…).`;
 	});
@@ -167,10 +178,14 @@ async function boot() {
 				return;
 			}
 		}
+		const rev = ++editorRev;
 		const forked = await forkCustomization(host, sourceInput, {
 			id: 'live-task-queue-remix',
 			title: 'Live Task Queue (Remix)',
 		});
+		if (editorRev !== rev) {
+			return;
+		}
 		stagedFork = forked;
 		remixTextarea.value = JSON.stringify(forked.bundle, null, 2);
 		if (!forked.ok) {
@@ -188,7 +203,11 @@ async function boot() {
 			remixStatus.textContent = 'Paste or export a bundle JSON first.';
 			return;
 		}
+		const rev = editorRev;
 		const result = await importBundle(host.surface, remixTextarea.value);
+		if (editorRev !== rev) {
+			return;
+		}
 		if (!result.ok || !result.bundle || !result.verification || !result.build) {
 			stagedFork = null;
 			const codes = result.diagnostics.map((d) => d.code).join(', ');
@@ -264,8 +283,13 @@ async function boot() {
 	const activityList = el('ul', { 'data-testid': 'activity-list', class: 'activity-list' });
 	undoPanel.append(undoButtons, undoStatus, activityList);
 
+	const findLatestUndoable = () =>
+		host
+			.getActivity()
+			.find((a) => a.undo !== undefined && a.undo.status !== 'done' && a.undo.status !== 'applied_drift');
+
 	modifyExtBtn.addEventListener('click', () => {
-		const latest = host.getActivity().find((a) => a.undo !== undefined);
+		const latest = findLatestUndoable();
 		const targetId = (latest?.undo?.call.input?.id as string | undefined) ?? runtime.getTasks()[0]?.id;
 		if (!targetId) {
 			undoStatus.textContent = 'No task available to modify externally.';
@@ -280,7 +304,7 @@ async function boot() {
 	});
 
 	undoBtn.addEventListener('click', async () => {
-		const latest = host.getActivity().find((a) => a.undo !== undefined);
+		const latest = findLatestUndoable();
 		if (!latest) {
 			undoStatus.textContent = 'No undoable write activity recorded yet.';
 			return;

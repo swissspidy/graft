@@ -55,7 +55,7 @@ export interface DemoRuntime {
 	dispose(): void;
 }
 
-function readStoredTasks(): DemoTask[] {
+function readStoredTasks(fallback: DemoTask[] = DEFAULT_DEMO_TASKS): DemoTask[] {
 	try {
 		if (typeof globalThis !== 'undefined' && globalThis.localStorage) {
 			const raw = globalThis.localStorage.getItem(DEMO_TASKS_STORAGE_KEY);
@@ -65,12 +65,12 @@ function readStoredTasks(): DemoTask[] {
 					return parsed as DemoTask[];
 				}
 			}
-			globalThis.localStorage.setItem(DEMO_TASKS_STORAGE_KEY, JSON.stringify(DEFAULT_DEMO_TASKS));
+			globalThis.localStorage.setItem(DEMO_TASKS_STORAGE_KEY, JSON.stringify(fallback));
 		}
 	} catch {
-		// Fall back to default seed tasks when localStorage is unavailable.
+		// Fall back to current in-memory tasks when localStorage is unavailable.
 	}
-	return DEFAULT_DEMO_TASKS.map((t) => ({ ...t }));
+	return fallback.map((t) => ({ ...t }));
 }
 
 function writeStoredTasks(tasks: DemoTask[]): void {
@@ -108,7 +108,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 	};
 
 	const syncFromStorage = () => {
-		tasks = readStoredTasks();
+		tasks = readStoredTasks(tasks);
 		notifyTaskListeners();
 	};
 
@@ -133,10 +133,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		tasks = updated;
 		writeStoredTasks(tasks);
 		notifyTaskListeners();
-		hostRef?.publish('tasks.list', {
-			type: 'snapshot',
-			data: { tasks: tasks.map((t) => ({ ...t })) },
-		});
+		hostRef?.publish('tasks.list', { type: 'invalidate' });
 		transport.broadcastHostEvent({
 			type: 'state-changed',
 			source: 'tasks',
@@ -152,13 +149,13 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		aiAllowance: { enabled: false, maxCalls: 0 },
 		handlers: {
 			'tasks.list': (input) => {
-				tasks = readStoredTasks();
+				tasks = readStoredTasks(tasks);
 				const filter = (input ?? {}) as { status?: string };
 				const filtered = filter.status ? tasks.filter((t) => t.status === filter.status) : tasks;
 				return { tasks: filtered.map((t) => ({ ...t })) };
 			},
 			'tasks.get': (input) => {
-				tasks = readStoredTasks();
+				tasks = readStoredTasks(tasks);
 				const { id } = input as { id: string };
 				const found = tasks.find((t) => t.id === id);
 				if (!found) {
@@ -167,7 +164,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 				return { ...found };
 			},
 			'tasks.create': (input) => {
-				tasks = readStoredTasks();
+				tasks = readStoredTasks(tasks);
 				const data = input as { title: string; priority?: DemoTask['priority']; assignee?: string };
 				const created: DemoTask = {
 					id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -180,7 +177,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 				return { ...created };
 			},
 			'tasks.update_status': (input) => {
-				tasks = readStoredTasks();
+				tasks = readStoredTasks(tasks);
 				const { id, status } = input as { id: string; status: DemoTask['status'] };
 				const idx = tasks.findIndex((t) => t.id === id);
 				if (idx === -1) {
@@ -196,7 +193,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 				};
 			},
 			'ai.summarize_tasks': () => {
-				tasks = readStoredTasks();
+				tasks = readStoredTasks(tasks);
 				const openTasks = tasks.filter((t) => t.status !== 'done');
 				const titles = openTasks.map((t) => t.title).join(', ');
 				return {
@@ -242,7 +239,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		transport,
 		getTasks: () => tasks.map((t) => ({ ...t })),
 		addTask(title: string): DemoTask {
-			tasks = readStoredTasks();
+			tasks = readStoredTasks(tasks);
 			const created: DemoTask = {
 				id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 				title,
@@ -253,7 +250,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 			return created;
 		},
 		modifyTaskExternally(taskId: string, status: DemoTask['status']): DemoTask | undefined {
-			tasks = readStoredTasks();
+			tasks = readStoredTasks(tasks);
 			const idx = tasks.findIndex((t) => t.id === idOf(taskId));
 			if (idx === -1) {
 				return undefined;

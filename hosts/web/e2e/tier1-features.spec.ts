@@ -243,7 +243,11 @@ test.describe('[@tier1] Core feature coverage across React and Vanilla web host 
 		const report = await readHealthReport(page);
 		assertValidHealthReportShape(report);
 		expect(report.safeMode).toBe(false);
-		expect(report.customizations.some((c) => c.serving)).toBe(true);
+		const servedFork = report.customizations.find(
+			(c) => c.id === forked.spec.manifest.id && c.specHash === forked.spec.hash,
+		);
+		expect(servedFork).toBeDefined();
+		expect(servedFork?.serving).toBe(true);
 		expect(totalRefusals(report)).toBe(beforeActivateRefusals);
 
 		assertNoPageErrors(getErrors, 'try & remix happy path');
@@ -274,19 +278,25 @@ test.describe('[@tier1] Core feature coverage across React and Vanilla web host 
 
 		const taskTitle = uniqueTaskTitle('UndoHappy');
 		await addTask(page, taskTitle);
-		await expect(page.getByTestId('slot-board-sidebar')).toContainText(taskTitle);
+		const sidebar = page.getByTestId('slot-board-sidebar');
+		await expect(sidebar).toContainText(taskTitle);
 
 		const activityList = page.getByTestId('activity-list');
 		await expect(activityList).toBeVisible();
 		const beforeActivity = await readComposedText(activityList);
 
-		await triggerTaskActionInQueue(page);
+		// Target the newly created task's specific row (not a seeded task) and verify open -> done -> open
+		const taskRow = sidebar.locator('tr').filter({ hasText: taskTitle }).last();
+		await expect(taskRow.locator('td', { hasText: /^open$/i })).toBeVisible();
+		await taskRow.getByRole('button', { name: /mark done/i }).click();
 		await waitForActivityUpdate(page, beforeActivity);
+		await expect(taskRow.locator('td', { hasText: /^done$/i })).toBeVisible();
 
 		const undoStatus = page.getByTestId('undo-status');
 		const beforeUndoStatus = (await readTextareaOrText(undoStatus)).trim();
 		await page.getByTestId('undo-latest-button').click();
 		await expectUndoSucceeded(page, beforeUndoStatus);
+		await expect(taskRow.locator('td', { hasText: /^open$/i })).toBeVisible();
 
 		assertNoPageErrors(getErrors, 'conflict-aware undo happy path');
 	});

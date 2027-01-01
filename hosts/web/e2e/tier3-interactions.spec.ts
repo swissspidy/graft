@@ -216,7 +216,11 @@ test.describe('[@tier3] Cross-feature pairwise interactions', { tag: ['@tier3'] 
 		assertValidHealthReportShape(report);
 		expect(report.safeMode).toBe(false);
 		expect(report.customizations.length).toBeGreaterThan(0);
-		expect(report.customizations.some((c) => c.serving)).toBe(true);
+		const servedFork = report.customizations.find(
+			(c) => c.id === forked.spec.manifest.id && c.specHash === forked.spec.hash,
+		);
+		expect(servedFork).toBeDefined();
+		expect(servedFork?.serving).toBe(true);
 		expect(totalRefusals(report)).toBe(beforeRefusals);
 		assertValidHealthReportText(await readHealthReportText(page), report);
 

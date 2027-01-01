@@ -201,6 +201,14 @@ export function mountSlot(
 			instance.render();
 		};
 
+		const sourceGen = new Map<string, number>();
+		const bumpSourceGen = (name: string): number => {
+			const next = (sourceGen.get(name) ?? 0) + 1;
+			sourceGen.set(name, next);
+			return next;
+		};
+		let subRefreshToken = 0;
+
 		const loadSource = async (name: string): Promise<void> => {
 			if (instance.disposed || host.isSafeMode()) {
 				return;
@@ -209,22 +217,24 @@ export function mountSlot(
 			if (!source) {
 				return;
 			}
+			const gen = bumpSourceGen(name);
 			const ctx: EvalContext = { data: {}, slot: slotProps, can: host.createCanFor(item.id) };
 			const input = evaluate(source.input, ctx) ?? {};
 			try {
 				const result = await gateway.call(source.call, input);
-				if (!instance.disposed && !host.isSafeMode()) {
+				if (!instance.disposed && !host.isSafeMode() && sourceGen.get(name) === gen) {
 					instance.data = { ...instance.data, [name]: result };
 					instance.render();
 				}
 			} catch (error) {
-				if (!instance.disposed) {
+				if (!instance.disposed && sourceGen.get(name) === gen) {
 					emitNotice({ status: 'error', message: errorMessage(error) });
 				}
 			}
 		};
 
 		const subscribeLiveSources = async (): Promise<void> => {
+			const token = ++subRefreshToken;
 			// Clear previous subscriptions first
 			for (const unsub of instance.subscriptions) {
 				try {
@@ -240,6 +250,9 @@ export function mountSlot(
 
 			const ctx: EvalContext = { data: {}, slot: slotProps, can: host.createCanFor(item.id) };
 			for (const [name, source] of Object.entries(item.build.data ?? {})) {
+				if (instance.disposed || token !== subRefreshToken) {
+					return;
+				}
 				if (!isLiveDataSource(source)) {
 					continue;
 				}
@@ -250,15 +263,17 @@ export function mountSlot(
 						source.call,
 						input,
 						(update: SubscriptionUpdate) => {
-							if (instance.disposed || host.isSafeMode()) {
+							if (instance.disposed || host.isSafeMode() || token !== subRefreshToken) {
 								return;
 							}
 							if (update.type === 'snapshot') {
+								bumpSourceGen(name);
 								instance.data = { ...instance.data, [name]: update.data };
 								instance.render();
 							} else if (update.type === 'patch') {
 								const patched = applySubscriptionPatch(instance.data[name], update.ops);
 								if (patched.ok) {
+									bumpSourceGen(name);
 									instance.data = { ...instance.data, [name]: patched.value };
 									instance.render();
 								} else {
@@ -278,11 +293,11 @@ export function mountSlot(
 							...(instance.data[name] !== undefined ? { initialData: instance.data[name] } : {}),
 						},
 					);
-					if (instance.disposed) {
+					if (instance.disposed || token !== subRefreshToken) {
 						unsub();
-					} else {
-						instance.subscriptions.push(unsub);
+						return;
 					}
+					instance.subscriptions.push(unsub);
 				} catch {
 					// Subscription may be refused for current viewer role or preview mode; initial data still renders if permitted.
 				}

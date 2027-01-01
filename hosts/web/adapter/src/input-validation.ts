@@ -45,6 +45,10 @@ export function validateAndSanitizeInput(rawInput: unknown): InputValidationResu
 			return { ok: false, message: 'Input exceeds maximum nesting depth.' };
 		}
 
+		visitedNodes += 1;
+		if (visitedNodes > MAX_INPUT_NODES) {
+			return { ok: false, message: 'Input exceeds maximum size budget.' };
+		}
 		if (node === null || typeof node === 'string' || typeof node === 'boolean') {
 			return { ok: true, value: node };
 		}
@@ -65,10 +69,6 @@ export function validateAndSanitizeInput(rawInput: unknown): InputValidationResu
 		const obj = node as object;
 		if (ancestors.has(obj)) {
 			return { ok: false, message: 'Input contains a cyclic object reference.' };
-		}
-		visitedNodes += 1;
-		if (visitedNodes > MAX_INPUT_NODES) {
-			return { ok: false, message: 'Input exceeds maximum size budget.' };
 		}
 
 		let isArray: boolean;
