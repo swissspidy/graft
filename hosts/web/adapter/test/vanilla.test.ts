@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { PROTOCOL } from '@swissspidy/graft-a2ui';
-import { buildHash, extractRefs, hashSpec, type Build } from '@swissspidy/graft-core';
+import { extractRefs, hashSpec, validateSpec, type Build } from '@swissspidy/graft-core';
 import {
 	createBroadcastTransport,
 	createDemoBoardSurface,
 	createWebHost,
 	defineWebSurface,
 	mountSlot,
+	verifyInWebSandbox,
 	webA2UIFormat,
 } from '../src/index.ts';
 import { createDemoCustomizations } from '../../fixtures/demo/shared.ts';
@@ -220,7 +221,9 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 			},
 		});
 
-		const specSource = `---\ngraft: 1\nid: note-editor\nhost: web\nmount:\n  slot: panel\naudience:\n  - member\npermissions:\n  - notes:write\n---\n\n# Note Editor\n\nSave a note.\n\n## Acceptance criteria\n\n- Saves the typed note text.\n`;
+		const specSource = `---\ngraft: 1\nid: note-editor\nhost: web\nmount:\n  slot: panel\naudience:\n  - member\npermissions:\n  - notes:write\n---\n\n# Note Editor\n\nSave a note.\n\n## Acceptance Criteria\n\n- Saves the typed note text. {#saves-note}\n`;
+		const validated = validateSpec(specSource, { surface });
+		expect(validated.spec).toBeTruthy();
 		const specHash = await hashSpec(specSource);
 		const build: Build = {
 			graft: 1,
@@ -231,31 +234,55 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 			events: {
 				save_note: {
 					call: 'notes.save',
-					input: { text: { path: '/note' } },
+					input: { text: { $context: 'text' } },
 					notice: 'Saved',
 				},
 			},
 			ui: {
 				protocol: PROTOCOL,
 				catalogId: 'graft:web',
+				initial: { form: { note: '' } },
 				components: [
-					{ id: 'root', component: 'Column', children: ['note-input', 'save-btn'] },
-					{ id: 'note-input', component: 'TextField', label: 'Note', value: { path: '/note' } },
+					{ id: 'root', component: 'Column', children: ['note_input', 'save_btn'] },
+					{ id: 'note_input', component: 'TextField', label: 'Note', value: { '@path': '/form/note' } },
 					{
-						id: 'save-btn',
+						id: 'save_btn',
 						component: 'Button',
-						child: 'save-label',
-						action: { event: { name: 'save_note' } },
+						child: 'save_label',
+						action: {
+							event: {
+								name: 'save_note',
+								context: {
+									text: { '@path': '/form/note' },
+								},
+							},
+						},
 					},
-					{ id: 'save-label', component: 'Text', text: 'Save Note' },
+					{ id: 'save_label', component: 'Text', text: 'Save Note' },
 				],
 			},
-			checks: [],
+			checks: [
+				{
+					criterion: 'saves-note',
+					view_as: 'alice',
+					fixtures: {
+						users: { alice: 'member' },
+						responses: { 'notes.save': { saved: 'Hello' } },
+					},
+					steps: [
+						{ fill: 'note_input', value: 'Hello' },
+						{ action: 'save_btn' },
+					],
+					expect: [{ called: { capability: 'notes.save', input: { text: 'Hello' } } }],
+				},
+			],
 			refs: { slot: 'panel', catalog: {}, capabilities: ['notes.save'], scopes: ['notes:write'] },
 			provenance: { compiler: 'test', model: 'test' },
 		};
 		build.refs = extractRefs(build, surface, webA2UIFormat);
-		const bHash = await buildHash(build);
+		const [verification] = await verifyInWebSandbox([{ build, spec: validated.spec!, surface }]);
+		expect(verification?.results.flatMap((r) => r.failures)).toEqual([]);
+		expect(verification?.passed).toBe(true);
 
 		const received: string[] = [];
 		const host = createWebHost({
@@ -274,25 +301,10 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 			id: 'note-editor',
 			title: 'Note Editor',
 			source: specSource,
-			manifest: {
-				graft: 1,
-				id: 'note-editor',
-				host: 'web',
-				mount: { slot: 'panel' },
-				audience: ['member'],
-				permissions: ['notes:write'],
-			},
+			manifest: validated.spec!.manifest,
 			specHash,
 			build,
-			verification: {
-				build: bHash,
-				spec: { id: 'note-editor', hash: specHash },
-				surface: { host: 'web', hostVersion: surface.hostVersion, hash: surface.hash! },
-				passed: true,
-				verifiedAt: new Date().toISOString(),
-				results: [],
-				unchecked: [],
-			},
+			verification: verification!,
 			grant: ['notes:write'],
 			status: 'active',
 		});
@@ -303,8 +315,8 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 		await flush();
 
 		const shadow = container.firstElementChild?.shadowRoot!;
-		const inputEl = shadow.querySelector('input[data-graft-input="note-input"]') as HTMLInputElement;
-		const saveBtn = shadow.querySelector('button[data-graft-action="save-btn"]') as HTMLButtonElement;
+		const inputEl = shadow.querySelector('input[data-graft-input="note_input"]') as HTMLInputElement;
+		const saveBtn = shadow.querySelector('button[data-graft-action="save_btn"]') as HTMLButtonElement;
 		expect(inputEl).toBeTruthy();
 		expect(saveBtn).toBeTruthy();
 
@@ -315,7 +327,7 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 
 		// The exact same button element must remain mounted so the pending first click lands on it
 		expect(saveBtn.isConnected).toBe(true);
-		expect(shadow.querySelector('button[data-graft-action="save-btn"]')).toBe(saveBtn);
+		expect(shadow.querySelector('button[data-graft-action="save_btn"]')).toBe(saveBtn);
 
 		// First click submits the edited value
 		saveBtn.click();
