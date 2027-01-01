@@ -51,6 +51,7 @@
     "bundle:web": "tsx packages/cli/src/main.ts bundle --spec examples/web/specs/live-task-queue.md --surface examples/web/surface.json --out examples/web/bundles/live-task-queue.json examples/web/builds/live-task-queue.json && tsx packages/cli/src/main.ts bundle --spec examples/web/specs/ai-triage-brief.md --surface examples/web/surface.json --out examples/web/bundles/ai-triage-brief.json examples/web/builds/ai-triage-brief.json",
     "demo:web": "tsx hosts/web/fixtures/demo/server.ts",
     "test:e2e:web": "playwright test -c hosts/web/e2e/playwright.config.ts",
+    "site:build": "tsx scripts/build-site.ts",
     "build:packages": "tsx scripts/build-packages.ts",
     "version-packages": "changeset version && pnpm install --lockfile-only",
     "test:packages": "tsx scripts/test-packages.ts"

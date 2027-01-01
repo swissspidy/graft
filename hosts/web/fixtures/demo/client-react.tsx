@@ -232,7 +232,7 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 					<div>
 						<h1>Graft Standalone Web Host — React Demo</h1>
 						<p className="subtitle">
-							Zero-extension, zero-CMS embeddable host (<a href="/vanilla">Open Vanilla Shadow DOM view</a>)
+							Zero-extension, zero-CMS embeddable host (<a href="./vanilla/">Open Vanilla Shadow DOM view</a>)
 						</p>
 					</div>
 					<div className="controls">

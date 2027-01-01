@@ -6,7 +6,7 @@ import * as esbuild from 'esbuild';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const DEMO_CSS = `
+export const DEMO_CSS = `
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,sans-serif;background:#f6f8fa;color:#1f2328}
 .layout{max-width:1120px;margin:0 auto;padding:20px;display:flex;flex-direction:column;gap:16px}
@@ -43,7 +43,7 @@ textarea{width:100%;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;pa
 .graft-tone-info{color:#0969da}
 `;
 
-function htmlShell(title: string, scriptPath: string): string {
+export function htmlShell(title: string, scriptPath: string): string {
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -60,10 +60,11 @@ function htmlShell(title: string, scriptPath: string): string {
 `;
 }
 
-async function bundleEntry(entryFile: string): Promise<string> {
+export async function bundleEntry(entryFile: string, options: { minify?: boolean } = {}): Promise<string> {
 	const result = await esbuild.build({
 		entryPoints: [resolve(__dirname, entryFile)],
 		bundle: true,
+		minify: options.minify ?? false,
 		write: false,
 		format: 'esm',
 		platform: 'browser',

@@ -1,8 +1,8 @@
-name: Playground demo & nightly plugin
+name: Site, demos & nightly builds
 
-# Publishes the WordPress Playground demo and the nightly WordPress plugin
-# (with Update URI update.json and retained versioned archives) to GitHub Pages
-# on every push to main, once the demo passes its test.
+# Publishes the GitHub Pages landing site, standalone @graft/web demo,
+# WordPress Playground demo, and nightly WordPress plugin and Chrome/Firefox
+# extension builds to GitHub Pages on every push to main, once tests pass.
 
 on:
   push:
@@ -225,6 +225,8 @@ jobs:
           path: _site/firefox-extension/graft-firefox-extension.xpi
           if-no-files-found: error
           retention-days: 14
+      - name: Build the GitHub Pages landing site and standalone web demo
+        run: pnpm site:build --out _site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site

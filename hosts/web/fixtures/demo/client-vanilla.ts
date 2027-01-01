@@ -42,7 +42,7 @@ async function boot() {
 	titleWrap.append(el('h1', {}, 'Graft Standalone Web Host — Vanilla Shadow DOM Demo'));
 	const subtitle = el('p', { class: 'subtitle' });
 	subtitle.append('Pure DOM APIs + open Shadow DOM (');
-	subtitle.append(el('a', { href: '/' }, 'Open React view'));
+	subtitle.append(el('a', { href: '../' }, 'Open React view'));
 	subtitle.append(')');
 	titleWrap.append(subtitle);
 
