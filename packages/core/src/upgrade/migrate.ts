@@ -37,7 +37,10 @@ function applyOne(build: Build, migration: Migration, format: UiFormat): Build |
 	if (migration.op === 'remove') {
 		const used =
 			(migration.kind === 'slot' && build.mount.slot === migration.symbol) ||
-			(migration.kind === 'capability' && (build.refs.capabilities.includes(migration.symbol) || build.refs.triggers?.capabilities.includes(migration.symbol) === true)) ||
+			(migration.kind === 'capability' &&
+				(build.refs.capabilities.includes(migration.symbol) ||
+					build.refs.subscriptions?.includes(migration.symbol) === true ||
+					build.refs.triggers?.capabilities.includes(migration.symbol) === true)) ||
 			(migration.kind === 'scope' && (build.refs.scopes.includes(migration.symbol) || build.refs.triggers?.scopes.includes(migration.symbol) === true)) ||
 			(migration.kind === 'event' && build.refs.triggers?.events.includes(migration.symbol) === true);
 		return used ? undefined : build;
@@ -91,7 +94,11 @@ function renameInData(data: Build['data'], kind: 'capability' | 'scope', from: s
 		Object.entries(data).map(([name, source]) => {
 			const call = kind === 'capability' && source.call === from ? to : source.call;
 			const input = kind === 'scope' ? mapValue(source.input, rename) : source.input;
-			return [name, input === undefined ? { call } : { call, input }];
+			const next: Build['data'][string] = input === undefined ? { call } : { call, input };
+			if (source.live !== undefined) {
+				next.live = typeof source.live === 'object' && source.live !== null ? { ...source.live } : source.live;
+			}
+			return [name, next];
 		}),
 	);
 }

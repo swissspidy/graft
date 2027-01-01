@@ -45,6 +45,12 @@ export function describeCheck(check: Check, describers: CheckDescribers = {}): s
 			parts.push(`and invokes "${step.invoke}"${arg}${gesture}`);
 			continue;
 		}
+		if ('push' in step) {
+			const mode = step.mode ?? (step.ops !== undefined ? 'patch' : step.data !== undefined ? 'snapshot' : 'invalidate');
+			const filter = step.input !== undefined ? ` for ${JSON.stringify(step.input)}` : '';
+			parts.push(`and "${step.push}" pushes a live ${mode} update${filter}`);
+			continue;
+		}
 		if ('trigger' in step) {
 			parts.push(`and "${step.trigger}" runs on its own${row(step.target)}`);
 			continue;

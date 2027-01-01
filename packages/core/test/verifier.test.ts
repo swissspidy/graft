@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { buildHash, expectationProblem, extractRefs, FixtureError, hashSurface, matchesRecord, validateSpec, verificationProblem, verifyBuild } from '../src/index.ts';
+import {
+	buildHash,
+	describeCheck,
+	expectationProblem,
+	extractRefs,
+	FixtureError,
+	hashSurface,
+	matchesRecord,
+	validateSpec,
+	verificationProblem,
+	verifyBuild,
+	type SubscriptionEvent,
+	type Surface,
+} from '../src/index.ts';
 import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, specSource, surface } from './fixtures/acme.ts';
 
 describe('verifyBuild', () => {
@@ -543,6 +556,476 @@ describe('expectationProblem', () => {
 		expect(result.results[0]!.passed).toBe(false);
 		expect(result.results[0]!.failures[0]).toMatch(/"run\.trigger" must be a non-empty string/);
 		expect(result.results[1]!.failures).toEqual([]);
+	});
+
+	describe('{ push } live subscription simulation', () => {
+		function liveSurface(
+			overrides: Partial<NonNullable<Surface['capabilities']['items.list']['subscription']>> = {},
+			extraCap: Partial<Surface['capabilities']['items.list']> = {},
+		): Surface {
+			const s = structuredClone(surface);
+			s.capabilities['items.list'] = {
+				...s.capabilities['items.list']!,
+				output: {
+					type: 'object',
+					properties: {
+						items: {
+							type: 'array',
+							items: {
+								type: 'object',
+								properties: {
+									id: { type: 'integer' },
+									title: { type: 'string' },
+									status: { type: 'string' },
+								},
+								required: ['id', 'title', 'status'],
+								additionalProperties: false,
+							},
+						},
+					},
+					required: ['items'],
+					additionalProperties: false,
+				},
+				subscription: {
+					modes: ['snapshot', 'patch', 'invalidate'],
+					...overrides,
+				},
+				...extraCap,
+			};
+			return s;
+		}
+
+		it('updates rendered snapshots via snapshot, patch, and invalidate pushes and invokes sandbox.push', async () => {
+			const s = liveSurface();
+			const build = await pageBuild();
+			build.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			build.refs = extractRefs(build, s, format);
+
+			const pushedEvents: Array<{ capability: string; event: SubscriptionEvent }> = [];
+			let extraItem: { id: number; title: string; status: string } | undefined;
+			const base = fakeSandbox();
+			const sandbox = {
+				...base,
+				async reset() {
+					extraItem = undefined;
+					await base.reset();
+				},
+				async call(user: string, cap: string, input: unknown) {
+					const res = (await base.call(user, cap, input)) as { items?: Array<{ id: number; title: string; status: string }> };
+					if (cap === 'items.list' && extraItem && res.items) {
+						return { items: [...res.items, extraItem] };
+					}
+					return res;
+				},
+				async push(capability: string, event: SubscriptionEvent) {
+					pushedEvents.push({ capability, event });
+					if (event.type === 'invalidate') {
+						extraItem = { id: 99, title: 'Reloaded Live', status: 'open' };
+					}
+				},
+			};
+
+			build.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{
+							push: 'items.list',
+							data: {
+								items: [
+									{ id: 1, title: 'Open A', status: 'open', undeclaredSecret: 'DROP_ME' },
+									{ id: 3, title: 'Pushed Live', status: 'open' },
+								],
+							},
+						},
+					],
+					expect: [{ rows: ['Open A', 'Pushed Live'] }],
+				},
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{
+							push: 'items.list',
+							ops: [{ op: 'add', path: '/items/-', value: { id: 4, title: 'Patched Live', status: 'open' } }],
+						},
+					],
+					expect: [{ rows: ['Open A', 'Patched Live'] }],
+				},
+				{
+					criterion: 'clerks',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', mode: 'invalidate' }],
+					expect: [{ rows: ['Open A', 'Reloaded Live'] }],
+				},
+				{
+					criterion: 'empty',
+					fixtures,
+					view_as: 'x', // outside audience -> no-op push
+					steps: [{ push: 'items.list', data: { items: [{ id: 10, title: 'Hidden', status: 'open' }] } }],
+					expect: [{ rows: [] }],
+				},
+			];
+
+			const result = await verifyBuild({ build, spec, surface: s, sandbox, createCan, format });
+			expect(result.results.flatMap((r) => r.failures)).toEqual([]);
+			expect(result.passed).toBe(true);
+			expect(pushedEvents).toHaveLength(3);
+			// Undeclared properties were projected out before sandbox.push received the event.
+			expect(pushedEvents[0]!.event).toEqual({
+				type: 'snapshot',
+				data: {
+					items: [
+						{ id: 1, title: 'Open A', status: 'open' },
+						{ id: 3, title: 'Pushed Live', status: 'open' },
+					],
+				},
+			});
+			expect(pushedEvents[1]!.event.type).toBe('patch');
+			expect(pushedEvents[2]!.event).toEqual({ type: 'invalidate' });
+		});
+
+		it('fails when the build did not subscribe, filters by step.input, and preserves entered form state', async () => {
+			const s = liveSurface();
+			const nonLive = await pageBuild();
+			nonLive.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 1, title: 'Open A', status: 'open' }] } }],
+					expect: [{ rows: ['Open A'] }],
+				},
+			];
+			const nonLiveRes = await verifyBuild({ build: nonLive, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			expect(nonLiveRes.results[0]!.passed).toBe(false);
+			expect(nonLiveRes.results[0]!.failures[0]).toContain('graft_subscription_not_in_build');
+
+			// Preserve entered form state across live push and filter by step.input.
+			const withInput = await pageBuild();
+			withInput.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			withInput.ui.initial = { draft: { note: '' } };
+			(withInput.ui.components as Array<Record<string, unknown>>).push({
+				id: 'note_input',
+				component: 'TextField',
+				label: 'Note',
+				value: { '@path': '/draft/note' },
+			});
+			((withInput.ui.components as Array<Record<string, unknown>>)[0]!.children as string[]).push('note_input');
+			withInput.refs = extractRefs(withInput, s, format);
+			withInput.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ fill: 'note_input', value: 'Keep my draft' },
+						{ push: 'items.list', input: { status: 'open' }, data: { items: [{ id: 1, title: 'Updated A', status: 'open' }] } },
+					],
+					expect: [{ rows: ['Updated A'] }, { input: 'note_input', value: 'Keep my draft' }],
+				},
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', input: { status: 'done' }, data: { items: [] } }],
+					expect: [{ rows: [] }],
+				},
+			];
+			const res = await verifyBuild({ build: withInput, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			expect(res.results[0]!.failures).toEqual([]);
+			expect(res.results[1]!.passed).toBe(false);
+			expect(res.results[1]!.failures[0]).toContain('matched input');
+		});
+
+		it('enforces schema drift, prototype-pollution protection, scopes, cadence, rate limits, and maxOutputBytes on push', async () => {
+			const s = liveSurface({ minIntervalMs: 500, rateLimit: { maxCalls: 2, windowMs: 60_000 } }, { guards: { maxOutputBytes: 180 } });
+			const build = await pageBuild();
+			build.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			build.refs = extractRefs(build, s, format);
+
+			build.checks = [
+				// Schema drift rejected.
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: 'not-an-array' } }],
+					expect: [{ rows: [] }],
+				},
+				// Prototype pollution patch blocked.
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', ops: [{ op: 'add', path: '/__proto__/polluted', value: true }] }],
+					expect: [{ rows: ['Open A'] }],
+				},
+				// Cadence cooldown enforced on consecutive pushes at the same simulated clock.
+				{
+					criterion: 'clerks',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ push: 'items.list', data: { items: [{ id: 1, title: 'First', status: 'open' }] } },
+						{ push: 'items.list', data: { items: [{ id: 2, title: 'Second', status: 'open' }] } },
+					],
+					expect: [{ rows: ['Second'] }],
+				},
+				// Output byte ceiling enforced.
+				{
+					criterion: 'empty',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 1, title: 'x'.repeat(300), status: 'open' }] } }],
+					expect: [{ rows: [] }],
+				},
+			];
+
+			const res = await verifyBuild({ build, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			expect(res.results[0]!.failures[0]).toContain('graft_drift');
+			expect(res.results[1]!.failures[0]).toContain('graft_drift');
+			expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+			expect(res.results[2]!.failures[0]).toContain('graft_cooldown');
+			expect(res.results[3]!.failures[0]).toContain('graft_output_too_large');
+
+			// Rate limit enforcement without minIntervalMs.
+			const rateSurface = liveSurface({ rateLimit: { maxCalls: 1, windowMs: 60_000 } });
+			const rateBuild = await pageBuild();
+			rateBuild.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			rateBuild.refs = extractRefs(rateBuild, rateSurface, format);
+			rateBuild.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ push: 'items.list', data: { items: [{ id: 1, title: 'One', status: 'open' }] } },
+						{ push: 'items.list', data: { items: [{ id: 2, title: 'Two', status: 'open' }] } },
+					],
+					expect: [{ rows: ['Two'] }],
+				},
+			];
+			const rateRes = await verifyBuild({ build: rateBuild, spec, surface: rateSurface, sandbox: fakeSandbox(), createCan, format });
+			expect(rateRes.results[0]!.failures[0]).toContain('graft_rate_limited');
+
+			// Missing scope grant fails with graft_not_granted.
+			const ungrantedRes = await verifyBuild({
+				build: rateBuild,
+				spec,
+				surface: rateSurface,
+				sandbox: fakeSandbox(),
+				createCan,
+				grant: [],
+				format,
+			});
+			expect(ungrantedRes.results[0]!.failures[1] ?? ungrantedRes.results[0]!.failures[0]).toContain('graft_not_granted');
+		});
+
+		it('describes { push } steps clearly in describeCheck', () => {
+			expect(
+				describeCheck({
+					criterion: 'live',
+					view_as: 'm',
+					steps: [
+						{ push: 'items.list', data: { items: [] } },
+						{ push: 'items.list', ops: [{ op: 'remove', path: '/items/0' }], input: { status: 'open' } },
+						{ push: 'items.list', mode: 'invalidate' },
+					],
+					expect: [{ rows: [] }],
+				}),
+			).toBe(
+				'When "m" opens it, and "items.list" pushes a live snapshot update, and "items.list" pushes a live patch update for {"status":"open"}, and "items.list" pushes a live invalidate update, then the list is empty.',
+			);
+		});
+
+		it('rejects all contradictory { push } mode/data/ops combinations', async () => {
+			const s = liveSurface();
+			const build = await pageBuild();
+			build.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			build.refs = extractRefs(build, s, format);
+
+			const contradictorySteps = [
+				{ push: 'items.list', mode: 'invalidate' as const, data: { items: [] } },
+				{ push: 'items.list', mode: 'invalidate' as const, ops: [{ op: 'replace' as const, path: '/items', value: [] }] },
+				{ push: 'items.list', data: { items: [] }, ops: [{ op: 'replace' as const, path: '/items', value: [] }] },
+				{ push: 'items.list', mode: 'snapshot' as const, data: { items: [] }, ops: [{ op: 'replace' as const, path: '/items', value: [] }] },
+				{ push: 'items.list', mode: 'patch' as const, data: { items: [] }, ops: [{ op: 'replace' as const, path: '/items', value: [] }] },
+			];
+
+			build.checks = contradictorySteps.map((step, idx) => ({
+				criterion: ['open-only', 'close', 'clerks', 'empty', 'open-only'][idx]!,
+				fixtures,
+				view_as: 'm',
+				steps: [step],
+				expect: [{ rows: ['Open A'] }],
+			}));
+
+			const res = await verifyBuild({ build, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			for (const checkRes of res.results) {
+				expect(checkRes.passed).toBe(false);
+				expect(checkRes.failures[0]).toMatch(/cannot specify/);
+			}
+		});
+
+		it('fails closed when sandbox.scopes omits a required scope key', async () => {
+			const s = liveSurface();
+			const build = await pageBuild();
+			build.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			build.refs = extractRefs(build, s, format);
+			build.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 2, title: 'Leak', status: 'open' }] } }],
+					expect: [{ rows: ['Leak'] }],
+				},
+			];
+			const base = fakeSandbox();
+			const omitScopesSandbox = {
+				...base,
+				async scopes() {
+					return {};
+				},
+			};
+			const res = await verifyBuild({
+				build,
+				spec,
+				surface: s,
+				sandbox: omitScopesSandbox,
+				createCan,
+				grant: ['items:read', 'items:write'],
+				format,
+			});
+			expect(res.results[0]!.passed).toBe(false);
+			expect(res.results[0]!.failures[0]).toContain('graft_not_granted');
+		});
+
+		it('validates pushed events, guards, and invokes sandbox.push even when slotInstances returns []', async () => {
+			const s = liveSurface({ minIntervalMs: 500 }, { guards: { maxOutputBytes: 180 } });
+			const build = await pageBuild();
+			build.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			build.refs = extractRefs(build, s, format);
+
+			const pushedEvents: SubscriptionEvent[] = [];
+			const base = fakeSandbox();
+			const emptySlotSandbox = {
+				...base,
+				async slotInstances() {
+					return [];
+				},
+				async push(_cap: string, event: SubscriptionEvent) {
+					pushedEvents.push(event);
+				},
+			};
+
+			build.checks = [
+				// Schema drift rejected even with 0 mounted instances.
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { bad: 'schema_drift' } }],
+					expect: [{ rows: [] }],
+				},
+				// Prototype-pollution patch rejected even with 0 mounted instances.
+				{
+					criterion: 'close',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', ops: [{ op: 'add', path: '/__proto__/polluted', value: true }] }],
+					expect: [{ rows: [] }],
+				},
+				// maxOutputBytes enforced even with 0 mounted instances.
+				{
+					criterion: 'clerks',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 1, title: 'x'.repeat(300), status: 'open' }] } }],
+					expect: [{ rows: [] }],
+				},
+				// Cooldown enforced on consecutive pushes even with 0 mounted instances.
+				{
+					criterion: 'empty',
+					fixtures,
+					view_as: 'm',
+					steps: [
+						{ push: 'items.list', data: { items: [{ id: 1, title: 'First', status: 'open' }] } },
+						{ push: 'items.list', data: { items: [{ id: 2, title: 'Second', status: 'open' }] } },
+					],
+					expect: [{ rows: [] }],
+				},
+			];
+
+			const res = await verifyBuild({ build, spec, surface: s, sandbox: emptySlotSandbox, createCan, format });
+			expect(res.results[0]!.passed).toBe(false);
+			expect(res.results[0]!.failures[0]).toContain('graft_drift');
+			expect(res.results[1]!.passed).toBe(false);
+			expect(res.results[1]!.failures[0]).toContain('graft_drift');
+			expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+			expect(res.results[2]!.passed).toBe(false);
+			expect(res.results[2]!.failures[0]).toContain('graft_output_too_large');
+			expect(res.results[3]!.passed).toBe(false);
+			expect(res.results[3]!.failures[0]).toContain('graft_cooldown');
+			// The first valid snapshot in check 4 still invoked sandbox.push with the projected event.
+			expect(pushedEvents).toEqual([{ type: 'snapshot', data: { items: [{ id: 1, title: 'First', status: 'open' }] } }]);
+		});
+
+		it('enforces declared.subscription.maxSubscribers across live sources and slot instances', async () => {
+			const s = liveSurface({ maxSubscribers: 1 });
+
+			// Two live sources on 1 slot instance -> 2 > 1 -> graft_subscriber_limit.
+			const twoSources = await pageBuild();
+			twoSources.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			twoSources.data.open2 = { call: 'items.list', input: { status: 'open' }, live: true };
+			twoSources.refs = extractRefs(twoSources, s, format);
+			twoSources.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 1, title: 'One', status: 'open' }] } }],
+					expect: [{ rows: ['One'] }],
+				},
+			];
+			const twoSourcesRes = await verifyBuild({ build: twoSources, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			expect(twoSourcesRes.results[0]!.passed).toBe(false);
+			expect(twoSourcesRes.results[0]!.failures[0]).toContain('graft_subscriber_limit');
+
+			// One live source on 2 slot instances -> 2 > 1 -> graft_subscriber_limit.
+			const oneSource = await pageBuild();
+			oneSource.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			oneSource.refs = extractRefs(oneSource, s, format);
+			oneSource.checks = [
+				{
+					criterion: 'open-only',
+					fixtures,
+					view_as: 'm',
+					steps: [{ push: 'items.list', data: { items: [{ id: 1, title: 'One', status: 'open' }] } }],
+					expect: [{ rows: ['One'] }],
+				},
+			];
+			const base = fakeSandbox();
+			const twoInstancesSandbox = {
+				...base,
+				async slotInstances() {
+					return [{}, {}];
+				},
+			};
+			const twoInstRes = await verifyBuild({ build: oneSource, spec, surface: s, sandbox: twoInstancesSandbox, createCan, format });
+			expect(twoInstRes.results[0]!.passed).toBe(false);
+			expect(twoInstRes.results[0]!.failures[0]).toContain('graft_subscriber_limit');
+
+			// One live source on 1 slot instance -> 1 <= 1 -> passes.
+			const okRes = await verifyBuild({ build: oneSource, spec, surface: s, sandbox: fakeSandbox(), createCan, format });
+			expect(okRes.results[0]!.failures).toEqual([]);
+			expect(okRes.results[0]!.passed).toBe(true);
+		});
 	});
 });
 

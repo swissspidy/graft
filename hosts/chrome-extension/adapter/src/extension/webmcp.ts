@@ -1,4 +1,4 @@
-import { describeSurfaceForDraft, validateSpec, type Surface } from '@swissspidy/graft-core';
+import { describeSurfaceForDraft, formatHealthReport, validateSpec, type HealthReport, type Surface } from '@swissspidy/graft-core';
 import type { Listed } from './messages.ts';
 
 /**
@@ -24,6 +24,7 @@ export interface ModelContext {
 export interface WebMcpHandlers {
 	getChromeSurface(): Promise<Surface>;
 	listCustomizations(): Promise<Listed[]>;
+	getHealth(): Promise<HealthReport>;
 	installBundle(bundle: unknown): Promise<{ id: string; title: string }>;
 	onChanged?(): Promise<void>;
 }
@@ -127,6 +128,53 @@ export function registerWebMcpTools(modelContext: ModelContext | undefined, hand
 							}
 						: null,
 				};
+			},
+		},
+		{
+			name: 'graft_read_health',
+			description:
+				'Reads a PII-scrubbed health report for installed Graft customizations in this extension, including serving status, refusal counts by code, surface drift events, trigger failures, and check-audit summaries.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					format: {
+						type: 'string',
+						enum: ['json', 'text'],
+						description: 'Return the structured HealthReport JSON ("json") or include a plain-English summary ("text").',
+					},
+				},
+				additionalProperties: false,
+			},
+			annotations: { readOnlyHint: true },
+			async execute(input) {
+				let rawFormat: unknown;
+				if (input !== undefined && input !== null) {
+					if (typeof input !== 'object') {
+						throw new Error('Invalid input: expected a plain object.');
+					}
+					const proto = Object.getPrototypeOf(input);
+					if (proto !== Object.prototype && proto !== null) {
+						throw new Error('Invalid input: expected a plain object.');
+					}
+					const record = input as Record<string, unknown>;
+					if (Object.getOwnPropertySymbols(record).length > 0) {
+						throw new Error('Unexpected symbol input property.');
+					}
+					for (const key of Object.getOwnPropertyNames(record)) {
+						if (key !== 'format' || !Object.prototype.propertyIsEnumerable.call(record, key)) {
+							throw new Error(`Unexpected input property "${key}".`);
+						}
+					}
+					rawFormat = Object.hasOwn(record, 'format') ? record.format : undefined;
+				}
+				if (rawFormat !== undefined && rawFormat !== 'json' && rawFormat !== 'text') {
+					throw new Error('Invalid format: expected "json" or "text".');
+				}
+				const report = await handlers.getHealth();
+				if (rawFormat === 'text') {
+					return { report, text: formatHealthReport(report) };
+				}
+				return { report };
 			},
 		},
 	];

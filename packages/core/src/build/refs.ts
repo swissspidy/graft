@@ -1,6 +1,7 @@
 import type { Surface } from '../surface/types.ts';
 import { isCan, walkValue } from './expressions.ts';
 import type { UiFormat } from './format.ts';
+import { isLiveDataSource } from './subscriptions.ts';
 import { triggerRefs } from './triggers.ts';
 import type { Build, Refs } from './types.ts';
 
@@ -14,8 +15,12 @@ export function extractRefs(build: Build, surface: Surface, format: UiFormat): R
 	const used = format.refs(build, surface);
 	const capabilities = new Set<string>(used.capabilities);
 	const scopes = new Set<string>(used.scopes);
+	const subscriptions = new Set<string>();
 	for (const source of Object.values(build.data)) {
 		capabilities.add(source.call);
+		if (isLiveDataSource(source)) {
+			subscriptions.add(source.call);
+		}
 		walkValue(source.input, '', (value) => {
 			if (isCan(value)) {
 				scopes.add(value.$can);
@@ -39,6 +44,9 @@ export function extractRefs(build: Build, surface: Surface, format: UiFormat): R
 	const triggers = triggerRefs(build, surface);
 	if (triggers) {
 		refs.triggers = triggers;
+	}
+	if (subscriptions.size > 0) {
+		refs.subscriptions = [...subscriptions].sort();
 	}
 	return refs;
 }

@@ -1,3 +1,5 @@
+import type { SubscriptionMode } from '../surface/types.ts';
+
 /** `{ $data: "queue.items" }`: a path into a named data source. */
 export interface DataRef {
 	$data: string;
@@ -114,9 +116,29 @@ export type Expression = Binding | CanExpr | Logic | Computed;
 
 export type Value = null | string | number | boolean | Value[] | Expression | { [key: string]: Value };
 
+export interface DataSourceSubscription {
+	/** Optional preferred update mode; must be listed in the capability's `subscription.modes`. */
+	mode?: SubscriptionMode;
+}
+
 export interface DataSource {
 	call: string;
 	input?: Value;
+	/** Opt into live updates (`true` or `{ mode }`). Only valid when the capability declares `subscription`. */
+	live?: boolean | DataSourceSubscription;
+}
+
+export type SubscriptionPatchOp =
+	| { op: 'add' | 'replace'; path: string; value: unknown }
+	| { op: 'remove'; path: string };
+
+/** Simulates a live update pushed for a subscribable read capability. */
+export interface PushCheckStep {
+	push: string;
+	mode?: SubscriptionMode;
+	data?: unknown;
+	ops?: SubscriptionPatchOp[];
+	input?: Record<string, unknown>;
 }
 
 /**
@@ -135,7 +157,9 @@ export type CheckStep =
 	/** Runs a trigger at the check's clock; `target` picks an event trigger's subject. */
 	| { trigger: string; target?: Record<string, unknown> }
 	/** Invokes a callable method on a non-UI build (such as `graft-bridge/1.0`). */
-	| { invoke: string; input?: unknown; userActivation?: boolean };
+	| { invoke: string; input?: unknown; userActivation?: boolean }
+	/** Simulates a live update pushed for a subscribable read capability. */
+	| PushCheckStep;
 
 export interface Check {
 	criterion: string;
@@ -155,6 +179,8 @@ export interface Refs {
 	catalog: Record<string, string[]>;
 	/** What the triggers use, apart from what viewers use. Present only when the build has triggers. */
 	triggers?: TriggerRefs;
+	/** Sorted unique read capabilities subscribed to by live data sources. Omitted when empty. */
+	subscriptions?: string[];
 }
 
 export interface TriggerRefs {

@@ -115,6 +115,10 @@
         "guards": {
           "description": "Host-enforced runtime guards for this capability (cooldown, rate limit, user activation, previewability, ceilings).",
           "$ref": "#/$defs/capabilityGuards"
+        },
+        "subscription": {
+          "description": "Optional declarative live-subscription contract for a read capability (supported update modes, cadence/rate limits, subscriber cap).",
+          "$ref": "#/$defs/capabilitySubscription"
         }
       }
     },
@@ -138,6 +142,25 @@
         "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
         "maxOutputBytes": { "type": "integer", "minimum": 1 },
         "maxConcurrency": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "subscriptionMode": {
+      "enum": ["snapshot", "patch", "invalidate"]
+    },
+    "capabilitySubscription": {
+      "type": "object",
+      "required": ["modes"],
+      "additionalProperties": false,
+      "properties": {
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/subscriptionMode" }
+        },
+        "minIntervalMs": { "type": "integer", "minimum": 0 },
+        "rateLimit": { "$ref": "#/$defs/capabilityRateLimit" },
+        "maxSubscribers": { "type": "integer", "minimum": 1 }
       }
     },
     "scope": {

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { lintTools } from '@swissspidy/webmcp-lint';
-import { buildHash, draftSpec, hashSpec, validateSpec, type Build, type CustomizationBundle, type ModelClient, type Surface } from '@swissspidy/graft-core';
+import { buildHash, draftSpec, formatHealthReport, hashSpec, validateSpec, type Build, type CustomizationBundle, type HealthReport, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { tabJson, tabsPerform } from '../src/browser/tabs.ts';
 import { createBrowserModel, listProviderModels, STARTER_SPEC } from '../src/extension/authoring.ts';
 import { registerWebMcpTools, type WebMcpTool } from '../src/extension/webmcp.ts';
@@ -378,7 +378,7 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		expect(sentBody?.max_tokens).toBe(65536);
 	});
 
-	it('registers all four WebMCP tools when navigator.modelContext is present, and never auto-approves', async () => {
+	it('registers all five WebMCP tools when navigator.modelContext is present, and never auto-approves', async () => {
 		const registered = new Map<string, WebMcpTool>();
 		const mockModelContext = {
 			registerTool(tool: WebMcpTool) {
@@ -415,6 +415,36 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 					triggers: [],
 				},
 			],
+			getHealth: async (): Promise<HealthReport> => ({
+				graft: 1,
+				host: 'chrome-extension',
+				hostVersion: '0.1.0',
+				generatedAt: '2026-12-30T00:00:00.000Z',
+				surfaceHash: surface.hash ?? null,
+				safeMode: false,
+				triggersPaused: false,
+				refusalsByCode: { graft_not_granted: 1 },
+				driftEvents: [
+					{
+						at: '2026-12-30T00:00:00.000Z',
+						kind: 'slot',
+						symbol: 'side-panel',
+						location: 'https://docs.example/page',
+						details: ['Anchor moved'],
+					},
+				],
+				customizations: [
+					{
+						id: 'stale-tabs',
+						title: 'Stale tabs',
+						specHash: 'sha256:1',
+						status: 'active',
+						serving: true,
+						notServedReason: null,
+						refusalsByCode: {},
+					},
+				],
+			}),
 			installBundle: async (bundle) => {
 				const { installed, problems } = await fromBundle(bundle as CustomizationBundle, surface, 'user');
 				if (!installed) {
@@ -433,6 +463,7 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 			'graft_chrome_list_customizations',
 			'graft_chrome_install_bundle',
 			'graft_chrome_validate_spec',
+			'graft_read_health',
 		]);
 
 		const lint = lintTools(
@@ -470,6 +501,70 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 		expect(valid.ok).toBe(true);
 		expect(valid.spec.id).toBe('my-browser-tool');
 
+		const healthTool = registered.get('graft_read_health')!;
+		expect(healthTool.annotations).toEqual({ readOnlyHint: true });
+		const healthJson = (await healthTool.execute({})) as { report: HealthReport; text?: string };
+		expect(healthJson.report.host).toBe('chrome-extension');
+		expect(healthJson.report.refusalsByCode).toEqual({ graft_not_granted: 1 });
+		expect(healthJson.text).toBeUndefined();
+
+		const healthJsonExplicit = (await healthTool.execute({ format: 'json' })) as { report: HealthReport; text?: string };
+		expect(healthJsonExplicit.report).toEqual(healthJson.report);
+		expect(healthJsonExplicit.text).toBeUndefined();
+
+		const healthText = (await healthTool.execute({ format: 'text' })) as { report: HealthReport; text: string };
+		expect(healthText.report).toEqual(healthJson.report);
+		expect(healthText.text).toBe(formatHealthReport(healthJson.report));
+		expect(healthText.text).toContain('Graft health on chrome-extension 0.1.0');
+		expect(healthText.text).toContain('graft_not_granted=1');
+
+		await expect(healthTool.execute({ format: 'xml' })).rejects.toThrow(/Invalid format/);
+		await expect(healthTool.execute({ format: 42 as unknown as string })).rejects.toThrow(/Invalid format/);
+		await expect(healthTool.execute({ format: 'json', extra: true })).rejects.toThrow(/Unexpected input property/);
+		await expect(healthTool.execute('text' as unknown as Record<string, unknown>)).rejects.toThrow(/Invalid input/);
+		await expect(healthTool.execute(42 as unknown as Record<string, unknown>)).rejects.toThrow(/Invalid input/);
+		await expect(healthTool.execute([] as unknown as Record<string, unknown>)).rejects.toThrow(/Invalid input/);
+		await expect(
+			healthTool.execute(Object.assign([], { format: 'text' }) as unknown as Record<string, unknown>),
+		).rejects.toThrow(/Invalid input/);
+		// Non-plain built-in and custom-prototype objects are rejected.
+		await expect(healthTool.execute(new Date() as unknown as Record<string, unknown>)).rejects.toThrow(/expected a plain object/);
+		await expect(healthTool.execute(new Map() as unknown as Record<string, unknown>)).rejects.toThrow(/expected a plain object/);
+		await expect(healthTool.execute(new RegExp('a') as unknown as Record<string, unknown>)).rejects.toThrow(/expected a plain object/);
+		await expect(healthTool.execute(Object.create({ format: 'text' }) as Record<string, unknown>)).rejects.toThrow(/expected a plain object/);
+		// Non-enumerable own properties (both unknown and `format`) and symbol own properties are rejected consistently.
+		await expect(
+			healthTool.execute(Object.defineProperty({}, 'extra', { value: 1, enumerable: false }) as Record<string, unknown>),
+		).rejects.toThrow(/Unexpected input property/);
+		await expect(
+			healthTool.execute(Object.defineProperty({}, 'format', { value: 'text', enumerable: false }) as Record<string, unknown>),
+		).rejects.toThrow(/Unexpected input property/);
+		await expect(
+			healthTool.execute({ [Symbol('extra')]: 1 } as unknown as Record<string, unknown>),
+		).rejects.toThrow(/Unexpected symbol input property/);
+		// Null-prototype plain objects still pass cleanly.
+		const nullProtoText = (await healthTool.execute(
+			Object.assign(Object.create(null) as Record<string, unknown>, { format: 'text' }),
+		)) as {
+			report: HealthReport;
+			text?: string;
+		};
+		expect(nullProtoText.report).toEqual(healthJson.report);
+		expect(nullProtoText.text).toBe(formatHealthReport(healthJson.report));
+		// Undefined / null inputs are accepted as empty `{}`.
+		const undefinedResult = (await healthTool.execute(undefined as unknown as Record<string, unknown>)) as {
+			report: HealthReport;
+			text?: string;
+		};
+		expect(undefinedResult.report).toEqual(healthJson.report);
+		expect(undefinedResult.text).toBeUndefined();
+		const nullResult = (await healthTool.execute(null as unknown as Record<string, unknown>)) as {
+			report: HealthReport;
+			text?: string;
+		};
+		expect(nullResult.report).toEqual(healthJson.report);
+		expect(nullResult.text).toBeUndefined();
+
 		const installResult = (await registered.get('graft_chrome_install_bundle')!.execute({ bundle: staleTabsBundle })) as {
 			installed: { id: string; title: string };
 			approved: boolean;
@@ -484,6 +579,7 @@ describe('user-installed bundles, authoring, and WebMCP', () => {
 			registerWebMcpTools(undefined, {
 				getChromeSurface: async () => surface,
 				listCustomizations: async () => [],
+				getHealth: async () => healthJson.report,
 				installBundle: async () => ({ id: '', title: '' }),
 			}),
 		).toEqual([]);

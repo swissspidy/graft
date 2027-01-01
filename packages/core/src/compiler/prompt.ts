@@ -82,6 +82,7 @@ export function describeSurface(spec: Spec, surface: Surface): string {
 			`  input: ${json(capability.input)}`,
 			`  output: ${json(capability.output)}`,
 			...(capability.guards ? [`  guards: ${json(capability.guards)}`] : []),
+			...(capability.subscription ? [`  subscription: ${json(capability.subscription)}`] : []),
 		);
 	}
 	lines.push('\nPermission scopes:');

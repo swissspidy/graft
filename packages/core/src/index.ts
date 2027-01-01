@@ -7,13 +7,23 @@ export { checkManifestAgainstSurface } from './spec/surface.ts';
 export { deriveCriterionId } from './spec/criteria.ts';
 export { specCriterion, specKey } from './spec/location.ts';
 export type { Criterion, Section, Spec, SpecManifest, SpecTrigger } from './spec/types.ts';
-export { createBundle, type CustomizationBundle } from './bundle.ts';
+export {
+	createBundle,
+	forkBundle,
+	hasUpstreamChanged,
+	validateBundleProvenance,
+	type BundleForkSource,
+	type BundleProvenance,
+	type CreateBundleOptions,
+	type CustomizationBundle,
+} from './bundle.ts';
 export { validateSurface, type SurfaceValidation } from './surface/validate.ts';
 export { canonicalJson, hashSurface, sha256 } from './surface/hash.ts';
 export type {
 	Capability,
 	CapabilityGuards,
 	CapabilityRateLimit,
+	CapabilitySubscription,
 	EnvironmentCeilings,
 	EnvironmentIsolation,
 	EnvironmentKind,
@@ -21,6 +31,7 @@ export type {
 	Migration,
 	Scope,
 	Slot,
+	SubscriptionMode,
 	Surface,
 	SurfaceEnvironment,
 	SurfaceTriggers,
@@ -45,6 +56,7 @@ export type {
 	CountExpr,
 	DataRef,
 	DataSource,
+	DataSourceSubscription,
 	DaysSinceExpr,
 	EqExpr,
 	EventBinding,
@@ -60,9 +72,11 @@ export type {
 	OmitExpr,
 	OrExpr,
 	PickExpr,
+	PushCheckStep,
 	Refs,
 	Schedule,
 	SlotRef,
+	SubscriptionPatchOp,
 	TargetRef,
 	Trigger,
 	TriggerRefs,
@@ -252,3 +266,63 @@ export {
 	type DiscoverySurface,
 	type DiscoveryUser,
 } from './discovery.ts';
+// Workstream 1: health, optimistic concurrency, conflict-aware undo
+export {
+	formatHealthReport,
+	scrubHealthLocation,
+	type CustomizationHealth,
+	type HealthCheckAuditSummary,
+	type HealthDriftEvent,
+	type HealthReason,
+	type HealthReport,
+	type HealthTriggerFailure,
+} from './health.ts';
+export {
+	checkOptimisticConcurrency,
+	type OptimisticConcurrencyCurrent,
+	type OptimisticConcurrencyExpected,
+	type OptimisticConcurrencyResult,
+} from './lifecycle/concurrency.ts';
+export {
+	evaluateUndoPrecondition,
+	resolveUndoCall,
+	undoCall,
+	undoOf,
+	undoProblems,
+	validateUndoCall,
+	type ResolvedUndoPrecondition,
+	type Undo,
+	type UndoCall,
+	type UndoPrecondition,
+	type UndoPreconditionResult,
+	type UndoValue,
+} from './undo.ts';
+// Workstream 2: reactive read subscriptions
+export {
+	applySubscriptionPatch,
+	dataSourceSubscriptionMode,
+	isLiveDataSource,
+	MAX_SUBSCRIPTION_PATCH_OPS,
+	SUBSCRIPTION_MODES,
+	type LiveGateway,
+	type SubscriptionEvent,
+	type SubscriptionInvalidateEvent,
+	type SubscriptionPatchEvent,
+	type SubscriptionRevocation,
+	type SubscriptionRevocationReason,
+	type SubscriptionSnapshotEvent,
+	type SubscriptionUpdate,
+	type Unsubscribe,
+} from './build/subscriptions.ts';
+export {
+	createSubscriptionGateway,
+	processSubscriptionEvent,
+	SUBSCRIPTION_REFUSAL_CODES,
+	SubscriptionError,
+	type SubscriptionCallbacks,
+	type SubscriptionGateway,
+	type SubscriptionGatewayOptions,
+	type SubscriptionPolicyState,
+	type SubscriptionRefusalCode,
+	type SubscriptionTransport,
+} from './gateway/subscriptions.ts';

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hashSurface, validateSpec, validateSurface, type Surface } from '../src/index.ts';
+import { hashSurface, MAX_TIMEOUT_MS, validateSpec, validateSurface, type Surface } from '../src/index.ts';
 
 function surface(): Surface {
 	return {
@@ -112,6 +112,77 @@ describe('validateSurface', () => {
 		const result = await validateSurface({ graft: 1, host: 'acme' });
 		expect(result.ok).toBe(false);
 		expect(result.diagnostics[0]?.code).toBe('surface-schema');
+	});
+
+	it('accepts valid capability.subscription and preserves surface hash when omitted', async () => {
+		const base = surface();
+		const baseHash = await hashSurface(base);
+		const withUndefinedSub = surface();
+		withUndefinedSub.capabilities['items.list']!.subscription = undefined;
+		expect(await hashSurface(withUndefinedSub)).toBe(baseHash);
+
+		const subscribable = surface();
+		subscribable.capabilities['items.list']!.subscription = {
+			modes: ['snapshot', 'patch', 'invalidate'],
+			minIntervalMs: 0,
+			rateLimit: { maxCalls: 10, windowMs: 1000 },
+			maxSubscribers: 4,
+		};
+		const result = await validateSurface(subscribable);
+		expect(result.ok).toBe(true);
+		expect(result.diagnostics).toEqual([]);
+		expect(result.hash).not.toBe(baseHash);
+	});
+
+	it('rejects subscription on write capabilities and userActivation capabilities', async () => {
+		const s = surface();
+		s.capabilities['items.write'] = {
+			kind: 'write',
+			input: { type: 'object' },
+			output: { type: 'object' },
+			scopes: ['items:read'],
+			subscription: { modes: ['snapshot'] },
+		};
+		s.capabilities['items.gesture'] = {
+			kind: 'read',
+			input: { type: 'object' },
+			output: { type: 'object' },
+			scopes: ['items:read'],
+			guards: { userActivation: true },
+			subscription: { modes: ['invalidate'] },
+		};
+		const result = await validateSurface(s);
+		expect(result.ok).toBe(false);
+		expect(result.diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['surface-subscription-not-read', '/capabilities/items.write/subscription'],
+			['surface-subscription-user-activation', '/capabilities/items.gesture/subscription'],
+		]);
+	});
+
+	it('rejects out-of-bounds subscription cadence, rateLimit, maxSubscribers, and malformed modes', async () => {
+		const overBounds = surface();
+		overBounds.capabilities['items.list']!.subscription = {
+			modes: ['snapshot'],
+			minIntervalMs: MAX_TIMEOUT_MS + 1,
+			rateLimit: { maxCalls: Number.MAX_SAFE_INTEGER + 10, windowMs: MAX_TIMEOUT_MS + 1 },
+			maxSubscribers: Number.MAX_SAFE_INTEGER + 10,
+		};
+		const boundsResult = await validateSurface(overBounds);
+		expect(boundsResult.ok).toBe(false);
+		expect(boundsResult.diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['surface-invalid-subscription', '/capabilities/items.list/subscription/minIntervalMs'],
+			['surface-invalid-subscription', '/capabilities/items.list/subscription/rateLimit/maxCalls'],
+			['surface-invalid-subscription', '/capabilities/items.list/subscription/rateLimit/windowMs'],
+			['surface-invalid-subscription', '/capabilities/items.list/subscription/maxSubscribers'],
+		]);
+
+		const emptyModes = surface();
+		emptyModes.capabilities['items.list']!.subscription = { modes: [] };
+		expect((await validateSurface(emptyModes)).diagnostics[0]?.code).toBe('surface-schema');
+
+		const dupModes = surface();
+		dupModes.capabilities['items.list']!.subscription = { modes: ['snapshot', 'snapshot'] };
+		expect((await validateSurface(dupModes)).diagnostics[0]?.code).toBe('surface-schema');
 	});
 });
 

@@ -1,3 +1,4 @@
+import type { SubscriptionEvent } from '../build/subscriptions.ts';
 import type { TriggerRun } from '../build/triggers.ts';
 import type { Build } from '../build/types.ts';
 import type { Surface } from '../surface/types.ts';
@@ -52,6 +53,12 @@ export interface Sandbox {
 	 * triggers leave it out, and checks that run one fail.
 	 */
 	fire?(options: FireOptions): Promise<TriggerRun>;
+	/**
+	 * Optional hook invoked when a check runs a `{ push }` step for a subscribable
+	 * read capability (before reloading on `invalidate`, or after validating
+	 * `snapshot`/`patch`), allowing the sandbox to update its backing state.
+	 */
+	push?(capability: string, event: SubscriptionEvent): Promise<void>;
 }
 
 export interface ArrangedFixtures {

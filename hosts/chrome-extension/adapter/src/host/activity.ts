@@ -1,7 +1,7 @@
 import type { Surface } from '@swissspidy/graft-core';
 import type { CallRecord } from './gateway.ts';
 import { CallError } from './http.ts';
-import { undoCall, validateUndoCall, type UndoCall } from './undo.ts';
+import { resolveUndoCall, undoCall, undoOf, validateUndoCall, type UndoCall } from './undo.ts';
 
 /**
  * The extension's activity log: what customizations did and what the
@@ -123,6 +123,31 @@ export function activityFrom(
 	};
 }
 
+/**
+ * Async variant of `activityFrom` that also resolves `mode: 'hash'` undo
+ * preconditions via Web Crypto SHA-256 so only the `sha256:...` digest is
+ * persisted in the activity log.
+ */
+export async function activityFromAsync(
+	record: CallRecord,
+	where: Parameters<typeof activityFrom>[1],
+	now: number = Date.now(),
+): Promise<Activity> {
+	const declared = Object.hasOwn(where.surface.capabilities, record.capability)
+		? where.surface.capabilities[record.capability]
+		: undefined;
+	if (
+		record.outcome === 'ok' &&
+		record.kind === 'write' &&
+		record.undo === undefined &&
+		undoOf(declared)?.precondition?.mode === 'hash'
+	) {
+		const resolved = await resolveUndoCall(declared, record.input, record.output, where.surface.capabilities);
+		return activityFrom({ ...record, undo: resolved ?? null }, where, now);
+	}
+	return activityFrom(record, where, now);
+}
+
 /** The log with an entry added, the oldest dropped past the limit. */
 export function appendActivity(log: Activity[], entry: Activity, limit: number = ACTIVITY_LIMIT): Activity[] {
 	return [...log, entry].slice(-limit);
@@ -180,17 +205,23 @@ export function describeActivity(entry: Pick<Activity, 'description' | 'capabili
 /** Refusals by the host that are known to change nothing: the app said no before acting, the permission is missing, or the tab was gone. */
 const HOST_REFUSALS = new Set(['host_unauthorized', 'host_forbidden', 'host_not_found', 'host_permission_missing', 'host_unsupported']);
 const POST_EXECUTION_GRAFT_ERRORS = new Set(['graft_drift', 'graft_timeout', 'graft_output_too_large']);
+const UNDO_PRECONDITION_REFUSALS = new Set(['undo-conflict', 'undo-precondition-failed']);
 
 /**
  * Whether a failed call is known to have changed nothing, so it may be
- * tried again: the gateway's own refusals (before any request), and the
- * host's refusals above. Not an unreachable host, a timeout, an answer that does not
- * match (drift), or any other host error such as a 500, which can come
- * after the change took effect.
+ * tried again: the gateway's own refusals (before any request), undo
+ * precondition refusals (before any reverse write), and the host's refusals
+ * above. Not an unreachable host, a timeout, an answer that does not match
+ * (drift), or any other host error such as a 500, which can come after the
+ * change took effect.
  */
 export function changedNothing(error: unknown): boolean {
 	if (!(error instanceof CallError)) {
 		return false;
 	}
-	return (error.code.startsWith('graft_') && !POST_EXECUTION_GRAFT_ERRORS.has(error.code)) || HOST_REFUSALS.has(error.code);
+	return (
+		(error.code.startsWith('graft_') && !POST_EXECUTION_GRAFT_ERRORS.has(error.code)) ||
+		HOST_REFUSALS.has(error.code) ||
+		UNDO_PRECONDITION_REFUSALS.has(error.code)
+	);
 }

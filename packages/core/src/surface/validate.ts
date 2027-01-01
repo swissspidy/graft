@@ -4,6 +4,7 @@ import { hasErrors, type Diagnostic } from '../diagnostics.ts';
 import { describeSchemaError, schemaErrorPath } from '../schema-errors.ts';
 import { fingerprintPublicKey } from '../environment/identity.ts';
 import { MAX_TIMEOUT_MS } from '../gateway/guards.ts';
+import { SUBSCRIPTION_MODES } from '../build/subscriptions.ts';
 import { hashSurface } from './hash.ts';
 import type { JsonSchema, Surface } from './types.ts';
 
@@ -78,6 +79,79 @@ export async function validateSurface(value: unknown): Promise<SurfaceValidation
 				if (v !== undefined && (!Number.isSafeInteger(v) || v < 1)) {
 					error('surface-invalid-guard', `${path}/guards/${field}`, `Capability "${name}" guard "${field}" must be a finite positive integer.`);
 				}
+			}
+		}
+		if (capability.subscription !== undefined) {
+			const sub = capability.subscription;
+			if (capability.kind !== 'read') {
+				error(
+					'surface-subscription-not-read',
+					`${path}/subscription`,
+					`Capability "${name}" writes and cannot declare "subscription"; only read capabilities may be subscribable.`,
+				);
+			}
+			if (capability.guards?.userActivation === true) {
+				error(
+					'surface-subscription-user-activation',
+					`${path}/subscription`,
+					`Capability "${name}" requires user activation and cannot declare "subscription".`,
+				);
+			}
+			if (!Array.isArray(sub.modes) || sub.modes.length === 0) {
+				error(
+					'surface-invalid-subscription',
+					`${path}/subscription/modes`,
+					`Capability "${name}" subscription "modes" must be a non-empty list of subscription modes.`,
+				);
+			} else {
+				const seenModes = new Set<string>();
+				sub.modes.forEach((mode, i) => {
+					if (typeof mode !== 'string' || !SUBSCRIPTION_MODES.includes(mode as (typeof SUBSCRIPTION_MODES)[number])) {
+						error(
+							'surface-invalid-subscription',
+							`${path}/subscription/modes/${i}`,
+							`Capability "${name}" subscription mode "${String(mode)}" is invalid; expected one of ${SUBSCRIPTION_MODES.join(', ')}.`,
+						);
+					} else if (seenModes.has(mode)) {
+						error(
+							'surface-invalid-subscription',
+							`${path}/subscription/modes/${i}`,
+							`Capability "${name}" subscription mode "${mode}" is listed more than once.`,
+						);
+					} else {
+						seenModes.add(mode);
+					}
+				});
+			}
+			if (sub.minIntervalMs !== undefined && (!Number.isSafeInteger(sub.minIntervalMs) || sub.minIntervalMs < 0 || sub.minIntervalMs > MAX_TIMEOUT_MS)) {
+				error(
+					'surface-invalid-subscription',
+					`${path}/subscription/minIntervalMs`,
+					`Capability "${name}" subscription "minIntervalMs" must be a finite non-negative integer up to ${MAX_TIMEOUT_MS}.`,
+				);
+			}
+			if (sub.rateLimit !== undefined) {
+				if (!Number.isSafeInteger(sub.rateLimit.maxCalls) || sub.rateLimit.maxCalls < 1) {
+					error(
+						'surface-invalid-subscription',
+						`${path}/subscription/rateLimit/maxCalls`,
+						`Capability "${name}" subscription "rateLimit.maxCalls" must be a finite positive integer.`,
+					);
+				}
+				if (!Number.isSafeInteger(sub.rateLimit.windowMs) || sub.rateLimit.windowMs < 1 || sub.rateLimit.windowMs > MAX_TIMEOUT_MS) {
+					error(
+						'surface-invalid-subscription',
+						`${path}/subscription/rateLimit/windowMs`,
+						`Capability "${name}" subscription "rateLimit.windowMs" must be a finite positive integer up to ${MAX_TIMEOUT_MS}.`,
+					);
+				}
+			}
+			if (sub.maxSubscribers !== undefined && (!Number.isSafeInteger(sub.maxSubscribers) || sub.maxSubscribers < 1)) {
+				error(
+					'surface-invalid-subscription',
+					`${path}/subscription/maxSubscribers`,
+					`Capability "${name}" subscription "maxSubscribers" must be a finite positive integer.`,
+				);
 			}
 		}
 		checkEmbedded(capability.input, `${path}/input`, diagnostics);

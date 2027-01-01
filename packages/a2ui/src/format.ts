@@ -1,5 +1,19 @@
 import { ExpressionParser } from '@a2ui/web_core/v1_0';
-import { describeSpec, describeSurface, usableCapabilities, type Build, type Check, type Migration, type Refs, type Spec, type Surface, type UiFormat } from '@swissspidy/graft-core';
+import {
+	describeSpec,
+	describeSurface,
+	SUBSCRIPTION_MODES,
+	usableCapabilities,
+	type Build,
+	type Check,
+	type DataSourceSubscription,
+	type Migration,
+	type Refs,
+	type Spec,
+	type SubscriptionMode,
+	type Surface,
+	type UiFormat,
+} from '@swissspidy/graft-core';
 import { BASE_COMPONENTS, PROTOCOL } from './catalog.ts';
 import { CATALOG_GUIDE } from './guide.ts';
 import { snapshotA2UI } from './snapshot.ts';
@@ -207,6 +221,7 @@ const names = (values: readonly string[]) => (values.length > 0 ? { type: 'strin
 export function a2uiOutputSchema(spec: Spec, surface: Surface, components: string[]): Record<string, unknown> {
 	const usable = usableCapabilities(spec, surface);
 	const reads = usable.filter((name) => surface.capabilities[name]?.kind === 'read' && surface.capabilities[name]?.guards?.userActivation !== true);
+	const hasSubscribableReads = reads.some((name) => surface.capabilities[name]?.subscription !== undefined);
 	return {
 		type: 'object',
 		additionalProperties: false,
@@ -234,11 +249,30 @@ export function a2uiOutputSchema(spec: Spec, surface: Surface, components: strin
 				items: {
 					type: 'object',
 					additionalProperties: false,
-					required: ['name', 'call', 'input_json'],
+					required: hasSubscribableReads ? ['name', 'call', 'input_json', 'live'] : ['name', 'call', 'input_json'],
 					properties: {
 						name: { type: 'string' },
 						call: names(reads),
 						input_json: { type: 'string', description: 'JSON input for the capability; "null" for none. {"$slot": "post.id"} inserts a slot value.' },
+						...(hasSubscribableReads
+							? {
+									live: {
+										anyOf: [
+											{ type: 'boolean' },
+											{
+												type: 'object',
+												additionalProperties: false,
+												required: ['mode'],
+												properties: {
+													mode: { type: 'string', enum: [...SUBSCRIPTION_MODES] },
+												},
+											},
+											{ type: 'null' },
+										],
+										description: 'Optional live subscription for subscribable read capabilities: true, {"mode": "snapshot"|"patch"|"invalidate"}, false, or null.',
+									},
+								}
+							: {}),
 					},
 				},
 			},
@@ -312,13 +346,51 @@ function parse(text: unknown, what: string, problems: string[]): unknown {
 	}
 }
 
+function isSurfaceArg(value: unknown): value is Surface {
+	return (
+		isObject(value) &&
+		value.graft === 1 &&
+		typeof value.host === 'string' &&
+		isObject(value.capabilities) &&
+		isObject(value.slots)
+	);
+}
+
+function hasSubscribableReads(surface: Surface): boolean {
+	return Object.values(surface.capabilities).some(
+		(cap) => cap.kind === 'read' && cap.guards?.userActivation !== true && cap.subscription !== undefined,
+	);
+}
+
 /** A build as the model's output for the UI phase: the inverse of `assembleA2UI`, for scripted models. */
-export function answerA2UI(build: A2UIBuild, dataInput?: Record<string, unknown>) {
+export function answerA2UI(build: A2UIBuild, dataInputOrSurface?: Record<string, unknown> | Surface, surface?: Surface) {
+	const resolvedSurface = surface ?? (isSurfaceArg(dataInputOrSurface) ? dataInputOrSurface : undefined);
+	const dataInput = isSurfaceArg(dataInputOrSurface) ? undefined : dataInputOrSurface;
+	const includeLive =
+		Boolean(resolvedSurface && hasSubscribableReads(resolvedSurface)) ||
+		Object.values(build.data).some((source) => source.live !== undefined);
 	return {
 		components: build.ui.components.map(({ id, component, ...props }) => ({ id, component, props_json: JSON.stringify(props) })),
 		initial_json: JSON.stringify(build.ui.initial ?? {}),
 		computed_json: JSON.stringify(build.ui.computed ?? {}),
-		data: Object.entries(build.data).map(([name, source]) => ({ name, call: source.call, input_json: JSON.stringify(dataInput?.[name] ?? source.input ?? null) })),
+		data: Object.entries(build.data).map(([name, source]) => {
+			let liveProp: { live: boolean | { mode: SubscriptionMode } | null } | Record<string, never> = {};
+			if (source.live !== undefined) {
+				if (typeof source.live === 'object' && source.live !== null) {
+					liveProp = { live: source.live.mode !== undefined ? { mode: source.live.mode } : true };
+				} else {
+					liveProp = { live: source.live };
+				}
+			} else if (includeLive) {
+				liveProp = { live: null };
+			}
+			return {
+				name,
+				call: source.call,
+				input_json: JSON.stringify(dataInput?.[name] ?? source.input ?? null),
+				...liveProp,
+			};
+		}),
 		events: Object.entries(build.events).map(([name, e]) => ({
 			name,
 			call: e.call ?? null,
@@ -357,12 +429,46 @@ export function assembleA2UI(output: unknown, catalogId: string): { value?: Pick
 		}
 	}
 	const data: A2UIBuild['data'] = {};
-	for (const item of output.data as Array<{ name: string; call: string; input_json: string }>) {
+	for (const item of output.data as Array<{ name: string; call: string; input_json: string; live?: unknown }>) {
 		if (!/^[a-z][a-zA-Z0-9_-]*$/.test(item.name) || item.name === 'slot') {
 			problems.push(`Data source name "${item.name}" must start with a lowercase letter, use letters, digits, _ or -, and not be "slot".`);
 		}
 		const input = parse(item.input_json, `Input of data source "${item.name}"`, problems);
-		data[item.name] = input === null || input === undefined ? { call: item.call } : { call: item.call, input: input as never };
+		let live: boolean | DataSourceSubscription | undefined;
+		if (item.live !== undefined && item.live !== null && item.live !== false) {
+			if (item.live === true) {
+				live = true;
+			} else if (isObject(item.live)) {
+				const proto = Object.getPrototypeOf(item.live);
+				if (proto !== Object.prototype && proto !== null) {
+					problems.push(
+						`Live option of data source "${item.name}" must be a plain object, boolean, or null.`,
+					);
+				} else {
+					const extraKeys = Object.getOwnPropertyNames(item.live).filter((key) => key !== 'mode');
+					if (extraKeys.length > 0) {
+						problems.push(`Live option of data source "${item.name}" has unexpected field "${extraKeys[0]}".`);
+					} else if (!Object.hasOwn(item.live, 'mode') || item.live.mode === undefined) {
+						live = {};
+					} else if (typeof item.live.mode === 'string' && SUBSCRIPTION_MODES.includes(item.live.mode as SubscriptionMode)) {
+						live = { mode: item.live.mode as SubscriptionMode };
+					} else {
+						problems.push(
+							`Live mode of data source "${item.name}" must be one of ${SUBSCRIPTION_MODES.join(', ')}.`,
+						);
+					}
+				}
+			} else {
+				problems.push(
+					`Live option of data source "${item.name}" must be a boolean, {"mode": "snapshot"|"patch"|"invalidate"}, or null.`,
+				);
+			}
+		}
+		data[item.name] = {
+			call: item.call,
+			...(input !== null && input !== undefined ? { input: input as never } : {}),
+			...(live !== undefined ? { live } : {}),
+		};
 	}
 	const events: Record<string, EventBinding> = {};
 	for (const item of output.events as Array<{ name: string; call: string | null; input_json: string; store?: string | null; steps_json?: string | null; then: string[]; notice: string | null }>) {
