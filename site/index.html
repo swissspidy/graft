@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Graft — Malleable software you can actually trust in production</title>
+		<meta
+			name="description"
+			content="Graft lets people and agents customize web apps, CMSs, and browsers in plain English—compiled to declarative data, verified against frozen checks, and enforced by a capability gateway with zero generated code."
+		/>
+		<meta property="og:title" content="Graft — Malleable software you can actually trust in production" />
+		<meta
+			property="og:description"
+			content="Readable specs, declarative A2UI and bridge builds, frozen sandbox checks, and a capability gateway across Standalone Web, WordPress, EmDash, and Chrome/Firefox MV3."
+		/>
+		<meta property="og:type" content="website" />
+		<meta property="og:url" content="https://swissspidy.github.io/graft/" />
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+			rel="stylesheet"
+		/>
+		<link rel="stylesheet" href="./styles.css" />
+	</head>
+	<body>
+		<a class="skip-link" href="#main">Skip to content</a>
+
+		<header class="site-header">
+			<div class="container header-inner">
+				<a class="brand" href="./" aria-label="Graft home">
+					<svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+						<rect x="2.5" y="2.5" width="19" height="19" rx="5" stroke="currentColor" stroke-width="1.75" />
+						<path d="M8 16V10.5C8 8.567 9.567 7 11.5 7H16" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+						<path d="M12.5 16V12.5C12.5 11.672 13.172 11 14 11H16" stroke="#1d4ed8" stroke-width="1.75" stroke-linecap="round" />
+						<circle cx="16" cy="7" r="1.5" fill="currentColor" />
+						<circle cx="16" cy="11" r="1.5" fill="#1d4ed8" />
+					</svg>
+					<span class="brand-name">Graft</span>
+				</a>
+				<nav class="site-nav" aria-label="Primary navigation">
+					<a href="#how-it-works">How it works</a>
+					<a href="#hosts">Hosts</a>
+					<a href="#trust">Trust model</a>
+					<a href="#try">Downloads &amp; CLI</a>
+					<a class="nav-github" href="https://github.com/swissspidy/graft" target="_blank" rel="noopener noreferrer">
+						GitHub
+						<span aria-hidden="true">&#8599;</span>
+					</a>
+				</nav>
+			</div>
+		</header>
+
+		<main id="main">
+			<section class="hero">
+				<div class="container hero-inner">
+					<p class="eyebrow">Declarative customization architecture &middot; Apache-2.0</p>
+					<h1>Malleable software you can actually trust in production.</h1>
+					<p class="hero-lead">
+						Let people and agents extend applications in plain English—compiled to declarative data, proven against
+						frozen checks in a sandbox, and enforced by a capability gateway with <strong>zero generated code</strong>.
+					</p>
+					<div class="hero-actions">
+						<a id="cta-web-demo" class="btn btn-primary" href="./web/">
+							Try Live Web Demo
+							<span aria-hidden="true">&rarr;</span>
+						</a>
+						<a
+							id="cta-wp-playground"
+							class="btn btn-secondary"
+							href="https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							Try in WordPress Playground
+						</a>
+						<a
+							id="cta-github"
+							class="btn btn-ghost"
+							href="https://github.com/swissspidy/graft"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							View source on GitHub
+						</a>
+					</div>
+
+					<dl class="guarantees" aria-label="Core guarantees">
+						<div class="guarantee-item">
+							<dt>Zero generated code</dt>
+							<dd>Compiles to declarative A2UI v1.0 surfaces or <code>graft-bridge/1.0</code> methods—never raw JS or PHP.</dd>
+						</div>
+						<div class="guarantee-item">
+							<dt>Frozen checks first</dt>
+							<dd>Acceptance criteria become executable checks before any build is written, verified in a sandbox.</dd>
+						</div>
+						<div class="guarantee-item">
+							<dt>Capability gateway</dt>
+							<dd>Every read, write, and bounded AI call enforces viewer roles, rate limits, and human-approved scopes.</dd>
+						</div>
+						<div class="guarantee-item">
+							<dt>Built for upgrades</dt>
+							<dd>Content-hashed surfaces drive a 4-rung upgrade ladder and multi-tenant canary before updates ship.</dd>
+						</div>
+					</dl>
+				</div>
+			</section>
+
+			<section id="how-it-works" class="section section-tinted">
+				<div class="container">
+					<div class="section-header">
+						<p class="eyebrow">The lifecycle</p>
+						<h2>From a sentence to a verified native tool.</h2>
+						<p class="section-lead">
+							One shared contract powers every host—from a standalone React or Vanilla web app to WordPress, EmDash,
+							and Chrome or Firefox extensions. Inspect a real customization at each stage:
+						</p>
+					</div>
+
+					<div class="pipeline" data-pipeline>
+						<div class="pipeline-tabs" role="tablist" aria-label="Customization lifecycle stages">
+							<button
+								id="tab-spec"
+								class="pipeline-tab is-active"
+								type="button"
+								role="tab"
+								aria-selected="true"
+								aria-controls="panel-spec"
+								data-step="spec"
+							>
+								<span class="step-num">01</span>
+								<span class="step-meta">
+									<span class="step-title">Readable spec</span>
+									<span class="step-desc">Plain Markdown + YAML frontmatter</span>
+								</span>
+							</button>
+							<button
+								id="tab-checks"
+								class="pipeline-tab"
+								type="button"
+								role="tab"
+								aria-selected="false"
+								aria-controls="panel-checks"
+								data-step="checks"
+							>
+								<span class="step-num">02</span>
+								<span class="step-meta">
+									<span class="step-title">Frozen checks</span>
+									<span class="step-desc">Compiled before any UI exists</span>
+								</span>
+							</button>
+							<button
+								id="tab-build"
+								class="pipeline-tab"
+								type="button"
+								role="tab"
+								aria-selected="false"
+								aria-controls="panel-build"
+								data-step="build"
+							>
+								<span class="step-num">03</span>
+								<span class="step-meta">
+									<span class="step-title">Declarative build</span>
+									<span class="step-desc">A2UI v1.0 data &amp; reactive reads</span>
+								</span>
+							</button>
+							<button
+								id="tab-gateway"
+								class="pipeline-tab"
+								type="button"
+								role="tab"
+								aria-selected="false"
+								aria-controls="panel-gateway"
+								data-step="gateway"
+							>
+								<span class="step-num">04</span>
+								<span class="step-meta">
+									<span class="step-title">Gateway &amp; health</span>
+									<span class="step-desc">Scoped runtime &amp; diagnostics</span>
+								</span>
+							</button>
+						</div>
+
+						<div class="pipeline-panels">
+							<article
+								id="panel-spec"
+								class="pipeline-panel is-active"
+								role="tabpanel"
+								aria-labelledby="tab-spec"
+								data-panel="spec"
+							>
+								<div class="panel-header">
+									<span class="panel-file">examples/web/specs/live-task-queue.md</span>
+									<span class="panel-tag">Diffable &middot; Hashable</span>
+								</div>
+								<pre class="code-block"><code>---
+graft: 1
+id: live-task-queue
+host: web
+mount:
+  slot: board.sidebar
+audience: [viewer, member, admin]
+permissions:
+  - tasks:read
+  - tasks:write
+---
+
+# Live Task Queue
+
+Display board tasks reactively in the board sidebar and let members mark open tasks done.
+
+## Acceptance Criteria
+
+- Lists tasks from the board with their title, status, and priority.
+- Members can mark an open task done using the Mark Done row action.
+- Viewers see the tasks but do not see the Mark Done action.</code></pre>
+								<p class="panel-caption">
+									Authors describe what they want in plain English; Graft drafts the spec and flags subjective criteria
+									(like &ldquo;looks clean&rdquo;) before compilation begins.
+								</p>
+							</article>
+
+							<article
+								id="panel-checks"
+								class="pipeline-panel"
+								role="tabpanel"
+								aria-labelledby="tab-checks"
+								data-panel="checks"
+								hidden
+							>
+								<div class="panel-header">
+									<span class="panel-file">Frozen verification suite (ContractSandbox)</span>
+									<span class="panel-tag">Independent oracle</span>
+								</div>
+								<pre class="code-block"><code>[
+  {
+    "criterion": "Members can mark an open task done using the Mark Done row action.",
+    "as": "member",
+    "steps": [
+      { "action": "mark_done", "row": { "title": "Review Q3 roadmap" } }
+    ],
+    "assert": [
+      { "hostState": "tasks.list", "contains": { "title": "Review Q3 roadmap", "status": "done" } }
+    ]
+  },
+  {
+    "criterion": "Viewers see the tasks but do not see the Mark Done action.",
+    "as": "viewer",
+    "assert": [
+      { "text": "Review Q3 roadmap" },
+      { "noAction": "mark_done" }
+    ]
+  }
+]</code></pre>
+								<p class="panel-caption">
+									Checks are generated from acceptance criteria before any UI build is created—so the model never grades
+									its own homework. Vacuous suites and untested roles are flagged automatically by
+									<code>graft check --audit</code>.
+								</p>
+							</article>
+
+							<article
+								id="panel-build"
+								class="pipeline-panel"
+								role="tabpanel"
+								aria-labelledby="tab-build"
+								data-panel="build"
+								hidden
+							>
+								<div class="panel-header">
+									<span class="panel-file">examples/web/builds/live-task-queue.json (excerpt)</span>
+									<span class="panel-tag">A2UI v1.0 &middot; Zero JS</span>
+								</div>
+								<pre class="code-block"><code>{
+  "format": "a2ui/1.0",
+  "data": {
+    "tasks": {
+      "call": "tasks.list",
+      "input": { "boardId": { "$prop": "board.id" } },
+      "subscribe": true
+    }
+  },
+  "events": {
+    "mark_done": {
+      "call": "tasks.update_status",
+      "input": {
+        "id": { "$context": "id" },
+        "status": "done",
+        "expectedVersion": { "$context": "version" }
+      },
+      "notice": "Task marked done."
+    }
+  }
+}</code></pre>
+								<p class="panel-caption">
+									No executable script ever lands in the host. Reactive subscriptions keep open tabs synchronized, while
+									<code>expectedVersion</code> enforces optimistic concurrency on every write.
+								</p>
+							</article>
+
+							<article
+								id="panel-gateway"
+								class="pipeline-panel"
+								role="tabpanel"
+								aria-labelledby="tab-gateway"
+								data-panel="gateway"
+								hidden
+							>
+								<div class="panel-header">
+									<span class="panel-file">HealthReport (PII-scrubbed host diagnostics)</span>
+									<span class="panel-tag">Runtime truth</span>
+								</div>
+								<pre class="code-block"><code>Graft Health Report — host: web (surface sha256:9f4c…)
+Safe mode: off | AI allowance: disabled (0/0 calls)
+Active customizations (2):
+  ✓ live-task-queue v1 [board.sidebar] — verified (3/3 checks), scopes: tasks:read, tasks:write
+  ✓ ai-triage-brief v1 [board.header] — verified (2/2 checks), scopes: tasks:read, ai:summarize
+Recent activity:
+  • tasks.update_status (member) — ok · undoable (precondition: version=4)
+Refusals:
+  • ai.summarize blocked [ai-allowance-disabled] — zero-spend default active</code></pre>
+								<p class="panel-caption">
+									Every host exposes a structured, PII-scrubbed <code>HealthReport</code> so humans and agents can
+									diagnose why a customization is active, paused, or refused—and undo writes safely with drift detection.
+								</p>
+							</article>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<section id="hosts" class="section">
+				<div class="container">
+					<div class="section-header">
+						<p class="eyebrow">Host-agnostic core</p>
+						<h2>Four hosts, one contract.</h2>
+						<p class="section-lead">
+							<code>@swissspidy/graft-core</code> has zero I/O and zero framework coupling. Each host adapter exposes a
+							content-hashed surface of slots and capabilities and renders verified builds natively.
+						</p>
+					</div>
+
+					<div class="host-grid">
+						<article class="host-card">
+							<div class="host-card-top">
+								<span class="host-label">Frontend &middot; Zero backend</span>
+								<h3>Standalone Web (<code>@graft/web</code>)</h3>
+								<p>
+									Embed Graft directly into any React or Vanilla JavaScript app with no browser extension and no CMS.
+									Ships with open Shadow DOM isolation, zero-network <code>ContractSandbox</code> verification,
+									<code>BroadcastChannel</code> live cross-tab sync, Try &amp; Remix bundle forking with
+									<code>forkedFrom</code> provenance, zero-spend AI allowances, and conflict-aware undo.
+								</p>
+							</div>
+							<div class="host-links">
+								<a class="link-primary" href="./web/">Launch React demo &rarr;</a>
+								<a href="./web/vanilla/">Vanilla Shadow DOM</a>
+								<a href="https://github.com/swissspidy/graft/blob/main/hosts/web/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+							</div>
+						</article>
+
+						<article class="host-card">
+							<div class="host-card-top">
+								<span class="host-label">In-app malleable CMS</span>
+								<h3>WordPress</h3>
+								<p>
+									Click <strong>Customize</strong> from the Dashboard, Posts list, or block editor to author personal or
+									shared tools in plain English. Renders A2UI with native <code>@wordpress/components</code>, verifies in
+									a throwaway Playground iframe, supports scheduled triggers, spec proposals, and exposes authoring via
+									MCP and WebMCP.
+								</p>
+							</div>
+							<div class="host-links">
+								<a
+									class="link-primary"
+									href="https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Open Playground &rarr;
+								</a>
+								<a href="./wordpress/graft.zip">Nightly .zip</a>
+								<a href="https://github.com/swissspidy/graft/blob/main/hosts/wordpress/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+							</div>
+						</article>
+
+						<article class="host-card">
+							<div class="host-card-top">
+								<span class="host-label">Astro CMS &middot; Native &amp; workerd</span>
+								<h3>EmDash</h3>
+								<p>
+									First-class EmDash plugin running both natively and inside EmDash&rsquo;s <code>workerd</code> plugin
+									sandbox. Serves role-aware Block Kit pages, Dashboard widgets, and editor panels with in-admin
+									authoring, local verification, and <code>graft site</code> pull/canary workflows.
+								</p>
+							</div>
+							<div class="host-links">
+								<a
+									class="link-primary"
+									href="https://github.com/swissspidy/graft/blob/main/hosts/emdash/README.md"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Read EmDash guide &rarr;
+								</a>
+								<a href="https://github.com/swissspidy/graft/tree/main/examples/emdash" target="_blank" rel="noopener noreferrer">Examples</a>
+							</div>
+						</article>
+
+						<article class="host-card">
+							<div class="host-card-top">
+								<span class="host-label">Declarative browser runtime</span>
+								<h3>Chrome &amp; Firefox MV3</h3>
+								<p>
+									Extends third-party web apps without CSP weakening or <code>&lt;all_urls&gt;</code>. Supports
+									SRI-pinned site-offered tools, site-declared app surfaces (<code>&lt;link rel="graft-surface"&gt;</code>),
+									page-consumable <code>graft-bridge/1.0</code> capabilities on <code>navigator.graft</code>, and
+									Ed25519 key-pinned typed execution environments on <code>navigator.environments</code>.
+								</p>
+							</div>
+							<div class="host-links">
+								<a class="link-primary" href="./chrome-extension/graft-chrome-extension.zip">Chrome .zip</a>
+								<a href="./firefox-extension/graft-firefox-extension.xpi">Firefox .xpi</a>
+								<a href="https://github.com/swissspidy/graft/blob/main/hosts/chrome-extension/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+							</div>
+						</article>
+					</div>
+				</div>
+			</section>
+
+			<section id="trust" class="section section-tinted">
+				<div class="container">
+					<div class="section-header">
+						<p class="eyebrow">Safety &amp; longevity</p>
+						<h2>Designed for real teams, not throwaway prototypes.</h2>
+					</div>
+
+					<div class="trust-layout">
+						<div class="trust-points">
+							<div class="trust-point">
+								<h3>Human-governed permissions &amp; zero-spend AI</h3>
+								<p>
+									Read-only personal customizations can activate once checks pass; writes, shared mounts, and bounded AI
+									capabilities (<code>ai.classify</code>, <code>ai.extract</code>, <code>ai.summarize</code>) always
+									require explicit human approval, strict JSON schemas, and daily call budgets—defaulting to zero spend.
+								</p>
+							</div>
+							<div class="trust-point">
+								<h3>Conflict-aware undo &amp; optimistic concurrency</h3>
+								<p>
+									Every write flows through the gateway with version preconditions. If data changes externally after a
+									customization runs, Graft detects the drift instead of silently clobbering newer edits on undo.
+								</p>
+							</div>
+							<div class="trust-point">
+								<h3>Auditable checks &amp; differential upgrades</h3>
+								<p>
+									<code>graft check --audit</code> flags coverage blind spots—untested viewer roles or write actions
+									without host-state assertions—while <code>--diff</code> compares candidate snapshots against incumbent
+									builds to catch unasserted behavioral drift.
+								</p>
+							</div>
+						</div>
+
+						<div class="ladder-card">
+							<h3>The 4-rung upgrade ladder</h3>
+							<p class="ladder-intro">
+								When a host updates its surface, Graft climbs the cheapest safe rung until the candidate passes the
+								original frozen checks:
+							</p>
+							<table class="ladder-table">
+								<thead>
+									<tr>
+										<th scope="col">Rung</th>
+										<th scope="col">When</th>
+										<th scope="col">Outcome</th>
+									</tr>
+								</thead>
+								<tbody>
+									<tr>
+										<td><code>reverify</code></td>
+										<td>Nothing the build uses changed</td>
+										<td><span class="outcome">survived</span></td>
+									</tr>
+									<tr>
+										<td><code>migrate</code></td>
+										<td>Every change has a declared rename</td>
+										<td><span class="outcome">migrated</span></td>
+									</tr>
+									<tr>
+										<td><code>re-anchor</code></td>
+										<td>Only the mount slot moved</td>
+										<td><span class="outcome">re-anchored</span></td>
+									</tr>
+									<tr>
+										<td><code>regenerate</code></td>
+										<td>Recompile against frozen checks</td>
+										<td><span class="outcome">regenerated</span></td>
+									</tr>
+								</tbody>
+							</table>
+							<p class="ladder-footnote">
+								Any upgrade requesting a new scope pauses at <em>needs approval</em>. Run
+								<code>graft canary</code> across a multi-tenant corpus before shipping a host release.
+							</p>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<section id="try" class="section">
+				<div class="container">
+					<div class="section-header">
+						<p class="eyebrow">Get started</p>
+						<h2>Try it in your browser, or run locally in seconds.</h2>
+					</div>
+
+					<div class="quickstart-grid">
+						<div class="quickstart-card">
+							<h3>Run the standalone web demo</h3>
+							<p>Node 24+ and pnpm. Launches both the React and Vanilla Shadow DOM demos locally with live cross-tab sync.</p>
+							<div class="cmd-wrap">
+								<pre class="code-block"><code>git clone https://github.com/swissspidy/graft.git
+cd graft
+pnpm install
+pnpm demo:web</code></pre>
+								<button class="copy-btn" type="button" data-copy="git clone https://github.com/swissspidy/graft.git&#10;cd graft&#10;pnpm install&#10;pnpm demo:web">
+									Copy
+								</button>
+							</div>
+						</div>
+
+						<div class="quickstart-card">
+							<h3>Use the published npm packages</h3>
+							<p>Build your own host adapter or A2UI integration on the host-agnostic core packages.</p>
+							<div class="cmd-wrap">
+								<pre class="code-block"><code>pnpm add @swissspidy/graft-core @swissspidy/graft-a2ui</code></pre>
+								<button class="copy-btn" type="button" data-copy="pnpm add @swissspidy/graft-core @swissspidy/graft-a2ui">
+									Copy
+								</button>
+							</div>
+							<div class="pkg-links">
+								<a href="https://www.npmjs.com/package/@swissspidy/graft-core" target="_blank" rel="noopener noreferrer">@swissspidy/graft-core</a>
+								&middot;
+								<a href="https://www.npmjs.com/package/@swissspidy/graft-a2ui" target="_blank" rel="noopener noreferrer">@swissspidy/graft-a2ui</a>
+							</div>
+						</div>
+					</div>
+
+					<div class="downloads-wrap">
+						<h3>Nightly builds</h3>
+						<p class="downloads-lead">
+							Rebuilt and tested automatically on every push to <code>main</code>.
+						</p>
+						<div class="table-scroll">
+							<table class="downloads-table">
+								<thead>
+									<tr>
+										<th scope="col">Target</th>
+										<th scope="col">Download</th>
+										<th scope="col">Install &amp; updates</th>
+									</tr>
+								</thead>
+								<tbody>
+									<tr>
+										<td><strong>Standalone Web Demo</strong></td>
+										<td><a href="./web/">Open live in browser</a> (<a href="./web/vanilla/">Vanilla</a>)</td>
+										<td>Static build deployed alongside this page—zero install required.</td>
+									</tr>
+									<tr>
+										<td><strong>WordPress Plugin</strong> (7.1+, PHP 7.4+)</td>
+										<td><a href="./wordpress/graft.zip"><code>graft.zip</code></a></td>
+										<td>Upload in <strong>Plugins &rarr; Add Plugin</strong>; auto-updates via <a href="./wordpress/update.json"><code>update.json</code></a>.</td>
+									</tr>
+									<tr>
+										<td><strong>Chrome Extension</strong> (MV3)</td>
+										<td><a href="./chrome-extension/graft-chrome-extension.zip"><code>graft-chrome-extension.zip</code></a></td>
+										<td>Unzip and load unpacked at <code>chrome://extensions</code>; metadata in <a href="./chrome-extension/latest.json"><code>latest.json</code></a>.</td>
+									</tr>
+									<tr>
+										<td><strong>Firefox Extension</strong> (MV3, 140+)</td>
+										<td><a href="./firefox-extension/graft-firefox-extension.xpi"><code>graft-firefox-extension.xpi</code></a></td>
+										<td>Unsigned nightly for Developer Edition / Nightly or <code>about:debugging</code>; updates via <a href="./firefox-extension/updates.json"><code>updates.json</code></a>.</td>
+									</tr>
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="site-footer">
+			<div class="container footer-inner">
+				<p class="footer-brand">
+					<strong>Graft</strong> &middot; Licensed under Apache-2.0
+				</p>
+				<ul class="footer-links">
+					<li><a href="https://github.com/swissspidy/graft" target="_blank" rel="noopener noreferrer">Repository</a></li>
+					<li><a href="https://github.com/swissspidy/graft/tree/main/docs/adr" target="_blank" rel="noopener noreferrer">Architecture ADRs</a></li>
+					<li><a href="https://github.com/swissspidy/graft/blob/main/README.md" target="_blank" rel="noopener noreferrer">Developer README</a></li>
+					<li><a href="https://www.npmjs.com/package/@swissspidy/graft-core" target="_blank" rel="noopener noreferrer">npm</a></li>
+				</ul>
+			</div>
+		</footer>
+
+		<script src="./app.js" defer></script>
+	</body>
+</html>

@@ -286,6 +286,8 @@ jobs:
         run: pnpm verify:web
       - name: End-to-end tests for the standalone web host demo
         run: pnpm test:e2e:web
+      - name: Build the GitHub Pages landing site and standalone web demo
+        run: pnpm site:build --out "$RUNNER_TEMP/site"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
