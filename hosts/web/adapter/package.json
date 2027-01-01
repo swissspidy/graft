@@ -1,0 +1,35 @@
+{
+  "name": "@graft/web",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Standalone embeddable Graft host for web apps: in-app surface definition, zero-network ContractSandbox, capability gateway with zero-spend AI allowances, BroadcastChannel reactive subscriptions, Try & Remix/Fork provenance, conflict-aware undo, HealthReport, Vanilla Shadow DOM and React mounts.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./react": "./src/react/index.tsx",
+    "./host": "./src/host-core.ts"
+  },
+  "dependencies": {
+    "@graft/renderer-react": "workspace:*",
+    "@swissspidy/graft-a2ui": "workspace:*",
+    "@swissspidy/graft-core": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "^18 || ^19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/jsdom": "^30.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

@@ -75,6 +75,9 @@ export async function hostFormat(host: string): Promise<BuildFormat> {
 	if (host === 'chrome') {
 		return (await import('@graft/chrome-extension/host')).chromeA2UIFormat;
 	}
+	if (host === 'web') {
+		return (await import('@graft/web/host')).webA2UIFormat;
+	}
 	throw new Error(`No UI format for host "${host}".`);
 }
 
@@ -165,6 +168,23 @@ export async function hostTools(surface: Surface, options: HostToolOptions = {})
 			formatForSpec: (spec) => (spec.manifest.mount.slot === 'page-bridge' ? browser.chromeBridgeFormat : browser.chromeA2UIFormat),
 			startSandbox: () => browser.startChromeSandbox(),
 			verify: (targets, sandbox) => browser.verifyInChrome(targets, sandbox ? { sandbox: sandbox as never } : {}),
+			scenarios: [],
+			canary: unsupported,
+		};
+	}
+	if (surface.host === 'web') {
+		const web = await import('@graft/web/host');
+		const unsupported = async (): Promise<never> => {
+			throw new Error('The web host has no canary yet: upgrade builds directly against a new in-app surface in ContractSandbox.');
+		};
+		return {
+			guide: web.webHostGuide(surface),
+			format: web.webA2UIFormat,
+			startSandbox: async () => {
+				const sandbox = web.createWebContractSandbox(surface);
+				return Object.assign(sandbox, { close: async () => {} });
+			},
+			verify: (targets) => web.verifyInWebSandbox(targets),
 			scenarios: [],
 			canary: unsupported,
 		};

@@ -228,7 +228,11 @@ function checkProblems(checks: Check[], criteria: string[], implicitUsers: reado
 		// Hosts only render for fixture users (plus any implicit viewer the host sandbox always provides).
 		const users = (check.fixtures as { users?: unknown } | undefined)?.users;
 		if (check.view_as !== undefined) {
-			const aliases = Array.isArray(users) ? users.map((user) => (user as { as?: unknown } | null)?.as) : [];
+			const aliases = Array.isArray(users)
+				? users.map((user) => (user as { as?: unknown } | null)?.as)
+				: users && typeof users === 'object'
+					? Object.keys(users)
+					: [];
 			if (!aliases.includes(check.view_as) && !implicitUsers.includes(check.view_as)) {
 				if (implicitUsers.length > 0) {
 					const builtIn = implicitUsers.map((user) => `"${user}"`).join(', ');

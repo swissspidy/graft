@@ -271,6 +271,28 @@ jobs:
           path: test-results/
           if-no-files-found: ignore
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+        with:
+          chromium: headless-shell
+      - name: Check the checked-in web demo surface is up to date
+        run: pnpm surface:web --check
+      - name: Verify the standalone web example builds in ContractSandbox
+        run: pnpm verify:web
+      - name: End-to-end tests for the standalone web host demo
+        run: pnpm test:e2e:web
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: web-e2e-results
+          path: test-results/
+          if-no-files-found: ignore
+
   nightly-canary:
     # An early warning about the next WordPress: does every customization in
     # the corpus survive it? Upstream breakage should not block changes here.

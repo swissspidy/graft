@@ -1,0 +1,411 @@
+{
+	"audiences": [
+		"viewer",
+		"member",
+		"admin"
+	],
+	"capabilities": {
+		"ai.summarize_tasks": {
+			"binding": {
+				"ai": true
+			},
+			"description": "Summarize open tasks with AI (requires explicit AI allowance and direct user click).",
+			"guards": {
+				"cooldownMs": 1000,
+				"previewable": false,
+				"rateLimit": {
+					"maxCalls": 5,
+					"windowMs": 60000
+				},
+				"userActivation": true
+			},
+			"input": {
+				"additionalProperties": false,
+				"properties": {
+					"focus": {
+						"type": "string"
+					}
+				},
+				"type": "object"
+			},
+			"kind": "read",
+			"output": {
+				"additionalProperties": false,
+				"properties": {
+					"count": {
+						"minimum": 0,
+						"type": "integer"
+					},
+					"generatedAt": {
+						"type": "string"
+					},
+					"summary": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"summary",
+					"count"
+				],
+				"type": "object"
+			},
+			"scopes": [
+				"ai.triage:read"
+			]
+		},
+		"tasks.create": {
+			"description": "Create a new task on the board.",
+			"input": {
+				"additionalProperties": false,
+				"properties": {
+					"assignee": {
+						"type": "string"
+					},
+					"priority": {
+						"enum": [
+							"low",
+							"medium",
+							"high"
+						],
+						"type": "string"
+					},
+					"title": {
+						"minLength": 1,
+						"type": "string"
+					}
+				},
+				"required": [
+					"title"
+				],
+				"type": "object"
+			},
+			"kind": "write",
+			"output": {
+				"additionalProperties": false,
+				"properties": {
+					"assignee": {
+						"type": "string"
+					},
+					"id": {
+						"type": "string"
+					},
+					"priority": {
+						"enum": [
+							"low",
+							"medium",
+							"high"
+						],
+						"type": "string"
+					},
+					"status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					},
+					"title": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"title",
+					"status"
+				],
+				"type": "object"
+			},
+			"scopes": [
+				"tasks:write"
+			]
+		},
+		"tasks.get": {
+			"description": "Fetch a single task by id.",
+			"input": {
+				"additionalProperties": false,
+				"properties": {
+					"id": {
+						"minLength": 1,
+						"type": "string"
+					}
+				},
+				"required": [
+					"id"
+				],
+				"type": "object"
+			},
+			"kind": "read",
+			"output": {
+				"additionalProperties": false,
+				"properties": {
+					"assignee": {
+						"type": "string"
+					},
+					"id": {
+						"type": "string"
+					},
+					"priority": {
+						"enum": [
+							"low",
+							"medium",
+							"high"
+						],
+						"type": "string"
+					},
+					"status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					},
+					"title": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"title",
+					"status"
+				],
+				"type": "object"
+			},
+			"scopes": [
+				"tasks:read"
+			]
+		},
+		"tasks.list": {
+			"description": "List tasks on the board with optional status filter.",
+			"input": {
+				"additionalProperties": false,
+				"properties": {
+					"boardId": {
+						"type": "string"
+					},
+					"status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					}
+				},
+				"type": "object"
+			},
+			"kind": "read",
+			"output": {
+				"additionalProperties": false,
+				"properties": {
+					"tasks": {
+						"items": {
+							"additionalProperties": false,
+							"properties": {
+								"assignee": {
+									"type": "string"
+								},
+								"id": {
+									"type": "string"
+								},
+								"priority": {
+									"enum": [
+										"low",
+										"medium",
+										"high"
+									],
+									"type": "string"
+								},
+								"status": {
+									"enum": [
+										"open",
+										"in_progress",
+										"done"
+									],
+									"type": "string"
+								},
+								"title": {
+									"type": "string"
+								}
+							},
+							"required": [
+								"id",
+								"title",
+								"status"
+							],
+							"type": "object"
+						},
+						"type": "array"
+					}
+				},
+				"required": [
+					"tasks"
+				],
+				"type": "object"
+			},
+			"scopes": [
+				"tasks:read"
+			],
+			"subscription": {
+				"minIntervalMs": 50,
+				"modes": [
+					"snapshot",
+					"patch",
+					"invalidate"
+				]
+			}
+		},
+		"tasks.update_status": {
+			"binding": {
+				"undo": {
+					"capability": "tasks.update_status",
+					"input": {
+						"id": {
+							"input": "id"
+						},
+						"status": {
+							"output": "/previous_status"
+						}
+					},
+					"precondition": {
+						"capability": "tasks.get",
+						"expect": {
+							"input": "status"
+						},
+						"input": {
+							"id": {
+								"input": "id"
+							}
+						},
+						"mode": "equals",
+						"pointer": "/status"
+					}
+				}
+			},
+			"description": "Update a task status and return the previous status for conflict-aware undo.",
+			"input": {
+				"additionalProperties": false,
+				"properties": {
+					"id": {
+						"minLength": 1,
+						"type": "string"
+					},
+					"status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"status"
+				],
+				"type": "object"
+			},
+			"kind": "write",
+			"output": {
+				"additionalProperties": false,
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"previous_status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					},
+					"status": {
+						"enum": [
+							"open",
+							"in_progress",
+							"done"
+						],
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"status",
+					"previous_status"
+				],
+				"type": "object"
+			},
+			"scopes": [
+				"tasks:write"
+			]
+		}
+	},
+	"graft": 1,
+	"hash": "sha256:2020b2111881f32eee7d2615f9c518111581c0f03188c8c84b0bfd49db67624f",
+	"host": "web",
+	"hostVersion": "1.0.0",
+	"scopes": {
+		"ai.triage:read": {
+			"host": [
+				"member",
+				"admin"
+			],
+			"title": "Summarize tasks with AI (explicitly enabled)"
+		},
+		"tasks:read": {
+			"host": [
+				"viewer",
+				"member",
+				"admin"
+			],
+			"title": "Read tasks on the board"
+		},
+		"tasks:write": {
+			"host": [
+				"member",
+				"admin"
+			],
+			"title": "Create and update tasks on the board"
+		}
+	},
+	"slots": {
+		"board.header": {
+			"description": "Header bar above the task board.",
+			"kind": "extension",
+			"title": "Board header"
+		},
+		"board.sidebar": {
+			"description": "Sidebar mounted next to the task board.",
+			"kind": "extension",
+			"provides": {
+				"additionalProperties": false,
+				"properties": {
+					"board": {
+						"additionalProperties": false,
+						"properties": {
+							"id": {
+								"type": "string"
+							}
+						},
+						"required": [
+							"id"
+						],
+						"type": "object"
+					}
+				},
+				"required": [
+					"board"
+				],
+				"type": "object"
+			},
+			"title": "Board sidebar"
+		},
+		"workspace.panel": {
+			"description": "Dedicated panel in the workspace for triage and summaries.",
+			"kind": "owned",
+			"title": "Workspace panel"
+		}
+	}
+}
