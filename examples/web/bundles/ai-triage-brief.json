@@ -1,0 +1,277 @@
+{
+	"graft": 1,
+	"kind": "customization",
+	"title": "AI Triage Brief",
+	"spec": {
+		"source": "---\ngraft: 1\nid: ai-triage-brief\nhost: web\nmount:\n  slot: workspace.panel\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - ai.triage:read\n---\n\n# AI Triage Brief\n\nShow a workspace panel summarizing open board tasks on explicit user request.\n\n## Acceptance Criteria\n\n- Displays the workspace triage heading and a Summarize Tasks button for members.\n- Clicking Summarize Tasks runs the AI summary capability and displays the returned summary.\n- Viewers without AI triage scope do not see the Summarize Tasks button.\n",
+		"manifest": {
+			"graft": 1,
+			"id": "ai-triage-brief",
+			"host": "web",
+			"mount": {
+				"slot": "workspace.panel"
+			},
+			"audience": [
+				"viewer",
+				"member",
+				"admin"
+			],
+			"permissions": [
+				"tasks:read",
+				"ai.triage:read"
+			]
+		},
+		"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+	},
+	"builds": [
+		{
+			"build": {
+				"graft": 1,
+				"spec": {
+					"id": "ai-triage-brief",
+					"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+				},
+				"surface": {
+					"host": "web",
+					"hostVersion": "1.0.0",
+					"hash": "sha256:2020b2111881f32eee7d2615f9c518111581c0f03188c8c84b0bfd49db67624f"
+				},
+				"mount": {
+					"slot": "workspace.panel"
+				},
+				"data": {
+					"boardTasks": {
+						"call": "tasks.list",
+						"input": {},
+						"live": true
+					}
+				},
+				"events": {
+					"run_summary": {
+						"call": "ai.summarize_tasks",
+						"input": {
+							"focus": "open"
+						},
+						"store": "/brief",
+						"notice": "AI triage summary generated."
+					}
+				},
+				"ui": {
+					"protocol": "a2ui/v1.0",
+					"catalogId": "graft:web",
+					"initial": {
+						"brief": {
+							"summary": "No AI summary generated yet.",
+							"count": 0
+						}
+					},
+					"components": [
+						{
+							"id": "root",
+							"component": "Column",
+							"children": [
+								"title",
+								"summary_text",
+								"summarize_btn"
+							]
+						},
+						{
+							"id": "title",
+							"component": "Text",
+							"text": "## AI Triage Brief"
+						},
+						{
+							"id": "summary_text",
+							"component": "Text",
+							"text": {
+								"@path": "/brief/summary"
+							}
+						},
+						{
+							"id": "summarize_btn_label",
+							"component": "Text",
+							"text": "Summarize Tasks (AI)"
+						},
+						{
+							"id": "summarize_btn",
+							"component": "Button",
+							"actionId": "summarize-tasks",
+							"variant": "primary",
+							"child": "summarize_btn_label",
+							"visible": {
+								"@call": "can",
+								"args": {
+									"scope": "ai.triage:read"
+								}
+							},
+							"action": {
+								"event": {
+									"name": "run_summary"
+								}
+							}
+						}
+					]
+				},
+				"checks": [
+					{
+						"criterion": "displays-the-workspace-triage-heading-and-a",
+						"fixtures": {
+							"users": {
+								"alice": "member"
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Audit gateway",
+									"status": "open",
+									"priority": "high"
+								}
+							]
+						},
+						"view_as": "alice",
+						"expect": [
+							{
+								"text": "AI Triage Brief"
+							},
+							{
+								"action": "summarize-tasks"
+							}
+						]
+					},
+					{
+						"criterion": "clicking-summarize-tasks-runs-the-ai-summary",
+						"fixtures": {
+							"users": {
+								"alice": "member"
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Audit gateway",
+									"status": "open",
+									"priority": "high"
+								}
+							],
+							"responses": {
+								"ai.summarize_tasks": {
+									"summary": "1 open task needs attention: Audit gateway.",
+									"count": 1
+								}
+							}
+						},
+						"view_as": "alice",
+						"steps": [
+							{
+								"action": "summarize-tasks"
+							}
+						],
+						"expect": [
+							{
+								"called": {
+									"capability": "ai.summarize_tasks"
+								}
+							},
+							{
+								"text": "1 open task needs attention: Audit gateway."
+							}
+						]
+					},
+					{
+						"criterion": "viewers-without-ai-triage-scope-do-not-see-the",
+						"fixtures": {
+							"users": {
+								"bob": "viewer"
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Audit gateway",
+									"status": "open",
+									"priority": "high"
+								}
+							]
+						},
+						"view_as": "bob",
+						"expect": [
+							{
+								"text": "AI Triage Brief"
+							},
+							{
+								"action": "summarize-tasks",
+								"available": false
+							}
+						]
+					}
+				],
+				"refs": {
+					"slot": "workspace.panel",
+					"capabilities": [
+						"ai.summarize_tasks",
+						"tasks.list"
+					],
+					"scopes": [
+						"ai.triage:read",
+						"tasks:read"
+					],
+					"catalog": {
+						"Button": [
+							"action",
+							"actionId",
+							"child",
+							"variant",
+							"visible"
+						],
+						"Column": [
+							"children"
+						],
+						"Text": [
+							"text"
+						]
+					},
+					"subscriptions": [
+						"tasks.list"
+					]
+				},
+				"provenance": {
+					"compiler": "web-demo/1.0",
+					"strategy": "handwritten"
+				}
+			},
+			"verification": {
+				"passed": true,
+				"build": "sha256:1b81d1c53da65d9973b6b607eaf1628d4dfe0496a02e36804e73d09ce06a9824",
+				"spec": {
+					"id": "ai-triage-brief",
+					"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+				},
+				"surface": {
+					"host": "web",
+					"hostVersion": "1.0.0",
+					"hash": "sha256:2020b2111881f32eee7d2615f9c518111581c0f03188c8c84b0bfd49db67624f"
+				},
+				"results": [
+					{
+						"criterion": "displays-the-workspace-triage-heading-and-a",
+						"check": 0,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "clicking-summarize-tasks-runs-the-ai-summary",
+						"check": 1,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "viewers-without-ai-triage-scope-do-not-see-the",
+						"check": 2,
+						"passed": true,
+						"failures": []
+					}
+				],
+				"unchecked": [],
+				"verifiedAt": "2027-01-01T00:25:16.070Z"
+			}
+		}
+	]
+}

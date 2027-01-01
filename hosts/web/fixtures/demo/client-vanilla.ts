@@ -1,0 +1,349 @@
+import {
+	activateStagedFork,
+	exportBundle,
+	forkCustomization,
+	importBundle,
+	inspectBundle,
+	mountSlot,
+	type StagedFork,
+} from '../../adapter/src/index.ts';
+import { createDemoRuntime, runDemoConcurrencyCheck } from './shared.ts';
+
+function el<K extends keyof HTMLElementTagNameMap>(
+	tag: K,
+	attrs: Record<string, string> = {},
+	text?: string,
+): HTMLElementTagNameMap[K] {
+	const node = document.createElement(tag);
+	for (const [k, v] of Object.entries(attrs)) {
+		node.setAttribute(k, v);
+	}
+	if (text !== undefined) {
+		node.textContent = text;
+	}
+	return node;
+}
+
+async function boot() {
+	const appRoot = document.getElementById('app');
+	if (!appRoot) {
+		return;
+	}
+
+	const runtime = await createDemoRuntime();
+	const { host } = runtime;
+	let stagedFork: StagedFork | null = null;
+
+	const layout = el('div', { class: 'layout', 'data-testid': 'graft-host-ready' });
+
+	// Top bar
+	const topbar = el('header', { class: 'topbar' });
+	const titleWrap = el('div');
+	titleWrap.append(el('h1', {}, 'Graft Standalone Web Host — Vanilla Shadow DOM Demo'));
+	const subtitle = el('p', { class: 'subtitle' });
+	subtitle.append('Pure DOM APIs + open Shadow DOM (');
+	subtitle.append(el('a', { href: '/' }, 'Open React view'));
+	subtitle.append(')');
+	titleWrap.append(subtitle);
+
+	const controls = el('div', { class: 'controls' });
+
+	const roleLabel = el('label', {}, 'Viewer role: ');
+	const roleSelect = el('select', { 'data-testid': 'viewer-role-select' });
+	for (const role of ['viewer', 'member', 'admin']) {
+		const opt = el('option', { value: role }, role);
+		if (role === (host.getViewer().roles[0] ?? 'member')) {
+			opt.selected = true;
+		}
+		roleSelect.append(opt);
+	}
+	roleSelect.addEventListener('change', () => {
+		host.setViewer({ id: 'demo-user', roles: [roleSelect.value] });
+	});
+	roleLabel.append(roleSelect);
+	controls.append(roleLabel);
+
+	const safeLabel = el('label', { class: 'toggle' });
+	const safeToggle = el('input', { type: 'checkbox', 'data-testid': 'safe-mode-toggle' });
+	safeToggle.checked = host.isSafeMode();
+	safeToggle.addEventListener('change', () => {
+		host.setSafeMode(safeToggle.checked);
+	});
+	safeLabel.append(safeToggle, 'Safe Mode');
+	controls.append(safeLabel);
+
+	const aiLabel = el('label', { class: 'toggle' });
+	const aiToggle = el('input', { type: 'checkbox', 'data-testid': 'ai-allowance-toggle' });
+	aiToggle.checked = host.getAiAllowance().enabled;
+	aiToggle.addEventListener('change', () => {
+		host.setAiAllowance(aiToggle.checked ? { enabled: true, maxCalls: 3 } : { enabled: false, maxCalls: 0 });
+	});
+	aiLabel.append(aiToggle, 'AI Allowance (max 3 calls)');
+	controls.append(aiLabel);
+
+	topbar.append(titleWrap, controls);
+	layout.append(topbar);
+
+	// In-app task controls
+	const taskPanel = el('section', { class: 'panel' });
+	taskPanel.append(el('h2', {}, 'In-App Task Board Controls (Cross-Tab BroadcastChannel)'));
+	const taskForm = el('div', { class: 'inline-form' });
+	const taskInput = el('input', {
+		type: 'text',
+		'data-testid': 'add-task-input',
+		placeholder: 'New task title...',
+	});
+	const addTaskBtn = el('button', { type: 'button', 'data-testid': 'add-task-button' }, 'Add Task');
+	const taskMeta = el('p', { class: 'meta' });
+	const handleAddTask = () => {
+		const trimmed = taskInput.value.trim();
+		if (!trimmed) {
+			return;
+		}
+		runtime.addTask(trimmed);
+		taskInput.value = '';
+	};
+	addTaskBtn.addEventListener('click', handleAddTask);
+	taskInput.addEventListener('keydown', (e) => {
+		if (e.key === 'Enter') {
+			handleAddTask();
+		}
+	});
+	taskForm.append(taskInput, addTaskBtn);
+	taskPanel.append(taskForm, taskMeta);
+	layout.append(taskPanel);
+
+	// Slots grid
+	const slotsGrid = el('div', { class: 'grid' });
+	const sidebarPanel = el('section', { class: 'panel' });
+	sidebarPanel.append(el('h2', {}, 'Slot: board.sidebar (Shadow DOM)'));
+	const sidebarSlotEl = el('div', { 'data-testid': 'slot-board-sidebar' });
+	sidebarPanel.append(sidebarSlotEl);
+
+	const workspacePanel = el('section', { class: 'panel' });
+	workspacePanel.append(el('h2', {}, 'Slot: workspace.panel (Shadow DOM)'));
+	const workspaceSlotEl = el('div', { 'data-testid': 'slot-workspace-panel' });
+	workspacePanel.append(workspaceSlotEl);
+
+	slotsGrid.append(sidebarPanel, workspacePanel);
+	layout.append(slotsGrid);
+
+	// Try & Remix panel
+	const remixPanel = el('section', { class: 'panel' });
+	remixPanel.append(el('h2', {}, 'Try & Remix / Fork (Zero-Network ContractSandbox)'));
+	const remixButtons = el('div', { class: 'button-row' });
+	const exportBtn = el('button', { type: 'button', 'data-testid': 'remix-export-button' }, 'Export Bundle');
+	const forkBtn = el('button', { type: 'button', 'data-testid': 'remix-fork-button' }, 'Fork Locally');
+	const verifyBtn = el('button', { type: 'button', 'data-testid': 'remix-verify-button' }, 'Verify in Sandbox');
+	const activateBtn = el('button', { type: 'button', 'data-testid': 'remix-activate-button' }, 'Approve & Activate');
+	remixButtons.append(exportBtn, forkBtn, verifyBtn, activateBtn);
+
+	const remixTextarea = el('textarea', {
+		'data-testid': 'remix-json-textarea',
+		rows: '8',
+		placeholder: 'Exported or pasted CustomizationBundle JSON...',
+	});
+	const remixStatus = el(
+		'p',
+		{ 'data-testid': 'remix-status', class: 'status-box' },
+		'Ready to export, fork, verify, or activate a bundle.',
+	);
+	remixPanel.append(remixButtons, remixTextarea, remixStatus);
+	layout.append(remixPanel);
+
+	exportBtn.addEventListener('click', async () => {
+		const bundle = await exportBundle(host, 'live-task-queue');
+		remixTextarea.value = JSON.stringify(bundle, null, 2);
+		remixStatus.textContent = `Exported bundle for "${bundle.spec.manifest.id}" (hash: ${bundle.spec.hash.slice(0, 19)}…).`;
+	});
+
+	forkBtn.addEventListener('click', async () => {
+		let sourceInput: string | Parameters<typeof forkCustomization>[1] = 'live-task-queue';
+		if (remixTextarea.value.trim().length > 0) {
+			try {
+				sourceInput = JSON.parse(remixTextarea.value) as Parameters<typeof forkCustomization>[1];
+			} catch {
+				remixStatus.textContent = 'Error [bundle-invalid-json]: Cannot fork invalid JSON.';
+				return;
+			}
+		}
+		const forked = await forkCustomization(host, sourceInput, {
+			id: 'live-task-queue-remix',
+			title: 'Live Task Queue (Remix)',
+		});
+		stagedFork = forked;
+		remixTextarea.value = JSON.stringify(forked.bundle, null, 2);
+		if (!forked.ok) {
+			const codes = forked.diagnostics.map((d) => d.code).join(', ');
+			remixStatus.textContent = `Fork failed [${codes}]: ${forked.diagnostics.map((d) => d.message).join('; ')}`;
+			return;
+		}
+		const fromHash = forked.bundle.provenance?.forkedFrom?.hash ?? 'unknown';
+		const scopes = forked.inspection?.requestedScopes.join(', ') ?? 'none';
+		remixStatus.textContent = `Staged local fork "${forked.bundle.spec.manifest.id}" (not active yet). forkedFrom=${fromHash}; scopes=[${scopes}].`;
+	});
+
+	verifyBtn.addEventListener('click', async () => {
+		if (!remixTextarea.value.trim()) {
+			remixStatus.textContent = 'Paste or export a bundle JSON first.';
+			return;
+		}
+		const result = await importBundle(host.surface, remixTextarea.value);
+		if (!result.ok || !result.bundle || !result.verification || !result.build) {
+			stagedFork = null;
+			const codes = result.diagnostics.map((d) => d.code).join(', ');
+			remixStatus.textContent = `Verification failed [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`;
+			return;
+		}
+		const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
+		stagedFork = {
+			ok: true,
+			bundle: result.bundle,
+			build: result.build,
+			spec: result.spec,
+			verification: result.verification,
+			inspection,
+			diagnostics: result.diagnostics,
+			staged: true,
+		};
+		remixStatus.textContent = `Verified in ContractSandbox (${result.verification.results.length} check(s) passed). Scopes: [${inspection.requestedScopes.join(', ')}].`;
+	});
+
+	activateBtn.addEventListener('click', async () => {
+		if (!stagedFork || !stagedFork.ok) {
+			remixStatus.textContent = 'Cannot activate [remix-not-verified]: verify or fork a valid bundle first.';
+			return;
+		}
+		const requiredScopes = stagedFork.inspection?.requestedScopes ?? [];
+		const activated = await activateStagedFork(host, stagedFork, {
+			approvedScopes: requiredScopes,
+		});
+		if (!activated.ok || !activated.customization) {
+			const codes = activated.diagnostics.map((d) => d.code).join(', ');
+			remixStatus.textContent = `Activation refused [${codes}]: ${activated.diagnostics.map((d) => d.message).join('; ')}`;
+			return;
+		}
+		remixStatus.textContent = `Activated "${activated.customization.id}" v${activated.customization.version} (provenance forkedFrom=${activated.customization.provenance?.forkedFrom?.hash ?? 'none'}).`;
+	});
+
+	// Concurrency + Undo grid
+	const ws1Grid = el('div', { class: 'grid' });
+
+	const concPanel = el('section', { class: 'panel' });
+	concPanel.append(el('h2', {}, 'Optimistic Concurrency (WS1)'));
+	const concBtn = el(
+		'button',
+		{ type: 'button', 'data-testid': 'concurrency-stale-test-button' },
+		'Run Stale Spec Edit Check',
+	);
+	const concStatus = el(
+		'p',
+		{ 'data-testid': 'concurrency-status', class: 'status-box' },
+		'Click to test stale-version write rejection.',
+	);
+	concBtn.addEventListener('click', async () => {
+		concStatus.textContent = await runDemoConcurrencyCheck(host);
+	});
+	concPanel.append(concBtn, concStatus);
+
+	const undoPanel = el('section', { class: 'panel' });
+	undoPanel.append(el('h2', {}, 'Activity & Conflict-Aware Undo (WS1)'));
+	const undoButtons = el('div', { class: 'button-row' });
+	const undoBtn = el('button', { type: 'button', 'data-testid': 'undo-latest-button' }, 'Undo Latest Write');
+	const modifyExtBtn = el(
+		'button',
+		{ type: 'button', 'data-testid': 'modify-latest-externally-button' },
+		'Modify Latest Externally',
+	);
+	undoButtons.append(undoBtn, modifyExtBtn);
+	const undoStatus = el(
+		'p',
+		{ 'data-testid': 'undo-status', class: 'status-box' },
+		'Mark a task done to record an undoable write.',
+	);
+	const activityList = el('ul', { 'data-testid': 'activity-list', class: 'activity-list' });
+	undoPanel.append(undoButtons, undoStatus, activityList);
+
+	modifyExtBtn.addEventListener('click', () => {
+		const latest = host.getActivity().find((a) => a.undo !== undefined);
+		const targetId = (latest?.undo?.call.input?.id as string | undefined) ?? runtime.getTasks()[0]?.id;
+		if (!targetId) {
+			undoStatus.textContent = 'No task available to modify externally.';
+			return;
+		}
+		const updated = runtime.modifyTaskExternally(targetId, 'in_progress');
+		if (!updated) {
+			undoStatus.textContent = `Task "${targetId}" not found.`;
+			return;
+		}
+		undoStatus.textContent = `Modified task "${targetId}" externally to "in_progress" (bypassing Graft).`;
+	});
+
+	undoBtn.addEventListener('click', async () => {
+		const latest = host.getActivity().find((a) => a.undo !== undefined);
+		if (!latest) {
+			undoStatus.textContent = 'No undoable write activity recorded yet.';
+			return;
+		}
+		const result = await host.undoActivity(latest.id);
+		if (result.ok) {
+			undoStatus.textContent = `Undo succeeded for ${latest.capability} (${latest.id}).`;
+		} else {
+			undoStatus.textContent = `Undo refused [${result.code ?? 'error'}]: ${result.message ?? 'Unknown error'}`;
+		}
+	});
+
+	ws1Grid.append(concPanel, undoPanel);
+	layout.append(ws1Grid);
+
+	// Health panel
+	const healthPanel = el('section', { class: 'panel' });
+	healthPanel.append(el('h2', {}, 'Health Report (WS1)'));
+	const healthText = el('pre', { 'data-testid': 'health-report-text', class: 'code-box' });
+	const healthJson = el('pre', { 'data-testid': 'health-report-json', class: 'code-box' });
+	healthPanel.append(healthText, healthJson);
+	layout.append(healthPanel);
+
+	appRoot.replaceChildren(layout);
+
+	// Mount Vanilla Shadow DOM slots
+	mountSlot(sidebarSlotEl, host, 'board.sidebar', {
+		props: { board: { id: 'main' } },
+		shadow: true,
+	});
+	mountSlot(workspaceSlotEl, host, 'workspace.panel', {
+		shadow: true,
+	});
+
+	const syncDiagnostics = () => {
+		taskMeta.textContent = `Host store tasks: ${runtime.getTasks().length}`;
+		safeToggle.checked = host.isSafeMode();
+		aiToggle.checked = host.getAiAllowance().enabled;
+
+		const entries = host.getActivity();
+		activityList.replaceChildren();
+		if (entries.length === 0) {
+			activityList.append(el('li', {}, 'No capability activity yet.'));
+		} else {
+			for (const entry of entries.slice(0, 10)) {
+				const li = el('li');
+				const strong = el('strong', {}, entry.capability);
+				const suffix =
+					` — ${entry.outcome}` +
+					(entry.code ? ` [${entry.code}]` : '') +
+					(entry.undo ? ` (undo: ${entry.undo.status}${entry.undo.code ? ` / ${entry.undo.code}` : ''})` : '');
+				li.append(strong, suffix);
+				activityList.append(li);
+			}
+		}
+
+		healthText.textContent = host.getFormattedHealthReport();
+		healthJson.textContent = JSON.stringify(host.getHealthReport(), null, 2);
+	};
+
+	host.subscribeHost(syncDiagnostics);
+	runtime.onTasksChange(syncDiagnostics);
+	syncDiagnostics();
+}
+
+void boot();

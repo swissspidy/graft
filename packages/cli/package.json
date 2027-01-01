@@ -12,6 +12,7 @@
     "@anthropic-ai/sdk": "^1.24.0",
     "@graft/chrome-extension": "workspace:*",
     "@graft/emdash": "workspace:*",
+    "@graft/web": "workspace:*",
     "@graft/wordpress-adapter": "workspace:*",
     "@swissspidy/graft-core": "workspace:*",
     "tsx": "^4.23.16"

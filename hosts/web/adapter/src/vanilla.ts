@@ -1,0 +1,667 @@
+import { INPUT_GROUP, walkA2UI, writesLoaded, type A2UIBuild, type DrawnButton, type DrawnTable } from '@swissspidy/graft-a2ui';
+import {
+	applySubscriptionPatch,
+	dataSourceSubscriptionMode,
+	evaluate,
+	isLiveDataSource,
+	removeRow,
+	resolveStepInput,
+	UNSAFE_KEYS,
+	type Action,
+	type Build,
+	type EvalContext,
+	type SubscriptionUpdate,
+	type Unsubscribe,
+} from '@swissspidy/graft-core/runtime';
+import { webA2UI } from './a2ui.ts';
+import type { WebLiveGateway } from './gateway.ts';
+import type { InstalledWebCustomization, WebHost } from './host.ts';
+
+/**
+ * Zero-framework vanilla DOM embedding API (`mountSlot`).
+ * Renders A2UI builds via `walkA2UI` using pure DOM APIs (`document.createElement`,
+ * `textContent`, `setAttribute` — ZERO `innerHTML`), optional open Shadow DOM
+ * with constructed `CSSStyleSheet` (falling back to `<style>` textContent when
+ * `adoptedStyleSheets` is unavailable), `event.isTrusted` enforcement for
+ * `userActivation` guards, and live WS2 subscription updates + instant Safe Mode
+ * unmount.
+ */
+
+export interface VanillaNotice {
+	status: 'success' | 'error';
+	message: string;
+}
+
+export interface VanillaMountOptions {
+	/** Slot props passed into `$slot` / `/slot`. */
+	props?: Record<string, unknown>;
+	/** Whether to isolate rendered DOM inside an open ShadowRoot (default `true`). */
+	shadow?: boolean;
+	/** Optional notice callback for action successes/errors and revocations. */
+	onNotice?(notice: VanillaNotice): void;
+}
+
+export interface VanillaMountHandle {
+	unmount(): void;
+	updateProps(nextProps: Record<string, unknown>): void;
+	refresh(): Promise<void>;
+}
+
+const SHADOW_STYLES = `:host{all:initial;display:block;font:14px/1.45 system-ui,-apple-system,sans-serif;color:#1d2327}
+.graft-slot{display:flex;flex-direction:column;gap:12px}
+.graft-card{border:1px solid #d0d7de;border-radius:8px;padding:12px;background:#ffffff}
+.graft-title{font-weight:600;margin:0 0 8px;font-size:15px}
+.graft-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.graft-column{display:flex;flex-direction:column;gap:8px}
+.graft-divider{border:none;border-top:1px solid #d0d7de;margin:8px 0}
+.graft-caption{color:#57606a;font-size:12px;margin:0}
+.graft-text{margin:0}
+.graft-heading{margin:4px 0;font-weight:600}
+.graft-button{font:inherit;border:1px solid #0969da;border-radius:6px;background:#ffffff;color:#0969da;padding:4px 10px;cursor:pointer}
+.graft-button.primary{background:#0969da;color:#ffffff}
+.graft-button:disabled{opacity:0.5;cursor:not-allowed}
+.graft-table{border-collapse:collapse;width:100%;font-size:13px}
+.graft-table th,.graft-table td{text-align:left;padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:middle}
+.graft-table th{font-weight:600;color:#57606a;font-size:12px}
+.graft-tone-success{color:#1a7f37}
+.graft-tone-warning{color:#9a6700}
+.graft-tone-error{color:#cf222e}
+.graft-tone-info{color:#0969da}
+.graft-field{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.graft-field input[type="text"]{font:inherit;padding:5px 8px;border:1px solid #d0d7de;border-radius:6px}
+.graft-checkbox{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
+.graft-notice{padding:6px 10px;border-left:4px solid #0969da;background:#f6f8fa;border-radius:4px;margin:0 0 8px;font-size:13px}
+.graft-notice.error{border-color:#cf222e;color:#cf222e;background:#ffebe9}
+.graft-notice.success{border-color:#1a7f37;color:#1a7f37;background:#dafbe1}
+.graft-empty{color:#57606a;font-style:italic;margin:4px 0}`;
+
+let sharedSheet: CSSStyleSheet | undefined;
+
+function attachShadowStyles(doc: Document, root: ShadowRoot): void {
+	try {
+		if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in root) {
+			if (!sharedSheet) {
+				sharedSheet = new CSSStyleSheet();
+				sharedSheet.replaceSync(SHADOW_STYLES);
+			}
+			root.adoptedStyleSheets = [sharedSheet];
+			return;
+		}
+	} catch {
+		// Fall back to <style> element when adoptedStyleSheets is not supported (e.g. JSDOM).
+	}
+	const style = doc.createElement('style');
+	style.textContent = SHADOW_STYLES;
+	root.append(style);
+}
+
+function hasUnsafePointerSegment(pointer: string): boolean {
+	return pointer
+		.split('/')
+		.some((seg) => seg !== '' && UNSAFE_KEYS.has(seg.replace(/~1/g, '/').replace(/~0/g, '~')));
+}
+
+function errorMessage(error: unknown): string {
+	if (typeof error === 'object' && error !== null && typeof (error as { message?: unknown }).message === 'string') {
+		return (error as { message: string }).message;
+	}
+	return 'Something went wrong.';
+}
+
+interface MountedInstance {
+	id: string;
+	specHash: string;
+	version: number;
+	wrapper: HTMLElement;
+	gateway: WebLiveGateway;
+	data: Record<string, unknown>;
+	entered: Record<string, unknown>;
+	notice?: VanillaNotice;
+	subscriptions: Unsubscribe[];
+	disposed: boolean;
+	refresh(): Promise<void>;
+	render(): void;
+	dispose(): void;
+}
+
+/**
+ * Mounts all active customizations for `slotId` inside `container`.
+ */
+export function mountSlot(
+	container: HTMLElement,
+	host: WebHost,
+	slotId: string,
+	options: VanillaMountOptions = {},
+): VanillaMountHandle {
+	const doc = container.ownerDocument ?? document;
+	const useShadow = options.shadow !== false;
+	let slotProps: Record<string, unknown> = { ...(options.props ?? {}) };
+	let unmounted = false;
+
+	const hostEl = doc.createElement('div');
+	hostEl.setAttribute('data-graft-slot', slotId);
+
+	let mountRoot: HTMLElement | ShadowRoot;
+	let slotContainer: HTMLElement;
+
+	if (useShadow && typeof hostEl.attachShadow === 'function') {
+		const shadowRoot = hostEl.attachShadow({ mode: 'open' });
+		attachShadowStyles(doc, shadowRoot);
+		slotContainer = doc.createElement('div');
+		slotContainer.className = 'graft-slot';
+		shadowRoot.append(slotContainer);
+		mountRoot = shadowRoot;
+	} else {
+		slotContainer = doc.createElement('div');
+		slotContainer.className = 'graft-slot';
+		hostEl.append(slotContainer);
+		mountRoot = hostEl;
+	}
+
+	container.append(hostEl);
+
+	const mounted = new Map<string, MountedInstance>();
+
+	const createInstance = (item: InstalledWebCustomization): MountedInstance => {
+		const gateway = host.createGateway(item.id);
+		const wrapper = doc.createElement('section');
+		wrapper.className = 'graft-card';
+		wrapper.setAttribute('data-graft-customization', item.id);
+		wrapper.setAttribute('aria-label', item.title);
+
+		const instance: MountedInstance = {
+			id: item.id,
+			specHash: item.specHash,
+			version: item.version,
+			wrapper,
+			gateway,
+			data: {},
+			entered: {},
+			notice: undefined,
+			subscriptions: [],
+			disposed: false,
+			refresh: async () => {},
+			render: () => {},
+			dispose: () => {},
+		};
+
+		const loadedKeys = (): Set<string> =>
+			new Set(['slot', ...Object.keys(item.build.data ?? {}), ...Object.keys(instance.data)]);
+
+		const applyStore = (pointer: string, value: unknown): void => {
+			if (!pointer.startsWith('/') || writesLoaded(pointer, loadedKeys()) || hasUnsafePointerSegment(pointer)) {
+				return;
+			}
+			instance.entered = { ...instance.entered, [pointer]: value ?? null };
+		};
+
+		const emitNotice = (notice: VanillaNotice): void => {
+			instance.notice = notice;
+			options.onNotice?.(notice);
+			instance.render();
+		};
+
+		const loadSource = async (name: string): Promise<void> => {
+			if (instance.disposed || host.isSafeMode()) {
+				return;
+			}
+			const source = Object.hasOwn(item.build.data, name) ? item.build.data[name] : undefined;
+			if (!source) {
+				return;
+			}
+			const ctx: EvalContext = { data: {}, slot: slotProps, can: host.createCanFor(item.id) };
+			const input = evaluate(source.input, ctx) ?? {};
+			try {
+				const result = await gateway.call(source.call, input);
+				if (!instance.disposed && !host.isSafeMode()) {
+					instance.data = { ...instance.data, [name]: result };
+					instance.render();
+				}
+			} catch (error) {
+				if (!instance.disposed) {
+					emitNotice({ status: 'error', message: errorMessage(error) });
+				}
+			}
+		};
+
+		const subscribeLiveSources = async (): Promise<void> => {
+			// Clear previous subscriptions first
+			for (const unsub of instance.subscriptions) {
+				try {
+					unsub();
+				} catch {
+					// Ignore cleanup errors.
+				}
+			}
+			instance.subscriptions = [];
+			if (instance.disposed || host.isSafeMode()) {
+				return;
+			}
+
+			const ctx: EvalContext = { data: {}, slot: slotProps, can: host.createCanFor(item.id) };
+			for (const [name, source] of Object.entries(item.build.data ?? {})) {
+				if (!isLiveDataSource(source)) {
+					continue;
+				}
+				const input = evaluate(source.input, ctx) ?? {};
+				const mode = dataSourceSubscriptionMode(source);
+				try {
+					const unsub = await gateway.subscribe(
+						source.call,
+						input,
+						(update: SubscriptionUpdate) => {
+							if (instance.disposed || host.isSafeMode()) {
+								return;
+							}
+							if (update.type === 'snapshot') {
+								instance.data = { ...instance.data, [name]: update.data };
+								instance.render();
+							} else if (update.type === 'patch') {
+								const patched = applySubscriptionPatch(instance.data[name], update.ops);
+								if (patched.ok) {
+									instance.data = { ...instance.data, [name]: patched.value };
+									instance.render();
+								} else {
+									void loadSource(name);
+								}
+							} else if (update.type === 'invalidate') {
+								void loadSource(name);
+							} else if (update.type === 'revoked') {
+								emitNotice({
+									status: 'error',
+									message: update.message ?? `Live subscription revoked (${update.reason ?? 'revoked'}).`,
+								});
+							}
+						},
+						{
+							...(mode !== undefined ? { mode } : {}),
+							...(instance.data[name] !== undefined ? { initialData: instance.data[name] } : {}),
+						},
+					);
+					if (instance.disposed) {
+						unsub();
+					} else {
+						instance.subscriptions.push(unsub);
+					}
+				} catch {
+					// Subscription may be refused for current viewer role or preview mode; initial data still renders if permitted.
+				}
+			}
+		};
+
+		const invokeAction = async (action: Action, userActivated: boolean): Promise<void> => {
+			if (instance.disposed || host.isSafeMode()) {
+				return;
+			}
+			const stored: Array<[string, unknown]> = [];
+			try {
+				if (action.steps && action.steps.length > 0) {
+					const stepOutputs: Record<string, unknown> = Object.create(null);
+					for (const step of action.steps) {
+						const stepInput = resolveStepInput(step.input ?? null, stepOutputs, action.context ?? {});
+						const output = await gateway.call(step.capability, stepInput, { userActivated });
+						if (instance.disposed) {
+							return;
+						}
+						if (step.as) {
+							stepOutputs[step.as] = output;
+						}
+						if (step.store) {
+							stored.push([step.store, output ?? null]);
+						}
+					}
+				} else {
+					const output = await gateway.call(action.capability, action.input ?? {}, { userActivated });
+					if (instance.disposed) {
+						return;
+					}
+					if (action.store) {
+						stored.push([action.store, output ?? null]);
+					}
+				}
+			} catch (error) {
+				if (!instance.disposed) {
+					emitNotice({ status: 'error', message: errorMessage(error) });
+				}
+				return;
+			}
+
+			for (const [pointer, value] of stored) {
+				applyStore(pointer, value);
+			}
+			if (action.notice) {
+				emitNotice({ status: 'success', message: action.notice });
+			} else {
+				instance.notice = undefined;
+			}
+
+			const toRefresh: string[] = [];
+			for (const op of action.then) {
+				const sep = op.indexOf(':');
+				const kind = sep === -1 ? op : op.slice(0, sep);
+				const target = sep === -1 ? undefined : op.slice(sep + 1);
+				if (kind === 'refresh' && target) {
+					toRefresh.push(target);
+				} else if (kind === 'remove-row' && target && action.row !== undefined && Object.hasOwn(instance.data, target)) {
+					instance.data = { ...instance.data, [target]: removeRow(instance.data[target], action.row) };
+				}
+			}
+			instance.render();
+			if (toRefresh.length > 0) {
+				await Promise.all(toRefresh.map((name) => loadSource(name)));
+			}
+		};
+
+		const createButtonEl = (drawn: DrawnButton): HTMLButtonElement => {
+			const btn = doc.createElement('button');
+			btn.type = 'button';
+			btn.className = drawn.variant === 'primary' ? 'graft-button primary' : 'graft-button';
+			btn.textContent = drawn.label;
+			btn.setAttribute('data-graft-action', drawn.id);
+			btn.disabled = !drawn.available;
+			btn.addEventListener('click', (event: MouseEvent) => {
+				if (!drawn.available || instance.disposed) {
+					return;
+				}
+				if (drawn.set) {
+					applyStore(drawn.set.target, drawn.set.value);
+					instance.render();
+					return;
+				}
+				if (drawn.action) {
+					// Strictly forward real browser `event.isTrusted` for userActivation enforcement.
+					void invokeAction(drawn.action, event.isTrusted === true);
+				}
+			});
+			return btn;
+		};
+
+		const createTableEl = (table: DrawnTable): HTMLElement => {
+			if (table.rows.length === 0) {
+				const empty = doc.createElement('p');
+				empty.className = 'graft-empty';
+				empty.textContent = table.empty || 'No items.';
+				return empty;
+			}
+			const el = doc.createElement('table');
+			el.className = 'graft-table';
+			const thead = doc.createElement('thead');
+			const headRow = doc.createElement('tr');
+			const cols = table.columns.length > 0 ? table.columns : table.fields.map((f) => f.label);
+			for (const col of cols) {
+				const th = doc.createElement('th');
+				th.scope = 'col';
+				th.textContent = col;
+				headRow.append(th);
+			}
+			const hasActions = table.rows.some((r) => r.actions.some((a) => a.available));
+			if (hasActions) {
+				const th = doc.createElement('th');
+				th.scope = 'col';
+				th.textContent = 'Actions';
+				headRow.append(th);
+			}
+			thead.append(headRow);
+			el.append(thead);
+
+			const tbody = doc.createElement('tbody');
+			for (const row of table.rows) {
+				const tr = doc.createElement('tr');
+				for (const col of cols) {
+					const td = doc.createElement('td');
+					const cell = row.cells[col];
+					td.textContent = cell?.text ?? '';
+					if (cell?.tone) {
+						td.className = `graft-tone-${cell.tone}`;
+						td.setAttribute('data-tone', cell.tone);
+					}
+					tr.append(td);
+				}
+				if (hasActions) {
+					const td = doc.createElement('td');
+					const rowWrap = doc.createElement('div');
+					rowWrap.className = 'graft-row';
+					for (const act of row.actions) {
+						if (act.available) {
+							rowWrap.append(createButtonEl(act));
+						}
+					}
+					td.append(rowWrap);
+					tr.append(td);
+				}
+				tbody.append(tr);
+			}
+			el.append(tbody);
+			return el;
+		};
+
+		instance.render = () => {
+			if (instance.disposed || host.isSafeMode()) {
+				wrapper.replaceChildren();
+				return;
+			}
+			const content = doc.createElement('div');
+			content.className = 'graft-column';
+
+			const header = doc.createElement('p');
+			header.className = 'graft-title';
+			header.textContent = item.title;
+			content.append(header);
+
+			if (instance.notice) {
+				const noticeEl = doc.createElement('p');
+				noticeEl.className = `graft-notice ${instance.notice.status}`;
+				noticeEl.setAttribute('role', instance.notice.status === 'error' ? 'alert' : 'status');
+				noticeEl.textContent = instance.notice.message;
+				content.append(noticeEl);
+			}
+
+			const stack: HTMLElement[] = [content];
+			const currentParent = () => stack[stack.length - 1]!;
+			const ctx: EvalContext = {
+				data: instance.data,
+				slot: slotProps,
+				can: host.createCanFor(item.id),
+			};
+
+			walkA2UI(
+				item.build as unknown as A2UIBuild,
+				ctx,
+				{ [INPUT_GROUP]: instance.entered },
+				webA2UI,
+				{
+					text: (text, variant) => {
+						if (variant === 'divider') {
+							const hr = doc.createElement('hr');
+							hr.className = 'graft-divider';
+							currentParent().append(hr);
+							return;
+						}
+						if (!text) {
+							return;
+						}
+						const tag =
+							variant === 'h1' || variant === 'h2' || variant === 'h3' || variant === 'h4' || variant === 'h5' || variant === 'h6'
+								? variant
+								: 'p';
+						const node = doc.createElement(tag);
+						node.className =
+							tag !== 'p' ? 'graft-heading' : variant === 'caption' ? 'graft-caption' : 'graft-text';
+						node.textContent = text;
+						currentParent().append(node);
+					},
+					button: (drawn) => {
+						if (!drawn.available) {
+							return;
+						}
+						currentParent().append(createButtonEl(drawn));
+					},
+					input: ({ id, component, label, value }) => {
+						if (component === 'CheckBox') {
+							const wrap = doc.createElement('label');
+							wrap.className = 'graft-checkbox';
+							const checkbox = doc.createElement('input');
+							checkbox.type = 'checkbox';
+							checkbox.checked = Boolean(value);
+							checkbox.setAttribute('data-graft-input', id);
+							checkbox.addEventListener('change', () => {
+								instance.entered = { ...instance.entered, [id]: checkbox.checked };
+								instance.render();
+							});
+							const span = doc.createElement('span');
+							span.textContent = label;
+							wrap.append(checkbox, span);
+							currentParent().append(wrap);
+							return;
+						}
+						const wrap = doc.createElement('label');
+						wrap.className = 'graft-field';
+						const span = doc.createElement('span');
+						span.textContent = label;
+						const inputEl = doc.createElement('input');
+						inputEl.type = 'text';
+						inputEl.value = value === null || value === undefined ? '' : String(value);
+						inputEl.setAttribute('data-graft-input', id);
+						inputEl.addEventListener('input', () => {
+							instance.entered = { ...instance.entered, [id]: inputEl.value };
+						});
+						inputEl.addEventListener('change', () => {
+							instance.entered = { ...instance.entered, [id]: inputEl.value };
+							instance.render();
+						});
+						wrap.append(span, inputEl);
+						currentParent().append(wrap);
+					},
+					table: (table) => {
+						currentParent().append(createTableEl(table));
+					},
+					group: (kind, draw) => {
+						const div = doc.createElement('div');
+						div.className =
+							kind === 'Row' ? 'graft-row' : kind === 'Card' ? 'graft-card' : 'graft-column';
+						currentParent().append(div);
+						stack.push(div);
+						try {
+							draw();
+						} finally {
+							stack.pop();
+						}
+					},
+					problem: (text) => {
+						const p = doc.createElement('p');
+						p.className = 'graft-notice error';
+						p.textContent = text;
+						currentParent().append(p);
+					},
+				},
+			);
+
+			wrapper.replaceChildren(content);
+		};
+
+		instance.refresh = async () => {
+			if (instance.disposed || host.isSafeMode()) {
+				return;
+			}
+			const sourceNames = Object.keys(item.build.data ?? {});
+			await Promise.all(sourceNames.map((name) => loadSource(name)));
+			await subscribeLiveSources();
+		};
+
+		instance.dispose = () => {
+			if (instance.disposed) {
+				return;
+			}
+			instance.disposed = true;
+			for (const unsub of instance.subscriptions) {
+				try {
+					unsub();
+				} catch {
+					// Ignore cleanup errors.
+				}
+			}
+			instance.subscriptions = [];
+			gateway.dispose();
+			wrapper.remove();
+		};
+
+		return instance;
+	};
+
+	const reconcile = (): void => {
+		if (unmounted) {
+			return;
+		}
+		if (host.isSafeMode()) {
+			for (const inst of mounted.values()) {
+				inst.dispose();
+			}
+			mounted.clear();
+			slotContainer.replaceChildren();
+			return;
+		}
+
+		const active = host.getActiveForSlot(slotId);
+		const activeIds = new Set(active.map((a) => a.id));
+
+		for (const [id, inst] of [...mounted.entries()]) {
+			if (!activeIds.has(id)) {
+				inst.dispose();
+				mounted.delete(id);
+			}
+		}
+
+		for (const item of active) {
+			const existing = mounted.get(item.id);
+			if (existing && existing.specHash === item.specHash && existing.version === item.version) {
+				existing.render();
+				continue;
+			}
+			if (existing) {
+				existing.dispose();
+				mounted.delete(item.id);
+			}
+			const created = createInstance(item);
+			mounted.set(item.id, created);
+			slotContainer.append(created.wrapper);
+			created.render();
+			void created.refresh();
+		}
+	};
+
+	const unsubscribeHost = host.subscribeHost(() => {
+		reconcile();
+	});
+
+	reconcile();
+
+	return {
+		unmount() {
+			if (unmounted) {
+				return;
+			}
+			unmounted = true;
+			unsubscribeHost();
+			for (const inst of mounted.values()) {
+				inst.dispose();
+			}
+			mounted.clear();
+			if (mountRoot instanceof ShadowRoot) {
+				mountRoot.replaceChildren();
+			}
+			hostEl.remove();
+		},
+		updateProps(nextProps: Record<string, unknown>) {
+			slotProps = { ...nextProps };
+			for (const inst of mounted.values()) {
+				void inst.refresh();
+			}
+		},
+		async refresh() {
+			if (unmounted || host.isSafeMode()) {
+				return;
+			}
+			await Promise.all([...mounted.values()].map((inst) => inst.refresh()));
+		},
+	};
+}

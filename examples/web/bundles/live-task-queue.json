@@ -1,0 +1,385 @@
+{
+	"graft": 1,
+	"kind": "customization",
+	"title": "Live Task Queue",
+	"spec": {
+		"source": "---\ngraft: 1\nid: live-task-queue\nhost: web\nmount:\n  slot: board.sidebar\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - tasks:write\n---\n\n# Live Task Queue\n\nDisplay board tasks reactively in the board sidebar and let members mark open tasks done.\n\n## Acceptance Criteria\n\n- Lists tasks from the board with their title, status, and priority.\n- Members can mark an open task done using the Mark Done row action.\n- Viewers see the tasks but do not see the Mark Done action.\n",
+		"manifest": {
+			"graft": 1,
+			"id": "live-task-queue",
+			"host": "web",
+			"mount": {
+				"slot": "board.sidebar"
+			},
+			"audience": [
+				"viewer",
+				"member",
+				"admin"
+			],
+			"permissions": [
+				"tasks:read",
+				"tasks:write"
+			]
+		},
+		"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+	},
+	"builds": [
+		{
+			"build": {
+				"graft": 1,
+				"spec": {
+					"id": "live-task-queue",
+					"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+				},
+				"surface": {
+					"host": "web",
+					"hostVersion": "1.0.0",
+					"hash": "sha256:2020b2111881f32eee7d2615f9c518111581c0f03188c8c84b0bfd49db67624f"
+				},
+				"mount": {
+					"slot": "board.sidebar"
+				},
+				"data": {
+					"queue": {
+						"call": "tasks.list",
+						"input": {
+							"boardId": {
+								"$slot": "board.id"
+							}
+						},
+						"live": true
+					}
+				},
+				"events": {
+					"mark_done": {
+						"call": "tasks.update_status",
+						"input": {
+							"id": {
+								"$context": "id"
+							},
+							"status": "done"
+						},
+						"then": [
+							"refresh:queue"
+						],
+						"notice": "Task marked done."
+					}
+				},
+				"ui": {
+					"protocol": "a2ui/v1.0",
+					"catalogId": "graft:web",
+					"components": [
+						{
+							"id": "root",
+							"component": "Column",
+							"children": [
+								"heading",
+								"tasks_table"
+							]
+						},
+						{
+							"id": "heading",
+							"component": "Text",
+							"text": "## Live Task Queue"
+						},
+						{
+							"id": "tasks_table",
+							"component": "Table",
+							"rows": {
+								"@path": "/queue/tasks"
+							},
+							"empty": "No tasks on this board.",
+							"fields": [
+								{
+									"id": "title",
+									"label": "Title",
+									"primary": true,
+									"value": {
+										"@path": "title"
+									}
+								},
+								{
+									"id": "status",
+									"label": "Status",
+									"value": {
+										"@path": "status"
+									},
+									"tone": {
+										"@call": "if",
+										"args": {
+											"condition": {
+												"@call": "equals",
+												"args": {
+													"a": {
+														"@path": "status"
+													},
+													"b": "done"
+												}
+											},
+											"then": "success",
+											"else": "info"
+										}
+									}
+								},
+								{
+									"id": "priority",
+									"label": "Priority",
+									"value": {
+										"@path": "priority"
+									}
+								}
+							],
+							"rowActions": [
+								{
+									"id": "mark-done",
+									"label": "Mark Done",
+									"variant": "primary",
+									"visible": {
+										"@call": "and",
+										"args": {
+											"values": [
+												{
+													"@call": "can",
+													"args": {
+														"scope": "tasks:write"
+													}
+												},
+												{
+													"@call": "notEquals",
+													"args": {
+														"a": {
+															"@path": "status"
+														},
+														"b": "done"
+													}
+												}
+											]
+										}
+									},
+									"action": {
+										"event": {
+											"name": "mark_done",
+											"context": {
+												"id": {
+													"@path": "id"
+												}
+											}
+										}
+									}
+								}
+							]
+						}
+					]
+				},
+				"checks": [
+					{
+						"criterion": "lists-tasks-from-the-board-with-their-title",
+						"fixtures": {
+							"users": {
+								"alice": "member"
+							},
+							"slots": {
+								"board.sidebar": [
+									{
+										"board": {
+											"id": "main"
+										}
+									}
+								]
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Ship web host",
+									"status": "open",
+									"priority": "high"
+								}
+							]
+						},
+						"view_as": "alice",
+						"expect": [
+							{
+								"rows": [
+									"Ship web host"
+								]
+							},
+							{
+								"columns": [
+									"Title",
+									"Status",
+									"Priority"
+								]
+							},
+							{
+								"cell": {
+									"row": {
+										"title": "Ship web host"
+									},
+									"column": "Status",
+									"text": "open"
+								}
+							}
+						]
+					},
+					{
+						"criterion": "members-can-mark-an-open-task-done-using-the",
+						"fixtures": {
+							"users": {
+								"alice": "member"
+							},
+							"slots": {
+								"board.sidebar": [
+									{
+										"board": {
+											"id": "main"
+										}
+									}
+								]
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Ship web host",
+									"status": "open",
+									"priority": "high"
+								}
+							]
+						},
+						"view_as": "alice",
+						"steps": [
+							{
+								"action": "mark-done",
+								"row": {
+									"title": "Ship web host"
+								}
+							}
+						],
+						"expect": [
+							{
+								"called": {
+									"capability": "tasks.update_status",
+									"input": {
+										"id": "t1",
+										"status": "done"
+									}
+								}
+							},
+							{
+								"tasks": [
+									{
+										"id": "t1",
+										"status": "done"
+									}
+								]
+							}
+						]
+					},
+					{
+						"criterion": "viewers-see-the-tasks-but-do-not-see-the-mark",
+						"fixtures": {
+							"users": {
+								"bob": "viewer"
+							},
+							"slots": {
+								"board.sidebar": [
+									{
+										"board": {
+											"id": "main"
+										}
+									}
+								]
+							},
+							"tasks": [
+								{
+									"id": "t1",
+									"title": "Ship web host",
+									"status": "open",
+									"priority": "high"
+								}
+							]
+						},
+						"view_as": "bob",
+						"expect": [
+							{
+								"rows": [
+									"Ship web host"
+								]
+							},
+							{
+								"action": "mark-done",
+								"available": false
+							}
+						]
+					}
+				],
+				"refs": {
+					"slot": "board.sidebar",
+					"capabilities": [
+						"tasks.list",
+						"tasks.update_status"
+					],
+					"scopes": [
+						"tasks:read",
+						"tasks:write"
+					],
+					"catalog": {
+						"Column": [
+							"children"
+						],
+						"Table": [
+							"empty",
+							"fields",
+							"rowActions",
+							"rows"
+						],
+						"Text": [
+							"text"
+						]
+					},
+					"subscriptions": [
+						"tasks.list"
+					]
+				},
+				"provenance": {
+					"compiler": "web-demo/1.0",
+					"strategy": "handwritten"
+				}
+			},
+			"verification": {
+				"passed": true,
+				"build": "sha256:5ef6ca901e7d884e75bc0ca6ba58711dbe609f12a6f38bfb8c6036beead2acc8",
+				"spec": {
+					"id": "live-task-queue",
+					"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+				},
+				"surface": {
+					"host": "web",
+					"hostVersion": "1.0.0",
+					"hash": "sha256:2020b2111881f32eee7d2615f9c518111581c0f03188c8c84b0bfd49db67624f"
+				},
+				"results": [
+					{
+						"criterion": "lists-tasks-from-the-board-with-their-title",
+						"check": 0,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "members-can-mark-an-open-task-done-using-the",
+						"check": 1,
+						"passed": true,
+						"failures": []
+					},
+					{
+						"criterion": "viewers-see-the-tasks-but-do-not-see-the-mark",
+						"check": 2,
+						"passed": true,
+						"failures": []
+					}
+				],
+				"unchecked": [],
+				"verifiedAt": "2027-01-01T00:25:14.738Z"
+			}
+		}
+	]
+}

@@ -412,6 +412,8 @@ pnpm graft site verify --site <url> --token <token>
 | `pnpm test:packages` | Published npm packages packed, installed outside the workspace, imported, and typechecked |
 | `pnpm verify:extension` | Browser extension example builds' checks against the fixture app and in-memory browser |
 | `pnpm test:e2e:extension` | Playwright with the unpacked extension in Chromium: approval, CSP-safe injection, gateway, drift/upgrades, activity log and undo, side panel, triggers, previews, safe mode, site-offered customizations, quantized capabilities and bounded `ai.*`, site-declared app surfaces, page-consumable `graft-bridge/1.0` (`navigator.graft`), typed environments (`navigator.environments`), 4-tier browser acceptance suites (`e2e/acceptance/`), and the unified demo showcase smoke test |
+| `pnpm verify:web` | Standalone web host example builds' checks in zero-network `ContractSandbox` |
+| `pnpm test:e2e:web` | Playwright against the standalone embeddable web host demo (`pnpm demo:web`): React + Vanilla Shadow DOM slots, `BroadcastChannel` multi-tab reactive subscriptions, Try & Remix/Fork provenance, zero-spend AI allowances, conflict-aware undo, optimistic concurrency, Safe Mode, and `HealthReport` |
 
 The WordPress suites boot Playground, whose WebAssembly PHP takes about a
 second per request. With PHP 8.6 (and its SQLite extension) installed, set
@@ -477,6 +479,7 @@ records an earlier pre-A2UI run against the tree format.
 | [0025](docs/adr/0025-check-strength-diff-oracle-and-extraction.md) | Check-strength auditing, differential snapshot comparison on upgrades, and legacy code spec extraction (`graft extract`) |
 | [0026](docs/adr/0026-page-consumable-declarative-bridge-builds.md) | Page-consumable declarative bridge builds (`graft-bridge/1.0`), pure projection/redaction/quantization expressions, verifier `invoke` checks, static `bridge-main.js` (`navigator.graft`), and `ISOLATED`-world `MessagePort` enforcement |
 | [0027](docs/adr/0027-typed-environments-and-navigator-environments.md) | Typed execution environments (`Surface.environment`), Ed25519 key-pinned identity, `sandbox-probe/1` boundary reports, `voicebox-transport/1` bilateral validation, static `fence` worker, enforced runtime ceilings, and `navigator.environments` |
+| [0028](docs/adr/0028-host-agnostic-health-reactive-subscriptions-and-web-host.md) | Host-agnostic `HealthReport`, bundle provenance (`forkedFrom`), optimistic concurrency, conflict-aware undo preconditions, declarative reactive read subscriptions, and the standalone embeddable web-app host (`@graft/web`) |
 
 [docs/audit-2026-11.md](docs/audit-2026-11.md) records a full code audit and
 compares Graft with [Extensible Web Apps](https://extensibleweb.app/).
@@ -495,14 +498,15 @@ compares Graft with [Extensible Web Apps](https://extensibleweb.app/).
 | --- | --- |
 | `docs/adr` | Architecture decision records |
 | `schemas/` | JSON Schemas for spec, surface, and build, plus the spec lifecycle table |
-| `packages/core` | Host-agnostic, no I/O: specs, surfaces, builds (`BuildFormat`, `graft-bridge/1.0`), capability guards, typed environments (Ed25519, `sandbox-probe/1`, `voicebox-transport/1`), discovery formatting, expressions, verifier, check auditing & snapshot diffing, compiler & `extractSpec`, upgrade ladder, canary ([`@swissspidy/graft-core`](packages/core/README.md) on npm) |
+| `packages/core` | Host-agnostic, no I/O: specs, surfaces, builds (`BuildFormat`, `graft-bridge/1.0`), capability guards, typed environments (Ed25519, `sandbox-probe/1`, `voicebox-transport/1`), discovery & health formatting, bundle provenance, optimistic concurrency, conflict-aware undo, reactive read subscriptions, expressions, verifier, check auditing & snapshot diffing, compiler & `extractSpec`, upgrade ladder, canary ([`@swissspidy/graft-core`](packages/core/README.md) on npm) |
 | `packages/a2ui` | The A2UI format on `@a2ui/web_core`: Graft catalog, validation, refs, snapshots, migrations, and the compiler's UI phase ([`@swissspidy/graft-a2ui`](packages/a2ui/README.md) on npm) |
-| `packages/renderer-react` | Loads a build's data through the capability gateway and runs its actions; the format's renderer draws it |
+| `packages/renderer-react` | Loads a build's data through the capability gateway (including live reactive subscriptions) and runs its actions; the format's renderer draws it |
 | `packages/cli` | The `graft` CLI |
 | `hosts/wordpress` | WordPress host adapter: plugin, A2UI client, surface generator, sandbox (Playground + native PHP), tests ([README](hosts/wordpress/README.md)) |
 | `hosts/emdash` | EmDash host adapter: native plugin serving Block Kit, surface, sandbox, tests ([README](hosts/emdash/README.md)) |
-| `hosts/chrome-extension` | Chrome & Firefox MV3 browser runtime host: third-party apps, site-declared app surfaces (`ContractSandbox`), quantized browser APIs & bounded user AI, `navigator.graft` bridges, `navigator.environments` typed environments, and the 4-demo showcase ([README](hosts/chrome-extension/README.md)) |
-| `examples/` | Example specs and verified builds for WordPress, the agency client site, EmDash, and the browser extension |
+| `hosts/chrome-extension` | Chrome & Firefox MV3 browser runtime host: third-party apps, site-declared app surfaces (`ContractSandbox`), quantized browser APIs & bounded user AI, `navigator.graft` bridges, `navigator.environments` typed environments, `HealthReport` / WebMCP `graft_read_health`, conflict-aware undo, and the 4-demo showcase ([README](hosts/chrome-extension/README.md)) |
+| `hosts/web` | Standalone embeddable web-app host (`@graft/web`): zero-extension, zero-CMS frontend adapter with `defineWebSurface`, zero-network `ContractSandbox`, `BroadcastChannel` reactive subscriptions, Try & Remix/Fork provenance, zero-spend AI allowances, conflict-aware undo, `HealthReport`, Vanilla Shadow DOM + React mounts, and interactive demo ([README](hosts/web/README.md)) |
+| `examples/` | Example specs and verified builds for WordPress, the agency client site, EmDash, the browser extension, and the standalone web host |
 | `fixtures/canary` | Multi-tenant corpus for upgrade canary testing |
 
 ## Packages on npm
