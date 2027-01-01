@@ -758,12 +758,13 @@ export function GraftSlot({ slot, props = EMPTY_PROPS, components, onNotice, onR
 	if (active.length === 0) {
 		return null;
 	}
+	const viewerId = host.getViewer().id;
 
 	return (
 		<div className="graft-slot" data-graft-slot={slot}>
 			{active.map((item) => (
 				<MountedReactCustomization
-					key={`${item.id}:${item.specHash}:${item.version}`}
+					key={`${item.id}:${item.specHash}:${item.version}:${viewerId}`}
 					host={host}
 					item={item}
 					slotProps={props}

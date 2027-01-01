@@ -128,12 +128,30 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 	});
 
 	let hostRef: WebHost | undefined;
+	let lastPublishAt = 0;
+	let trailingPublishTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const publishTasksInvalidate = () => {
+		const elapsed = Date.now() - lastPublishAt;
+		if (elapsed >= 60) {
+			lastPublishAt = Date.now();
+			hostRef?.publish('tasks.list', { type: 'invalidate' });
+			return;
+		}
+		if (!trailingPublishTimer) {
+			trailingPublishTimer = setTimeout(() => {
+				trailingPublishTimer = undefined;
+				lastPublishAt = Date.now();
+				hostRef?.publish('tasks.list', { type: 'invalidate' });
+			}, 60 - elapsed);
+		}
+	};
 
 	const broadcastTasks = (updated: DemoTask[]) => {
 		tasks = updated;
 		writeStoredTasks(tasks);
 		notifyTaskListeners();
-		hostRef?.publish('tasks.list', { type: 'invalidate' });
+		publishTasksInvalidate();
 		transport.broadcastHostEvent({
 			type: 'state-changed',
 			source: 'tasks',
@@ -267,6 +285,10 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 			};
 		},
 		dispose() {
+			if (trailingPublishTimer) {
+				clearTimeout(trailingPublishTimer);
+				trailingPublishTimer = undefined;
+			}
 			unsubHostEvent();
 			if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
 				window.removeEventListener('storage', onStorageEvent);

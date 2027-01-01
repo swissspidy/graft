@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
+import { PROTOCOL } from '@swissspidy/graft-a2ui';
+import { buildHash, extractRefs, hashSpec, type Build } from '@swissspidy/graft-core';
 import {
 	createBroadcastTransport,
 	createDemoBoardSurface,
 	createWebHost,
+	defineWebSurface,
 	mountSlot,
+	webA2UIFormat,
 } from '../src/index.ts';
 import { createDemoCustomizations } from '../../fixtures/demo/shared.ts';
 
@@ -132,5 +136,194 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 		workspaceContainer.remove();
 		host.dispose();
 		transport.close();
+	});
+
+	it('reloads viewer-scoped data and replaces mount when setViewer() changes viewer.id with identical roles', async () => {
+		const surface = await createDemoBoardSurface();
+		const { liveTaskQueue } = await createDemoCustomizations(surface);
+		const transport = createBroadcastTransport('vanilla-viewer-switch', { BroadcastChannelImpl: undefined });
+
+		const tasksByUser: Record<string, Array<{ id: string; title: string; status: string; priority: string }>> = {
+			alice: [{ id: 'a1', title: 'Alice Private Task', status: 'open', priority: 'high' }],
+			bob: [{ id: 'b1', title: 'Bob Private Task', status: 'open', priority: 'low' }],
+		};
+
+		let currentUser = 'alice';
+		const host = createWebHost({
+			surface,
+			transport,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: {
+				'tasks.list': () => ({ tasks: tasksByUser[currentUser]!.map((t) => ({ ...t })) }),
+			},
+		});
+
+		await host.install({
+			id: liveTaskQueue.id,
+			title: liveTaskQueue.title,
+			source: liveTaskQueue.source,
+			manifest: liveTaskQueue.bundle.spec.manifest,
+			specHash: liveTaskQueue.bundle.spec.hash,
+			build: liveTaskQueue.build,
+			verification: liveTaskQueue.verification,
+			grant: ['tasks:read', 'tasks:write'],
+			status: 'active',
+		});
+
+		const container = document.createElement('div');
+		document.body.append(container);
+		const handle = mountSlot(container, host, 'board.sidebar', {
+			props: { board: { id: 'main' } },
+			shadow: true,
+		});
+		await flush();
+
+		const shadow = container.firstElementChild?.shadowRoot;
+		expect(shadow?.textContent).toContain('Alice Private Task');
+		expect(shadow?.textContent).not.toContain('Bob Private Task');
+
+		// Switch viewer identity (same roles: ['member']) -> must clear Alice's state and load Bob's
+		currentUser = 'bob';
+		host.setViewer({ id: 'bob', roles: ['member'] });
+		await flush();
+
+		expect(shadow?.textContent).toContain('Bob Private Task');
+		expect(shadow?.textContent).not.toContain('Alice Private Task');
+
+		handle.unmount();
+		container.remove();
+		host.dispose();
+		transport.close();
+	});
+
+	it('keeps action button mounted across text-field blur/change so the first click submits the edited value', async () => {
+		const surface = await defineWebSurface({
+			hostVersion: '1.0.0',
+			audiences: ['member'],
+			slots: { panel: { kind: 'owned', title: 'Panel' } },
+			scopes: { 'notes:write': { title: 'Write Notes', host: ['member'] } },
+			capabilities: {
+				'notes.save': {
+					kind: 'write',
+					scopes: ['notes:write'],
+					input: {
+						type: 'object',
+						properties: { text: { type: 'string' } },
+						required: ['text'],
+					},
+					output: {
+						type: 'object',
+						properties: { saved: { type: 'string' } },
+						required: ['saved'],
+					},
+				},
+			},
+		});
+
+		const specSource = `---\ngraft: 1\nid: note-editor\nhost: web\nmount:\n  slot: panel\naudience:\n  - member\npermissions:\n  - notes:write\n---\n\n# Note Editor\n\nSave a note.\n\n## Acceptance criteria\n\n- Saves the typed note text.\n`;
+		const specHash = await hashSpec(specSource);
+		const build: Build = {
+			graft: 1,
+			spec: { id: 'note-editor', hash: specHash },
+			surface: { host: 'web', hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'panel' },
+			data: {},
+			events: {
+				save_note: {
+					call: 'notes.save',
+					input: { text: { path: '/note' } },
+					notice: 'Saved',
+				},
+			},
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:web',
+				components: [
+					{ id: 'root', component: 'Column', children: ['note-input', 'save-btn'] },
+					{ id: 'note-input', component: 'TextField', label: 'Note', value: { path: '/note' } },
+					{
+						id: 'save-btn',
+						component: 'Button',
+						child: 'save-label',
+						action: { event: { name: 'save_note' } },
+					},
+					{ id: 'save-label', component: 'Text', text: 'Save Note' },
+				],
+			},
+			checks: [],
+			refs: { slot: 'panel', catalog: {}, capabilities: ['notes.save'], scopes: ['notes:write'] },
+			provenance: { compiler: 'test', model: 'test' },
+		};
+		build.refs = extractRefs(build, surface, webA2UIFormat);
+		const bHash = await buildHash(build);
+
+		const received: string[] = [];
+		const host = createWebHost({
+			surface,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: {
+				'notes.save': (input) => {
+					const { text } = input as { text: string };
+					received.push(text);
+					return { saved: text };
+				},
+			},
+		});
+
+		await host.install({
+			id: 'note-editor',
+			title: 'Note Editor',
+			source: specSource,
+			manifest: {
+				graft: 1,
+				id: 'note-editor',
+				host: 'web',
+				mount: { slot: 'panel' },
+				audience: ['member'],
+				permissions: ['notes:write'],
+			},
+			specHash,
+			build,
+			verification: {
+				build: bHash,
+				spec: { id: 'note-editor', hash: specHash },
+				surface: { host: 'web', hostVersion: surface.hostVersion, hash: surface.hash! },
+				passed: true,
+				verifiedAt: new Date().toISOString(),
+				results: [],
+				unchecked: [],
+			},
+			grant: ['notes:write'],
+			status: 'active',
+		});
+
+		const container = document.createElement('div');
+		document.body.append(container);
+		const handle = mountSlot(container, host, 'panel', { shadow: true });
+		await flush();
+
+		const shadow = container.firstElementChild?.shadowRoot!;
+		const inputEl = shadow.querySelector('input[data-graft-input="note-input"]') as HTMLInputElement;
+		const saveBtn = shadow.querySelector('button[data-graft-action="save-btn"]') as HTMLButtonElement;
+		expect(inputEl).toBeTruthy();
+		expect(saveBtn).toBeTruthy();
+
+		// Simulate typing into the text field, then blurring (change event) right before the first click lands
+		inputEl.value = 'Edited note value';
+		inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+		inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+
+		// The exact same button element must remain mounted so the pending first click lands on it
+		expect(saveBtn.isConnected).toBe(true);
+		expect(shadow.querySelector('button[data-graft-action="save-btn"]')).toBe(saveBtn);
+
+		// First click submits the edited value
+		saveBtn.click();
+		await flush();
+		expect(received).toEqual(['Edited note value']);
+
+		handle.unmount();
+		container.remove();
+		host.dispose();
 	});
 });

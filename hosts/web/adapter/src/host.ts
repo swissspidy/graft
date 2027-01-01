@@ -160,6 +160,12 @@ export interface WebHost {
 	readonly transport: WebBroadcastTransport;
 	readonly handlers: Record<string, CapabilityHandler>;
 	getViewer(): WebViewer;
+	/**
+	 * Updates the active viewer identity and/or roles.
+	 * Role-only changes (same `id`) update gateway policies in place; identity
+	 * changes (different `id`) cause mounted slots to tear down viewer-scoped
+	 * state/subscriptions and reload for the new account.
+	 */
 	setViewer(viewer: WebViewer): void;
 	isSafeMode(): boolean;
 	setSafeMode(enabled: boolean): void;

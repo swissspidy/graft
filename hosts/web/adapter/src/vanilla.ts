@@ -112,6 +112,7 @@ interface MountedInstance {
 	id: string;
 	specHash: string;
 	version: number;
+	viewerId: string;
 	wrapper: HTMLElement;
 	gateway: WebLiveGateway;
 	data: Record<string, unknown>;
@@ -173,6 +174,7 @@ export function mountSlot(
 			id: item.id,
 			specHash: item.specHash,
 			version: item.version,
+			viewerId: host.getViewer().id,
 			wrapper,
 			gateway,
 			data: {},
@@ -367,7 +369,45 @@ export function mountSlot(
 			}
 		};
 
-		const createButtonEl = (drawn: DrawnButton): HTMLButtonElement => {
+		let enteredDirty = false;
+
+		const resolveFreshButton = (targetId: string, rowIndex?: number): DrawnButton | undefined => {
+			let found: DrawnButton | undefined;
+			const ctx: EvalContext = {
+				data: instance.data,
+				slot: slotProps,
+				can: host.createCanFor(item.id),
+			};
+			walkA2UI(
+				item.build as unknown as A2UIBuild,
+				ctx,
+				{ [INPUT_GROUP]: instance.entered },
+				webA2UI,
+				{
+					text: () => {},
+					button: (candidate) => {
+						if (rowIndex === undefined && candidate.id === targetId) {
+							found = candidate;
+						}
+					},
+					input: () => {},
+					table: (table) => {
+						if (rowIndex !== undefined) {
+							const row = table.rows[rowIndex];
+							const match = row?.actions.find((a) => a.id === targetId);
+							if (match) {
+								found = match;
+							}
+						}
+					},
+					group: (_kind, draw) => draw(),
+					problem: () => {},
+				},
+			);
+			return found;
+		};
+
+		const createButtonEl = (drawn: DrawnButton, rowIndex?: number): HTMLButtonElement => {
 			const btn = doc.createElement('button');
 			btn.type = 'button';
 			btn.className = drawn.variant === 'primary' ? 'graft-button primary' : 'graft-button';
@@ -375,17 +415,21 @@ export function mountSlot(
 			btn.setAttribute('data-graft-action', drawn.id);
 			btn.disabled = !drawn.available;
 			btn.addEventListener('click', (event: MouseEvent) => {
-				if (!drawn.available || instance.disposed) {
+				if (instance.disposed) {
 					return;
 				}
-				if (drawn.set) {
-					applyStore(drawn.set.target, drawn.set.value);
+				const activeDrawn = enteredDirty ? (resolveFreshButton(drawn.id, rowIndex) ?? drawn) : drawn;
+				if (!activeDrawn.available) {
+					return;
+				}
+				if (activeDrawn.set) {
+					applyStore(activeDrawn.set.target, activeDrawn.set.value);
 					instance.render();
 					return;
 				}
-				if (drawn.action) {
+				if (activeDrawn.action) {
 					// Strictly forward real browser `event.isTrusted` for userActivation enforcement.
-					void invokeAction(drawn.action, event.isTrusted === true);
+					void invokeAction(activeDrawn.action, event.isTrusted === true);
 				}
 			});
 			return btn;
@@ -420,7 +464,8 @@ export function mountSlot(
 			el.append(thead);
 
 			const tbody = doc.createElement('tbody');
-			for (const row of table.rows) {
+			for (let rowIndex = 0; rowIndex < table.rows.length; rowIndex += 1) {
+				const row = table.rows[rowIndex]!;
 				const tr = doc.createElement('tr');
 				for (const col of cols) {
 					const td = doc.createElement('td');
@@ -438,7 +483,7 @@ export function mountSlot(
 					rowWrap.className = 'graft-row';
 					for (const act of row.actions) {
 						if (act.available) {
-							rowWrap.append(createButtonEl(act));
+							rowWrap.append(createButtonEl(act, rowIndex));
 						}
 					}
 					td.append(rowWrap);
@@ -455,6 +500,7 @@ export function mountSlot(
 				wrapper.replaceChildren();
 				return;
 			}
+			enteredDirty = false;
 			const content = doc.createElement('div');
 			content.className = 'graft-column';
 
@@ -539,10 +585,11 @@ export function mountSlot(
 						inputEl.setAttribute('data-graft-input', id);
 						inputEl.addEventListener('input', () => {
 							instance.entered = { ...instance.entered, [id]: inputEl.value };
+							enteredDirty = true;
 						});
 						inputEl.addEventListener('change', () => {
 							instance.entered = { ...instance.entered, [id]: inputEl.value };
-							instance.render();
+							enteredDirty = true;
 						});
 						wrap.append(span, inputEl);
 						currentParent().append(wrap);
@@ -626,9 +673,15 @@ export function mountSlot(
 			}
 		}
 
+		const currentViewerId = host.getViewer().id;
 		for (const item of active) {
 			const existing = mounted.get(item.id);
-			if (existing && existing.specHash === item.specHash && existing.version === item.version) {
+			if (
+				existing &&
+				existing.specHash === item.specHash &&
+				existing.version === item.version &&
+				existing.viewerId === currentViewerId
+			) {
 				existing.render();
 				continue;
 			}
