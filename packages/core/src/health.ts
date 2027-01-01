@@ -74,18 +74,21 @@ export interface HealthReport {
 }
 
 const AUTHORITY_CREDS = /^((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/)[^/?#]*@/;
+const NESTED_URL_SCHEMES = new Set(['blob:', 'view-source:', 'filesystem:']);
+const MAX_SCRUB_DEPTH = 4;
 
-/**
- * Strips query parameters, fragments, and URL credentials (userinfo) so
- * HealthReports never leak tokens, session ids, or PII in location fields.
- */
-export function scrubHealthLocation(rawUrl: string): string {
+function scrubHealthLocationInner(rawUrl: string, depth: number): string {
 	const trimmed = rawUrl.trim();
-	if (trimmed.length === 0) {
+	if (trimmed.length === 0 || depth > MAX_SCRUB_DEPTH) {
 		return '';
 	}
 	try {
 		const parsed = new URL(trimmed);
+		if (NESTED_URL_SCHEMES.has(parsed.protocol)) {
+			const innerRaw = trimmed.slice(parsed.protocol.length);
+			const inner = scrubHealthLocationInner(innerRaw, depth + 1);
+			return inner.length > 0 ? `${parsed.protocol}${inner}` : '';
+		}
 		if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
 			return `${parsed.origin}${parsed.pathname}`;
 		}
@@ -96,9 +99,25 @@ export function scrubHealthLocation(rawUrl: string): string {
 		const withoutFragOrQuery = trimmed.split('#', 1)[0]!.split('?', 1)[0]!;
 		return withoutFragOrQuery.replace(AUTHORITY_CREDS, '$1');
 	} catch {
+		const colon = trimmed.indexOf(':');
+		if (colon > 0) {
+			const scheme = trimmed.slice(0, colon + 1).toLowerCase();
+			if (NESTED_URL_SCHEMES.has(scheme)) {
+				const inner = scrubHealthLocationInner(trimmed.slice(colon + 1), depth + 1);
+				return inner.length > 0 ? `${scheme}${inner}` : '';
+			}
+		}
 		const withoutFragOrQuery = trimmed.split('#', 1)[0]!.split('?', 1)[0]!;
 		return withoutFragOrQuery.replace(AUTHORITY_CREDS, '$1');
 	}
+}
+
+/**
+ * Strips query parameters, fragments, and URL credentials (userinfo) so
+ * HealthReports never leak tokens, session ids, or PII in location fields.
+ */
+export function scrubHealthLocation(rawUrl: string): string {
+	return scrubHealthLocationInner(rawUrl, 0);
 }
 
 function formatRefusals(refusalsByCode: Record<string, number>): string | undefined {

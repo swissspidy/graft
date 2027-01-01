@@ -409,6 +409,7 @@ interface ActiveEntry {
 	inputKey: string;
 	guardKey: string;
 	currentValue: unknown;
+	patchDesynced: boolean;
 	closed: boolean;
 	cleanup: Unsubscribe | undefined;
 	close(revocation?: SubscriptionRevocation): void;
@@ -576,6 +577,7 @@ export function createSubscriptionGateway(options: SubscriptionGatewayOptions): 
 			inputKey,
 			guardKey,
 			currentValue: initialValue,
+			patchDesynced: false,
 			closed: false,
 			cleanup: undefined,
 			close(revocation?: SubscriptionRevocation) {
@@ -611,12 +613,26 @@ export function createSubscriptionGateway(options: SubscriptionGatewayOptions): 
 			if (entry.closed || !isPolicyPermittedFor(declared)) {
 				return;
 			}
+			const isPatchEvent = isPlainRecord(event) && event.type === 'patch';
+			if (isPatchEvent && entry.patchDesynced) {
+				const err = refuse(
+					capability,
+					'graft_drift',
+					`Patch stream for "${capability}" is out of sync after an earlier rejected patch; an authoritative snapshot or re-seed is required before applying further patches.`,
+				);
+				options.onDrift?.(capability, [err.message]);
+				callbacks.onError?.(err);
+				return;
+			}
 			if (subscriptionConfig.minIntervalMs !== undefined || subscriptionConfig.rateLimit !== undefined) {
 				const guardRefusal = guards.checkGuards(guardKey, {
 					...(subscriptionConfig.minIntervalMs !== undefined ? { cooldownMs: subscriptionConfig.minIntervalMs } : {}),
 					...(subscriptionConfig.rateLimit !== undefined ? { rateLimit: subscriptionConfig.rateLimit } : {}),
 				});
 				if (guardRefusal) {
+					if (isPatchEvent) {
+						entry.patchDesynced = true;
+					}
 					const code: SubscriptionRefusalCode = guardRefusal.code === 'graft_cooldown' ? 'graft_cooldown' : 'graft_rate_limited';
 					const err = refuse(capability, code, guardRefusal.message);
 					callbacks.onError?.(err);
@@ -629,6 +645,9 @@ export function createSubscriptionGateway(options: SubscriptionGatewayOptions): 
 				maxOutputBytes: declared.guards?.maxOutputBytes,
 			});
 			if (!processed.ok) {
+				if (isPatchEvent) {
+					entry.patchDesynced = true;
+				}
 				options.onRefusal?.({ capability, code: processed.error.code, message: processed.error.message });
 				if (processed.error.code === 'graft_drift') {
 					options.onDrift?.(capability, processed.error.details ?? [processed.error.message]);
@@ -637,6 +656,9 @@ export function createSubscriptionGateway(options: SubscriptionGatewayOptions): 
 				return;
 			}
 
+			if (processed.event.type === 'snapshot') {
+				entry.patchDesynced = false;
+			}
 			entry.currentValue = processed.nextValue;
 			callbacks.onEvent(processed.event);
 		};
@@ -702,6 +724,7 @@ export function createSubscriptionGateway(options: SubscriptionGatewayOptions): 
 						const entryCopy = validateAndCloneJson(validatedSeed);
 						if (entryCopy.ok) {
 							entry.currentValue = entryCopy.value;
+							entry.patchDesynced = false;
 						}
 					}
 				}

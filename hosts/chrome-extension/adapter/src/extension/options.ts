@@ -2485,7 +2485,7 @@ browser.storage?.onChanged?.addListener((changes, area) => {
 	}
 	if (
 		(area === 'local' &&
-			['customizations', 'previews', 'safeMode', 'triggersPaused', 'activity', 'runs', 'drift', 'buildCache', 'siteSurfaces', 'environments'].some((key) => key in changes)) ||
+			['customizations', 'previews', 'safeMode', 'triggers', 'triggersPaused', 'activity', 'runs', 'drift', 'buildCache', 'siteSurfaces', 'environments'].some((key) => key in changes)) ||
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {

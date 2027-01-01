@@ -86,6 +86,7 @@ interface Activation {
 	sourceGen: Map<string, number>;
 	loaded: Set<string>;
 	latestData: Record<string, unknown>;
+	authoritativeData: Record<string, unknown>;
 }
 
 interface DataState {
@@ -118,7 +119,7 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 	// A fresh token per (build, gateway) activation, so switching A -> B -> A
 	// keeps callbacks and in-flight work from the first A permanently retired.
 	const activation = useMemo<Activation>(
-		() => ({ build, gateway, sourceGen: new Map(), loaded: new Set(), latestData: {} }),
+		() => ({ build, gateway, sourceGen: new Map(), loaded: new Set(), latestData: {}, authoritativeData: {} }),
 		[build, gateway],
 	);
 	const [state, setState] = useState<DataState>(() => ({ activation, data: EMPTY_DATA }));
@@ -206,6 +207,7 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 						const result = await activation.gateway.call(source.call, evaluate(source.input, base) ?? null);
 						if (isCurrent()) {
 							activation.loaded.add(name);
+							activation.authoritativeData = { ...activation.authoritativeData, [name]: result };
 							activation.latestData = { ...activation.latestData, [name]: result };
 							const nextData = activation.latestData;
 							setState({ activation, data: nextData });
@@ -227,7 +229,10 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 	}, [activation, load]);
 
 	const openSubscription = useCallback(
-		(spec: LiveSpec, subscribe: NonNullable<Gateway['subscribe']>) => {
+		(spec: LiveSpec) => {
+			if (typeof activation.gateway.subscribe !== 'function') {
+				return;
+			}
 			const handle: LiveSubHandle = {
 				activation,
 				name: spec.name,
@@ -266,13 +271,18 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 				if (update.type === 'snapshot') {
 					activation.sourceGen.set(spec.name, (activation.sourceGen.get(spec.name) ?? 0) + 1);
 					activation.loaded.add(spec.name);
+					activation.authoritativeData = { ...activation.authoritativeData, [spec.name]: update.data };
 					activation.latestData = { ...activation.latestData, [spec.name]: update.data };
 					const nextData = activation.latestData;
 					setState({ activation, data: nextData });
 					return;
 				}
 				if (update.type === 'patch') {
-					const currentValue = Object.hasOwn(activation.latestData, spec.name) ? activation.latestData[spec.name] : undefined;
+					const currentValue = Object.hasOwn(activation.authoritativeData, spec.name)
+						? activation.authoritativeData[spec.name]
+						: Object.hasOwn(activation.latestData, spec.name)
+							? activation.latestData[spec.name]
+							: undefined;
 					const patched = applySubscriptionPatch(currentValue, update.ops);
 					if (!patched.ok) {
 						onNoticeRef.current?.({ status: 'error', message: patched.message });
@@ -280,6 +290,7 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 					}
 					activation.sourceGen.set(spec.name, (activation.sourceGen.get(spec.name) ?? 0) + 1);
 					activation.loaded.add(spec.name);
+					activation.authoritativeData = { ...activation.authoritativeData, [spec.name]: patched.value };
 					activation.latestData = { ...activation.latestData, [spec.name]: patched.value };
 					const nextData = activation.latestData;
 					setState({ activation, data: nextData });
@@ -287,7 +298,12 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 			};
 
 			try {
-				const maybeUnsub = subscribe(spec.capability, spec.input, onUpdate, spec.mode ? { mode: spec.mode } : undefined);
+				const maybeUnsub = activation.gateway.subscribe(
+					spec.capability,
+					spec.input,
+					onUpdate,
+					spec.mode ? { mode: spec.mode } : undefined,
+				);
 				if (isPromiseLike<Unsubscribe>(maybeUnsub)) {
 					void maybeUnsub.then(
 						(unsub) => {
@@ -323,8 +339,7 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 
 	useEffect(() => {
 		const specs = liveSpecsRef.current;
-		const subscribe = activation.gateway.subscribe;
-		if (!specs || specs.length === 0 || typeof subscribe !== 'function') {
+		if (!specs || specs.length === 0 || typeof activation.gateway.subscribe !== 'function') {
 			return;
 		}
 		const subs = subsRef.current;
@@ -353,16 +368,19 @@ export function GraftRoot({ build, gateway, slot = EMPTY_SLOT, can, onNotice, on
 		}
 		if (reloadNames.length > 0) {
 			const nextData = { ...activation.latestData };
+			const nextAuth = { ...activation.authoritativeData };
 			for (const name of reloadNames) {
 				delete nextData[name];
+				delete nextAuth[name];
 				activation.loaded.delete(name);
 			}
+			activation.authoritativeData = nextAuth;
 			activation.latestData = nextData;
 			setState({ activation, data: nextData });
 			void load(reloadNames);
 		}
 		for (const spec of toOpen) {
-			openSubscription(spec, subscribe);
+			openSubscription(spec);
 		}
 	}, [activation, liveSignature, load, openSubscription]);
 

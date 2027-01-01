@@ -57,8 +57,11 @@ export interface Sandbox {
 	 * Optional hook invoked when a check runs a `{ push }` step for a subscribable
 	 * read capability (before reloading on `invalidate`, or after validating
 	 * `snapshot`/`patch`), allowing the sandbox to update its backing state.
+	 * `input` carries the evaluated input of the matched live data source (or the
+	 * step's `input` filter when unmounted) so input-keyed sandboxes can target
+	 * the matching source cleanly.
 	 */
-	push?(capability: string, event: SubscriptionEvent): Promise<void>;
+	push?(capability: string, event: SubscriptionEvent, input?: unknown): Promise<void>;
 }
 
 export interface ArrangedFixtures {

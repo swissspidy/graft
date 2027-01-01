@@ -1747,6 +1747,72 @@ describe('GraftRoot', () => {
 			expect(container.textContent).toBe('FirstTwoThree');
 			expect(onNotice).not.toHaveBeenCalled();
 		});
+
+		it('preserves the gateway receiver when invoking gateway.subscribe', async () => {
+			class ClassGateway implements Gateway {
+				readonly listeners = new Set<(u: SubscriptionUpdate) => void>();
+				async call(): Promise<unknown> {
+					return { items: [{ id: 1, title: 'Bound' }] };
+				}
+				subscribe(_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) {
+					this.listeners.add(onUpdate);
+					return () => {
+						this.listeners.delete(onUpdate);
+					};
+				}
+			}
+			const gw = new ClassGateway();
+			const { onNotice } = await render(gw, () => false, { build: liveBuild });
+			expect(onNotice).not.toHaveBeenCalled();
+			expect(gw.listeners.size).toBe(1);
+
+			await act(async () => {
+				for (const listener of gw.listeners) {
+					listener({ type: 'snapshot', data: { items: [{ id: 2, title: 'Updated' }] } });
+				}
+			});
+			expect(container.textContent).toBe('Updated');
+		});
+
+		it('keeps authoritative patch baseline separate from local remove-row mutations', async () => {
+			let push!: (u: SubscriptionUpdate) => void;
+			let capturedInvoke!: UiRootProps['invoke'];
+			function CaptureUi({ data, invoke }: UiRootProps) {
+				capturedInvoke = invoke;
+				const items = ((data.queue as { items?: Array<{ id: number; title: string }> } | undefined)?.items ?? []);
+				return <ul>{items.map((item) => <li key={item.id}>{item.title}</li>)}</ul>;
+			}
+			const call = vi.fn(async (capability: string) =>
+				capability === 'items.list'
+					? { items: [{ id: 1, title: 'ItemA' }, { id: 2, title: 'ItemB' }] }
+					: { ok: true },
+			);
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				push = onUpdate;
+				return () => {};
+			});
+			const { onNotice } = await render({ call, subscribe }, () => true, { build: liveBuild, ui: CaptureUi });
+			expect(container.textContent).toBe('ItemAItemB');
+
+			// Local remove-row removes ItemA from presentation data immediately.
+			await act(async () => {
+				await capturedInvoke({
+					$action: true,
+					capability: 'items.close',
+					input: { id: 1 },
+					then: ['remove-row:queue'],
+					row: { id: 1, title: 'ItemA' },
+				});
+			});
+			expect(container.textContent).toBe('ItemB');
+
+			// Authoritative server stream delivers remove /items/0 for ItemA: ItemB must remain visible.
+			await act(async () => {
+				push({ type: 'patch', ops: [{ op: 'remove', path: '/items/0' }] });
+			});
+			expect(container.textContent).toBe('ItemB');
+			expect(onNotice).not.toHaveBeenCalled();
+		});
 	});
 });
 

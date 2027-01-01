@@ -623,8 +623,9 @@ describe('HealthReport, incognito isolation, and PII scrubbing (F10)', () => {
 			...current,
 			'stale-tabs': staleTabs,
 			[bridgeId]: bridgeInstalled,
-			[corruptedIncogId]: corruptedIncog,
 		});
+		(data.customizations as Record<string, Installed>)[corruptedIncogId] = corruptedIncog;
+		expect((data.customizations as Record<string, Installed>)[corruptedIncogId]?.incognito).toBe(true);
 
 		// Seed session incognito site surfaces & history to verify listed(now, false) NEVER reads them.
 		sessionData.incognitoSiteSurfaces = { 'https://incog-corrupt.example': { origin: 'https://incog-corrupt.example' } };

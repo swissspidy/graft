@@ -50,7 +50,7 @@ export function createA2UIFormat(host: A2UIFormatHost): UiFormat {
 			prompt: (spec, checks, previous, feedback) => a2uiPrompt(spec, checks, previous as unknown as A2UIBuild | undefined, feedback),
 			schema: (spec, surface) => a2uiOutputSchema(spec, surface, componentNames),
 			assemble: (output) => assembleA2UI(output, host.catalogId) as { value?: Partial<Build>; problems: string[] },
-			answer: (build, dataInput) => answerA2UI(build as unknown as A2UIBuild, dataInput),
+			answer: (build, dataInput, context) => answerA2UI(build as unknown as A2UIBuild, dataInput, context),
 			content: (build) => ({ ui: (build as unknown as A2UIBuild).ui, events: (build as unknown as A2UIBuild).events }),
 			checksSystem: (base) =>
 				`${base}\n\nThe customization's UI will be an A2UI surface:\n${catalogGuide(host)}\n\nIn checks, an action id is a button's action id or a table row action's id, and an input id is a text field's or checkbox's id.`,
@@ -346,28 +346,32 @@ function parse(text: unknown, what: string, problems: string[]): unknown {
 	}
 }
 
-function isSurfaceArg(value: unknown): value is Surface {
-	return (
-		isObject(value) &&
-		value.graft === 1 &&
-		typeof value.host === 'string' &&
-		isObject(value.capabilities) &&
-		isObject(value.slots)
-	);
-}
-
-function hasSubscribableReads(surface: Surface): boolean {
+function hasSubscribableReads(surface: Surface, spec?: Spec): boolean {
+	if (spec) {
+		return usableCapabilities(spec, surface).some(
+			(name) =>
+				surface.capabilities[name]?.kind === 'read' &&
+				surface.capabilities[name]?.guards?.userActivation !== true &&
+				surface.capabilities[name]?.subscription !== undefined,
+		);
+	}
 	return Object.values(surface.capabilities).some(
 		(cap) => cap.kind === 'read' && cap.guards?.userActivation !== true && cap.subscription !== undefined,
 	);
 }
 
 /** A build as the model's output for the UI phase: the inverse of `assembleA2UI`, for scripted models. */
-export function answerA2UI(build: A2UIBuild, dataInputOrSurface?: Record<string, unknown> | Surface, surface?: Surface) {
-	const resolvedSurface = surface ?? (isSurfaceArg(dataInputOrSurface) ? dataInputOrSurface : undefined);
-	const dataInput = isSurfaceArg(dataInputOrSurface) ? undefined : dataInputOrSurface;
+export function answerA2UI(
+	build: A2UIBuild,
+	dataInput?: Record<string, unknown>,
+	context?: { surface?: Surface; spec?: Spec } | Surface,
+) {
+	const resolvedSurface =
+		context && 'capabilities' in context && 'slots' in context ? context : (context as { surface?: Surface } | undefined)?.surface;
+	const resolvedSpec =
+		context && 'capabilities' in context && 'slots' in context ? undefined : (context as { spec?: Spec } | undefined)?.spec;
 	const includeLive =
-		Boolean(resolvedSurface && hasSubscribableReads(resolvedSurface)) ||
+		Boolean(resolvedSurface && hasSubscribableReads(resolvedSurface, resolvedSpec)) ||
 		Object.values(build.data).some((source) => source.live !== undefined);
 	return {
 		components: build.ui.components.map(({ id, component, ...props }) => ({ id, component, props_json: JSON.stringify(props) })),

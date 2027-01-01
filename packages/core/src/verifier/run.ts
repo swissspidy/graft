@@ -312,6 +312,8 @@ async function runCheck(
 	};
 
 	let view = await render();
+	// Retained subscription baselines for live sources when slotInstances() returns [].
+	const unmountedData = new Map<string, unknown>();
 	// Direct calls: whether each was refused, by action id and row.
 	const direct: Array<{ id: string; row: unknown; refused?: string }> = [];
 	// What each trigger run did, latest last, for "run" expectations.
@@ -361,7 +363,7 @@ async function runCheck(
 			if (!applies) {
 				continue;
 			}
-			const capability = step.push;
+			const capability = resolvePushCapability(step.push, options.surface);
 			const declared = Object.hasOwn(options.surface.capabilities, capability) ? options.surface.capabilities[capability] : undefined;
 			if (!declared) {
 				failures.push(`Step ${i + 1}: unknown capability "${capability}" (graft_capability_not_in_build).`);
@@ -434,17 +436,20 @@ async function runCheck(
 						? { type: 'patch', ops: step.ops! }
 						: { type: 'invalidate' };
 
-			const matchedTargets: Array<{ instIdx: number; name: string; source: (typeof liveSources)[number][1] }> = [];
+			const matchedTargets: Array<{
+				instIdx: number;
+				name: string;
+				source: (typeof liveSources)[number][1];
+				evaluatedInput: unknown;
+			}> = [];
 			for (let instIdx = 0; instIdx < view.length; instIdx += 1) {
 				const instance = view[instIdx]!;
 				for (const [name, source] of liveSources) {
-					if (step.input !== undefined) {
-						const evaluatedInput = evaluate(source.input, { data: {}, slot: instance.slot, can, now }) ?? null;
-						if (!matchesRecord(step.input, evaluatedInput)) {
-							continue;
-						}
+					const evaluatedInput = evaluate(source.input, { data: {}, slot: instance.slot, can, now }) ?? null;
+					if (step.input !== undefined && !matchesRecord(step.input, evaluatedInput)) {
+						continue;
 					}
-					matchedTargets.push({ instIdx, name, source });
+					matchedTargets.push({ instIdx, name, source, evaluatedInput });
 				}
 			}
 			if (step.input !== undefined && matchedTargets.length === 0) {
@@ -481,6 +486,7 @@ async function runCheck(
 					}
 				}
 			}
+			const pushTargets = collectPushInputs(matchedTargets, step.input);
 			if (inferredMode === 'invalidate') {
 				const processed = processSubscriptionEvent(declared, undefined, event, {
 					allowedModes: declared.subscription.modes,
@@ -491,10 +497,19 @@ async function runCheck(
 					return result();
 				}
 				try {
-					await sandbox.push?.(capability, processed.event);
+					if (sandbox.push) {
+						for (const targetInput of pushTargets) {
+							await sandbox.push(capability, processed.event, targetInput);
+						}
+					}
 				} catch (error) {
 					failures.push(`Step ${i + 1}: push for "${capability}" failed: ${describeError(error)}.`);
 					return result();
+				}
+				if (matchedTargets.length === 0) {
+					for (const [name] of liveSources) {
+						unmountedData.delete(name);
+					}
 				}
 				const namesByInst = new Map<number, string[]>();
 				for (const target of matchedTargets) {
@@ -520,10 +535,10 @@ async function runCheck(
 			const nextDataByInst = new Map<number, Record<string, unknown>>();
 			let deliveredEvent: SubscriptionEvent | undefined;
 			if (matchedTargets.length === 0) {
-				for (const [, source] of liveSources) {
+				for (const [name, source] of liveSources) {
 					const requestedMode = dataSourceSubscriptionMode(source);
 					const allowedModes = requestedMode !== undefined ? [requestedMode] : declared.subscription.modes;
-					const processed = processSubscriptionEvent(declared, undefined, event, {
+					const processed = processSubscriptionEvent(declared, unmountedData.get(name), event, {
 						allowedModes,
 						maxOutputBytes: declared.guards?.maxOutputBytes,
 					});
@@ -531,6 +546,7 @@ async function runCheck(
 						failures.push(`Step ${i + 1}: push for "${capability}" failed: ${processed.error.code}: ${processed.error.message}`);
 						return result();
 					}
+					unmountedData.set(name, processed.nextValue);
 					deliveredEvent = processed.event;
 				}
 			} else {
@@ -551,9 +567,11 @@ async function runCheck(
 					deliveredEvent = processed.event;
 				}
 			}
-			if (deliveredEvent !== undefined) {
+			if (deliveredEvent !== undefined && sandbox.push) {
 				try {
-					await sandbox.push?.(capability, deliveredEvent);
+					for (const targetInput of pushTargets) {
+						await sandbox.push(capability, deliveredEvent, targetInput);
+					}
 				} catch (error) {
 					failures.push(`Step ${i + 1}: push for "${capability}" failed: ${describeError(error)}.`);
 					return result();
@@ -1251,4 +1269,57 @@ export async function verificationProblem(verification: Verification | undefined
 		return 'The build did not pass all of its checks.';
 	}
 	return undefined;
+}
+
+/**
+ * Resolves a frozen check's `push` capability name through declared capability
+ * rename migrations on `surface` so migrated builds pass frozen checks without
+ * rewriting them.
+ */
+function resolvePushCapability(name: string, surface: Surface): string {
+	if (Object.hasOwn(surface.capabilities, name)) {
+		return name;
+	}
+	const migrations = surface.migrations;
+	if (!Array.isArray(migrations) || migrations.length === 0) {
+		return name;
+	}
+	let current = name;
+	const seen = new Set<string>([current]);
+	for (const migration of migrations) {
+		if (migration.op === 'rename' && migration.kind === 'capability' && migration.from === current) {
+			if (seen.has(migration.to)) {
+				break;
+			}
+			current = migration.to;
+			seen.add(current);
+			if (Object.hasOwn(surface.capabilities, current)) {
+				return current;
+			}
+		}
+	}
+	return current;
+}
+
+/**
+ * Collects unique target inputs to pass to `sandbox.push(capability, event, input)`
+ * for matched live sources (or falls back to `[stepInput]` when unmounted).
+ */
+function collectPushInputs(
+	matchedTargets: ReadonlyArray<{ evaluatedInput: unknown }>,
+	stepInput: unknown,
+): unknown[] {
+	if (matchedTargets.length === 0) {
+		return [stepInput];
+	}
+	const unique: unknown[] = [];
+	const seen = new Set<string>();
+	for (const target of matchedTargets) {
+		const key = canonicalJson(target.evaluatedInput ?? null);
+		if (!seen.has(key)) {
+			seen.add(key);
+			unique.push(target.evaluatedInput);
+		}
+	}
+	return unique;
 }

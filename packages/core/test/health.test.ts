@@ -37,6 +37,17 @@ describe('scrubHealthLocation', () => {
 		expect(scrubHealthLocation('http://user:pass@evil.com\\@host/path?t=1#f')).toBe('http://evil.com/@host/path');
 	});
 
+	it('handles blob:, view-source:, and filesystem: nested URLs without duplicating origins or leaking credentials', () => {
+		expect(scrubHealthLocation('blob:https://app.example/550e8400-e29b-41d4-a716-446655440000?tok=secret#frag')).toBe(
+			'blob:https://app.example/550e8400-e29b-41d4-a716-446655440000',
+		);
+		expect(scrubHealthLocation('blob:https://user:pass@app.example/id?q=1#h')).toBe('blob:https://app.example/id');
+		expect(scrubHealthLocation('view-source:https://user:p@host/path?token=1#frag')).toBe('view-source:https://host/path');
+		expect(scrubHealthLocation('filesystem:https://user:p@host/temporary/file.txt?k=1#f')).toBe(
+			'filesystem:https://host/temporary/file.txt',
+		);
+	});
+
 	it('is re-exported identically from @swissspidy/graft-core/runtime', () => {
 		expect(runtimeScrubHealthLocation).toBe(scrubHealthLocation);
 		expect(runtimeFormatHealthReport).toBe(formatHealthReport);

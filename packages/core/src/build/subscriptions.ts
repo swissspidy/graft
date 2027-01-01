@@ -373,7 +373,12 @@ export function applySubscriptionPatchDetailed(
 		onStep?.(doc, sanitizedOp, i);
 	}
 
-	return { ok: true, value: doc, sanitizedOps };
+	const finalChecked = validateAndCloneJson(doc);
+	if (!finalChecked.ok) {
+		return { ok: false, message: `Patched document exceeds safety bounds: ${finalChecked.message}` };
+	}
+
+	return { ok: true, value: finalChecked.value, sanitizedOps };
 }
 
 /**

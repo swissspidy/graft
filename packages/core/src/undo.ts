@@ -252,9 +252,16 @@ export function undoCall(
 			input: resolved.input,
 			pointer: undo.precondition.pointer,
 			mode: 'equals',
-			expected: resolved.expectedValue,
+			expected: snapshotExpectedValue(resolved.expectedValue),
 		},
 	};
+}
+
+function snapshotExpectedValue(value: unknown): unknown {
+	if (value === null || typeof value !== 'object') {
+		return value;
+	}
+	return JSON.parse(canonicalJson(value)) as unknown;
 }
 
 /**
@@ -284,7 +291,10 @@ export async function resolveUndoCall(
 		return undefined;
 	}
 	const mode = undo.precondition.mode ?? 'equals';
-	const expected = mode === 'hash' ? `sha256:${await sha256(canonicalJson(resolved.expectedValue))}` : resolved.expectedValue;
+	const expected =
+		mode === 'hash'
+			? `sha256:${await sha256(canonicalJson(resolved.expectedValue))}`
+			: snapshotExpectedValue(resolved.expectedValue);
 	return {
 		...base,
 		precondition: {

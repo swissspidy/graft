@@ -5523,12 +5523,31 @@ async function undoOnce(id: string, requestedIncognito?: boolean): Promise<Activ
 		const pre = validated.precondition;
 		const readCap = surface!.capabilities[pre.capability]!;
 		let currentOutput: unknown;
+		const timeoutMs = readCap.guards?.timeoutMs;
+		const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+		const controller = hasTimeout ? new AbortController() : undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			perform.validateInput?.(pre.capability, readCap, pre.input);
-			currentOutput = await perform(pre.capability, readCap, pre.input);
+			const callPromise = perform(pre.capability, readCap, pre.input, controller?.signal);
+			if (hasTimeout) {
+				const timeoutPromise = new Promise<never>((_, reject) => {
+					timer = setTimeout(() => {
+						controller?.abort(new Error(`Timed out after ${timeoutMs}ms.`));
+						reject(new Error(`Timed out after ${timeoutMs}ms.`));
+					}, timeoutMs);
+				});
+				currentOutput = await Promise.race([callPromise, timeoutPromise]);
+			} else {
+				currentOutput = await callPromise;
+			}
 		} catch (caught) {
 			const detail = caught instanceof Error ? caught.message : String(caught);
 			throw new CallError('undo-precondition-failed', `Could not verify undo precondition via "${pre.capability}": ${detail}`);
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+			}
 		}
 		const check = await evaluateUndoPrecondition(pre, currentOutput);
 		if (!check.ok) {

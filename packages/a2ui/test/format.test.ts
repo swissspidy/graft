@@ -408,9 +408,9 @@ describe('model answers for an A2UI build', () => {
 			problems: [],
 		});
 
-		// (c) Non-live build on subscribable surface emits live: null when surface is supplied and round-trips cleanly.
+		// (c) Non-live build on subscribable surface emits live: null when surface/spec context is supplied and round-trips cleanly.
 		const nonLiveBuild = (await a2uiBuild()) as unknown as A2UIBuild;
-		const ansNonLiveOnSub = answerA2UI(nonLiveBuild, liveSurface);
+		const ansNonLiveOnSub = answerA2UI(nonLiveBuild, undefined, { surface: liveSurface, spec });
 		expect(validateSubSchema(ansNonLiveOnSub)).toBe(true);
 		expect(ansNonLiveOnSub.data[0]).toEqual({ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: null });
 		expect(assembleA2UI(ansNonLiveOnSub, 'graft:acme')).toEqual({
@@ -418,13 +418,23 @@ describe('model answers for an A2UI build', () => {
 			problems: [],
 		});
 
-		// (d) Non-live build on non-subscribable surface omits live completely (1-arg and 2-arg).
+		// (d) Non-live build on non-subscribable surface omits live completely.
 		const ansNonLiveDefault = answerA2UI(nonLiveBuild);
-		const ansNonLiveExplicit = answerA2UI(nonLiveBuild, surface);
+		const ansNonLiveExplicit = answerA2UI(nonLiveBuild, undefined, { surface, spec });
 		expect(validateNonSubSchema(ansNonLiveDefault)).toBe(true);
 		expect(validateNonSubSchema(ansNonLiveExplicit)).toBe(true);
 		expect(Object.hasOwn(ansNonLiveDefault.data[0]!, 'live')).toBe(false);
 		expect(Object.hasOwn(ansNonLiveExplicit.data[0]!, 'live')).toBe(false);
+
+		// (e) dataInput map containing Surface-like keys is preserved as dataInput (never misidentified as Surface).
+		const ansWithSurfaceLikeInput = answerA2UI(nonLiveBuild, {
+			graft: 1,
+			host: 'acme',
+			capabilities: {},
+			slots: {},
+			open: { status: 'closed' },
+		});
+		expect(ansWithSurfaceLikeInput.data[0]?.input_json).toBe('{"status":"closed"}');
 	});
 });
 
