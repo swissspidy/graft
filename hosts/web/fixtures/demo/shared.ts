@@ -3,8 +3,11 @@ import {
 	createDemoBoardSurface,
 	createLocalStorage,
 	createWebHost,
+	createWebReflect,
+	registerWebMcpTools,
 	type WebBroadcastTransport,
 	type WebHost,
+	type WebReflectApi,
 } from '../../adapter/src/index.ts';
 import { createDemoCustomizations } from '../../adapter/src/demo-fixtures.ts';
 
@@ -47,6 +50,7 @@ export const DEFAULT_DEMO_TASKS: DemoTask[] = [
 export interface DemoRuntime {
 	surface: WebHost['surface'];
 	host: WebHost;
+	reflect: WebReflectApi;
 	transport: WebBroadcastTransport;
 	getTasks(): DemoTask[];
 	addTask(title: string): Promise<DemoTask>;
@@ -329,9 +333,16 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		status: 'active',
 	});
 
+	const reflect = createWebReflect(host);
+	const unregisterWebMcp = registerWebMcpTools(host);
+	if (typeof globalThis !== 'undefined') {
+		(globalThis as Record<string, unknown>).__graftReflect = reflect;
+	}
+
 	return {
 		surface,
 		host,
+		reflect,
 		transport,
 		getTasks: () => tasks.map((t) => ({ ...t })),
 		addTask(title: string): Promise<DemoTask> {
@@ -356,6 +367,13 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 			if (trailingPublishTimer) {
 				clearTimeout(trailingPublishTimer);
 				trailingPublishTimer = undefined;
+			}
+			unregisterWebMcp();
+			if (
+				typeof globalThis !== 'undefined' &&
+				(globalThis as Record<string, unknown>).__graftReflect === reflect
+			) {
+				delete (globalThis as Record<string, unknown>).__graftReflect;
 			}
 			unsubHostEvent();
 			if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {

@@ -20,7 +20,8 @@ Nightly builds:
 
 ---
 
-> Looking for the visual overview and live demos? Visit the **[Graft website](https://swissspidy.github.io/graft/)**.
+> Looking for the visual overview and live demos? Visit the **[Graft website](https://swissspidy.github.io/graft/)**
+> (or point your coding agent at [`llms.txt`](https://swissspidy.github.io/graft/llms.txt)).
 > This README is the developer hub for the monorepo, CLI, packages, and host adapters.
 
 ## Architecture at a glance

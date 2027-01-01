@@ -23,24 +23,40 @@ function parseOutDir(argv: string[]): string {
 	return resolve(repoRoot, 'dist/site');
 }
 
+function injectDiscoveryLinks(html: string, prefix: './' | '../'): string {
+	const links = [
+		`<link rel="graft-web-surface" href="${prefix}surface.json" />`,
+		`<link rel="graft-web-bundle" href="${prefix}bundles/live-task-queue.json" />`,
+		`<link rel="graft-web-bundle" href="${prefix}bundles/ai-triage-brief.json" />`,
+		`<link rel="describedby" type="text/plain" href="${prefix}../llms.txt" />`,
+	].join('\n');
+	return html.replace('</head>', `${links}\n</head>`);
+}
+
 async function buildSite(outDir: string): Promise<void> {
 	const siteSrc = resolve(repoRoot, 'site');
+	const webExamplesSrc = resolve(repoRoot, 'examples/web');
 	const webOut = join(outDir, 'web');
 	const webAssetsOut = join(webOut, 'assets');
+	const webBundlesOut = join(webOut, 'bundles');
 	const webVanillaOut = join(webOut, 'vanilla');
 
 	await Promise.all([
 		mkdir(outDir, { recursive: true }),
 		mkdir(webAssetsOut, { recursive: true }),
+		mkdir(webBundlesOut, { recursive: true }),
 		mkdir(webVanillaOut, { recursive: true }),
 	]);
 
 	// Copy static landing page assets into outDir without wiping sibling
 	// directories (such as wordpress/, chrome-extension/, firefox-extension/).
-	const staticFiles = ['index.html', 'styles.css', 'app.js'] as const;
+	const staticFiles = ['index.html', 'styles.css', 'app.js', 'llms.txt'] as const;
 	await Promise.all([
 		...staticFiles.map((file) => copyFile(join(siteSrc, file), join(outDir, file))),
 		writeFile(join(outDir, '.nojekyll'), ''),
+		copyFile(join(webExamplesSrc, 'surface.json'), join(webOut, 'surface.json')),
+		copyFile(join(webExamplesSrc, 'bundles/live-task-queue.json'), join(webBundlesOut, 'live-task-queue.json')),
+		copyFile(join(webExamplesSrc, 'bundles/ai-triage-brief.json'), join(webBundlesOut, 'ai-triage-brief.json')),
 	]);
 
 	// Bundle the standalone @graft/web React and Vanilla Shadow DOM demos.
@@ -49,8 +65,14 @@ async function buildSite(outDir: string): Promise<void> {
 		bundleEntry('client-vanilla.ts', { minify: true }),
 	]);
 
-	const reactHtml = htmlShell('Graft Web Host — React Demo', './assets/react.js');
-	const vanillaHtml = htmlShell('Graft Web Host — Vanilla Shadow DOM Demo', '../assets/vanilla.js');
+	const reactHtml = injectDiscoveryLinks(
+		htmlShell('Graft Web Host — React Demo', './assets/react.js'),
+		'./',
+	);
+	const vanillaHtml = injectDiscoveryLinks(
+		htmlShell('Graft Web Host — Vanilla Shadow DOM Demo', '../assets/vanilla.js'),
+		'../',
+	);
 
 	await Promise.all([
 		writeFile(join(webAssetsOut, 'react.js'), reactJs),

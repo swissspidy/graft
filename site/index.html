@@ -16,6 +16,7 @@
 		<meta property="og:type" content="website" />
 		<meta property="og:url" content="https://swissspidy.github.io/graft/" />
 		<meta name="theme-color" content="#f7f5f0" />
+		<link rel="describedby" type="text/plain" href="./llms.txt" />
 		<link rel="preconnect" href="https://fonts.googleapis.com" />
 		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 		<link
@@ -558,7 +559,64 @@ Refusals:
 				</div>
 			</section>
 
-			<section id="try" class="section">
+			<section id="ecosystem" class="section">
+				<div class="container">
+					<div class="section-header">
+						<h2>Where Graft fits in malleable software.</h2>
+						<p class="section-lead">
+							Several projects are exploring user-editable and agent-shaped software from complementary angles. Graft
+							focuses on safe, upgrade-resilient customization inside existing production apps—with zero generated code.
+						</p>
+					</div>
+
+					<div class="table-scroll">
+						<table class="downloads-table ecosystem-table">
+							<thead>
+								<tr>
+									<th scope="col">Approach</th>
+									<th scope="col">What users &amp; agents edit</th>
+									<th scope="col">Trust boundary</th>
+									<th scope="col">Upgrade story</th>
+								</tr>
+							</thead>
+							<tbody>
+								<tr class="ecosystem-graft">
+									<td><strong>Graft</strong></td>
+									<td>Plain-English specs compiled to declarative A2UI v1.0 or <code>graft-bridge/1.0</code> data</td>
+									<td>Zero generated code; frozen sandbox checks + capability gateway + explicit scope approval</td>
+									<td>Content-hashed surfaces + 4-rung upgrade ladder + multi-tenant <code>graft canary</code></td>
+								</tr>
+								<tr>
+									<td>
+										<a href="https://stevekrouse.com/fabric" target="_blank" rel="noopener noreferrer"><strong>Fabric</strong></a>
+									</td>
+									<td>Live server &amp; client source via <code>/_fabric</code> HTTP protocol and federated forks</td>
+									<td>Full-app forks and agent-submitted pull requests across hosts</td>
+									<td>Git/version-tree merges between forked instances</td>
+								</tr>
+								<tr>
+									<td>
+										<a href="https://extensibleweb.app/" target="_blank" rel="noopener noreferrer"><strong>Extensible Web Apps</strong></a>
+									</td>
+									<td>ES-module plugins running in isolated browser Web Workers</td>
+									<td>Worker isolation + capability grants + WebMCP/reflect inspection</td>
+									<td>Plugin hook contracts inside apps built on the harness</td>
+								</tr>
+								<tr>
+									<td>
+										<a href="https://pi.dev/roam" target="_blank" rel="noopener noreferrer"><strong>Pi Roam</strong></a>
+									</td>
+									<td>Multiplayer durable agent workspaces with shared state and roles</td>
+									<td>Role-based workspace permissions over a self-modifying agent OS</td>
+									<td>Live hot-reloading durable agent extensions</td>
+								</tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<section id="try" class="section section-tinted">
 				<div class="container">
 					<div class="section-header">
 						<h2>Try it in your browser, or run locally in seconds.</h2>
@@ -655,6 +713,7 @@ pnpm demo:web</code></pre>
 					<strong>Graft</strong> &middot; Licensed under Apache-2.0
 				</p>
 				<ul class="footer-links">
+					<li><a href="./llms.txt">llms.txt</a></li>
 					<li><a href="https://github.com/swissspidy/graft" target="_blank" rel="noopener noreferrer">Repository</a></li>
 					<li><a href="https://github.com/swissspidy/graft/tree/main/docs/adr" target="_blank" rel="noopener noreferrer">Architecture ADRs</a></li>
 					<li><a href="https://github.com/swissspidy/graft/blob/main/README.md" target="_blank" rel="noopener noreferrer">Developer README</a></li>

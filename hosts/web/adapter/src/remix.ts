@@ -188,7 +188,10 @@ export function inspectBundle(
 	existing?: InstalledWebCustomization,
 	options?: { upstreamHash?: string },
 ): BundleInspection {
-	const matching = bundle.builds.find((entry) => entry.build?.surface?.hash === surface.hash) ?? bundle.builds[0];
+	const builds = Array.isArray(bundle.builds) ? bundle.builds : [];
+	const matching =
+		builds.find((entry) => entry?.build?.surface?.hash === surface.hash) ??
+		builds.find((entry) => Boolean(entry?.build));
 	if (!matching?.build) {
 		throw new Error('Bundle does not contain any build to inspect.');
 	}
@@ -212,8 +215,12 @@ export function inspectBundle(
 	const upstream = hasUpstreamChanged(bundle, options?.upstreamHash ?? existing?.specHash ?? bundle.spec.hash);
 
 	const parsedSpec = validateSpec(bundle.spec.source, { surface });
+	const safeTitle =
+		typeof bundle.title === 'string' && bundle.title.trim().length > 0
+			? bundle.title
+			: (parsedSpec.spec?.title ?? bundle.spec.manifest.id);
 	const spec: Spec = parsedSpec.spec ?? {
-		title: bundle.title,
+		title: safeTitle,
 		manifest: bundle.spec.manifest,
 		description: '',
 		criteria: [],
@@ -235,7 +242,7 @@ export function inspectBundle(
 
 	return {
 		specId: bundle.spec.manifest.id,
-		title: bundle.title,
+		title: safeTitle,
 		slot: liveRefs.slot,
 		requestedScopes: liveRefs.scopes,
 		requestedCapabilities: liveRefs.capabilities,
@@ -536,3 +543,189 @@ export async function activateStagedFork(
 		diagnostics: [],
 	};
 }
+
+/** Default URL hash prefix used for zero-backend shareable fork links (`#graft-bundle=<payload>`). */
+export const SHAREABLE_BUNDLE_HASH_KEY = 'graft-bundle';
+
+/** Maximum UTF-8 byte size accepted when encoding or decoding a URL-shared bundle (64 KiB). */
+export const MAX_SHAREABLE_BUNDLE_BYTES = 64 * 1024;
+
+export interface DecodeShareableBundleResult {
+	ok: boolean;
+	json?: string;
+	bundle?: CustomizationBundle;
+	diagnostics: Diagnostic[];
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+	let binary = '';
+	for (let i = 0; i < bytes.length; i += 1) {
+		binary += String.fromCharCode(bytes[i]!);
+	}
+	return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(encoded: string): Uint8Array {
+	const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
+	const padLen = (4 - (normalized.length % 4)) % 4;
+	const padded = normalized + '='.repeat(padLen);
+	const binary = atob(padded);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) {
+		out[i] = binary.charCodeAt(i);
+	}
+	return out;
+}
+
+/**
+ * Encodes a `CustomizationBundle` as a URL-safe base64url payload for zero-backend
+ * fork sharing (`#graft-bundle=<payload>`). Enforces `MAX_SHAREABLE_BUNDLE_BYTES`.
+ */
+export function encodeShareableBundle(bundle: CustomizationBundle): string {
+	const json = JSON.stringify(bundle);
+	const bytes = new TextEncoder().encode(json);
+	if (bytes.byteLength > MAX_SHAREABLE_BUNDLE_BYTES) {
+		throw new Error(
+			`Bundle exceeds shareable URL limit (${bytes.byteLength} > ${MAX_SHAREABLE_BUNDLE_BYTES} bytes).`,
+		);
+	}
+	return bytesToBase64Url(bytes);
+}
+
+/**
+ * Decodes a base64url payload (or full URL / `#graft-bundle=...` hash fragment)
+ * into a parsed `CustomizationBundle` candidate. Always pass the decoded bundle
+ * through `importBundle()` / `ContractSandbox` before staging or activation.
+ */
+export function decodeShareableBundle(input: string): DecodeShareableBundleResult {
+	let raw = input.trim();
+	const hashIdx = raw.indexOf('#');
+	if (hashIdx !== -1) {
+		raw = raw.slice(hashIdx + 1);
+	}
+	const prefix = `${SHAREABLE_BUNDLE_HASH_KEY}=`;
+	if (raw.startsWith(prefix)) {
+		raw = raw.slice(prefix.length);
+	} else {
+		const params = new URLSearchParams(raw);
+		const fromParam = params.get(SHAREABLE_BUNDLE_HASH_KEY);
+		if (fromParam !== null) {
+			raw = fromParam;
+		}
+	}
+	if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-share-invalid-encoding',
+					message: 'Shareable bundle payload is missing or contains invalid base64url characters.',
+				},
+			],
+		};
+	}
+	// Quick upper bound before decoding: 4 base64 chars encode at most 3 bytes.
+	const maxEncodedChars = Math.ceil((MAX_SHAREABLE_BUNDLE_BYTES * 4) / 3) + 4;
+	if (raw.length > maxEncodedChars) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-share-too-large',
+					message: `Shareable bundle payload exceeds the ${MAX_SHAREABLE_BUNDLE_BYTES}-byte limit.`,
+				},
+			],
+		};
+	}
+	let bytes: Uint8Array;
+	try {
+		bytes = base64UrlToBytes(raw);
+	} catch (error) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-share-invalid-encoding',
+					message: `Failed to decode base64url bundle: ${error instanceof Error ? error.message : String(error)}`,
+				},
+			],
+		};
+	}
+	if (bytes.byteLength > MAX_SHAREABLE_BUNDLE_BYTES) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-share-too-large',
+					message: `Decoded bundle (${bytes.byteLength} bytes) exceeds the ${MAX_SHAREABLE_BUNDLE_BYTES}-byte limit.`,
+				},
+			],
+		};
+	}
+	let json: string;
+	try {
+		json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-share-invalid-encoding',
+					message: 'Shareable bundle payload is not valid UTF-8.',
+				},
+			],
+		};
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(json);
+	} catch (error) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-invalid-json',
+					message: `Decoded shareable bundle is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				},
+			],
+		};
+	}
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-invalid-json',
+					message: 'Decoded shareable bundle must be a JSON object.',
+				},
+			],
+		};
+	}
+	const record = parsed as Record<string, unknown>;
+	if (typeof record.title !== 'string' || record.title.trim().length === 0) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-invalid-title',
+					message: 'Decoded shareable bundle must include a non-empty string title.',
+				},
+			],
+		};
+	}
+	return {
+		ok: true,
+		json,
+		bundle: parsed as CustomizationBundle,
+		diagnostics: [],
+	};
+}
+
