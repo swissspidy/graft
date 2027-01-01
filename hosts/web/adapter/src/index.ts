@@ -26,13 +26,25 @@ export {
 	type WebViewer,
 } from './host.ts';
 export {
+	createWebReflect,
+	registerWebMcpTools,
+	type WebReflectActivitySummary,
+	type WebReflectApi,
+	type WebReflectCustomizationSummary,
+} from './reflect.ts';
+export {
 	activateStagedFork,
+	decodeShareableBundle,
+	encodeShareableBundle,
 	exportBundle,
 	forkCustomization,
 	importBundle,
 	inspectBundle,
+	MAX_SHAREABLE_BUNDLE_BYTES,
+	SHAREABLE_BUNDLE_HASH_KEY,
 	type ActivateForkResult,
 	type BundleInspection,
+	type DecodeShareableBundleResult,
 	type ForkApproval,
 	type ForkEdits,
 	type ImportBundleResult,

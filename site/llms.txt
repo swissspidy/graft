@@ -1,0 +1,78 @@
+# Graft
+
+> Malleable software you can actually trust in production.
+
+Graft is an open-source (Apache-2.0) architecture for extending applications in
+plain English with zero generated code. Every customization follows one shared
+contract across all hosts:
+
+1. Spec (`graft: 1` Markdown + YAML frontmatter): declares `id`, `host`, `mount`
+   slot, `audience` roles, `permissions` scopes, and objectively testable
+   acceptance criteria.
+2. Content-hashed Surface (`surface.json`): declares every slot, capability,
+   input/output JSON schema, scope, guard, and optional execution environment
+   contract.
+3. Frozen Checks (independent oracle): compiled from acceptance criteria before
+   any build is written, then executed offline in a throwaway sandbox
+   (`ContractSandbox`, WordPress Playground, or EmDash) against fixture data.
+4. Declarative Build (zero JS/PHP): compiles strictly to A2UI v1.0 UI trees
+   (with `live: true` reactive reads) or `graft-bridge/1.0` page-consumable
+   capability projections.
+5. Capability Gateway & Diagnostics: enforces viewer roles, human-approved
+   scopes, zero-spend AI allowances, optimistic concurrency, conflict-aware
+   undo, Safe Mode, and a PII-scrubbed `HealthReport`.
+6. Upgrade Ladder: when a host surface updates, builds step through
+   `reverify -> migrate -> re-anchor -> regenerate` against the original frozen
+   checks, with multi-tenant `graft canary` verification ahead of releases.
+
+## Live Demos & Static Artifacts
+
+- Landing page: https://swissspidy.github.io/graft/
+- Live Standalone Web Demo (React): https://swissspidy.github.io/graft/web/
+- Live Standalone Web Demo (Vanilla Shadow DOM): https://swissspidy.github.io/graft/web/vanilla/
+- Live Web Demo Surface: https://swissspidy.github.io/graft/web/surface.json
+- Live Web Demo Bundles:
+  - https://swissspidy.github.io/graft/web/bundles/live-task-queue.json
+  - https://swissspidy.github.io/graft/web/bundles/ai-triage-brief.json
+- WordPress Playground Demo: https://playground.wordpress.net/?blueprint-url=https://swissspidy.github.io/graft/blueprint.json
+
+## Four Hosts, One Core
+
+- Standalone Web (`@graft/web`): embeddable React & Vanilla Shadow DOM host
+  with `defineWebSurface`, zero-network `ContractSandbox`, `BroadcastChannel`
+  cross-tab live sync, zero-backend shareable fork URLs (`#graft-bundle=...`),
+  read-only `createWebReflect` / `window.__graftReflect`, and WebMCP tools.
+  Docs: https://github.com/swissspidy/graft/blob/main/hosts/web/README.md
+- WordPress (7.1+, PHP 7.4+): in-app contextual Customize, native
+  `@wordpress/components` A2UI rendering, Playground sandbox verification,
+  spec proposals, scheduled triggers, MCP & WebMCP authoring.
+  Docs: https://github.com/swissspidy/graft/blob/main/hosts/wordpress/README.md
+- EmDash: Astro CMS plugin running natively and inside `workerd`.
+  Docs: https://github.com/swissspidy/graft/blob/main/hosts/emdash/README.md
+- Chrome & Firefox MV3 Browser Extension: site-offered SRI-pinned bundles,
+  `<link rel="graft-surface">` app surfaces, privacy-quantized browser APIs,
+  `navigator.graft` bridges (`graft-bridge/1.0`), and `navigator.environments`
+  Ed25519 key-pinned typed execution environments.
+  Docs: https://github.com/swissspidy/graft/blob/main/hosts/chrome-extension/README.md
+
+## Published npm Packages
+
+- `@swissspidy/graft-core`: https://www.npmjs.com/package/@swissspidy/graft-core
+- `@swissspidy/graft-a2ui`: https://www.npmjs.com/package/@swissspidy/graft-a2ui
+
+## Quickstart CLI Commands
+
+```sh
+git clone https://github.com/swissspidy/graft.git
+cd graft && pnpm install
+pnpm demo:web            # local React + Vanilla Shadow DOM demo on :4495
+pnpm check:builds        # verify all specs, builds, and bundles offline
+pnpm verify:web          # run standalone web frozen checks in ContractSandbox
+pnpm graft validate --surface examples/web/surface.json examples/web/specs
+```
+
+## Source & Architecture Decisions
+
+- Repository: https://github.com/swissspidy/graft
+- ADRs (0001-0028): https://github.com/swissspidy/graft/tree/main/docs/adr
+- JSON Schemas: https://github.com/swissspidy/graft/tree/main/schemas
