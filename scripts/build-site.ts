@@ -24,11 +24,13 @@ function parseOutDir(argv: string[]): string {
 }
 
 function injectDiscoveryLinks(html: string, prefix: './' | '../'): string {
+	const sitePrefix = prefix === './' ? '../' : '../../';
 	const links = [
+		`<link rel="icon" type="image/svg+xml" href="${sitePrefix}favicon.svg" />`,
 		`<link rel="graft-web-surface" href="${prefix}surface.json" />`,
 		`<link rel="graft-web-bundle" href="${prefix}bundles/live-task-queue.json" />`,
 		`<link rel="graft-web-bundle" href="${prefix}bundles/ai-triage-brief.json" />`,
-		`<link rel="describedby" type="text/plain" href="${prefix}../llms.txt" />`,
+		`<link rel="describedby" type="text/plain" href="${sitePrefix}llms.txt" />`,
 	].join('\n');
 	return html.replace('</head>', `${links}\n</head>`);
 }
@@ -50,7 +52,7 @@ async function buildSite(outDir: string): Promise<void> {
 
 	// Copy static landing page assets into outDir without wiping sibling
 	// directories (such as wordpress/, chrome-extension/, firefox-extension/).
-	const staticFiles = ['index.html', 'styles.css', 'app.js', 'llms.txt'] as const;
+	const staticFiles = ['index.html', 'styles.css', 'app.js', 'llms.txt', 'favicon.svg', 'og-image.png'] as const;
 	await Promise.all([
 		...staticFiles.map((file) => copyFile(join(siteSrc, file), join(outDir, file))),
 		writeFile(join(outDir, '.nojekyll'), ''),

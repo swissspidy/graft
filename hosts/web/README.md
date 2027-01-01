@@ -9,7 +9,8 @@ A lightweight, zero-extension, zero-CMS embeddable Graft host that any browser f
 - **`createWebGateway()`** (`src/gateway.ts`): 9-step capability gateway with live `extractRefs()`, preview guards, viewer audience & role-to-scope checks, schema validation/projection, `userActivation` enforcement, zero-spend AI allowance preflight (`graft_ai_not_configured` / `graft_ai_budget_exceeded`), stateful guards, runtime ceilings, and WS2 `createSubscriptionGateway()` live revocation.
 - **`createBroadcastTransport()`** (`src/transport.ts`): Cross-tab `BroadcastChannel` reactive transport wired directly into WS2 subscriptions (with graceful in-tab fallback).
 - **`createWebHost()`** (`src/host.ts`): Main host controller managing viewer roles, Safe Mode (instant unmount + subscription teardown), AI allowances, WS1 optimistic concurrency (`updateSpec`), WS1 conflict-aware undo (`undoActivity`), PII-scrubbed activity/drift logs, and `getHealthReport()` / `getFormattedHealthReport()`.
-- **Browser-local Try & Remix / Fork** (`src/remix.ts`): `exportBundle`, `importBundle`, `inspectBundle`, `forkCustomization` (stamping `provenance.forkedFrom` and staging without auto-activation), and `activateStagedFork` (requiring explicit scope approval + passing `ContractSandbox` verification).
+- **Browser-local Try & Remix / Fork** (`src/remix.ts`): `exportBundle`, `importBundle`, `inspectBundle`, `forkCustomization` (stamping `provenance.forkedFrom` and staging without auto-activation), `activateStagedFork` (requiring explicit scope approval + passing `ContractSandbox` verification), and zero-backend shareable URL codecs (`encodeShareableBundle` / `decodeShareableBundle` for `#graft-bundle=...`).
+- **Read-only Reflection & WebMCP** (`src/reflect.ts`): `createWebReflect(host)` exposes frozen read-only snapshots of the surface, PII-scrubbed `HealthReport`, installed customizations, recent activity, and a plain-English `guide()`; `registerWebMcpTools(host)` registers read-only `graft_read_health` and `graft_describe_surface` tools on `document.modelContext` (with fallback to `navigator.modelContext`).
 - **Renderers**:
   - Vanilla Shadow DOM (`mountSlot()` in `src/vanilla.ts`): Pure DOM APIs (zero `innerHTML`), constructed `CSSStyleSheet`, `event.isTrusted` enforcement.
   - React (`<GraftWebProvider>`, `<GraftSlot>`, `WebA2UIRoot`, `useGraftWebHost`, `useGraftHealth` in `@graft/web/react`).
@@ -76,11 +77,14 @@ const handle = mountSlot(document.getElementById('sidebar')!, host, 'board.sideb
 
 ## Interactive Multi-Tab Demo
 
-Run the local multi-tab interactive demo server:
+Try it live in your browser (zero install):
+- [React Demo](https://swissspidy.github.io/graft/web/)
+- [Vanilla Shadow DOM Demo](https://swissspidy.github.io/graft/web/vanilla/)
+
+Or run the local multi-tab interactive demo server:
 
 ```sh
-npx tsx hosts/web/fixtures/demo/server.ts
-# or once wired into root scripts: pnpm demo:web
+pnpm demo:web
 ```
 
-Open two tabs at `http://127.0.0.1:4495/` (React) and `http://127.0.0.1:4495/vanilla` (Vanilla Shadow DOM) to test cross-tab `BroadcastChannel` reactivity, Try & Remix/Fork, zero-spend AI gating, conflict-aware undo, optimistic concurrency, Safe Mode, and `HealthReport`.
+Open two tabs at `http://127.0.0.1:4495/` (React) and `http://127.0.0.1:4495/vanilla` (Vanilla Shadow DOM) to test cross-tab `BroadcastChannel` reactivity, Try & Remix/Fork with shareable `#graft-bundle=...` links and plain-English review cards, zero-spend AI gating, conflict-aware undo, optimistic concurrency, Safe Mode, `HealthReport`, and `window.__graftReflect`.

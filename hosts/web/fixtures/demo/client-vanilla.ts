@@ -1,10 +1,13 @@
 import {
 	activateStagedFork,
+	decodeShareableBundle,
+	encodeShareableBundle,
 	exportBundle,
 	forkCustomization,
 	importBundle,
 	inspectBundle,
 	mountSlot,
+	SHAREABLE_BUNDLE_HASH_KEY,
 	type StagedFork,
 } from '../../adapter/src/index.ts';
 import { createDemoRuntime, runDemoConcurrencyCheck } from './shared.ts';
@@ -144,7 +147,40 @@ async function boot() {
 	const forkBtn = el('button', { type: 'button', 'data-testid': 'remix-fork-button' }, 'Fork Locally');
 	const verifyBtn = el('button', { type: 'button', 'data-testid': 'remix-verify-button' }, 'Verify in Sandbox');
 	const activateBtn = el('button', { type: 'button', 'data-testid': 'remix-activate-button' }, 'Approve & Activate');
-	remixButtons.append(exportBtn, forkBtn, verifyBtn, activateBtn);
+	const shareBtn = el('button', { type: 'button', 'data-testid': 'remix-share-link-button' }, 'Copy Fork Link');
+	remixButtons.append(exportBtn, forkBtn, verifyBtn, activateBtn, shareBtn);
+
+	const reviewCard = el('div', { 'data-testid': 'remix-review-card', class: 'status-box' });
+	reviewCard.hidden = true;
+
+	const renderReviewCard = () => {
+		reviewCard.textContent = '';
+		if (!stagedFork?.ok || !stagedFork.inspection) {
+			reviewCard.hidden = true;
+			return;
+		}
+		const insp = stagedFork.inspection;
+		reviewCard.hidden = false;
+		reviewCard.append(el('strong', {}, `Review staged bundle: ${insp.title}`), ` (${insp.specId} → `);
+		reviewCard.append(el('code', {}, insp.slot), ')');
+		reviewCard.append(el('br'));
+		const parts = [
+			`Checks: ${stagedFork.verification?.results.length ?? 0} passed in ContractSandbox`,
+			`Scopes: ${insp.requestedScopes.length > 0 ? insp.requestedScopes.join(', ') : 'none'}`,
+		];
+		if (insp.aiCapabilities.length > 0) {
+			parts.push(`AI capabilities: ${insp.aiCapabilities.join(', ')}`);
+		}
+		if (insp.upstream.forked) {
+			parts.push(`Forked from: ${insp.upstream.forkedHash?.slice(0, 19) ?? 'unknown'}…`);
+		}
+		reviewCard.append(parts.join(' · '));
+	};
+
+	const setStaged = (next: StagedFork | null) => {
+		stagedFork = next;
+		renderReviewCard();
+	};
 
 	const remixTextarea = el('textarea', {
 		'data-testid': 'remix-json-textarea',
@@ -156,18 +192,73 @@ async function boot() {
 		{ 'data-testid': 'remix-status', class: 'status-box' },
 		'Ready to export, fork, verify, or activate a bundle.',
 	);
-	remixPanel.append(remixButtons, remixTextarea, remixStatus);
+	remixPanel.append(remixButtons, reviewCard, remixTextarea, remixStatus);
 	layout.append(remixPanel);
 
 	let editorRev = 0;
 	remixTextarea.addEventListener('input', () => {
 		editorRev += 1;
-		stagedFork = null;
+		setStaged(null);
+	});
+
+	const loadFromHash = async () => {
+		const hash = window.location.hash;
+		if (!hash || !hash.includes(`${SHAREABLE_BUNDLE_HASH_KEY}=`)) {
+			return;
+		}
+		const rev = ++editorRev;
+		const decoded = decodeShareableBundle(hash);
+		if (!decoded.ok || !decoded.bundle || !decoded.json) {
+			if (editorRev !== rev) {
+				return;
+			}
+			setStaged(null);
+			const codes = decoded.diagnostics.map((d) => d.code).join(', ');
+			remixStatus.textContent = `Shared link rejected [${codes}]: ${decoded.diagnostics.map((d) => d.message).join('; ')}`;
+			return;
+		}
+		setStaged(null);
+		remixTextarea.value = JSON.stringify(decoded.bundle, null, 2);
+		remixStatus.textContent = 'Verifying shared bundle in ContractSandbox...';
+		try {
+			const result = await importBundle(host.surface, decoded.bundle);
+			if (editorRev !== rev) {
+				return;
+			}
+			if (!result.ok || !result.bundle || !result.verification || !result.build) {
+				setStaged(null);
+				const codes = result.diagnostics.map((d) => d.code).join(', ');
+				remixStatus.textContent = `Shared link failed sandbox verification [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`;
+				return;
+			}
+			const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
+			setStaged({
+				ok: true,
+				bundle: result.bundle,
+				build: result.build,
+				spec: result.spec,
+				verification: result.verification,
+				inspection,
+				diagnostics: result.diagnostics,
+				staged: true,
+			});
+			remixStatus.textContent = `Loaded shared bundle "${inspection.title}" from URL — verified in ContractSandbox (${result.verification.results.length} check(s) passed). Review permissions below and click Approve & Activate.`;
+		} catch (error) {
+			if (editorRev !== rev) {
+				return;
+			}
+			setStaged(null);
+			remixStatus.textContent = `Shared link failed inspection: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	};
+	void loadFromHash();
+	window.addEventListener('hashchange', () => {
+		void loadFromHash();
 	});
 
 	exportBtn.addEventListener('click', async () => {
 		const rev = ++editorRev;
-		stagedFork = null;
+		setStaged(null);
 		const bundle = await exportBundle(host, 'live-task-queue');
 		if (editorRev !== rev) {
 			return;
@@ -194,7 +285,7 @@ async function boot() {
 		if (editorRev !== rev) {
 			return;
 		}
-		stagedFork = forked;
+		setStaged(forked);
 		remixTextarea.value = JSON.stringify(forked.bundle, null, 2);
 		if (!forked.ok) {
 			const codes = forked.diagnostics.map((d) => d.code).join(', ');
@@ -212,28 +303,36 @@ async function boot() {
 			return;
 		}
 		const rev = editorRev;
-		const result = await importBundle(host.surface, remixTextarea.value);
-		if (editorRev !== rev) {
-			return;
+		try {
+			const result = await importBundle(host.surface, remixTextarea.value);
+			if (editorRev !== rev) {
+				return;
+			}
+			if (!result.ok || !result.bundle || !result.verification || !result.build) {
+				setStaged(null);
+				const codes = result.diagnostics.map((d) => d.code).join(', ');
+				remixStatus.textContent = `Verification failed [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`;
+				return;
+			}
+			const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
+			setStaged({
+				ok: true,
+				bundle: result.bundle,
+				build: result.build,
+				spec: result.spec,
+				verification: result.verification,
+				inspection,
+				diagnostics: result.diagnostics,
+				staged: true,
+			});
+			remixStatus.textContent = `Verified in ContractSandbox (${result.verification.results.length} check(s) passed). Scopes: [${inspection.requestedScopes.join(', ')}].`;
+		} catch (error) {
+			if (editorRev !== rev) {
+				return;
+			}
+			setStaged(null);
+			remixStatus.textContent = `Verification failed: ${error instanceof Error ? error.message : String(error)}`;
 		}
-		if (!result.ok || !result.bundle || !result.verification || !result.build) {
-			stagedFork = null;
-			const codes = result.diagnostics.map((d) => d.code).join(', ');
-			remixStatus.textContent = `Verification failed [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`;
-			return;
-		}
-		const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
-		stagedFork = {
-			ok: true,
-			bundle: result.bundle,
-			build: result.build,
-			spec: result.spec,
-			verification: result.verification,
-			inspection,
-			diagnostics: result.diagnostics,
-			staged: true,
-		};
-		remixStatus.textContent = `Verified in ContractSandbox (${result.verification.results.length} check(s) passed). Scopes: [${inspection.requestedScopes.join(', ')}].`;
 	});
 
 	activateBtn.addEventListener('click', async () => {
@@ -251,6 +350,62 @@ async function boot() {
 			return;
 		}
 		remixStatus.textContent = `Activated "${activated.customization.id}" v${activated.customization.version} (provenance forkedFrom=${activated.customization.provenance?.forkedFrom?.hash ?? 'none'}).`;
+	});
+
+	shareBtn.addEventListener('click', async () => {
+		const rev = ++editorRev;
+		try {
+			let bundleToShare = stagedFork?.ok ? stagedFork.bundle : undefined;
+			if (!bundleToShare) {
+				if (remixTextarea.value.trim().length > 0) {
+					bundleToShare = JSON.parse(remixTextarea.value) as Parameters<typeof encodeShareableBundle>[0];
+				} else {
+					const forked = await forkCustomization(host, 'live-task-queue', {
+						id: 'live-task-queue-remix',
+						title: 'Live Task Queue (Remix)',
+					});
+					if (editorRev !== rev) {
+						return;
+					}
+					if (!forked.ok) {
+						remixStatus.textContent = `Cannot build share link: ${forked.diagnostics.map((d) => d.message).join('; ')}`;
+						return;
+					}
+					setStaged(forked);
+					remixTextarea.value = JSON.stringify(forked.bundle, null, 2);
+					bundleToShare = forked.bundle;
+				}
+			}
+			if (editorRev !== rev) {
+				return;
+			}
+			const encoded = encodeShareableBundle(bundleToShare);
+			const url = new URL(window.location.href);
+			url.hash = `${SHAREABLE_BUNDLE_HASH_KEY}=${encoded}`;
+			const shareUrl = url.toString();
+			window.history.replaceState(null, '', shareUrl);
+			if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+				try {
+					await navigator.clipboard.writeText(shareUrl);
+					if (editorRev !== rev) {
+						return;
+					}
+					remixStatus.textContent = `Copied zero-backend shareable fork link (${encoded.length} chars) to clipboard and updated URL hash.`;
+					return;
+				} catch {
+					// Clipboard permission unavailable; URL hash was still updated.
+				}
+			}
+			if (editorRev !== rev) {
+				return;
+			}
+			remixStatus.textContent = `Updated URL hash with shareable fork link (${encoded.length} chars) — copy the address bar URL to share.`;
+		} catch (error) {
+			if (editorRev !== rev) {
+				return;
+			}
+			remixStatus.textContent = `Failed to create shareable fork link: ${error instanceof Error ? error.message : String(error)}`;
+		}
 	});
 
 	// Concurrency + Undo grid
