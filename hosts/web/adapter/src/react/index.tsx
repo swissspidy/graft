@@ -273,43 +273,47 @@ export function WebA2UIRoot({ build, data, slot, can, invoke, components, onUser
 			const cols = table.columns.length > 0 ? table.columns : table.fields.map((f) => f.label);
 			const hasActions = table.rows.some((r) => r.actions.some((a) => a.available));
 			currentList().push(
-				<table key={k} className="graft-table">
-					<thead>
-						<tr>
-							{cols.map((col, idx) => (
-								<th key={`${col}-${idx}`} scope="col">
-									{col}
-								</th>
-							))}
-							{hasActions ? <th scope="col">Actions</th> : null}
-						</tr>
-					</thead>
-					<tbody>
-						{table.rows.map((row, rowIdx) => (
-							<tr key={rowIdx}>
-								{cols.map((col, colIdx) => {
-									const cell = row.cells[col];
-									return (
-										<td
-											key={`${col}-${colIdx}`}
-											className={cell?.tone ? `graft-tone-${cell.tone}` : undefined}
-											data-tone={cell?.tone}
-										>
-											{cell?.text ?? ''}
-										</td>
-									);
-								})}
-								{hasActions ? (
-									<td>
-										<div className="graft-row">
-											{row.actions.map((act, actIdx) => renderButton(act, `${k}-r${rowIdx}-a${actIdx}`))}
-										</div>
-									</td>
-								) : null}
+				<div key={k} className="graft-table-wrap">
+					<table className="graft-table">
+						<thead>
+							<tr>
+								{cols.map((col, idx) => (
+									<th key={`${col}-${idx}`} scope="col">
+										{col}
+									</th>
+								))}
+								{hasActions ? <th scope="col">Actions</th> : null}
 							</tr>
-						))}
-					</tbody>
-				</table>,
+						</thead>
+						<tbody>
+							{table.rows.map((row, rowIdx) => (
+								<tr key={rowIdx}>
+									{cols.map((col, colIdx) => {
+										const cell = row.cells[col];
+										return (
+											<td
+												key={`${col}-${colIdx}`}
+												className={cell?.tone ? `graft-tone-${cell.tone}` : undefined}
+												data-label={col}
+												data-primary={colIdx === 0 ? 'true' : undefined}
+												data-tone={cell?.tone}
+											>
+												{cell?.text ?? ''}
+											</td>
+										);
+									})}
+									{hasActions ? (
+										<td className="graft-actions-cell" data-label="Actions">
+											<div className="graft-row">
+												{row.actions.map((act, actIdx) => renderButton(act, `${k}-r${rowIdx}-a${actIdx}`))}
+											</div>
+										</td>
+									) : null}
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</div>,
 			);
 		},
 		group: (kind, draw) => {
