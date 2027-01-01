@@ -47,33 +47,49 @@ export interface VanillaMountHandle {
 	refresh(): Promise<void>;
 }
 
-const SHADOW_STYLES = `:host{all:initial;display:block;font:14px/1.45 system-ui,-apple-system,sans-serif;color:#1d2327}
-.graft-slot{display:flex;flex-direction:column;gap:12px}
-.graft-card{border:1px solid #d0d7de;border-radius:8px;padding:12px;background:#ffffff}
-.graft-title{font-weight:600;margin:0 0 8px;font-size:15px}
+const SHADOW_STYLES = `:host{all:initial;display:block;font:14px/1.5 system-ui,-apple-system,sans-serif;color:#141413;min-width:0}
+*,*::before,*::after{box-sizing:border-box}
+.graft-slot{display:flex;flex-direction:column;gap:12px;min-width:0}
+.graft-card{border:1px solid #dfd9ce;border-radius:10px;padding:14px;background:#ffffff;min-width:0}
+.graft-title{font-weight:600;margin:0 0 8px;font-size:15px;color:#141413}
 .graft-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.graft-column{display:flex;flex-direction:column;gap:8px}
-.graft-divider{border:none;border-top:1px solid #d0d7de;margin:8px 0}
-.graft-caption{color:#57606a;font-size:12px;margin:0}
+.graft-column{display:flex;flex-direction:column;gap:8px;min-width:0}
+.graft-divider{border:none;border-top:1px solid #dfd9ce;margin:8px 0}
+.graft-caption{color:#4b4a46;font-size:12px;margin:0}
 .graft-text{margin:0}
-.graft-heading{margin:4px 0;font-weight:600}
-.graft-button{font:inherit;border:1px solid #0969da;border-radius:6px;background:#ffffff;color:#0969da;padding:4px 10px;cursor:pointer}
-.graft-button.primary{background:#0969da;color:#ffffff}
+.graft-heading{margin:2px 0 4px;font-weight:600;font-size:14px}
+.graft-button{font:inherit;font-size:13px;font-weight:600;border:1px solid #1d4ed8;border-radius:7px;background:#ffffff;color:#1d4ed8;padding:6px 12px;cursor:pointer;white-space:nowrap}
+.graft-button.primary{background:#1d4ed8;color:#ffffff}
 .graft-button:disabled{opacity:0.5;cursor:not-allowed}
+.graft-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .graft-table{border-collapse:collapse;width:100%;font-size:13px}
-.graft-table th,.graft-table td{text-align:left;padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:middle}
-.graft-table th{font-weight:600;color:#57606a;font-size:12px}
-.graft-tone-success{color:#1a7f37}
-.graft-tone-warning{color:#9a6700}
-.graft-tone-error{color:#cf222e}
-.graft-tone-info{color:#0969da}
+.graft-table th,.graft-table td{text-align:left;padding:8px 10px;border-bottom:1px solid #eeeae1;vertical-align:middle}
+.graft-table th{font-weight:600;color:#6b6963;font-size:11px;text-transform:uppercase;letter-spacing:0.04em}
+.graft-table tbody tr:last-child td{border-bottom:none}
+.graft-tone-success{color:#156e39;font-weight:500}
+.graft-tone-warning{color:#9a6700;font-weight:500}
+.graft-tone-error{color:#b91c1c;font-weight:500}
+.graft-tone-info{color:#1d4ed8;font-weight:500}
 .graft-field{display:flex;flex-direction:column;gap:4px;font-size:13px}
-.graft-field input[type="text"]{font:inherit;padding:5px 8px;border:1px solid #d0d7de;border-radius:6px}
+.graft-field input[type="text"]{font:inherit;padding:6px 10px;border:1px solid #c8c0b1;border-radius:7px}
 .graft-checkbox{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
-.graft-notice{padding:6px 10px;border-left:4px solid #0969da;background:#f6f8fa;border-radius:4px;margin:0 0 8px;font-size:13px}
-.graft-notice.error{border-color:#cf222e;color:#cf222e;background:#ffebe9}
-.graft-notice.success{border-color:#1a7f37;color:#1a7f37;background:#dafbe1}
-.graft-empty{color:#57606a;font-style:italic;margin:4px 0}`;
+.graft-notice{padding:8px 12px;border:1px solid #bfdbfe;background:#eff6ff;border-radius:8px;margin:0 0 8px;font-size:13px;color:#1e3a8a}
+.graft-notice.error{border-color:#fecaca;color:#991b1b;background:#fef2f2}
+.graft-notice.success{border-color:#bbf7d0;color:#156e39;background:#ecfdf3}
+.graft-empty{color:#6b6963;font-style:italic;margin:4px 0}
+@media (max-width:640px){
+.graft-table thead{display:none}
+.graft-table,.graft-table tbody{display:block;width:100%}
+.graft-table tr{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:12px 0;border-bottom:1px solid #eeeae1}
+.graft-table tr:first-child{padding-top:4px}
+.graft-table tr:last-child{border-bottom:none;padding-bottom:2px}
+.graft-table td{display:flex;flex-direction:column;gap:2px;padding:0;border-bottom:none}
+.graft-table td[data-primary="true"]{grid-column:1 / -1;font-weight:600;font-size:14px;color:#141413;margin-bottom:2px}
+.graft-table td[data-label]:not([data-primary="true"]):not(.graft-actions-cell)::before{content:attr(data-label);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:#6b6963}
+.graft-table td.graft-actions-cell{grid-column:1 / -1;margin-top:6px}
+.graft-table td.graft-actions-cell .graft-row{width:100%}
+.graft-table td.graft-actions-cell .graft-button{width:100%;justify-content:center}
+}`;
 
 let sharedSheet: CSSStyleSheet | undefined;
 
@@ -484,6 +500,8 @@ export function mountSlot(
 				empty.textContent = table.empty || 'No items.';
 				return empty;
 			}
+			const wrap = doc.createElement('div');
+			wrap.className = 'graft-table-wrap';
 			const el = doc.createElement('table');
 			el.className = 'graft-table';
 			const thead = doc.createElement('thead');
@@ -509,10 +527,15 @@ export function mountSlot(
 			for (let rowIndex = 0; rowIndex < table.rows.length; rowIndex += 1) {
 				const row = table.rows[rowIndex]!;
 				const tr = doc.createElement('tr');
-				for (const col of cols) {
+				for (let colIndex = 0; colIndex < cols.length; colIndex += 1) {
+					const col = cols[colIndex]!;
 					const td = doc.createElement('td');
 					const cell = row.cells[col];
 					td.textContent = cell?.text ?? '';
+					td.setAttribute('data-label', col);
+					if (colIndex === 0) {
+						td.setAttribute('data-primary', 'true');
+					}
 					if (cell?.tone) {
 						td.className = `graft-tone-${cell.tone}`;
 						td.setAttribute('data-tone', cell.tone);
@@ -521,6 +544,8 @@ export function mountSlot(
 				}
 				if (hasActions) {
 					const td = doc.createElement('td');
+					td.className = 'graft-actions-cell';
+					td.setAttribute('data-label', 'Actions');
 					const rowWrap = doc.createElement('div');
 					rowWrap.className = 'graft-row';
 					for (let actionIndex = 0; actionIndex < row.actions.length; actionIndex += 1) {
@@ -538,7 +563,8 @@ export function mountSlot(
 				tbody.append(tr);
 			}
 			el.append(tbody);
-			return el;
+			wrap.append(el);
+			return wrap;
 		};
 
 		const isActiveElement = (el: Element): boolean => {
