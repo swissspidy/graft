@@ -1,5 +1,6 @@
 import { hashSurface, validateSurface, type Capability, type Surface } from '@swissspidy/graft-core';
 import { DEFAULT_LOCKED_AREAS, mergeLockedAreas } from './anchor.ts';
+import { containsUndefinedOrCycle } from './bridge-keys.ts';
 import {
 	APP_PREFIX,
 	appCustomizationId,
@@ -9,6 +10,7 @@ import {
 	checkSchemaComplexity,
 	cleanOfferText,
 	fnv1aHex,
+	hasForbiddenProtoKey,
 	isAppFrom,
 	isSafeRecordKey,
 	isTrustworthyOrigin,
@@ -348,40 +350,136 @@ export function validateSchemaComplexity(schema: unknown, context: string): void
 	}
 }
 
+const INVALID_TILDE_ESCAPE = /~(?![01])/;
+const ALLOWED_UNDO_KEYS = new Set(['capability', 'input', 'precondition']);
+const ALLOWED_UNDO_PRECONDITION_KEYS = new Set(['capability', 'input', 'pointer', 'expect', 'mode']);
+
+function hasUnsafeOwnKey(obj: Record<string, unknown>): boolean {
+	return Object.getOwnPropertyNames(obj).some((key) => !isSafeRecordKey(key));
+}
+
+function validateUndoPointerShape(pointer: unknown, context: string): void {
+	if (typeof pointer !== 'string' || pointer.length > 128 || CONTROL_OR_BIDI.test(pointer)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} must be a valid RFC 6901 JSON Pointer.`);
+	}
+	if (pointer === '') {
+		return;
+	}
+	if (!pointer.startsWith('/') || INVALID_TILDE_ESCAPE.test(pointer)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} must be a valid RFC 6901 JSON Pointer starting with "/".`);
+	}
+	for (const seg of pointer.slice(1).split('/')) {
+		const decoded = seg.replace(/~1/g, '/').replace(/~0/g, '~');
+		if (decoded.length > 0 && !isSafeRecordKey(decoded)) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} references an unsafe property key.`);
+		}
+	}
+}
+
+function validateUndoInputShape(rawInput: unknown, context: string): void {
+	if (!isPlainObject(rawInput) || hasUnsafeOwnKey(rawInput)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} must be an object with safe keys.`);
+	}
+	const inputEntries = Object.entries(rawInput);
+	if (inputEntries.length > MAX_BINDING_FIELDS) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} declares too many input mappings.`);
+	}
+	for (const [field, mapping] of inputEntries) {
+		if (!isSafeRecordKey(field) || field.length > 64 || CONTROL_OR_BIDI.test(field) || !isPlainObject(mapping) || hasUnsafeOwnKey(mapping)) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} has an invalid input mapping for "${field}".`);
+		}
+		const keys = Object.keys(mapping);
+		if (keys.length !== 1 || (keys[0] !== 'input' && keys[0] !== 'output')) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} mapping for "${field}" must specify either "input" or "output".`);
+		}
+		const target = mapping[keys[0]!];
+		if (typeof target !== 'string' || target.length > 128 || CONTROL_OR_BIDI.test(target)) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} mapping for "${field}" must be a valid string.`);
+		}
+		if (keys[0] === 'input') {
+			if (target.length === 0 || !isSafeRecordKey(target)) {
+				throw new SiteSurfaceError('surface-invalid-undo', `${context} mapping for "${field}" uses an unsafe input key.`);
+			}
+		} else {
+			validateUndoPointerShape(target, `${context} output pointer for "${field}"`);
+		}
+	}
+}
+
+function validateUndoPreconditionShape(rawPre: unknown, capName: string): void {
+	const context = `Capability "${capName}" undo precondition`;
+	if (!isPlainObject(rawPre) || hasUnsafeOwnKey(rawPre)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} must be an object with safe keys.`);
+	}
+	for (const key of Object.keys(rawPre)) {
+		if (!ALLOWED_UNDO_PRECONDITION_KEYS.has(key)) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} has an unknown field "${key}".`);
+		}
+	}
+	if (
+		typeof rawPre.capability !== 'string' ||
+		rawPre.capability.length === 0 ||
+		rawPre.capability.length > 128 ||
+		!isSafeRecordKey(rawPre.capability) ||
+		CONTROL_OR_BIDI.test(rawPre.capability)
+	) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} must name a valid read capability.`);
+	}
+	validateUndoInputShape(rawPre.input, `${context} input`);
+	validateUndoPointerShape(rawPre.pointer, `${context} pointer`);
+	if (!isPlainObject(rawPre.expect) || hasUnsafeOwnKey(rawPre.expect)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} expect must be an object with safe keys.`);
+	}
+	const expectKeys = Object.keys(rawPre.expect);
+	if (expectKeys.length !== 1 || (expectKeys[0] !== 'input' && expectKeys[0] !== 'output' && expectKeys[0] !== 'value')) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} expect must specify exactly one of "input", "output", or "value".`);
+	}
+	const expectKey = expectKeys[0]!;
+	const expectTarget = rawPre.expect[expectKey];
+	if (expectKey === 'input') {
+		if (
+			typeof expectTarget !== 'string' ||
+			expectTarget.length === 0 ||
+			expectTarget.length > 128 ||
+			!isSafeRecordKey(expectTarget) ||
+			CONTROL_OR_BIDI.test(expectTarget)
+		) {
+			throw new SiteSurfaceError('surface-invalid-undo', `${context} expect.input must be a valid safe field name.`);
+		}
+	} else if (expectKey === 'output') {
+		validateUndoPointerShape(expectTarget, `${context} expect.output`);
+	} else if (containsUndefinedOrCycle(expectTarget, MAX_JSON_DEPTH) || hasForbiddenProtoKey(expectTarget, MAX_JSON_DEPTH)) {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} expect.value must be a valid prototype-safe finite JSON value.`);
+	}
+	if (rawPre.mode !== undefined && rawPre.mode !== 'equals' && rawPre.mode !== 'hash') {
+		throw new SiteSurfaceError('surface-invalid-undo', `${context} mode must be "equals" or "hash".`);
+	}
+}
+
 function validateBindingUndoShape(rawUndo: unknown, capName: string): void {
 	if (rawUndo === undefined) {
 		return;
 	}
-	if (!isPlainObject(rawUndo) || typeof rawUndo.capability !== 'string' || !isSafeRecordKey(rawUndo.capability) || !isPlainObject(rawUndo.input)) {
+	if (
+		!isPlainObject(rawUndo) ||
+		hasUnsafeOwnKey(rawUndo) ||
+		typeof rawUndo.capability !== 'string' ||
+		rawUndo.capability.length === 0 ||
+		rawUndo.capability.length > 128 ||
+		!isSafeRecordKey(rawUndo.capability) ||
+		CONTROL_OR_BIDI.test(rawUndo.capability) ||
+		!isPlainObject(rawUndo.input)
+	) {
 		throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" has a malformed undo declaration.`);
 	}
 	for (const key of Object.keys(rawUndo)) {
-		if (key !== 'capability' && key !== 'input') {
+		if (!ALLOWED_UNDO_KEYS.has(key)) {
 			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" has an unknown undo field "${key}".`);
 		}
 	}
-	const inputEntries = Object.entries(rawUndo.input);
-	if (inputEntries.length > MAX_BINDING_FIELDS) {
-		throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo declares too many input mappings.`);
-	}
-	for (const [field, mapping] of inputEntries) {
-		if (!isSafeRecordKey(field) || !isPlainObject(mapping)) {
-			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo has an invalid input mapping for "${field}".`);
-		}
-		const keys = Object.keys(mapping);
-		if (keys.length !== 1 || (keys[0] !== 'input' && keys[0] !== 'output')) {
-			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo mapping for "${field}" must specify either "input" or "output".`);
-		}
-		const target = mapping[keys[0]!];
-		if (typeof target !== 'string' || target.length > 128 || CONTROL_OR_BIDI.test(target)) {
-			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo mapping for "${field}" must be a valid string.`);
-		}
-		if (keys[0] === 'input' && !isSafeRecordKey(target)) {
-			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo mapping for "${field}" uses an unsafe input key.`);
-		}
-		if (keys[0] === 'output' && target !== '' && !target.startsWith('/')) {
-			throw new SiteSurfaceError('surface-invalid-undo', `Capability "${capName}" undo output pointer for "${field}" must start with "/".`);
-		}
+	validateUndoInputShape(rawUndo.input, `Capability "${capName}" undo`);
+	if (rawUndo.precondition !== undefined) {
+		validateUndoPreconditionShape(rawUndo.precondition, capName);
 	}
 }
 
@@ -479,10 +577,49 @@ export async function validateSiteSurface(
 			throw new SiteSurfaceError('surface-invalid', 'The declared surface is not valid JSON.');
 		}
 	} else {
+		const checkRawUndoExpectValues = (): void => {
+			try {
+				if (!isPlainObject(raw) || !isPlainObject(raw.capabilities)) {
+					return;
+				}
+				const entries = Object.entries(raw.capabilities);
+				if (entries.length > MAX_SURFACE_CAPABILITIES) {
+					return;
+				}
+				for (const [capName, rawCap] of entries) {
+					if (!isPlainObject(rawCap) || !isPlainObject(rawCap.binding)) {
+						continue;
+					}
+					const rawUndo = rawCap.binding.undo;
+					if (!isPlainObject(rawUndo) || !isPlainObject(rawUndo.precondition)) {
+						continue;
+					}
+					const rawExpect = rawUndo.precondition.expect;
+					if (isPlainObject(rawExpect) && Object.hasOwn(rawExpect, 'value') && containsUndefinedOrCycle(rawExpect.value, MAX_JSON_DEPTH)) {
+						throw new SiteSurfaceError(
+							'surface-invalid-undo',
+							`Capability "${capName}" undo precondition expect.value must be a valid prototype-safe finite JSON value.`,
+						);
+					}
+				}
+			} catch (error) {
+				if (error instanceof SiteSurfaceError) {
+					throw error;
+				}
+				throw new SiteSurfaceError('surface-invalid', 'The declared surface is not serializable JSON.');
+			}
+		};
 		let serialized: string;
+		let hasNonFinite = false;
 		try {
-			serialized = JSON.stringify(raw);
+			serialized = JSON.stringify(raw, (_key, value) => {
+				if (typeof value === 'number' && !Number.isFinite(value)) {
+					hasNonFinite = true;
+				}
+				return value;
+			});
 		} catch {
+			checkRawUndoExpectValues();
 			throw new SiteSurfaceError('surface-invalid', 'The declared surface is not serializable JSON.');
 		}
 		if (typeof serialized !== 'string') {
@@ -490,6 +627,27 @@ export async function validateSiteSurface(
 		}
 		if (new TextEncoder().encode(serialized).byteLength > MAX_SURFACE_BYTES) {
 			throw new SiteSurfaceError('surface-too-large', `The declared surface exceeds the ${Math.round(MAX_SURFACE_BYTES / 1024)} KiB limit.`);
+		}
+		checkRawUndoExpectValues();
+		if (hasNonFinite) {
+			try {
+				if (isPlainObject(raw) && isPlainObject(raw.capabilities)) {
+					const entries = Object.entries(raw.capabilities);
+					if (entries.length <= MAX_SURFACE_CAPABILITIES) {
+						for (const [capName, rawCap] of entries) {
+							if (isPlainObject(rawCap) && isPlainObject(rawCap.binding) && rawCap.binding.undo !== undefined) {
+								validateBindingUndoShape(rawCap.binding.undo, capName);
+							}
+						}
+					}
+				}
+			} catch (error) {
+				if (error instanceof SiteSurfaceError) {
+					throw error;
+				}
+				throw new SiteSurfaceError('surface-invalid', 'The declared surface contains a non-finite number.');
+			}
+			throw new SiteSurfaceError('surface-invalid', 'The declared surface contains a non-finite number.');
 		}
 		parsed = JSON.parse(serialized);
 	}

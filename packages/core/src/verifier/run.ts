@@ -3,12 +3,14 @@ import { evaluate, isAction, resolveStepInput, type EvalContext } from '../build
 import type { BuildFormat } from '../build/format.ts';
 import { buildHash } from '../build/hash.ts';
 import { removeRow } from '../build/rows.ts';
+import { dataSourceSubscriptionMode, isLiveDataSource, type SubscriptionEvent } from '../build/subscriptions.ts';
 import { triggerLimit, type TriggerRun } from '../build/triggers.ts';
 import type { Build, Check, CheckStep } from '../build/types.ts';
 import { createGuardTracker, enforceCeilings, GuardError } from '../gateway/guards.ts';
+import { processSubscriptionEvent } from '../gateway/subscriptions.ts';
 import type { Spec } from '../spec/types.ts';
 import { canonicalJson, hashSurface } from '../surface/hash.ts';
-import type { Surface } from '../surface/types.ts';
+import type { SubscriptionMode, Surface } from '../surface/types.ts';
 import { FixtureError, SandboxCallError, type Sandbox } from './sandbox.ts';
 import { allActions, type Snapshot, type SnapshotAction, type SnapshotInput } from './snapshot.ts';
 
@@ -207,7 +209,8 @@ async function runCheck(
 
 	const audience = spec.manifest.audience ?? [];
 	const applies = audience.length === 0 || users[viewer]!.some((role) => audience.includes(role));
-	const can = options.createCan(scopes ? (scopes[viewer] ?? {}) : await sandbox.scopes(viewer, permissions));
+	const viewerScopes = scopes ? (scopes[viewer] ?? {}) : await sandbox.scopes(viewer, permissions);
+	const can = options.createCan(viewerScopes);
 	// The check's clock: now, or later than the fixtures by `clock.advanceDays`.
 	const now = Date.now() + (check.clock?.advanceDays ?? 0) * 24 * 60 * 60 * 1000;
 	const guards = createGuardTracker({ now: () => now });
@@ -309,6 +312,8 @@ async function runCheck(
 	};
 
 	let view = await render();
+	// Retained subscription baselines for live sources when slotInstances() returns [].
+	const unmountedData = new Map<string, unknown>();
 	// Direct calls: whether each was refused, by action id and row.
 	const direct: Array<{ id: string; row: unknown; refused?: string }> = [];
 	// What each trigger run did, latest last, for "run" expectations.
@@ -352,6 +357,230 @@ async function runCheck(
 					refused: { code: errorCode(error), message: describeError(error) },
 				});
 			}
+			continue;
+		}
+		if ('push' in step) {
+			if (!applies) {
+				continue;
+			}
+			const capability = resolvePushCapability(step.push, options.surface);
+			const declared = Object.hasOwn(options.surface.capabilities, capability) ? options.surface.capabilities[capability] : undefined;
+			if (!declared) {
+				failures.push(`Step ${i + 1}: unknown capability "${capability}" (graft_capability_not_in_build).`);
+				return result();
+			}
+			if (declared.kind !== 'read' || !declared.subscription) {
+				failures.push(`Step ${i + 1}: capability "${capability}" does not support live subscriptions (graft_not_subscribable).`);
+				return result();
+			}
+			if (declared.guards?.userActivation === true) {
+				failures.push(`Step ${i + 1}: capability "${capability}" requires user activation and cannot be subscribed to (graft_user_activation_required).`);
+				return result();
+			}
+			if (declared.scopes.some((scope) => !permissions.includes(scope) || !Object.hasOwn(viewerScopes, scope) || viewerScopes[scope] !== true)) {
+				failures.push(`Step ${i + 1}: "${capability}" needs scopes that are not granted (graft_not_granted).`);
+				return result();
+			}
+			const liveSources = Object.entries(build.data).filter(
+				([, source]) => source.call === capability && isLiveDataSource(source),
+			);
+			if (liveSources.length === 0) {
+				failures.push(`Step ${i + 1}: the build has no live data source subscribed to "${capability}" (graft_subscription_not_in_build).`);
+				return result();
+			}
+			if (declared.subscription.maxSubscribers !== undefined) {
+				const subscriberCount = Math.max(1, view.length) * liveSources.length;
+				if (subscriberCount > declared.subscription.maxSubscribers) {
+					failures.push(
+						`Step ${i + 1}: "${capability}" exceeds its subscriber limit (${subscriberCount} > ${declared.subscription.maxSubscribers}) (graft_subscriber_limit).`,
+					);
+					return result();
+				}
+			}
+			if (step.data !== undefined && step.ops !== undefined) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" cannot specify both "data" and "ops".`);
+				return result();
+			}
+			const inferredMode: SubscriptionMode =
+				step.mode ?? (step.ops !== undefined ? 'patch' : step.data !== undefined ? 'snapshot' : 'invalidate');
+			if (inferredMode === 'invalidate' && (step.data !== undefined || step.ops !== undefined)) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" in "invalidate" mode cannot specify "data" or "ops".`);
+				return result();
+			}
+			if (inferredMode === 'snapshot' && step.ops !== undefined) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" in "snapshot" mode cannot specify "ops".`);
+				return result();
+			}
+			if (inferredMode === 'patch' && step.data !== undefined) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" in "patch" mode cannot specify "data".`);
+				return result();
+			}
+			if (!declared.subscription.modes.includes(inferredMode)) {
+				failures.push(
+					`Step ${i + 1}: subscription mode "${inferredMode}" is not supported by "${capability}" (graft_subscription_mode_unsupported).`,
+				);
+				return result();
+			}
+			if (inferredMode === 'snapshot' && step.data === undefined) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" in "snapshot" mode requires "data".`);
+				return result();
+			}
+			if (inferredMode === 'patch' && !Array.isArray(step.ops)) {
+				failures.push(`Step ${i + 1}: push step for "${capability}" in "patch" mode requires an "ops" array.`);
+				return result();
+			}
+			const event: SubscriptionEvent =
+				inferredMode === 'snapshot'
+					? { type: 'snapshot', data: step.data }
+					: inferredMode === 'patch'
+						? { type: 'patch', ops: step.ops! }
+						: { type: 'invalidate' };
+
+			const matchedTargets: Array<{
+				instIdx: number;
+				name: string;
+				source: (typeof liveSources)[number][1];
+				evaluatedInput: unknown;
+			}> = [];
+			for (let instIdx = 0; instIdx < view.length; instIdx += 1) {
+				const instance = view[instIdx]!;
+				for (const [name, source] of liveSources) {
+					const evaluatedInput = evaluate(source.input, { data: {}, slot: instance.slot, can, now }) ?? null;
+					if (step.input !== undefined && !matchesRecord(step.input, evaluatedInput)) {
+						continue;
+					}
+					matchedTargets.push({ instIdx, name, source, evaluatedInput });
+				}
+			}
+			if (step.input !== undefined && matchedTargets.length === 0) {
+				failures.push(`Step ${i + 1}: no live data source subscribed to "${capability}" matched input ${describeMatcher(step.input)}.`);
+				return result();
+			}
+			const modeCheckSources = matchedTargets.length > 0 ? matchedTargets.map((t) => [t.name, t.source] as const) : liveSources;
+			for (const [name, source] of modeCheckSources) {
+				const requestedMode = dataSourceSubscriptionMode(source);
+				if (requestedMode !== undefined && requestedMode !== inferredMode) {
+					failures.push(
+						`Step ${i + 1}: live data source "${name}" requested mode "${requestedMode}", which does not match pushed mode "${inferredMode}" (graft_subscription_mode_unsupported).`,
+					);
+					return result();
+				}
+			}
+			if (declared.subscription.minIntervalMs !== undefined || declared.subscription.rateLimit !== undefined) {
+				const guardKeys =
+					matchedTargets.length > 0
+						? matchedTargets.map((target) => `sub:${target.instIdx}:${target.name}:${capability}`)
+						: liveSources.map(([name]) => `sub:unmounted:${name}:${capability}`);
+				for (const subGuardKey of guardKeys) {
+					const refusal = guards.checkGuards(
+						subGuardKey,
+						{
+							...(declared.subscription.minIntervalMs !== undefined ? { cooldownMs: declared.subscription.minIntervalMs } : {}),
+							...(declared.subscription.rateLimit !== undefined ? { rateLimit: declared.subscription.rateLimit } : {}),
+						},
+						{ now },
+					);
+					if (refusal) {
+						failures.push(`Step ${i + 1}: push for "${capability}" was refused: ${refusal.message} (${refusal.code}).`);
+						return result();
+					}
+				}
+			}
+			const pushTargets = collectPushInputs(matchedTargets, step.input);
+			if (inferredMode === 'invalidate') {
+				const processed = processSubscriptionEvent(declared, undefined, event, {
+					allowedModes: declared.subscription.modes,
+					maxOutputBytes: declared.guards?.maxOutputBytes,
+				});
+				if (!processed.ok) {
+					failures.push(`Step ${i + 1}: push for "${capability}" failed: ${processed.error.code}: ${processed.error.message}`);
+					return result();
+				}
+				try {
+					if (sandbox.push) {
+						for (const targetInput of pushTargets) {
+							await sandbox.push(capability, processed.event, targetInput);
+						}
+					}
+				} catch (error) {
+					failures.push(`Step ${i + 1}: push for "${capability}" failed: ${describeError(error)}.`);
+					return result();
+				}
+				if (matchedTargets.length === 0) {
+					for (const [name] of liveSources) {
+						unmountedData.delete(name);
+					}
+				}
+				const namesByInst = new Map<number, string[]>();
+				for (const target of matchedTargets) {
+					const list = namesByInst.get(target.instIdx) ?? [];
+					list.push(target.name);
+					namesByInst.set(target.instIdx, list);
+				}
+				const nextView: Instance[] = [];
+				for (let instIdx = 0; instIdx < view.length; instIdx += 1) {
+					const instance = view[instIdx]!;
+					const names = namesByInst.get(instIdx);
+					if (!names || names.length === 0) {
+						nextView.push(instance);
+						continue;
+					}
+					const nextData = await loadData(instance.slot, names, instance.data);
+					nextView.push(snap({ slot: instance.slot, data: nextData, entered: instance.entered }));
+				}
+				view = nextView;
+				continue;
+			}
+
+			const nextDataByInst = new Map<number, Record<string, unknown>>();
+			let deliveredEvent: SubscriptionEvent | undefined;
+			if (matchedTargets.length === 0) {
+				for (const [name, source] of liveSources) {
+					const requestedMode = dataSourceSubscriptionMode(source);
+					const allowedModes = requestedMode !== undefined ? [requestedMode] : declared.subscription.modes;
+					const processed = processSubscriptionEvent(declared, unmountedData.get(name), event, {
+						allowedModes,
+						maxOutputBytes: declared.guards?.maxOutputBytes,
+					});
+					if (!processed.ok) {
+						failures.push(`Step ${i + 1}: push for "${capability}" failed: ${processed.error.code}: ${processed.error.message}`);
+						return result();
+					}
+					unmountedData.set(name, processed.nextValue);
+					deliveredEvent = processed.event;
+				}
+			} else {
+				for (const target of matchedTargets) {
+					const currentData = nextDataByInst.get(target.instIdx) ?? { ...view[target.instIdx]!.data };
+					const requestedMode = dataSourceSubscriptionMode(target.source);
+					const allowedModes = requestedMode !== undefined ? [requestedMode] : declared.subscription.modes;
+					const processed = processSubscriptionEvent(declared, currentData[target.name], event, {
+						allowedModes,
+						maxOutputBytes: declared.guards?.maxOutputBytes,
+					});
+					if (!processed.ok) {
+						failures.push(`Step ${i + 1}: push for "${capability}" failed: ${processed.error.code}: ${processed.error.message}`);
+						return result();
+					}
+					currentData[target.name] = processed.nextValue;
+					nextDataByInst.set(target.instIdx, currentData);
+					deliveredEvent = processed.event;
+				}
+			}
+			if (deliveredEvent !== undefined && sandbox.push) {
+				try {
+					for (const targetInput of pushTargets) {
+						await sandbox.push(capability, deliveredEvent, targetInput);
+					}
+				} catch (error) {
+					failures.push(`Step ${i + 1}: push for "${capability}" failed: ${describeError(error)}.`);
+					return result();
+				}
+			}
+			view = view.map((instance, instIdx) => {
+				const nextData = nextDataByInst.get(instIdx);
+				return nextData ? snap({ slot: instance.slot, data: nextData, entered: instance.entered }) : instance;
+			});
 			continue;
 		}
 		if ('trigger' in step) {
@@ -1040,4 +1269,57 @@ export async function verificationProblem(verification: Verification | undefined
 		return 'The build did not pass all of its checks.';
 	}
 	return undefined;
+}
+
+/**
+ * Resolves a frozen check's `push` capability name through declared capability
+ * rename migrations on `surface` so migrated builds pass frozen checks without
+ * rewriting them.
+ */
+function resolvePushCapability(name: string, surface: Surface): string {
+	if (Object.hasOwn(surface.capabilities, name)) {
+		return name;
+	}
+	const migrations = surface.migrations;
+	if (!Array.isArray(migrations) || migrations.length === 0) {
+		return name;
+	}
+	let current = name;
+	const seen = new Set<string>([current]);
+	for (const migration of migrations) {
+		if (migration.op === 'rename' && migration.kind === 'capability' && migration.from === current) {
+			if (seen.has(migration.to)) {
+				break;
+			}
+			current = migration.to;
+			seen.add(current);
+			if (Object.hasOwn(surface.capabilities, current)) {
+				return current;
+			}
+		}
+	}
+	return current;
+}
+
+/**
+ * Collects unique target inputs to pass to `sandbox.push(capability, event, input)`
+ * for matched live sources (or falls back to `[stepInput]` when unmounted).
+ */
+function collectPushInputs(
+	matchedTargets: ReadonlyArray<{ evaluatedInput: unknown }>,
+	stepInput: unknown,
+): unknown[] {
+	if (matchedTargets.length === 0) {
+		return [stepInput];
+	}
+	const unique: unknown[] = [];
+	const seen = new Set<string>();
+	for (const target of matchedTargets) {
+		const key = canonicalJson(target.evaluatedInput ?? null);
+		if (!seen.has(key)) {
+			seen.add(key);
+			unique.push(target.evaluatedInput);
+		}
+	}
+	return unique;
 }

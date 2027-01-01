@@ -1,4 +1,4 @@
-import { draftSpec, validateSpec, type ClarifyingQuestion, type DraftAnswer, type Spec, type Surface } from '@swissspidy/graft-core';
+import { draftSpec, formatHealthReport, validateSpec, type ClarifyingQuestion, type DraftAnswer, type HealthReport, type Spec, type Surface } from '@swissspidy/graft-core';
 import { CHROME } from '../browser/surface.ts';
 import { isNativeEnvironmentUrl } from '../host/environments.ts';
 import { isLoopbackOrigin, type StagedCompileIntent } from '../host/offers.ts';
@@ -645,6 +645,42 @@ function drawStorageCache(loaded: BuildCacheStats | Error): void {
 	);
 	clearBtn.disabled = loaded.entries === 0;
 	section.append(clearBtn);
+	root.replaceChildren(section);
+}
+
+function drawHealth(loaded: HealthReport | Error): void {
+	const root = document.getElementById('health');
+	if (!root) {
+		return;
+	}
+	const section = el('section');
+	section.append(el('h2', 'Health'));
+	if (loaded instanceof Error) {
+		const err = el('p', `Could not read health report: ${loaded.message}`, 'error');
+		err.setAttribute('role', 'alert');
+		section.append(err);
+		root.replaceChildren(section);
+		return;
+	}
+	const servingCount = loaded.customizations.filter((c) => c.serving).length;
+	const totalRefusals = Object.values(loaded.refusalsByCode).reduce((sum, count) => sum + (Number.isFinite(count) ? count : 0), 0);
+	const totalTriggerFailures = loaded.customizations.reduce((sum, item) => sum + (item.triggerFailures?.length ?? 0), 0);
+	const summaryParts = [
+		`${servingCount} of ${loaded.customizations.length} serving`,
+		`Safe mode: ${loaded.safeMode ? 'ON' : 'off'}`,
+		...(loaded.triggersPaused !== undefined ? [`Triggers: ${loaded.triggersPaused ? 'paused' : 'active'}`] : []),
+		`${totalRefusals} refusal${totalRefusals === 1 ? '' : 's'}`,
+		`${loaded.driftEvents.length} drift event${loaded.driftEvents.length === 1 ? '' : 's'}`,
+		...(totalTriggerFailures > 0 ? [`${totalTriggerFailures} trigger failure${totalTriggerFailures === 1 ? '' : 's'}`] : []),
+	];
+	section.append(el('p', summaryParts.join(' · '), 'muted'));
+
+	const details = el('details');
+	details.append(el('summary', 'Plain-English health report'));
+	const pre = el('pre');
+	pre.textContent = formatHealthReport(loaded);
+	details.append(pre);
+	section.append(details);
 	root.replaceChildren(section);
 }
 
@@ -2412,12 +2448,14 @@ async function draw(fallback?: string): Promise<void> {
 	const mine = ++drawSeq;
 	const hasSiteSurfacesHost = document.getElementById('site-surfaces') !== null;
 	const hasEnvironmentsHost = document.getElementById('environments') !== null;
-	const [list, activity, cacheStats, siteSurfaces, environments] = await Promise.all([
+	const hasHealthHost = document.getElementById('health') !== null;
+	const [list, activity, cacheStats, siteSurfaces, environments, health] = await Promise.all([
 		load({ type: 'list' }),
 		load({ type: 'activity' }),
 		load({ type: 'build-cache-stats' }),
 		hasSiteSurfacesHost ? load({ type: 'site-surfaces' }) : Promise.resolve<ListedSiteSurface[]>([]),
 		hasEnvironmentsHost ? load({ type: 'environments' }) : Promise.resolve<ListedEnvironment[]>([]),
+		hasHealthHost ? load({ type: 'health' }) : Promise.resolve<HealthReport | null>(null),
 	]);
 	if (unloading || mine !== drawSeq) {
 		return;
@@ -2432,6 +2470,9 @@ async function draw(fallback?: string): Promise<void> {
 	drawCustomizations(list);
 	drawActivity(activity);
 	drawStorageCache(cacheStats);
+	if (health !== null) {
+		drawHealth(health);
+	}
 	const now = document.activeElement;
 	if (wanted && (now === null || now === document.body || !now.isConnected)) {
 		[...document.querySelectorAll<HTMLButtonElement>('button[data-key]')].find((b) => b.dataset.key === wanted)?.focus();
@@ -2443,7 +2484,8 @@ browser.storage?.onChanged?.addListener((changes, area) => {
 		return;
 	}
 	if (
-		(area === 'local' && ['customizations', 'previews', 'safeMode', 'activity', 'runs', 'buildCache', 'siteSurfaces', 'environments'].some((key) => key in changes)) ||
+		(area === 'local' &&
+			['customizations', 'previews', 'safeMode', 'triggers', 'triggersPaused', 'activity', 'runs', 'drift', 'buildCache', 'siteSurfaces', 'environments'].some((key) => key in changes)) ||
 		(area === 'session' && ['sessionGrants', 'incognitoCustomizations', 'incognitoPreviews', 'incognitoActivity', 'incognitoSiteSurfaces'].some((key) => key in changes)) ||
 		area === 'managed'
 	) {
@@ -2463,6 +2505,7 @@ const modelContext =
 registerWebMcpTools(modelContext, {
 	getChromeSurface,
 	listCustomizations: () => send({ type: 'list' }),
+	getHealth: () => send({ type: 'health' }),
 	installBundle: (bundle) => send({ type: 'install-bundle', bundle }),
 	onChanged: () => draw(),
 });

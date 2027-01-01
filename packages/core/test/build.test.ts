@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+	buildHash,
+	describeSurface,
 	evaluate,
 	extractRefs,
 	hashSpec,
@@ -100,12 +102,26 @@ const spec = validateSpec(specSource).spec!;
 
 describe('extractRefs', () => {
 	it('collects catalog components with properties, capabilities and scopes', async () => {
-		expect((await build()).refs).toEqual({
+		const refs = (await build()).refs;
+		expect(refs).toEqual({
 			slot: 'page',
 			capabilities: ['items.close', 'items.list'],
 			scopes: ['items:read', 'items:write'],
 			catalog: { Column: ['children'], Table: ['empty', 'fields', 'rowActions', 'rows'], Text: ['text'] },
 		});
+		expect(Object.hasOwn(refs, 'subscriptions')).toBe(false);
+	});
+
+	it('extracts sorted unique refs.subscriptions only when live data sources are present', async () => {
+		const b = await build();
+		b.data.items = { call: 'items.list', input: { status: 'open' }, live: false };
+		const nonLiveRefs = extractRefs(b, surface, format);
+		expect(Object.hasOwn(nonLiveRefs, 'subscriptions')).toBe(false);
+
+		b.data.items = { call: 'items.list', input: { status: 'open' }, live: true };
+		b.data.more = { call: 'items.list', input: { status: 'done' }, live: { mode: 'snapshot' } };
+		const liveRefs = extractRefs(b, surface, format);
+		expect(liveRefs.subscriptions).toEqual(['items.list']);
 	});
 });
 
@@ -183,6 +199,77 @@ describe('validateBuild', () => {
 
 	it('rejects malformed builds', async () => {
 		expect((await validateBuild({ graft: 1 }, surface, { format })).diagnostics[0]?.code).toBe('build-schema');
+	});
+
+	it('validates live data sources against surface subscriptions and preserves build hash when live is omitted', async () => {
+		const baseBuild = await build();
+		const baseHash = await buildHash(baseBuild);
+		const withUndefinedLive = await build();
+		withUndefinedLive.data.items!.live = undefined;
+		expect(await buildHash(withUndefinedLive)).toBe(baseHash);
+
+		// Non-subscribable surface capability fails with data-source-not-subscribable.
+		const nonSub = await build();
+		nonSub.data.items = { call: 'items.list', input: { status: 'open' }, live: true };
+		nonSub.refs = extractRefs(nonSub, surface, format);
+		expect((await validateBuild(nonSub, surface, { format })).diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['data-source-not-subscribable', '/data/items/live'],
+		]);
+
+		// Subscribable surface accepts live: true and supported { mode }, rejects unsupported mode and stale refs.
+		const liveSurface: Surface = {
+			...structuredClone(surface),
+			capabilities: {
+				...structuredClone(surface.capabilities),
+				'items.list': {
+					...structuredClone(surface.capabilities['items.list']!),
+					subscription: { modes: ['snapshot', 'invalidate'], minIntervalMs: 100 },
+				},
+			},
+		};
+		liveSurface.hash = await hashSurface(liveSurface);
+
+		const okTrue = await build();
+		okTrue.surface.hash = liveSurface.hash;
+		okTrue.data.items = { call: 'items.list', input: { status: 'open' }, live: true };
+		okTrue.refs = extractRefs(okTrue, liveSurface, format);
+		expect((await validateBuild(okTrue, liveSurface, { format })).diagnostics).toEqual([]);
+
+		const okMode = await build();
+		okMode.surface.hash = liveSurface.hash;
+		okMode.data.items = { call: 'items.list', input: { status: 'open' }, live: { mode: 'snapshot' } };
+		okMode.refs = extractRefs(okMode, liveSurface, format);
+		expect((await validateBuild(okMode, liveSurface, { format })).diagnostics).toEqual([]);
+
+		// Omitting refs.subscriptions on a live build triggers build-refs-mismatch.
+		const staleRefs = structuredClone(okTrue);
+		delete staleRefs.refs.subscriptions;
+		expect((await validateBuild(staleRefs, liveSurface, { format })).diagnostics.map((d) => d.code)).toEqual(['build-refs-mismatch']);
+
+		// Requesting unsupported mode triggers data-source-subscription-mode.
+		const badMode = await build();
+		badMode.surface.hash = liveSurface.hash;
+		badMode.data.items = { call: 'items.list', input: { status: 'open' }, live: { mode: 'patch' } };
+		badMode.refs = extractRefs(badMode, liveSurface, format);
+		expect((await validateBuild(badMode, liveSurface, { format })).diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['data-source-subscription-mode', '/data/items/live/mode'],
+		]);
+
+		// Capability requiring userActivation triggers data-source-subscription-user-activation.
+		const gestureSurface = structuredClone(liveSurface);
+		gestureSurface.capabilities['items.list']!.guards = { userActivation: true };
+		gestureSurface.hash = await hashSurface(gestureSurface);
+		const gestureBuild = await build();
+		gestureBuild.surface.hash = gestureSurface.hash;
+		gestureBuild.data.items = { call: 'items.list', input: { status: 'open' }, live: true };
+		gestureBuild.refs = extractRefs(gestureBuild, gestureSurface, format);
+		expect((await validateBuild(gestureBuild, gestureSurface, { format })).diagnostics.map((d) => [d.code, d.path])).toEqual([
+			['data-source-subscription-user-activation', '/data/items/live'],
+		]);
+
+		// describeSurface omits subscription when absent and prints it when present.
+		expect(describeSurface(spec, surface)).not.toContain('subscription:');
+		expect(describeSurface(spec, liveSurface)).toContain('  subscription: {"modes":["snapshot","invalidate"],"minIntervalMs":100}');
 	});
 });
 

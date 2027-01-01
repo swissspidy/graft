@@ -3,7 +3,7 @@ import { StrictMode, Suspense, act, startTransition, useEffect, useLayoutEffect,
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Action, Build } from '@swissspidy/graft-core';
-import { GraftRoot, removeRow, type Gateway, type GraftRootProps, type UiRootProps } from '../src/index.ts';
+import { GraftRoot, removeRow, type Gateway, type GraftRootProps, type SubscriptionUpdate, type UiRootProps, type Unsubscribe } from '../src/index.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1345,6 +1345,474 @@ describe('GraftRoot', () => {
 			await pendingOther.promise;
 		});
 		expect(latestData.other).toEqual({ items: [{ id: 10, title: 'Other' }] });
+	});
+
+	describe('reactive read subscriptions', () => {
+		const liveBuild = makeBuild({
+			data: {
+				queue: { call: 'items.list', input: { status: ['open'], owner: { $slot: 'user' } }, live: true },
+			},
+		});
+
+		it('applies snapshot, patch, invalidate, and revoked updates and drops post-revocation events', async () => {
+			let listCount = 0;
+			const call = vi.fn(async () => {
+				listCount += 1;
+				return listCount === 1
+					? { items: [{ id: 1, title: 'Initial' }] }
+					: { items: [{ id: 1, title: 'Initial' }, { id: 3, title: 'Reloaded' }] };
+			});
+			let push!: (update: SubscriptionUpdate) => void;
+			const unsub = vi.fn();
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				push = onUpdate;
+				return unsub;
+			});
+
+			const { onNotice } = await render({ call, subscribe }, () => false, { build: liveBuild });
+			expect(subscribe).toHaveBeenCalledTimes(1);
+			expect(subscribe).toHaveBeenCalledWith('items.list', { status: ['open'], owner: 5 }, expect.any(Function), undefined);
+			expect(container.textContent).toBe('Initial');
+
+			// Snapshot updates UI immediately.
+			await act(async () => {
+				push({ type: 'snapshot', data: { items: [{ id: 1, title: 'Snapshot' }] } });
+			});
+			expect(container.textContent).toBe('Snapshot');
+
+			// Patch mutates immutably and updates UI.
+			await act(async () => {
+				push({ type: 'patch', ops: [{ op: 'add', path: '/items/-', value: { id: 2, title: 'Patched' } }] });
+			});
+			expect(container.textContent).toBe('SnapshotPatched');
+
+			// Invalidate triggers reload via gateway.call.
+			await act(async () => {
+				push({ type: 'invalidate' });
+			});
+			expect(call).toHaveBeenCalledTimes(2);
+			expect(container.textContent).toBe('InitialReloaded');
+
+			// Revoked disposes idempotently, reports notice, and drops subsequent updates.
+			await act(async () => {
+				push({ type: 'revoked', code: 'graft_safe_mode', reason: 'safe_mode', message: 'Safe mode enabled.' });
+			});
+			expect(unsub).toHaveBeenCalledTimes(1);
+			expect(onNotice).toHaveBeenCalledWith({ status: 'error', message: 'Safe mode enabled.' });
+
+			await act(async () => {
+				push({ type: 'snapshot', data: { items: [{ id: 9, title: 'Should Be Ignored' }] } });
+			});
+			expect(container.textContent).toBe('InitialReloaded');
+		});
+
+		it('keeps previous state and fires error notice exactly once on patch failure even under StrictMode', async () => {
+			const modeBuild = makeBuild({
+				data: {
+					queue: { call: 'items.list', input: { status: ['open'] }, live: { mode: 'patch' } },
+				},
+			});
+			const call = vi.fn(async () => ({ items: [{ id: 1, title: 'Stable' }] }));
+			const pushers: Array<(u: SubscriptionUpdate) => void> = [];
+			const unsubs: Array<ReturnType<typeof vi.fn>> = [];
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				pushers.push(onUpdate);
+				const fn = vi.fn();
+				unsubs.push(fn);
+				return fn;
+			});
+			const onNotice = vi.fn();
+
+			const { root } = mountRoot();
+			await act(async () => {
+				root.render(
+					<StrictMode>
+						<GraftRoot build={modeBuild} ui={Ui} gateway={{ call, subscribe }} can={() => false} onNotice={onNotice} />
+					</StrictMode>,
+				);
+			});
+
+			// StrictMode cleaned up the first mount's subscription and kept the second active.
+			expect(subscribe).toHaveBeenCalledTimes(2);
+			expect(subscribe).toHaveBeenLastCalledWith('items.list', { status: ['open'] }, expect.any(Function), { mode: 'patch' });
+			expect(unsubs[0]).toHaveBeenCalledTimes(1);
+			expect(unsubs[1]).not.toHaveBeenCalled();
+			expect(container.textContent).toBe('Stable');
+
+			// Pushing an invalid patch keeps previous valid state and fires onNotice exactly once.
+			await act(async () => {
+				pushers[1]!({ type: 'patch', ops: [{ op: 'replace', path: '/items/99/title', value: 'Boom' }] });
+			});
+			expect(container.textContent).toBe('Stable');
+			expect(onNotice).toHaveBeenCalledTimes(1);
+			expect(onNotice.mock.calls[0]![0]).toMatchObject({ status: 'error' });
+
+			// Stale first-mount pusher is completely ignored.
+			await act(async () => {
+				pushers[0]!({ type: 'snapshot', data: { items: [{ id: 2, title: 'Stale' }] } });
+			});
+			expect(container.textContent).toBe('Stable');
+
+			act(() => root.unmount());
+			expect(unsubs[1]).toHaveBeenCalledTimes(1);
+		});
+
+		it('unsubscribes, reloads, and re-subscribes when a live source input changes, without churning on unrelated slot changes', async () => {
+			const call = vi.fn(async (_cap: string, input: unknown) => {
+				const owner = (input as { owner: number }).owner;
+				return { items: [{ id: owner, title: `Owner ${owner}` }] };
+			});
+			const unsubs: Array<ReturnType<typeof vi.fn>> = [];
+			const pushers: Array<(u: SubscriptionUpdate) => void> = [];
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				pushers.push(onUpdate);
+				const fn = vi.fn();
+				unsubs.push(fn);
+				return fn;
+			});
+			const gateway: Gateway = { call, subscribe };
+			const can = () => false;
+
+			const { root } = mountRoot();
+			await act(async () => {
+				root.render(<GraftRoot build={liveBuild} ui={Ui} gateway={gateway} slot={{ user: 5, other: 'a' }} can={can} />);
+			});
+			expect(call).toHaveBeenCalledTimes(1);
+			expect(subscribe).toHaveBeenCalledTimes(1);
+			expect(container.textContent).toBe('Owner 5');
+
+			// Unrelated slot prop change keeps same evaluated input -> no unsubscribe or reload.
+			await act(async () => {
+				root.render(<GraftRoot build={liveBuild} ui={Ui} gateway={gateway} slot={{ user: 5, other: 'b' }} can={can} />);
+			});
+			expect(call).toHaveBeenCalledTimes(1);
+			expect(subscribe).toHaveBeenCalledTimes(1);
+			expect(unsubs[0]).not.toHaveBeenCalled();
+
+			// Relevant slot prop change -> unsubscribes old, reloads new input, subscribes new input.
+			await act(async () => {
+				root.render(<GraftRoot build={liveBuild} ui={Ui} gateway={gateway} slot={{ user: 9, other: 'b' }} can={can} />);
+			});
+			expect(unsubs[0]).toHaveBeenCalledTimes(1);
+			expect(call).toHaveBeenCalledTimes(2);
+			expect(call).toHaveBeenLastCalledWith('items.list', { status: ['open'], owner: 9 });
+			expect(subscribe).toHaveBeenCalledTimes(2);
+			expect(subscribe).toHaveBeenLastCalledWith('items.list', { status: ['open'], owner: 9 }, expect.any(Function), undefined);
+			expect(container.textContent).toBe('Owner 9');
+
+			// Events from old subscription are ignored; events from new subscription apply.
+			await act(async () => {
+				pushers[0]!({ type: 'snapshot', data: { items: [{ id: 5, title: 'Old Owner' }] } });
+				pushers[1]!({ type: 'snapshot', data: { items: [{ id: 9, title: 'Owner 9 Live' }] } });
+			});
+			expect(container.textContent).toBe('Owner 9 Live');
+		});
+
+		it('handles async-open-resolve-after-unmount race, sync push inside subscribe, and throwing/rejecting subscribe', async () => {
+			// 1. Async subscribe resolving after unmount immediately invokes cleanup and drops events.
+			const pendingSub = deferred<Unsubscribe>();
+			let capturedPush!: (u: SubscriptionUpdate) => void;
+			const lateUnsub = vi.fn();
+			const onNotice = vi.fn();
+			const { root } = mountRoot();
+			await act(async () => {
+				root.render(
+					<GraftRoot
+						build={liveBuild}
+						ui={Ui}
+						gateway={{
+							call: async () => ({ items: [{ id: 1, title: 'Init' }] }),
+							subscribe: (_cap, _input, onUpdate) => {
+								capturedPush = onUpdate;
+								return pendingSub.promise;
+							},
+						}}
+						slot={{ user: 5 }}
+						can={() => false}
+						onNotice={onNotice}
+					/>,
+				);
+			});
+			act(() => root.unmount());
+			await act(async () => {
+				pendingSub.resolve(lateUnsub);
+				await pendingSub.promise;
+			});
+			expect(lateUnsub).toHaveBeenCalledTimes(1);
+			capturedPush({ type: 'snapshot', data: { items: [{ id: 2, title: 'Late' }] } });
+			expect(onNotice).not.toHaveBeenCalled();
+
+			// 2. Synchronous snapshot inside subscribe beats slower initial load; throwing/rejecting subscribe reports notice.
+			const slowInitial = deferred<{ items: Array<{ id: number; title: string }> }>();
+			const syncUnsub = vi.fn(() => {
+				throw new Error('cleanup boom');
+			});
+			const { root: root2 } = mountRoot();
+			await act(async () => {
+				root2.render(
+					<GraftRoot
+						build={liveBuild}
+						ui={Ui}
+						gateway={{
+							call: () => slowInitial.promise,
+							subscribe: (_cap, _input, onUpdate) => {
+								onUpdate({ type: 'snapshot', data: { items: [{ id: 7, title: 'Sync Live' }] } });
+								return syncUnsub;
+							},
+						}}
+						slot={{ user: 5 }}
+						can={() => false}
+					/>,
+				);
+			});
+			expect(container.textContent).toBe('Sync Live');
+			await act(async () => {
+				slowInitial.resolve({ items: [{ id: 1, title: 'Stale Init' }] });
+				await slowInitial.promise;
+			});
+			expect(container.textContent).toBe('Sync Live');
+			expect(() => act(() => root2.unmount())).not.toThrow();
+			expect(syncUnsub).toHaveBeenCalledTimes(1);
+
+			// 3. Throwing and rejecting subscribe report error notice cleanly.
+			const throwNotice = vi.fn();
+			const { root: root3 } = mountRoot();
+			await act(async () => {
+				root3.render(
+					<GraftRoot
+						build={liveBuild}
+						ui={Ui}
+						gateway={{
+							call: async () => ({ items: [] }),
+							subscribe: () => {
+								throw new Error('Sync subscribe failed');
+							},
+						}}
+						slot={{ user: 5 }}
+						can={() => false}
+						onNotice={throwNotice}
+					/>,
+				);
+			});
+			expect(throwNotice).toHaveBeenCalledWith({ status: 'error', message: 'Sync subscribe failed' });
+
+			const rejectNotice = vi.fn();
+			const { root: root4 } = mountRoot();
+			await act(async () => {
+				root4.render(
+					<GraftRoot
+						build={liveBuild}
+						ui={Ui}
+						gateway={{
+							call: async () => ({ items: [] }),
+							subscribe: () => Promise.reject(new Error('Async subscribe refused')),
+						}}
+						slot={{ user: 5 }}
+						can={() => false}
+						onNotice={rejectNotice}
+					/>,
+				);
+			});
+			expect(rejectNotice).toHaveBeenCalledWith({ status: 'error', message: 'Async subscribe refused' });
+		});
+
+		it('never subscribes or reload-loops on non-live builds even when gateway.subscribe is present', async () => {
+			const call = vi.fn(async () => ({ items: [{ id: 1, title: 'Static' }] }));
+			const subscribe = vi.fn(() => () => {});
+			const gateway: Gateway = { call, subscribe };
+			const { root } = mountRoot();
+
+			await act(async () => {
+				root.render(<GraftRoot build={build} ui={Ui} gateway={gateway} slot={{ user: 1 }} can={() => false} />);
+			});
+			await act(async () => {
+				root.render(<GraftRoot build={build} ui={Ui} gateway={gateway} slot={{ user: 2 }} can={() => true} />);
+			});
+			expect(call).toHaveBeenCalledTimes(1);
+			expect(subscribe).not.toHaveBeenCalled();
+		});
+
+		it('clears stale subject data on live input change so in-flight non-root patches fail closed while snapshots still supersede and unrelated live sources stay intact', async () => {
+			const twoLiveBuild = makeBuild({
+				data: {
+					queue: { call: 'items.list', input: { itemId: { $slot: 'itemId' } }, live: true },
+					other: { call: 'items.other', input: { fixed: true }, live: true },
+				},
+			});
+			function DualUi({ data }: UiRootProps) {
+				const queueRows = (data.queue as { items: Array<{ id: number; title: string }> } | undefined)?.items ?? [];
+				const otherRows = (data.other as { items: Array<{ id: number; title: string }> } | undefined)?.items ?? [];
+				return (
+					<div>
+						<span data-testid="queue">{queueRows.map((r) => r.title).join(',')}</span>
+						<span data-testid="other">{otherRows.map((r) => r.title).join(',')}</span>
+					</div>
+				);
+			}
+
+			const load2 = deferred<{ items: Array<{ id: number; title: string }> }>();
+			const load3 = deferred<{ items: Array<{ id: number; title: string }> }>();
+			const pushQueueById = new Map<number, (u: SubscriptionUpdate) => void>();
+			const unsubOther = vi.fn();
+			const call = vi.fn((capability: string, input: unknown) => {
+				if (capability === 'items.other') {
+					return Promise.resolve({ items: [{ id: 100, title: 'Other-Stable' }] });
+				}
+				const id = (input as { itemId: number }).itemId;
+				if (id === 1) {
+					return Promise.resolve({ items: [{ id: 1, title: 'Subject-1-Secret' }] });
+				}
+				return id === 2 ? load2.promise : load3.promise;
+			});
+			const subscribe = vi.fn((capability: string, input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				if (capability === 'items.other') {
+					return unsubOther;
+				}
+				pushQueueById.set((input as { itemId: number }).itemId, onUpdate);
+				return () => {};
+			});
+			const gateway: Gateway = { call, subscribe };
+			const onNotice = vi.fn();
+			const can = () => false;
+
+			const { root } = mountRoot();
+			await act(async () => {
+				root.render(<GraftRoot build={twoLiveBuild} ui={DualUi} gateway={gateway} slot={{ itemId: 1 }} can={can} onNotice={onNotice} />);
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('Subject-1-Secret');
+			expect(container.querySelector('[data-testid="other"]')?.textContent).toBe('Other-Stable');
+
+			// Switch to Subject 2 on the SAME build & gateway while load2 is in-flight.
+			await act(async () => {
+				root.render(<GraftRoot build={twoLiveBuild} ui={DualUi} gateway={gateway} slot={{ itemId: 2 }} can={can} onNotice={onNotice} />);
+			});
+			// Subject 1 data was cleared immediately, while unrelated `other` stayed intact and un-churned.
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('');
+			expect(container.querySelector('[data-testid="other"]')?.textContent).toBe('Other-Stable');
+			expect(unsubOther).not.toHaveBeenCalled();
+
+			// Non-root patch arrives for Subject 2 BEFORE load2 resolves -> must fail closed, never patch Subject 1.
+			await act(async () => {
+				pushQueueById.get(2)!({
+					type: 'patch',
+					ops: [{ op: 'add', path: '/items/-', value: { id: 22, title: 'Subject-2-Live' } }],
+				});
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('');
+			expect(container.textContent).not.toContain('Subject-1-Secret');
+			expect(onNotice).toHaveBeenCalledTimes(1);
+			expect(onNotice.mock.calls[0]![0]).toMatchObject({ status: 'error' });
+
+			// Authoritative load2 resolves cleanly and is NOT discarded.
+			await act(async () => {
+				load2.resolve({ items: [{ id: 2, title: 'Subject-2-Loaded' }] });
+				await load2.promise;
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('Subject-2-Loaded');
+			expect(container.querySelector('[data-testid="other"]')?.textContent).toBe('Other-Stable');
+
+			// Switch to Subject 3: a full snapshot arriving while load3 is in-flight supersedes slower load3.
+			await act(async () => {
+				root.render(<GraftRoot build={twoLiveBuild} ui={DualUi} gateway={gateway} slot={{ itemId: 3 }} can={can} onNotice={onNotice} />);
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('');
+			await act(async () => {
+				pushQueueById.get(3)!({ type: 'snapshot', data: { items: [{ id: 33, title: 'Subject-3-Snapshot' }] } });
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('Subject-3-Snapshot');
+			await act(async () => {
+				load3.resolve({ items: [{ id: 3, title: 'Subject-3-Stale-Load' }] });
+				await load3.promise;
+			});
+			expect(container.querySelector('[data-testid="queue"]')?.textContent).toBe('Subject-3-Snapshot');
+			expect(container.querySelector('[data-testid="other"]')?.textContent).toBe('Other-Stable');
+			expect(unsubOther).not.toHaveBeenCalled();
+		});
+
+		it('applies back-to-back synchronous patch events inside a single act block cumulatively', async () => {
+			let push!: (u: SubscriptionUpdate) => void;
+			const call = vi.fn(async () => ({ items: [{ id: 1, title: 'One' }] }));
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				push = onUpdate;
+				return () => {};
+			});
+			const { onNotice } = await render({ call, subscribe }, () => false, { build: liveBuild });
+			expect(container.textContent).toBe('One');
+
+			await act(async () => {
+				push({ type: 'patch', ops: [{ op: 'add', path: '/items/-', value: { id: 2, title: 'Two' } }] });
+				push({ type: 'patch', ops: [{ op: 'add', path: '/items/-', value: { id: 3, title: 'Three' } }] });
+				push({ type: 'patch', ops: [{ op: 'replace', path: '/items/0/title', value: 'First' }] });
+			});
+			expect(container.textContent).toBe('FirstTwoThree');
+			expect(onNotice).not.toHaveBeenCalled();
+		});
+
+		it('preserves the gateway receiver when invoking gateway.subscribe', async () => {
+			class ClassGateway implements Gateway {
+				readonly listeners = new Set<(u: SubscriptionUpdate) => void>();
+				async call(): Promise<unknown> {
+					return { items: [{ id: 1, title: 'Bound' }] };
+				}
+				subscribe(_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) {
+					this.listeners.add(onUpdate);
+					return () => {
+						this.listeners.delete(onUpdate);
+					};
+				}
+			}
+			const gw = new ClassGateway();
+			const { onNotice } = await render(gw, () => false, { build: liveBuild });
+			expect(onNotice).not.toHaveBeenCalled();
+			expect(gw.listeners.size).toBe(1);
+
+			await act(async () => {
+				for (const listener of gw.listeners) {
+					listener({ type: 'snapshot', data: { items: [{ id: 2, title: 'Updated' }] } });
+				}
+			});
+			expect(container.textContent).toBe('Updated');
+		});
+
+		it('keeps authoritative patch baseline separate from local remove-row mutations', async () => {
+			let push!: (u: SubscriptionUpdate) => void;
+			let capturedInvoke!: UiRootProps['invoke'];
+			function CaptureUi({ data, invoke }: UiRootProps) {
+				capturedInvoke = invoke;
+				const items = ((data.queue as { items?: Array<{ id: number; title: string }> } | undefined)?.items ?? []);
+				return <ul>{items.map((item) => <li key={item.id}>{item.title}</li>)}</ul>;
+			}
+			const call = vi.fn(async (capability: string) =>
+				capability === 'items.list'
+					? { items: [{ id: 1, title: 'ItemA' }, { id: 2, title: 'ItemB' }] }
+					: { ok: true },
+			);
+			const subscribe = vi.fn((_cap: string, _input: unknown, onUpdate: (u: SubscriptionUpdate) => void) => {
+				push = onUpdate;
+				return () => {};
+			});
+			const { onNotice } = await render({ call, subscribe }, () => true, { build: liveBuild, ui: CaptureUi });
+			expect(container.textContent).toBe('ItemAItemB');
+
+			// Local remove-row removes ItemA from presentation data immediately.
+			await act(async () => {
+				await capturedInvoke({
+					$action: true,
+					capability: 'items.close',
+					input: { id: 1 },
+					then: ['remove-row:queue'],
+					row: { id: 1, title: 'ItemA' },
+				});
+			});
+			expect(container.textContent).toBe('ItemB');
+
+			// Authoritative server stream delivers remove /items/0 for ItemA: ItemB must remain visible.
+			await act(async () => {
+				push({ type: 'patch', ops: [{ op: 'remove', path: '/items/0' }] });
+			});
+			expect(container.textContent).toBe('ItemB');
+			expect(onNotice).not.toHaveBeenCalled();
+		});
 	});
 });
 

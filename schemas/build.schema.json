@@ -90,7 +90,8 @@
         "additionalProperties": false,
         "properties": {
           "call": { "type": "string" },
-          "input": { "$ref": "#/$defs/value" }
+          "input": { "$ref": "#/$defs/value" },
+          "live": { "$ref": "#/$defs/dataSourceLive" }
         }
       }
     },
@@ -128,6 +129,12 @@
             "capabilities": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
             "scopes": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
           }
+        },
+        "subscriptions": {
+          "description": "Read capabilities the build subscribes to for live updates. Present only when the build has live data sources.",
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
         }
       }
     },
@@ -183,6 +190,43 @@
     },
     "jsonSchema": {
       "type": ["object", "boolean"]
+    },
+    "subscriptionMode": {
+      "enum": ["snapshot", "patch", "invalidate"]
+    },
+    "dataSourceLive": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "$ref": "#/$defs/subscriptionMode" }
+          }
+        }
+      ]
+    },
+    "subscriptionPatchOp": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": ["op", "path", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["add", "replace"] },
+            "path": { "type": "string" },
+            "value": true
+          }
+        },
+        {
+          "required": ["op", "path"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "remove" },
+            "path": { "type": "string" }
+          }
+        }
+      ]
     },
     "bridgeRateLimit": {
       "type": "object",
@@ -583,6 +627,23 @@
                   "invoke": { "type": "string", "minLength": 1 },
                   "input": true,
                   "userActivation": { "type": "boolean" }
+                }
+              },
+              {
+                "description": "Simulate a live subscription update pushed for a subscribable read capability.",
+                "type": "object",
+                "required": ["push"],
+                "additionalProperties": false,
+                "properties": {
+                  "push": { "type": "string", "minLength": 1 },
+                  "mode": { "$ref": "#/$defs/subscriptionMode" },
+                  "data": true,
+                  "ops": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "$ref": "#/$defs/subscriptionPatchOp" }
+                  },
+                  "input": { "type": "object" }
                 }
               }
             ]

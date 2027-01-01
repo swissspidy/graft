@@ -10,6 +10,7 @@ import type { JsonSchema, Surface } from '../surface/types.ts';
 import { isCallRef, isCan, isDataRef, isDynamic, isInputRef, isItemRef, isSlotRef, isTargetRef, walkValue } from './expressions.ts';
 import { canonicalJson } from '../surface/hash.ts';
 import { intervalSeconds, triggerScopes } from './triggers.ts';
+import { dataSourceSubscriptionMode, isLiveDataSource } from './subscriptions.ts';
 import { extractRefs } from './refs.ts';
 import type { BuildFormat } from './format.ts';
 import type { Build, Refs, Value } from './types.ts';
@@ -180,6 +181,30 @@ export async function validateBuild(value: unknown, surface: Surface, options: V
 		}
 		if (capability.kind !== 'read') {
 			error('build-data-not-read', `${path}/call`, `Data source "${name}" uses "${source.call}", which writes. Data sources must only read.`);
+		} else if (isLiveDataSource(source)) {
+			if (!capability.subscription) {
+				error(
+					'data-source-not-subscribable',
+					`${path}/live`,
+					`Data source "${name}" opts into live updates, but "${source.call}" does not declare "subscription".`,
+				);
+			} else {
+				if (capability.guards?.userActivation === true) {
+					error(
+						'data-source-subscription-user-activation',
+						`${path}/live`,
+						`Data source "${name}" cannot subscribe to "${source.call}", which requires user activation.`,
+					);
+				}
+				const mode = dataSourceSubscriptionMode(source);
+				if (mode !== undefined && !capability.subscription.modes.includes(mode)) {
+					error(
+						'data-source-subscription-mode',
+						`${path}/live/mode`,
+						`Data source "${name}" requests subscription mode "${mode}", which "${source.call}" does not support (supported: ${capability.subscription.modes.join(', ')}).`,
+					);
+				}
+			}
 		}
 		checkAgainstSchema(capability.input, source.input ?? null, `${path}/input`, `Input for "${source.call}"`, diagnostics, source.input === undefined);
 		checkExpressions(source.input, `${path}/input`);

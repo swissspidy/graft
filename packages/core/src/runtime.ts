@@ -37,14 +37,16 @@ export {
 	type BridgeMethodGuards,
 } from './bridge/types.ts';
 export { removeRow, rowKey } from './build/rows.ts';
-export type { Build, DataSource, EventBinding, EventStep, Value } from './build/types.ts';
+export type { Build, DataSource, DataSourceSubscription, EventBinding, EventStep, PushCheckStep, SubscriptionPatchOp, Value } from './build/types.ts';
 export type {
 	Capability,
 	CapabilityGuards,
 	CapabilityRateLimit,
+	CapabilitySubscription,
 	EnvironmentCeilings,
 	EnvironmentIsolation,
 	EnvironmentKind,
+	SubscriptionMode,
 	SurfaceEnvironment,
 } from './surface/types.ts';
 export {
@@ -91,3 +93,56 @@ export {
 } from './environment/voicebox.ts';
 export { describeCheck, type CheckDescribers } from './verifier/describe.ts';
 export { describeWhen, intervalSeconds, triggerLimit, type TriggerRun } from './build/triggers.ts';
+export { canonicalJson } from './surface/hash.ts';
+// Workstream 1: pure runtime health, bundle provenance, concurrency, undo helpers
+export {
+	formatHealthReport,
+	scrubHealthLocation,
+	type CustomizationHealth,
+	type HealthCheckAuditSummary,
+	type HealthDriftEvent,
+	type HealthReason,
+	type HealthReport,
+	type HealthTriggerFailure,
+} from './health.ts';
+export {
+	hasUpstreamChanged,
+	validateBundleProvenance,
+	type BundleForkSource,
+	type BundleProvenance,
+	type CreateBundleOptions,
+	type CustomizationBundle,
+} from './bundle.ts';
+export {
+	checkOptimisticConcurrency,
+	type OptimisticConcurrencyCurrent,
+	type OptimisticConcurrencyExpected,
+	type OptimisticConcurrencyResult,
+} from './lifecycle/concurrency.ts';
+export {
+	evaluateUndoPrecondition,
+	undoOf,
+	type ResolvedUndoPrecondition,
+	type Undo,
+	type UndoCall,
+	type UndoPrecondition,
+	type UndoPreconditionResult,
+	type UndoValue,
+} from './undo-runtime.ts';
+// Workstream 2: pure runtime subscription helpers
+export {
+	applySubscriptionPatch,
+	dataSourceSubscriptionMode,
+	isLiveDataSource,
+	MAX_SUBSCRIPTION_PATCH_OPS,
+	SUBSCRIPTION_MODES,
+	type LiveGateway,
+	type SubscriptionEvent,
+	type SubscriptionInvalidateEvent,
+	type SubscriptionPatchEvent,
+	type SubscriptionRevocation,
+	type SubscriptionRevocationReason,
+	type SubscriptionSnapshotEvent,
+	type SubscriptionUpdate,
+	type Unsubscribe,
+} from './build/subscriptions.ts';

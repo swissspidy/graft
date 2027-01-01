@@ -2,10 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import type { Capability, Surface } from '@swissspidy/graft-core';
 import { tasklet } from '../src/apps/tasklet.ts';
-import { activityFrom, appendActivity, changedNothing, describeActivity, undoRefusal, worthRecording } from '../src/host/activity.ts';
+import { activityFrom, activityFromAsync, appendActivity, changedNothing, describeActivity, undoRefusal, worthRecording } from '../src/host/activity.ts';
 import { CallError } from '../src/host/http.ts';
 import { appSurface } from '../src/host/surface.ts';
-import { undoCall, undoProblems, validateUndoCall } from '../src/host/undo.ts';
+import { evaluateUndoPrecondition, resolveUndoCall, undoCall, undoProblems, validateUndoCall } from '../src/host/undo.ts';
 
 const surface = JSON.parse(await readFile(new URL('../surfaces/tasklet.json', import.meta.url), 'utf8')) as Surface;
 
@@ -197,5 +197,113 @@ describe('the activity log', () => {
 				surface,
 			),
 		).toBe('This version of the app has no way to undo it.');
+	});
+
+	it('resolves and evaluates conflict-aware undo preconditions (equals and hash modes)', async () => {
+		const readTask: Capability = {
+			kind: 'read',
+			input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+			output: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' }, secretNote: { type: 'string' } } },
+			scopes: ['tasks:read'],
+		};
+		const reopenTask: Capability = {
+			kind: 'write',
+			input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+			output: { type: 'object' },
+			scopes: ['tasks.status:write'],
+		};
+		const completeEquals: Capability = {
+			kind: 'write',
+			input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+			output: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' } } },
+			scopes: ['tasks.status:write'],
+			binding: {
+				undo: {
+					capability: 'tasks.reopen',
+					input: { id: { input: 'id' } },
+					precondition: {
+						capability: 'tasks.get',
+						input: { id: { input: 'id' } },
+						pointer: '/status',
+						expect: { output: '/status' },
+						mode: 'equals',
+					},
+				},
+			},
+		};
+		const completeHash: Capability = {
+			...completeEquals,
+			binding: {
+				undo: {
+					capability: 'tasks.reopen',
+					input: { id: { input: 'id' } },
+					precondition: {
+						capability: 'tasks.get',
+						input: { id: { input: 'id' } },
+						pointer: '/secretNote',
+						expect: { output: '/secretNote' },
+						mode: 'hash',
+					},
+				},
+			},
+		};
+		const caps: Record<string, Capability> = {
+			'tasks.get': readTask,
+			'tasks.reopen': reopenTask,
+			'tasks.completeEquals': completeEquals,
+			'tasks.completeHash': completeHash,
+		};
+		expect(undoProblems(caps)).toEqual([]);
+
+		// Sync equals precondition resolved via activityFrom().
+		const customSurface: Surface = { ...surface, capabilities: caps };
+		const eqEntry = activityFrom(
+			{ capability: 'tasks.completeEquals', kind: 'write', input: { id: 't9' }, outcome: 'ok', output: { id: 't9', status: 'done' } },
+			{ ...where, surface: customSurface },
+		);
+		expect(eqEntry.undo).toEqual({
+			capability: 'tasks.reopen',
+			input: { id: 't9' },
+			precondition: {
+				capability: 'tasks.get',
+				input: { id: 't9' },
+				pointer: '/status',
+				mode: 'equals',
+				expected: 'done',
+			},
+		});
+		expect((await evaluateUndoPrecondition(eqEntry.undo!.precondition!, { id: 't9', status: 'done' })).ok).toBe(true);
+		expect(await evaluateUndoPrecondition(eqEntry.undo!.precondition!, { id: 't9', status: 'archived' })).toMatchObject({
+			ok: false,
+			code: 'undo-conflict',
+		});
+
+		// Async hash precondition resolved via activityFromAsync(): stores only sha256 digest, never raw PII.
+		const hashEntry = await activityFromAsync(
+			{
+				capability: 'tasks.completeHash',
+				kind: 'write',
+				input: { id: 't9' },
+				outcome: 'ok',
+				output: { id: 't9', secretNote: 'top-secret-pii-value' },
+			},
+			{ ...where, surface: customSurface },
+		);
+		expect(hashEntry.undo?.precondition?.mode).toBe('hash');
+		expect(String(hashEntry.undo?.precondition?.expected)).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(JSON.stringify(hashEntry.undo)).not.toContain('top-secret-pii-value');
+
+		expect((await evaluateUndoPrecondition(hashEntry.undo!.precondition!, { id: 't9', secretNote: 'top-secret-pii-value' })).ok).toBe(true);
+		expect(await evaluateUndoPrecondition(hashEntry.undo!.precondition!, { id: 't9', secretNote: 'changed-concurrently' })).toMatchObject({
+			ok: false,
+			code: 'undo-conflict',
+		});
+
+		// Direct resolveUndoCall matches hashEntry.undo.
+		expect(await resolveUndoCall(completeHash, { id: 't9' }, { id: 't9', secretNote: 'top-secret-pii-value' }, caps)).toEqual(hashEntry.undo);
+
+		// changedNothing treats undo-conflict and undo-precondition-failed as no-mutation.
+		expect(changedNothing(new CallError('undo-conflict', 'modified'))).toBe(true);
+		expect(changedNothing(new CallError('undo-precondition-failed', 'failed'))).toBe(true);
 	});
 });

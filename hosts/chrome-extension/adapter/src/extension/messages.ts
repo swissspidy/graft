@@ -1,4 +1,4 @@
-import type { Build, Check, Surface, TriggerRun, UpgradeOutcome, UpgradeStep } from '@swissspidy/graft-core';
+import type { Build, Check, HealthReport, Surface, TriggerRun, UpgradeOutcome, UpgradeStep } from '@swissspidy/graft-core';
 import type { ViewNode } from '../host/a2ui.ts';
 import type { Activity } from '../host/activity.ts';
 import type { StagedUpdateReason } from '../host/gateway.ts';
@@ -181,6 +181,7 @@ export type OptionsMessage =
 	| { type: 'approve'; id: string; specHash?: string; buildHash?: string; persistLoopback?: boolean; incognito?: boolean }
 	| { type: 'revoke'; id: string; incognito?: boolean }
 	| { type: 'activity' }
+	| { type: 'health' }
 	| { type: 'undo'; entry: string; incognito?: boolean }
 	| { type: 'trigger'; id: string; trigger: string; op: 'pause' | 'resume' | 'run' | 'dry-run' }
 	| { type: 'pause-all'; paused: boolean }
@@ -424,8 +425,14 @@ export interface RunRecord {
 
 /** The activity page of the options page: newest first. */
 export interface ActivityReply {
-	/** Without the raw inputs, which stay in the service worker for Undo. */
-	activity: Array<Omit<Activity, 'input' | 'undo'> & { undo?: { capability: string; done?: string; error?: string }; canUndo: boolean; text: string }>;
+	/** Without the raw inputs or precondition payloads, which stay in the service worker for Undo. */
+	activity: Array<
+		Omit<Activity, 'input' | 'undo'> & {
+			undo?: { capability: string; done?: string; error?: string; hasPrecondition?: boolean };
+			canUndo: boolean;
+			text: string;
+		}
+	>;
 	runs: RunRecord[];
 	paused: boolean;
 	safeMode: boolean;
@@ -458,6 +465,7 @@ export interface OptionsReplies {
 	approve: null;
 	revoke: null;
 	activity: ActivityReply;
+	health: HealthReport;
 	undo: null;
 	trigger: RunRecord | null;
 	'pause-all': null;

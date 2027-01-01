@@ -120,9 +120,10 @@ export interface UiCompiler {
 	/**
 	 * A build in the format as the model's output for its implementation phase
 	 * (the inverse of `assemble`), for scripted models in tests. `dataInput`
-	 * replaces data source inputs by name.
+	 * replaces data source inputs by name; `context` supplies the surface/spec
+	 * when schema-dependent fields (such as `live`) depend on usable capabilities.
 	 */
-	answer?(build: Build, dataInput?: Record<string, unknown>): unknown;
+	answer?(build: Build, dataInput?: Record<string, unknown>, context?: { surface?: Surface; spec?: Spec }): unknown;
 }
 
 /** Alias for `UiCompiler`. */

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyMigrations, compileSpec, extractRefs, hashSurface, modelAnswers, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
+import { applyMigrations, compileSchema, compileSpec, extractRefs, hashSurface, modelAnswers, validateBuild, verifyBuild, type Build, type CompileOptions } from '@swissspidy/graft-core';
 import { createCan, fakeSandbox, fixtures, format, pageBuild, spec, surface } from '../../core/test/fixtures/acme.ts';
-import { answerA2UI, assembleA2UI, createGraftCatalog, localState, outdatedA2UI, validateA2UI, walkA2UI, type A2UIBuild } from '../src/index.ts';
+import { a2uiOutputSchema, answerA2UI, assembleA2UI, createGraftCatalog, localState, outdatedA2UI, validateA2UI, walkA2UI, type A2UIBuild } from '../src/index.ts';
 
 /** The acme page build (an A2UI surface), changed by `change`. */
 async function a2uiBuild(change?: (build: A2UIBuild) => void): Promise<Build> {
@@ -306,6 +306,135 @@ describe('model answers for an A2UI build', () => {
 			b.ui.computed = { count: { '@call': 'count', args: { items: { '@path': '/open/items' } } } };
 		})) as unknown as A2UIBuild;
 		expect(assembleA2UI(answerA2UI(build), 'graft:acme')).toEqual({ value: { ui: build.ui, data: build.data, events: build.events }, problems: [] });
+	});
+
+	it('conditionally includes live in a2uiOutputSchema and round-trips live data sources cleanly', async () => {
+		const nonSubSchema = a2uiOutputSchema(spec, surface, ['Column', 'Table', 'Text']) as {
+			properties: { data: { items: { required: string[]; properties: Record<string, unknown> } } };
+		};
+		expect(nonSubSchema.properties.data.items.required).toEqual(['name', 'call', 'input_json']);
+		expect(Object.hasOwn(nonSubSchema.properties.data.items.properties, 'live')).toBe(false);
+
+		const liveSurface = structuredClone(surface);
+		liveSurface.capabilities['items.list']!.subscription = { modes: ['snapshot', 'patch', 'invalidate'] };
+		const subSchema = a2uiOutputSchema(spec, liveSurface, ['Column', 'Table', 'Text']) as {
+			properties: { data: { items: { required: string[]; properties: Record<string, unknown> } } };
+		};
+		expect(subSchema.properties.data.items.required).toEqual(['name', 'call', 'input_json', 'live']);
+		expect(Object.hasOwn(subSchema.properties.data.items.properties, 'live')).toBe(true);
+
+		const liveTrueBuild = (await a2uiBuild((b) => {
+			b.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+		})) as unknown as A2UIBuild;
+		const ansTrue = answerA2UI(liveTrueBuild);
+		expect(ansTrue.data[0]).toEqual({ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: true });
+		expect(assembleA2UI(ansTrue, 'graft:acme')).toEqual({
+			value: { ui: liveTrueBuild.ui, data: liveTrueBuild.data, events: liveTrueBuild.events },
+			problems: [],
+		});
+
+		const liveModeBuild = (await a2uiBuild((b) => {
+			b.data.open = { call: 'items.list', input: { status: 'open' }, live: { mode: 'patch' } };
+		})) as unknown as A2UIBuild;
+		const ansMode = answerA2UI(liveModeBuild);
+		expect(ansMode.data[0]).toEqual({ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: { mode: 'patch' } });
+		expect(assembleA2UI(ansMode, 'graft:acme')).toEqual({
+			value: { ui: liveModeBuild.ui, data: liveModeBuild.data, events: liveModeBuild.events },
+			problems: [],
+		});
+
+		// live: false, live: null, and omitted live all assemble without a live property.
+		for (const liveVal of [false, null, undefined]) {
+			const answer = answerA2UI(liveTrueBuild);
+			answer.data = [{ name: 'open', call: 'items.list', input_json: '{"status":"open"}', ...(liveVal !== undefined ? { live: liveVal as never } : {}) }];
+			const assembled = assembleA2UI(answer, 'graft:acme');
+			expect(assembled.problems).toEqual([]);
+			expect(Object.hasOwn(assembled.value!.data.open!, 'live')).toBe(false);
+		}
+
+		// Invalid live values report clear assembly problems.
+		const badAnswer = answerA2UI(liveTrueBuild);
+		badAnswer.data = [{ name: 'open', call: 'items.list', input_json: 'null', live: { mode: 'bogus' } as never }];
+		expect(assembleA2UI(badAnswer, 'graft:acme').problems[0]).toContain('Live mode of data source "open"');
+
+		// Prototype-inherited mode and non-enumerable unsafe own keys on item.live are rejected.
+		const protoAnswer = answerA2UI(liveTrueBuild);
+		protoAnswer.data = [{ name: 'open', call: 'items.list', input_json: 'null', live: Object.create({ mode: 'snapshot' }) as never }];
+		const protoRes = assembleA2UI(protoAnswer, 'graft:acme');
+		expect(protoRes.value).toBeUndefined();
+		expect(protoRes.problems[0]).toContain('plain object');
+
+		const nonEnumLive: Record<string, unknown> = {};
+		Object.defineProperty(nonEnumLive, 'constructor', { value: 'evil', enumerable: false });
+		const nonEnumAnswer = answerA2UI(liveTrueBuild);
+		nonEnumAnswer.data = [{ name: 'open', call: 'items.list', input_json: 'null', live: nonEnumLive as never }];
+		const nonEnumRes = assembleA2UI(nonEnumAnswer, 'graft:acme');
+		expect(nonEnumRes.value).toBeUndefined();
+		expect(nonEnumRes.problems[0]).toContain('unexpected field "constructor"');
+
+		// answerA2UI validates against compiled a2uiOutputSchema across mixed, live:{}, and non-live builds.
+		const validateSubSchema = compileSchema(subSchema);
+		const validateNonSubSchema = compileSchema(nonSubSchema);
+
+		// (a) Mixed live + non-live build (1-arg answerA2UI) emits live: null for non-live source and round-trips.
+		const mixedBuild = (await a2uiBuild((b) => {
+			b.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+			b.data.all = { call: 'items.list', input: {} };
+		})) as unknown as A2UIBuild;
+		const ansMixed = answerA2UI(mixedBuild);
+		expect(validateSubSchema(ansMixed)).toBe(true);
+		expect(ansMixed.data).toEqual([
+			{ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: true },
+			{ name: 'all', call: 'items.list', input_json: '{}', live: null },
+		]);
+		expect(assembleA2UI(ansMixed, 'graft:acme')).toEqual({
+			value: { ui: mixedBuild.ui, data: mixedBuild.data, events: mixedBuild.events },
+			problems: [],
+		});
+
+		// (b) live: {} normalizes to live: true so it satisfies a2uiOutputSchema's object branch and stays live on round-trip.
+		const emptyObjLiveBuild = (await a2uiBuild((b) => {
+			b.data.open = { call: 'items.list', input: { status: 'open' }, live: {} };
+		})) as unknown as A2UIBuild;
+		const ansEmptyObj = answerA2UI(emptyObjLiveBuild);
+		expect(validateSubSchema(ansEmptyObj)).toBe(true);
+		expect(ansEmptyObj.data[0]).toEqual({ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: true });
+		expect(assembleA2UI(ansEmptyObj, 'graft:acme')).toEqual({
+			value: {
+				ui: emptyObjLiveBuild.ui,
+				data: { open: { call: 'items.list', input: { status: 'open' }, live: true } },
+				events: emptyObjLiveBuild.events,
+			},
+			problems: [],
+		});
+
+		// (c) Non-live build on subscribable surface emits live: null when surface/spec context is supplied and round-trips cleanly.
+		const nonLiveBuild = (await a2uiBuild()) as unknown as A2UIBuild;
+		const ansNonLiveOnSub = answerA2UI(nonLiveBuild, undefined, { surface: liveSurface, spec });
+		expect(validateSubSchema(ansNonLiveOnSub)).toBe(true);
+		expect(ansNonLiveOnSub.data[0]).toEqual({ name: 'open', call: 'items.list', input_json: '{"status":"open"}', live: null });
+		expect(assembleA2UI(ansNonLiveOnSub, 'graft:acme')).toEqual({
+			value: { ui: nonLiveBuild.ui, data: nonLiveBuild.data, events: nonLiveBuild.events },
+			problems: [],
+		});
+
+		// (d) Non-live build on non-subscribable surface omits live completely.
+		const ansNonLiveDefault = answerA2UI(nonLiveBuild);
+		const ansNonLiveExplicit = answerA2UI(nonLiveBuild, undefined, { surface, spec });
+		expect(validateNonSubSchema(ansNonLiveDefault)).toBe(true);
+		expect(validateNonSubSchema(ansNonLiveExplicit)).toBe(true);
+		expect(Object.hasOwn(ansNonLiveDefault.data[0]!, 'live')).toBe(false);
+		expect(Object.hasOwn(ansNonLiveExplicit.data[0]!, 'live')).toBe(false);
+
+		// (e) dataInput map containing Surface-like keys is preserved as dataInput (never misidentified as Surface).
+		const ansWithSurfaceLikeInput = answerA2UI(nonLiveBuild, {
+			graft: 1,
+			host: 'acme',
+			capabilities: {},
+			slots: {},
+			open: { status: 'closed' },
+		});
+		expect(ansWithSurfaceLikeInput.data[0]?.input_json).toBe('{"status":"closed"}');
 	});
 });
 

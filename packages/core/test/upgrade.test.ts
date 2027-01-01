@@ -105,6 +105,49 @@ describe('staticCheck', () => {
 		});
 		expect(staticCheck(build, surface, input).start).toBe('regenerate');
 	});
+
+	it('keeps adding subscription compatible for non-live builds, and escalates broken subscriptions for live builds', async () => {
+		const nonLiveBuild = await pageBuild();
+		const addedSub = surfaceB((s) => {
+			s.capabilities['items.list']!.subscription = { modes: ['snapshot', 'patch'] };
+		});
+		expect(staticCheck(nonLiveBuild, surface, addedSub)).toEqual({
+			changes: [{ kind: 'capability', symbol: 'items.list', change: 'changed', refsOnly: true }],
+			start: 'reverify',
+		});
+
+		const fromLive = surfaceB((s) => {
+			s.hostVersion = '1.0';
+			s.capabilities['items.list']!.subscription = { modes: ['snapshot', 'patch'] };
+		});
+		const liveBuild = await pageBuild();
+		liveBuild.data.open = { ...liveBuild.data.open!, live: { mode: 'patch' } };
+		liveBuild.refs = extractRefs(liveBuild, fromLive, format);
+
+		// Dropping subscription completely forces regeneration.
+		const droppedSub = surfaceB((s) => {
+			delete s.capabilities['items.list']!.subscription;
+		});
+		expect(staticCheck(liveBuild, fromLive, droppedSub).start).toBe('regenerate');
+
+		// Dropping the requested mode forces regeneration, while keeping the requested mode stays reverify.
+		const droppedPatch = surfaceB((s) => {
+			s.capabilities['items.list']!.subscription = { modes: ['snapshot'] };
+		});
+		expect(staticCheck(liveBuild, fromLive, droppedPatch).start).toBe('regenerate');
+
+		const liveSnapshotBuild = await pageBuild();
+		liveSnapshotBuild.data.open = { ...liveSnapshotBuild.data.open!, live: { mode: 'snapshot' } };
+		liveSnapshotBuild.refs = extractRefs(liveSnapshotBuild, fromLive, format);
+		expect(staticCheck(liveSnapshotBuild, fromLive, droppedPatch).start).toBe('reverify');
+
+		// Adding userActivation to a subscribed capability forces regeneration.
+		const addedActivation = surfaceB((s) => {
+			s.capabilities['items.list']!.subscription = { modes: ['snapshot', 'patch'] };
+			s.capabilities['items.list']!.guards = { userActivation: true };
+		});
+		expect(staticCheck(liveBuild, fromLive, addedActivation).start).toBe('regenerate');
+	});
 });
 
 describe('compatibleSchema', () => {
@@ -197,6 +240,39 @@ describe('applyMigrations', () => {
 		expect(migrated.data.open!.call).toBe('items.query');
 		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'items.close' }], format)).toBeUndefined();
 		expect(applyMigrations(build, [{ op: 'remove', kind: 'capability', symbol: 'unused' }], format)).toEqual(build);
+	});
+
+	it('preserves data source live settings on capability rename and omits live when absent', async () => {
+		const nonLive = await pageBuild();
+		const migratedNonLive = applyMigrations(
+			nonLive,
+			[{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' }],
+			format,
+		)!;
+		expect(Object.hasOwn(migratedNonLive.data.open!, 'live')).toBe(false);
+
+		const liveBool = await pageBuild();
+		liveBool.data.open = { ...liveBool.data.open!, live: true };
+		liveBool.refs = extractRefs(liveBool, surface, format);
+		const migratedBool = applyMigrations(
+			liveBool,
+			[{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' }],
+			format,
+		)!;
+		expect(migratedBool.data.open).toEqual({ call: 'items.query', input: { status: 'open' }, live: true });
+
+		const liveMode = await pageBuild();
+		liveMode.data.open = { ...liveMode.data.open!, live: { mode: 'patch' } };
+		liveMode.refs = extractRefs(liveMode, surface, format);
+		const migratedMode = applyMigrations(
+			liveMode,
+			[{ op: 'rename', kind: 'capability', from: 'items.list', to: 'items.query' }],
+			format,
+		)!;
+		expect(migratedMode.data.open).toEqual({ call: 'items.query', input: { status: 'open' }, live: { mode: 'patch' } });
+		// Cloned live object is detached from source build.
+		(migratedMode.data.open!.live as { mode?: string }).mode = 'snapshot';
+		expect(liveMode.data.open!.live).toEqual({ mode: 'patch' });
 	});
 });
 

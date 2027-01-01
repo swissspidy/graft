@@ -544,4 +544,330 @@ describe('site-declared app surface boundary validation (Contract 3)', () => {
 		expect(guideUnrestricted.fixtures).not.toContain('"role": "viewer"');
 		expect(guideUnrestricted.fixtures).toContain('{"users": [{"as": "<alias>"}],');
 	});
+
+	it('validates optional binding.undo.precondition shapes and rejects adversarial declarations (F11)', async () => {
+		const desc = makeValidDescription();
+		desc.capabilities['issues.get'] = {
+			kind: 'read',
+			input: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+			output: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string' } }, required: ['id', 'status'] },
+			scopes: ['issues:read'],
+			binding: { method: 'GET', path: '/api/issues/{id}' },
+		};
+		const base = appSurface(desc);
+
+		// Valid equals precondition with output expect.
+		const validEquals = structuredClone(base);
+		(validEquals.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { output: '/status' },
+				mode: 'equals',
+			},
+		};
+		expect((await validateSiteSurface(JSON.stringify(validEquals), ORIGIN)).hash).toMatch(/^sha256:/);
+
+		// Valid hash precondition with literal value expect and RFC 6901 root "" and "/" pointers.
+		for (const pointer of ['', '/', '/a~1b', '/a~0b']) {
+			const validHash = structuredClone(base);
+			(validHash.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+				capability: 'issues.reopen',
+				input: { id: { input: 'id' } },
+				precondition: {
+					capability: 'issues.get',
+					input: { id: { input: 'id' } },
+					pointer,
+					expect: { value: { status: 'closed', rev: 2 } },
+					mode: 'hash',
+				},
+			};
+			expect((await validateSiteSurface(JSON.stringify(validHash), ORIGIN)).hash).toMatch(/^sha256:/);
+		}
+
+		// Valid precondition with expect: { input } and omitted mode.
+		const validInputExpect = structuredClone(base);
+		(validInputExpect.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/id',
+				expect: { input: 'id' },
+			},
+		};
+		expect((await validateSiteSurface(JSON.stringify(validInputExpect), ORIGIN)).hash).toMatch(/^sha256:/);
+
+		// Reject invalid/adversarial precondition declarations with `surface-invalid-undo`.
+		const invalidPreconditions: Array<Record<string, unknown>> = [
+			// Unknown key on precondition
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+				extra: true,
+			},
+			// Non-read capability target (write capability)
+			{
+				capability: 'issues.reopen',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+			},
+			// Missing capability target
+			{
+				capability: 'issues.missing',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+			},
+			// Read capability does not declare input field
+			{
+				capability: 'issues.get',
+				input: { unknownField: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+			},
+			// Control / bidi chars in capability or pointer or expect
+			{
+				capability: 'issues.get\u202e',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+			},
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status\n',
+				expect: { value: 'closed' },
+			},
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { input: 'id\u0007' },
+			},
+			// Invalid RFC 6901 pointer (missing leading slash, invalid tilde escape, unsafe segment)
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: 'status',
+				expect: { value: 'closed' },
+			},
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/bad~2escape',
+				expect: { value: 'closed' },
+			},
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/__proto__/polluted',
+				expect: { value: 'closed' },
+			},
+			// Invalid mode
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { value: 'closed' },
+				mode: 'regex',
+			},
+			// Ambiguous / empty expect
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: {},
+			},
+			{
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: { input: 'id', value: 'closed' },
+			},
+			// Too many fields (> MAX_BINDING_FIELDS = 30)
+			{
+				capability: 'issues.get',
+				input: Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`f${i}`, { input: 'id' }])),
+				pointer: '/status',
+				expect: { value: 'closed' },
+			},
+		];
+
+		for (const badPre of invalidPreconditions) {
+			const candidate = structuredClone(base);
+			(candidate.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+				capability: 'issues.reopen',
+				input: { id: { input: 'id' } },
+				precondition: badPre,
+			};
+			await expect(validateSiteSurface(JSON.stringify(candidate), ORIGIN), JSON.stringify(badPre)).rejects.toMatchObject({
+				code: 'surface-invalid-undo',
+			});
+		}
+
+		// Prototype-polluting key inside JSON string `expect.value` and `precondition`.
+		const protoValueJson = JSON.stringify(base).replace(
+			'"undo":{"capability":"issues.reopen","input":{"id":{"input":"id"}}}',
+			'"undo":{"capability":"issues.reopen","input":{"id":{"input":"id"}},"precondition":{"capability":"issues.get","input":{"id":{"input":"id"}},"pointer":"/status","expect":{"value":{"__proto__":{"admin":true}}}}}',
+		);
+		await expect(validateSiteSurface(protoValueJson, ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid-undo' });
+
+		// Non-finite numbers, nested undefined, and cycles in JS object `expect.value` are rejected before JSON.stringify coerces/strips them.
+		const cyclic: Record<string, unknown> = { status: 'closed' };
+		cyclic.self = cyclic;
+		for (const badValue of [
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			undefined,
+			{ a: undefined },
+			[1, undefined, 3],
+			cyclic,
+		]) {
+			const badSurface = structuredClone(base);
+			(badSurface.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+				capability: 'issues.reopen',
+				input: { id: { input: 'id' } },
+				precondition: {
+					capability: 'issues.get',
+					input: { id: { input: 'id' } },
+					pointer: '/status',
+					expect: { value: badValue },
+				},
+			};
+			await expect(validateSiteSurface(badSurface, ORIGIN)).rejects.toMatchObject({ code: 'surface-invalid-undo' });
+		}
+		// Throwing getters and hostile Proxy traps on JS object inputs must fail cleanly with SiteSurfaceError('surface-invalid'), never uncaught raw Errors.
+		const expectSiteSurfaceInvalid = async (candidate: unknown, label: string): Promise<void> => {
+			let caught: unknown;
+			try {
+				await validateSiteSurface(candidate, ORIGIN);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught, label).toBeInstanceOf(SiteSurfaceError);
+			expect((caught as SiteSurfaceError).code, label).toBe('surface-invalid');
+		};
+
+		// 1. Throwing getter inside expect.value
+		const nestedGetterSurface = structuredClone(base);
+		(nestedGetterSurface.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: {
+					value: {
+						get boom() {
+							throw new Error('getter-boom');
+						},
+					},
+				},
+			},
+		};
+		await expectSiteSurfaceInvalid(nestedGetterSurface, 'throwing getter inside expect.value');
+
+		// 2. toJSON()-masked throwing getter inside expect.value
+		const maskedGetterSurface = structuredClone(base);
+		(maskedGetterSurface.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: {
+					value: {
+						toJSON() {
+							return 'innocent';
+						},
+						get boom() {
+							throw new Error('getter-boom-masked');
+						},
+					},
+				},
+			},
+		};
+		await expectSiteSurfaceInvalid(maskedGetterSurface, 'toJSON-masked throwing getter inside expect.value');
+
+		// 3. Hostile Proxy throwing in ownKeys() inside expect.value
+		const proxySurface = structuredClone(base);
+		(proxySurface.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: {
+					value: new Proxy(
+						{},
+						{
+							ownKeys() {
+								throw new Error('proxy-ownKeys-boom');
+							},
+						},
+					),
+				},
+			},
+		};
+		await expectSiteSurfaceInvalid(proxySurface, 'hostile Proxy ownKeys in expect.value');
+
+		// 4. Direct throwing getter on expect.value
+		const directGetterSurface = structuredClone(base);
+		(directGetterSurface.capabilities['issues.close']!.binding as Record<string, unknown>).undo = {
+			capability: 'issues.reopen',
+			input: { id: { input: 'id' } },
+			precondition: {
+				capability: 'issues.get',
+				input: { id: { input: 'id' } },
+				pointer: '/status',
+				expect: {
+					get value() {
+						throw new Error('expect-value-getter-boom');
+					},
+				},
+			},
+		};
+		await expectSiteSurfaceInvalid(directGetterSurface, 'direct throwing getter on expect.value');
+
+		// 5. Throwing getter on raw.capabilities
+		const capsGetterSurface = structuredClone(base) as unknown as Record<string, unknown>;
+		Object.defineProperty(capsGetterSurface, 'capabilities', {
+			enumerable: true,
+			get() {
+				throw new Error('caps-getter-boom');
+			},
+		});
+		await expectSiteSurfaceInvalid(capsGetterSurface, 'throwing getter on raw.capabilities');
+
+		// 6a & 6b. hasNonFinite (NaN) + getter on binding.undo throwing on 2nd read (checkRawUndoExpectValues) or 3rd read (hasNonFinite loop)
+		for (const throwOnRead of [2, 3]) {
+			const nonFiniteTrapSurface = structuredClone(base) as unknown as Record<string, unknown>;
+			nonFiniteTrapSurface.extra = Number.NaN;
+			const closeBinding = (nonFiniteTrapSurface.capabilities as Record<string, { binding: Record<string, unknown> }>)['issues.close']!.binding;
+			let reads = 0;
+			Object.defineProperty(closeBinding, 'undo', {
+				enumerable: true,
+				get() {
+					reads++;
+					if (reads >= throwOnRead) {
+						throw new Error(`undo-getter-boom-read-${throwOnRead}`);
+					}
+					return { capability: 'issues.reopen', input: { id: { input: 'id' } } };
+				},
+			});
+			await expectSiteSurfaceInvalid(nonFiniteTrapSurface, `hasNonFinite + throwing getter on binding.undo read #${throwOnRead}`);
+		}
+	});
 });

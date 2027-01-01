@@ -7,13 +7,16 @@ import {
 	describeChange,
 	describeCheck,
 	enforceCeilings,
+	evaluateUndoPrecondition,
 	extractRefs,
 	GuardError,
 	hashSpec,
 	isBridgeBuild,
+	scrubHealthLocation,
 	staticCheck,
 	triggerCapabilities,
 	triggerScopes,
+	undoOf,
 	upgradeBuild,
 	validateBuild,
 	validateSpec,
@@ -24,9 +27,14 @@ import {
 	type Build,
 	type Capability,
 	type CustomizationBundle,
+	type CustomizationHealth,
 	type EnvironmentCeilings,
 	type EnvironmentKind,
 	type GuardSnapshot,
+	type HealthDriftEvent,
+	type HealthReason,
+	type HealthReport,
+	type HealthTriggerFailure,
 	type Migration,
 	type RequiredBoundaryLevel,
 	type Spec,
@@ -37,7 +45,7 @@ import {
 import { CHROME, browserModel } from '../browser/surface.ts';
 import { originScopedTabs, putStorageEntry, tabJson, tabsPerform, validateChromeInput, validateStorageKey } from '../browser/tabs.ts';
 import { browserA2UIFormat, chromeA2UIFormat, chromeBridgeFormat, extensionFormatForBuild } from '../host/a2ui.ts';
-import { activityFrom, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
+import { activityFrom, activityFromAsync, appendActivity, changedNothing, describeActivity, shownInput, undoRefusal, worthRecording, type Activity, type ActivitySource } from '../host/activity.ts';
 import { containsUndefinedOrCycle } from '../host/bridge-keys.ts';
 import { verifyInContractSandbox } from '../host/contract-sandbox.ts';
 import { describersFor } from '../host/describe.ts';
@@ -152,6 +160,7 @@ import {
 	type StoredSiteSurface,
 } from '../host/site-surfaces.ts';
 import { HOST, appModel } from '../host/surface.ts';
+import { validateUndoCall } from '../host/undo.ts';
 import { verifyInChrome } from '../node/chrome-sandbox.ts';
 import type {
 	ActivityReply,
@@ -1610,6 +1619,24 @@ async function recordActivity(entry: Activity): Promise<void> {
 	await update<Activity[]>('activity', [], (log) => appendActivity(log, entry));
 }
 
+function recordActivityPending(pendingEntry: Promise<Activity>, incognito: boolean): Promise<void> {
+	// Prevent transient unhandled-rejection warnings if `pendingEntry` fails before its queue turn;
+	// `await pendingEntry` inside `exclusive` still propagates the rejection to the caller's `.catch(...)`.
+	pendingEntry.catch(() => {});
+	if (incognito) {
+		return sessionQueue.exclusive(async (peek) => {
+			const entry = await pendingEntry;
+			const current = await peek<Activity[]>('incognitoActivity', []);
+			await sessionStorageBackend.set({ incognitoActivity: appendActivity(current, entry) });
+		});
+	}
+	return queue.exclusive(async (peek) => {
+		const entry = await pendingEntry;
+		const current = await peek<Activity[]>('activity', []);
+		await localStorageBackend.set({ activity: appendActivity(current, entry) });
+	});
+}
+
 /** The gateway's report of a call, into the activity log when it belongs there. */
 function recorder(installed: Installed, surface: Surface, source: ActivitySource, origin?: string, tabCtx?: TabContext) {
 	const incognito = Boolean(tabCtx?.incognito || installed.incognito);
@@ -1617,18 +1644,28 @@ function recorder(installed: Installed, surface: Surface, source: ActivitySource
 	const windowId = typeof tabCtx?.windowId === 'number' ? tabCtx.windowId : undefined;
 	return (record: CallRecord) => {
 		if (worthRecording(record)) {
-			recordActivity(
-				activityFrom(record, {
-					customization: installed.id,
-					title: installed.title,
-					source,
-					surface,
-					...(origin ? { origin } : {}),
-					...(incognito ? { incognito: true } : {}),
-					...(cookieStoreId ? { cookieStoreId } : {}),
-					...(windowId !== undefined ? { windowId } : {}),
-				}),
-			).catch((error: unknown) => {
+			const where = {
+				customization: installed.id,
+				title: installed.title,
+				source,
+				surface,
+				...(origin ? { origin } : {}),
+				...(incognito ? { incognito: true } : {}),
+				...(cookieStoreId ? { cookieStoreId } : {}),
+				...(windowId !== undefined ? { windowId } : {}),
+			};
+			const declared = Object.hasOwn(surface.capabilities, record.capability)
+				? surface.capabilities[record.capability]
+				: undefined;
+			const needsAsyncUndo =
+				record.outcome === 'ok' &&
+				record.kind === 'write' &&
+				record.undo === undefined &&
+				undoOf(declared)?.precondition?.mode === 'hash';
+			const save = needsAsyncUndo
+				? recordActivityPending(activityFromAsync(record, where), Boolean(where.incognito))
+				: recordActivity(activityFrom(record, where));
+			save.catch((error: unknown) => {
 				// The call is done and is not repeated; what is lost is its entry (and its Undo), which is said here.
 				console.error(`Graft: "${record.capability}" by ${installed.id} could not be added to the activity log:`, error);
 			});
@@ -5466,14 +5503,80 @@ async function undoOnce(id: string, requestedIncognito?: boolean): Promise<Activ
 				)
 			: httpPerform(entry!.origin!, (input, init) => fetch(input, init), hostBasePath, entryIncognito ? 'omit' : 'include');
 	const installed = { id: entry!.customization, title: entry!.title, ...(entryIncognito ? { incognito: true } : {}) } as Installed;
+	const originalCap = Object.hasOwn(surface!.capabilities, entry!.capability) ? surface!.capabilities[entry!.capability] : undefined;
+	const declaredUndo = undoOf(originalCap);
+	if (declaredUndo?.precondition || reverse.precondition !== undefined) {
+		const candidate = {
+			capability: reverse.capability,
+			input: reverse.input,
+			...(reverse.precondition !== undefined ? { precondition: reverse.precondition } : {}),
+		};
+		const validated = validateUndoCall(originalCap, candidate, surface!.capabilities);
+		if (!validated || !validated.precondition) {
+			throw new CallError(
+				'undo-precondition-failed',
+				declaredUndo?.precondition && !reverse.precondition
+					? 'Undo precondition is required by the surface declaration but missing from the activity entry.'
+					: 'Undo call or precondition does not match the surface declaration.',
+			);
+		}
+		const pre = validated.precondition;
+		const readCap = surface!.capabilities[pre.capability]!;
+		let currentOutput: unknown;
+		const timeoutMs = readCap.guards?.timeoutMs;
+		const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+		const controller = hasTimeout ? new AbortController() : undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			perform.validateInput?.(pre.capability, readCap, pre.input);
+			const callPromise = perform(pre.capability, readCap, pre.input, controller?.signal);
+			if (hasTimeout) {
+				const timeoutPromise = new Promise<never>((_, reject) => {
+					timer = setTimeout(() => {
+						controller?.abort(new Error(`Timed out after ${timeoutMs}ms.`));
+						reject(new Error(`Timed out after ${timeoutMs}ms.`));
+					}, timeoutMs);
+				});
+				currentOutput = await Promise.race([callPromise, timeoutPromise]);
+			} else {
+				currentOutput = await callPromise;
+			}
+		} catch (caught) {
+			const detail = caught instanceof Error ? caught.message : String(caught);
+			throw new CallError('undo-precondition-failed', `Could not verify undo precondition via "${pre.capability}": ${detail}`);
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+			}
+		}
+		const check = await evaluateUndoPrecondition(pre, currentOutput);
+		if (!check.ok) {
+			throw new CallError(check.code ?? 'undo-precondition-failed', check.message ?? 'Undo precondition failed.');
+		}
+	}
 	const updateLog = (fn: (current: Activity[]) => Activity[]) =>
 		isIncognitoEntry ? updateSession<Activity[]>('incognitoActivity', [], fn) : update<Activity[]>('activity', [], fn);
+	const scrubbedReverse = {
+		...reverse,
+		input: shownInput(reverse.input),
+		...(reverse.precondition
+			? {
+					precondition: {
+						...reverse.precondition,
+						input: shownInput(reverse.precondition.input),
+						...(reverse.precondition.mode === 'equals'
+							? { expected: shownInput({ expected: reverse.precondition.expected }).expected }
+							: {}),
+					},
+				}
+			: {}),
+	};
 	// Marked before the reverse runs: if saving its outcome fails afterwards, the entry is not offered again.
 	const started = new Date().toISOString();
 	// The mark is saved with the input shortened: if the worker stops before the outcome is saved, the entry cannot be
 	// undone again and needs no full address. The full input stays in memory for the call, and is saved back only
 	// after a refusal that changed nothing.
-	await updateLog((current) => current.map((e) => (e.id === id ? { ...e, undo: { ...reverse, input: shownInput(reverse.input), started } } : e)));
+	await updateLog((current) => current.map((e) => (e.id === id ? { ...e, undo: { ...scrubbedReverse, started } } : e)));
 	let error: string | undefined;
 	let changed = true;
 	try {
@@ -5490,7 +5593,7 @@ async function undoOnce(id: string, requestedIncognito?: boolean): Promise<Activ
 		changed = !changedNothing(caught);
 	}
 	// The full reverse input is kept only while the entry can still be undone: after a refusal that changed nothing.
-	const kept = error && !changed ? reverse : { ...reverse, input: shownInput(reverse.input) };
+	const kept = error && !changed ? reverse : scrubbedReverse;
 	const done: Activity = { ...entry!, undo: { ...kept, ...(error ? { error, ...(changed ? { started } : {}) } : { done: new Date().toISOString() }) } };
 	await updateLog((current) => current.map((e) => (e.id === id ? done : e)));
 	if (error) {
@@ -5589,7 +5692,7 @@ async function optionalPermissionsForScopes(
 	return { optionalPermissions, missingOptionalPermissions };
 }
 
-async function listed(now: number = Date.now()): Promise<Listed[]> {
+async function listed(now: number = Date.now(), includeIncognito = true): Promise<Listed[]> {
 	const [
 		localMap,
 		incognitoMap,
@@ -5606,23 +5709,25 @@ async function listed(now: number = Date.now()): Promise<Listed[]> {
 		localSessionGrants,
 	] = await Promise.all([
 		localStored(),
-		incognitoStored(),
+		includeIncognito ? incognitoStored() : Promise.resolve<Record<string, Installed>>({}),
 		localSiteSurfaces(),
-		incognitoSiteSurfaces(),
+		includeIncognito ? incognitoSiteSurfaces() : Promise.resolve<Record<string, StoredSiteSurface>>({}),
 		triggerStates(),
 		readManagedPolicy(),
 		read('safeMode', false),
 		activePreviews(now, false),
-		activePreviews(now, true),
+		includeIncognito ? activePreviews(now, true) : Promise.resolve(new Map<string, Preview>()),
 		read<Record<string, CachedBuild>>('buildCache', {}),
 		localSurfaceHistory(),
-		incognitoSurfaceHistory(),
+		includeIncognito ? incognitoSurfaceHistory() : Promise.resolve<Record<string, Surface>>({}),
 		readSession<Record<string, SessionGrantEntry>>('sessionGrants', {}),
 	]);
 	const safe = localSafe || policy.safeMode;
 	const entries: Array<{ installed: Installed; previewing: Map<string, Preview> }> = [
-		...Object.values(localMap).map((installed) => ({ installed, previewing: localPreviewing })),
-		...Object.values(incognitoMap).map((installed) => ({ installed, previewing: incognitoPreviewing })),
+		...Object.values(localMap)
+			.filter((installed) => includeIncognito || !installed.incognito)
+			.map((installed) => ({ installed, previewing: localPreviewing })),
+		...(includeIncognito ? Object.values(incognitoMap).map((installed) => ({ installed, previewing: incognitoPreviewing })) : []),
 	];
 	const result: Listed[] = [];
 	for (const { installed, previewing } of entries) {
@@ -5869,7 +5974,16 @@ async function activity(): Promise<ActivityReply> {
 			const surface = await findSurfaceByHash(full.surface, full.origin, full.incognito);
 			return {
 				...entry,
-				...(undo ? { undo: { capability: undo.capability, ...(undo.done ? { done: undo.done } : {}), ...(undo.error ? { error: undo.error } : {}) } } : {}),
+				...(undo
+					? {
+							undo: {
+								capability: undo.capability,
+								...(undo.done ? { done: undo.done } : {}),
+								...(undo.error ? { error: undo.error } : {}),
+								...(undo.precondition ? { hasPrecondition: true } : {}),
+							},
+						}
+					: {}),
 				text: describeActivity(full),
 				canUndo: undoRefusal(full, surface) === undefined,
 			};
@@ -5882,6 +5996,240 @@ async function activity(): Promise<ActivityReply> {
 		paused,
 		safeMode: localSafe || policy.safeMode,
 		policy,
+	};
+}
+
+function incrementRefusalCount(target: Record<string, number>, rawCode: unknown): void {
+	const code = typeof rawCode === 'string' && isSafeRecordKey(rawCode) ? rawCode : 'unknown';
+	target[code] = (Object.hasOwn(target, code) ? target[code]! : 0) + 1;
+}
+
+function classifyNotServedCode(item: Listed, safe: boolean, missingHostPermission = Boolean(item.needsHostPermission)): string {
+	const blocked = item.blocked ?? '';
+	if (!item.approved && blocked === 'It is waiting for approval.') {
+		return 'not_granted';
+	}
+	if (blocked === SAFE_MODE_REASON || blocked === POLICY_SAFE_MODE_REASON || (safe && item.approved && !blocked)) {
+		return 'safe_mode';
+	}
+	if (blocked === POLICY_SITE_OFFERS_REASON) {
+		return 'policy_disabled';
+	}
+	if (blocked.includes('surface for this site is disabled')) {
+		return 'surface_disabled';
+	}
+	if (blocked.includes('does not know this version of the app')) {
+		return 'no_surface';
+	}
+	if (blocked.includes('permissions that were not approved')) {
+		return 'not_granted';
+	}
+	if (blocked.includes('outdated') || item.upgrade?.reason === 'outdated-format') {
+		return 'outdated_ui';
+	}
+	if (!item.approved) {
+		return 'not_granted';
+	}
+	if (!blocked && missingHostPermission) {
+		return 'host_permission_missing';
+	}
+	return 'unverified';
+}
+
+const NESTED_URL_SCHEME_RE = /^(blob|view-source|filesystem|jar):/i;
+const MULTI_SLASH_AUTHORITY_CREDS_RE = /^((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?[/\\]{2,})(?:[^/?#\\][^/?#]*)?@/;
+const OPAQUE_SCHEME_CREDS_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:)[^/?#\\]*@/;
+const MAX_NESTED_URL_DEPTH = 5;
+
+function normalizeDriftUrl(rawUrl: string): string {
+	let start = 0;
+	let end = rawUrl.length;
+	while (start < end && rawUrl.charCodeAt(start) <= 0x20) {
+		start++;
+	}
+	while (end > start && rawUrl.charCodeAt(end - 1) <= 0x20) {
+		end--;
+	}
+	return rawUrl.slice(start, end).replace(/[\t\r\n]/g, '');
+}
+
+function scrubDriftLocation(rawUrl: string, depth = 0): string {
+	const normalized = normalizeDriftUrl(rawUrl);
+	if (normalized.length === 0) {
+		return '';
+	}
+	const nested = NESTED_URL_SCHEME_RE.exec(normalized);
+	if (nested) {
+		if (depth >= MAX_NESTED_URL_DEPTH) {
+			return '';
+		}
+		const prefix = `${nested[1]!.toLowerCase()}:`;
+		const inner = scrubDriftLocation(normalized.slice(nested[0].length), depth + 1);
+		return inner ? `${prefix}${inner}` : '';
+	}
+	const scrubbed = scrubHealthLocation(normalized);
+	const withoutQueryOrFrag = scrubbed.split('#', 1)[0]!.split('?', 1)[0]!;
+	return withoutQueryOrFrag
+		.replace(MULTI_SLASH_AUTHORITY_CREDS_RE, '$1')
+		.replace(OPAQUE_SCHEME_CREDS_RE, '$1');
+}
+
+function toHealthDriftEvent(event: DriftEvent): HealthDriftEvent {
+	const location = typeof event.url === 'string' ? scrubDriftLocation(event.url) : '';
+	return {
+		at: event.at,
+		kind: event.kind,
+		symbol: event.symbol,
+		...(location ? { location } : {}),
+		details: Array.isArray(event.details) ? event.details.map(String) : [],
+	};
+}
+
+/**
+ * Builds a PII-scrubbed, incognito-isolated `HealthReport` from `storage.local` only.
+ * Private-window customizations, activity, and drift (`storage.session`) are strictly excluded.
+ */
+async function healthReport(): Promise<HealthReport> {
+	const [listedItems, localCustomizations, localActivity, localDrift, runs, paused, localSafe, policy, chrome] = await Promise.all([
+		listed(Date.now(), false),
+		localStored(),
+		read<Activity[]>('activity', []),
+		read<DriftEvent[]>('drift', []),
+		read<RunRecord[]>('runs', []),
+		read('triggersPaused', false),
+		read('safeMode', false),
+		readManagedPolicy(),
+		browserSurface(),
+	]);
+
+	const safe = localSafe || policy.safeMode;
+	const manifest = typeof browser.runtime?.getManifest === 'function' ? browser.runtime.getManifest() : undefined;
+	const hostVersion = typeof manifest?.version === 'string' && manifest.version.length > 0 ? manifest.version : undefined;
+
+	const nonIncognitoActivity = localActivity.filter((entry) => !entry.incognito);
+	const aggregateRefusals: Record<string, number> = {};
+	const perCustomizationRefusals = new Map<string, Record<string, number>>();
+	for (const entry of nonIncognitoActivity) {
+		if (entry.outcome !== 'refused') {
+			continue;
+		}
+		incrementRefusalCount(aggregateRefusals, entry.code);
+		let bag = perCustomizationRefusals.get(entry.customization);
+		if (!bag) {
+			bag = {};
+			perCustomizationRefusals.set(entry.customization, bag);
+		}
+		incrementRefusalCount(bag, entry.code);
+	}
+
+	const driftEvents = localDrift
+		.filter((entry) => !(entry as { incognito?: boolean }).incognito)
+		.map(toHealthDriftEvent);
+
+	const customizations: CustomizationHealth[] = await Promise.all(
+		listedItems
+			.filter((item) => !item.incognito)
+			.map(async (item) => {
+				const installed = Object.hasOwn(localCustomizations, item.id) ? localCustomizations[item.id] : undefined;
+				const missingHostPermission = Boolean(
+					item.needsHostPermission || (item.namespace === 'app' && item.origin && !(await hasOriginPermission(item.origin))),
+				);
+				const serving = item.approved && !item.blocked && !missingHostPermission && !safe;
+				const status = !item.approved ? 'needs_approval' : serving ? 'active' : 'suspended';
+				const notServedReason: HealthReason | null = serving
+					? null
+					: {
+							code: classifyNotServedCode(item, safe, missingHostPermission),
+							message:
+								item.blocked ??
+								(safe
+									? SAFE_MODE_REASON
+									: item.approved && missingHostPermission
+										? 'Host permission for this site has not been granted.'
+										: 'It is waiting for approval.'),
+						};
+				const refusalsByCode = perCustomizationRefusals.get(item.id) ?? {};
+
+				const itemCapabilities = new Set([
+					...(installed?.build.refs?.capabilities ?? []),
+					...(installed?.build.refs?.triggers?.capabilities ?? []),
+				]);
+				const itemDrift = driftEvents.filter((event) => {
+					if (item.origin && event.location && event.location !== item.origin && !event.location.startsWith(`${item.origin}/`)) {
+						return false;
+					}
+					if (event.kind === 'slot') {
+						return item.slotId !== undefined && event.symbol === item.slotId;
+					}
+					return itemCapabilities.has(event.symbol);
+				});
+
+				const pausedTriggers = new Set(item.triggers.filter((t) => Boolean(t.paused)).map((t) => t.id));
+				const triggerFailures: HealthTriggerFailure[] = [];
+				for (const record of runs) {
+					if ((record as { incognito?: boolean }).incognito || record.customization !== item.id) {
+						continue;
+					}
+					const isPaused = pausedTriggers.has(record.trigger);
+					if (record.run.error) {
+						triggerFailures.push({
+							at: record.at,
+							trigger: record.trigger,
+							message: record.run.error,
+							...(isPaused ? { paused: true } : {}),
+						});
+						continue;
+					}
+					for (const call of record.run.calls) {
+						if (call.ok) {
+							continue;
+						}
+						triggerFailures.push({
+							at: record.at,
+							trigger: record.trigger,
+							message: call.error ?? 'Trigger call failed.',
+							...(isPaused ? { paused: true } : {}),
+						});
+					}
+				}
+
+				const checkAuditErrors = item.checkAudit ? item.checkAudit.filter((c) => c.code === 'checks-suite-vacuous').length : 0;
+				const checkAudit =
+					item.checkAudit && item.checkAudit.length > 0
+						? {
+								errors: checkAuditErrors,
+								warnings: item.checkAudit.length - checkAuditErrors,
+								codes: item.checkAudit.map((c) => c.code),
+							}
+						: undefined;
+
+				return {
+					id: item.id,
+					...(item.title ? { title: item.title } : {}),
+					...(item.specHash ? { specHash: item.specHash } : {}),
+					...(item.buildHash ? { buildHash: item.buildHash } : {}),
+					status,
+					serving,
+					notServedReason,
+					refusalsByCode,
+					...(itemDrift.length > 0 ? { driftEvents: itemDrift } : {}),
+					...(triggerFailures.length > 0 ? { triggerFailures } : {}),
+					...(checkAudit ? { checkAudit } : {}),
+				};
+			}),
+	);
+
+	return {
+		graft: 1,
+		host: 'chrome-extension',
+		...(hostVersion ? { hostVersion } : {}),
+		generatedAt: new Date().toISOString(),
+		surfaceHash: chrome?.hash ?? null,
+		safeMode: safe,
+		triggersPaused: paused,
+		refusalsByCode: aggregateRefusals,
+		driftEvents,
+		customizations,
 	};
 }
 
@@ -9225,6 +9573,7 @@ const optionsHandlers: OptionsHandlers = {
 		});
 	},
 	activity: () => activity(),
+	health: () => healthReport(),
 	undo: async (message, _now, senderIncognito) => {
 		// The page redraws from the log; the entry itself, with the reverse call's input, stays here.
 		const entry = message.entry;
@@ -9758,7 +10107,9 @@ async function handle(message: unknown, sender: chrome.runtime.MessageSender): P
 								}
 							: error instanceof OfferError
 								? { code: error.code }
-								: {}),
+								: error instanceof CallError
+									? { code: error.code }
+									: {}),
 		};
 	}
 }

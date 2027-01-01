@@ -1,5 +1,6 @@
 import type { UiFormat } from '../build/format.ts';
 import { isSlotRef, walkValue } from '../build/expressions.ts';
+import { dataSourceSubscriptionMode, isLiveDataSource } from '../build/subscriptions.ts';
 import type { Build } from '../build/types.ts';
 import { canonicalJson } from '../surface/hash.ts';
 import type { Migration, Surface } from '../surface/types.ts';
@@ -69,7 +70,7 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 
 	// Capabilities, the viewer's and the triggers'.
 	const triggers = build.refs.triggers;
-	for (const name of [...new Set([...build.refs.capabilities, ...(triggers?.capabilities ?? [])])].sort()) {
+	for (const name of [...new Set([...build.refs.capabilities, ...(build.refs.subscriptions ?? []), ...(triggers?.capabilities ?? [])])].sort()) {
 		const before = Object.hasOwn(from.capabilities, name) ? from.capabilities[name] : undefined;
 		const after = Object.hasOwn(to.capabilities, name) ? to.capabilities[name] : undefined;
 		if (!after) {
@@ -110,6 +111,33 @@ export function staticCheck(build: Build, from: Surface, to: Surface): StaticChe
 				add({ kind: 'event', symbol: event, change: 'removed' });
 			} else if (before && canonicalJson(before.provides) !== canonicalJson(after.provides)) {
 				add({ kind: 'event', symbol: event, change: 'changed', ...(compatibleSchema(before.provides, after.provides, 'provides') ? { compatible: true } : {}) });
+			}
+		}
+	}
+
+	// What live data sources rely on: that the capability stays subscribable, needs no user activation, and keeps any requested mode.
+	for (const source of Object.values(build.data)) {
+		if (!isLiveDataSource(source)) {
+			continue;
+		}
+		const name = source.call;
+		const after = Object.hasOwn(to.capabilities, name) ? to.capabilities[name] : undefined;
+		if (!after) {
+			continue;
+		}
+		const mode = dataSourceSubscriptionMode(source);
+		const broken =
+			after.kind !== 'read' ||
+			!after.subscription ||
+			after.guards?.userActivation === true ||
+			(mode !== undefined && !after.subscription.modes.includes(mode));
+		if (broken) {
+			const existing = changes.find((c) => c.kind === 'capability' && c.symbol === name);
+			if (!existing) {
+				add({ kind: 'capability', symbol: name, change: 'changed' });
+			} else if (existing.refsOnly || existing.compatible) {
+				delete existing.refsOnly;
+				delete existing.compatible;
 			}
 		}
 	}

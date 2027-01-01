@@ -39,6 +39,19 @@ export interface CapabilityGuards {
 	maxConcurrency?: number;
 }
 
+export type SubscriptionMode = 'snapshot' | 'patch' | 'invalidate';
+
+export interface CapabilitySubscription {
+	/** Push update modes supported by the host for this read capability. */
+	modes: SubscriptionMode[];
+	/** Minimum milliseconds between delivered updates (coalescing/cadence floor). */
+	minIntervalMs?: number;
+	/** Sliding-window rate limit on delivered updates per subscription. */
+	rateLimit?: CapabilityRateLimit;
+	/** Maximum simultaneous active subscriptions for this capability per customization. */
+	maxSubscribers?: number;
+}
+
 export interface Capability {
 	kind: 'read' | 'write';
 	description?: string;
@@ -50,6 +63,8 @@ export interface Capability {
 	binding?: Record<string, unknown>;
 	/** Optional host-enforced runtime guards. */
 	guards?: CapabilityGuards;
+	/** Optional declarative live-subscription contract (`kind: 'read'` only; omitted when non-subscribable). */
+	subscription?: CapabilitySubscription;
 }
 
 export interface Scope {

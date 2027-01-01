@@ -6,8 +6,10 @@ import {
 	bridgeRefs,
 	createBridgeFormat,
 	createGuardTracker,
+	createSubscriptionGateway,
 	enforceCeilings,
 	evaluate,
+	extractRefs,
 	fingerprintPublicKey,
 	GuardError,
 	hashSurface,
@@ -21,9 +23,12 @@ import {
 	validateSurface,
 	type BridgeBuild,
 	type BridgeMethod,
+	type SubscriptionEvent,
+	type SubscriptionRevocation,
 	type Surface,
 	type Value,
 } from '../../src/index.ts';
+import { format as acmeFormat, pageBuild, surface as acmeSurface } from '../fixtures/acme.ts';
 import { generateTestEd25519KeyPair, makeAcceptanceSurface } from './helpers.ts';
 
 function makeBridgeBuild(opts: { surface: Surface; methods: Record<string, BridgeMethod> }): BridgeBuild {
@@ -901,5 +906,185 @@ describe('[@tier5] Core Adversarial Hardening', () => {
 		}
 		expect(projectToSchema({ type: 'array', allOf: wideAllOf.slice(0, 3), unevaluatedItems: false }, [wideItem])).toEqual([wideItem]);
 		expect(projectToSchema({ type: 'array', allOf: wideAllOf, unevaluatedItems: false }, [wideItem])).toEqual([]);
+	});
+
+	it('T5-CORE-SUB: enforces reactive subscription security boundaries, projection/drift, prototype-pollution defense, and live revocation', async () => {
+		const subSurface: Surface = {
+			...structuredClone(acmeSurface),
+			capabilities: {
+				...structuredClone(acmeSurface.capabilities),
+				'items.list': {
+					kind: 'read',
+					input: { type: 'object', properties: { status: { type: 'string' } }, additionalProperties: false },
+					output: {
+						type: 'object',
+						properties: {
+							items: {
+								type: 'array',
+								items: {
+									type: 'object',
+									properties: { id: { type: 'integer' }, title: { type: 'string' } },
+									required: ['id', 'title'],
+									additionalProperties: false,
+								},
+							},
+						},
+						required: ['items'],
+						additionalProperties: false,
+					},
+					scopes: ['items:read'],
+					subscription: { modes: ['snapshot', 'patch', 'invalidate'] },
+				},
+				'items.static': {
+					kind: 'read',
+					input: { type: 'object' },
+					output: { type: 'object' },
+					scopes: ['items:read'],
+				},
+			},
+		};
+		subSurface.hash = await hashSurface(subSurface);
+
+		// 1. Capability in refs.capabilities (non-live data source) but NOT live in build.data is refused even if build.refs.subscriptions is forged.
+		const forgedBuild = await pageBuild();
+		forgedBuild.data.open = { call: 'items.list', input: { status: 'open' } };
+		forgedBuild.data.staticRead = { call: 'items.static', input: {}, live: true };
+		forgedBuild.refs = {
+			...extractRefs(forgedBuild, subSurface, acmeFormat),
+			subscriptions: ['items.list', 'items.static'],
+		};
+		const forgedGateway = createSubscriptionGateway({
+			build: forgedBuild,
+			surface: subSurface,
+			format: acmeFormat,
+			audience: ['manager'],
+			policy: { grant: ['items:read'], viewerRoles: ['manager'] },
+			transport: () => () => {},
+		});
+		await expect(
+			forgedGateway.subscribe('items.list', { status: 'open' }, { onEvent: () => {} }),
+		).rejects.toMatchObject({ code: 'graft_subscription_not_in_build' });
+		await expect(
+			forgedGateway.subscribe('items.static', {}, { onEvent: () => {} }),
+		).rejects.toMatchObject({ code: 'graft_not_subscribable' });
+
+		// 2. Live build: enforce audience mismatch and ungranted scope.
+		const liveBuild = await pageBuild();
+		liveBuild.data.open = { call: 'items.list', input: { status: 'open' }, live: true };
+		liveBuild.refs = extractRefs(liveBuild, subSurface, acmeFormat);
+
+		const wrongAudience = createSubscriptionGateway({
+			build: liveBuild,
+			surface: subSurface,
+			format: acmeFormat,
+			audience: ['manager'],
+			policy: { grant: ['items:read'], viewerRoles: ['guest'] },
+			transport: () => () => {},
+		});
+		await expect(
+			wrongAudience.subscribe('items.list', { status: 'open' }, { onEvent: () => {} }),
+		).rejects.toMatchObject({ code: 'graft_not_allowed' });
+
+		const ungranted = createSubscriptionGateway({
+			build: liveBuild,
+			surface: subSurface,
+			format: acmeFormat,
+			audience: ['manager'],
+			policy: { grant: [], viewerRoles: ['manager'] },
+			transport: () => () => {},
+		});
+		await expect(
+			ungranted.subscribe('items.list', { status: 'open' }, { onEvent: () => {} }),
+		).rejects.toMatchObject({ code: 'graft_not_granted' });
+
+		// 3. Projection, drift detection, prototype-pollution defense, and live revocation (grant narrow + safe mode).
+		const pushFns: Array<(event: SubscriptionEvent) => void> = [];
+		const cleanups: Array<ReturnType<typeof vi.fn>> = [];
+		const driftCalls: Array<{ capability: string; details: string[] }> = [];
+		const received: SubscriptionEvent[] = [];
+		const errors: string[] = [];
+		const revocations: SubscriptionRevocation[] = [];
+
+		const gw = createSubscriptionGateway({
+			build: liveBuild,
+			surface: subSurface,
+			format: acmeFormat,
+			audience: ['manager'],
+			policy: { grant: ['items:read'], viewerRoles: ['manager'], safeMode: false },
+			transport: (_cap, _input, push) => {
+				pushFns.push(push);
+				const cleanup = vi.fn();
+				cleanups.push(cleanup);
+				return cleanup;
+			},
+			onDrift: (capability, details) => driftCalls.push({ capability, details }),
+		});
+
+		await gw.subscribe(
+			'items.list',
+			{ status: 'open' },
+			{
+				onEvent: (event) => received.push(event),
+				onError: (err) => errors.push(err.code),
+				onRevoke: (rev) => revocations.push(rev),
+			},
+			{ initialData: { items: [{ id: 1, title: 'Initial' }] } },
+		);
+
+		// Snapshot strips undeclared secret field.
+		pushFns[0]!({ type: 'snapshot', data: { items: [{ id: 1, title: 'Clean', secret: 'LEAK' }], extra: 'DROP' } });
+		expect(received.at(-1)).toEqual({ type: 'snapshot', data: { items: [{ id: 1, title: 'Clean' }] } });
+
+		// Patch with undeclared property is projected cleanly (downgraded to projected snapshot) and never leaks secret.
+		pushFns[0]!({
+			type: 'patch',
+			ops: [{ op: 'add', path: '/items/-', value: { id: 2, title: 'Added', secret: 'LEAK2' } }],
+		});
+		expect(received.at(-1)).toEqual({
+			type: 'snapshot',
+			data: {
+				items: [
+					{ id: 1, title: 'Clean' },
+					{ id: 2, title: 'Added' },
+				],
+			},
+		});
+
+		// Schema drift & prototype pollution patch are blocked and reported to onDrift.
+		pushFns[0]!({ type: 'snapshot', data: { items: 'wrong' } });
+		pushFns[0]!({ type: 'patch', ops: [{ op: 'add', path: '/__proto__/polluted', value: 'yes' }] });
+		pushFns[0]!({ type: 'patch', ops: [{ op: 'add', path: '/constructor', value: {} }] });
+		expect(errors).toEqual(['graft_drift', 'graft_drift', 'graft_drift']);
+		expect(driftCalls).toHaveLength(3);
+		expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+
+		// Narrowing grant revokes active subscription immediately, calls transport cleanup, and drops later pushes.
+		gw.updatePolicy({ grant: [] });
+		expect(cleanups[0]).toHaveBeenCalledTimes(1);
+		expect(revocations).toEqual([
+			expect.objectContaining({ code: 'graft_not_granted', reason: 'grant_revoked' }),
+		]);
+		expect(gw.activeCount()).toBe(0);
+		const countBefore = received.length;
+		pushFns[0]!({ type: 'snapshot', data: { items: [{ id: 9, title: 'After Revoke' }] } });
+		expect(received).toHaveLength(countBefore);
+
+		// Re-grant, subscribe again, then flip Safe Mode on -> immediate teardown & dropped pushes.
+		gw.updatePolicy({ grant: ['items:read'] });
+		await gw.subscribe(
+			'items.list',
+			{ status: 'open' },
+			{
+				onEvent: (event) => received.push(event),
+				onRevoke: (rev) => revocations.push(rev),
+			},
+		);
+		expect(gw.activeCount()).toBe(1);
+		gw.updatePolicy({ safeMode: true });
+		expect(cleanups[1]).toHaveBeenCalledTimes(1);
+		expect(revocations.at(-1)).toMatchObject({ code: 'graft_safe_mode', reason: 'safe_mode' });
+		expect(gw.activeCount()).toBe(0);
+		pushFns[1]!({ type: 'snapshot', data: { items: [{ id: 10, title: 'After Safe Mode' }] } });
+		expect(received).toHaveLength(countBefore);
 	});
 });

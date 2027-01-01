@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { hashSpec, hashSurface, type Check, type ModelClient, type Surface } from '@swissspidy/graft-core';
+import { hashSpec, hashSurface, type Check, type HealthReport, type ModelClient, type Surface } from '@swissspidy/graft-core';
 import { compileAndVerifyBrowserSpec, normalizeProviderBaseUrl } from '../src/extension/authoring.ts';
 import type { AuthoringConfig, Listed, OptionsMessage } from '../src/extension/messages.ts';
 import { appSurface } from '../src/host/surface.ts';
@@ -1130,5 +1130,140 @@ describe('Options page staged slot-change review', () => {
 		await vi.waitFor(() => {
 			expect(keyInput.value).toBe('');
 		});
+	});
+});
+
+describe('Options page Health panel, drift watcher, and WebMCP graft_read_health (F10)', () => {
+	it('renders Health summary and plain-English report via textContent, refreshes on drift changes, and wires WebMCP graft_read_health', async () => {
+		vi.resetModules();
+		document.body.innerHTML = `
+			<main>
+				<p id="message" class="error" role="alert"></p>
+				<div id="safe-mode"></div>
+				<div id="compile-offer"></div>
+				<div id="customizations"></div>
+				<div id="install-bundle"></div>
+				<div id="authoring"></div>
+				<div id="storage-cache"></div>
+				<div id="health"></div>
+				<div id="activity"></div>
+			</main>
+		`;
+
+		let healthCalls = 0;
+		let currentHealth: HealthReport = {
+			graft: 1,
+			host: 'chrome-extension',
+			hostVersion: '0.2.0',
+			generatedAt: '2026-12-30T12:00:00.000Z',
+			surfaceHash: 'sha256:abc',
+			safeMode: false,
+			triggersPaused: false,
+			refusalsByCode: { graft_not_granted: 2 },
+			driftEvents: [],
+			customizations: [
+				{
+					id: 'demo',
+					title: '<img src=x onerror=alert(1)>',
+					status: 'active',
+					serving: true,
+					notServedReason: null,
+					refusalsByCode: { graft_not_granted: 2 },
+				},
+			],
+		};
+
+		const onChangedListeners: Array<(changes: Record<string, unknown>, area: string) => void> = [];
+		const registeredTools = new Map<string, { name: string; execute(input: Record<string, unknown>): Promise<unknown> }>();
+		(document as unknown as { modelContext?: unknown }).modelContext = {
+			registerTool(tool: { name: string; execute(input: Record<string, unknown>): Promise<unknown> }) {
+				registeredTools.set(tool.name, tool);
+			},
+		};
+
+		const sendMessage = vi.fn(async (msg: OptionsMessage) => {
+			switch (msg.type) {
+				case 'list':
+					return { ok: true, value: [] };
+				case 'activity':
+					return {
+						ok: true,
+						value: {
+							activity: [],
+							runs: [],
+							paused: false,
+							safeMode: false,
+							policy: { disableSiteOffers: false, safeMode: false },
+						},
+					};
+				case 'build-cache-stats':
+					return { ok: true, value: { entries: 0, bytes: 0, limit: 20, maxBytes: 1024 * 1024 } };
+				case 'authoring-config':
+					return { ok: true, value: { provider: 'gemini', model: 'gemini-2.5-pro', apiKey: '' } };
+				case 'health':
+					healthCalls++;
+					return { ok: true, value: currentHealth };
+				default:
+					return { ok: false, error: `Unhandled ${(msg as { type: string }).type}` };
+			}
+		});
+
+		vi.stubGlobal('browser', {
+			runtime: { sendMessage },
+			storage: {
+				onChanged: {
+					addListener: vi.fn((fn: (changes: Record<string, unknown>, area: string) => void) => {
+						onChangedListeners.push(fn);
+					}),
+				},
+			},
+		});
+
+		try {
+			await import('../src/extension/options.ts');
+
+			const healthEl = document.getElementById('health')!;
+			await vi.waitFor(() => {
+				expect(healthEl.textContent).toContain('1 of 1 serving');
+				expect(healthEl.textContent).toContain('2 refusals');
+				expect(healthEl.textContent).toContain('0 drift events');
+			});
+
+			// Safe DOM rendering: raw HTML inside report fields is rendered as text, never parsed into DOM nodes.
+			expect(healthEl.querySelector('img')).toBeNull();
+			expect(healthEl.querySelector('pre')?.textContent).toContain('<img src=x onerror=alert(1)>');
+
+			// WebMCP graft_read_health is registered and wired to { type: 'health' }.
+			const healthTool = registeredTools.get('graft_read_health');
+			expect(healthTool).toBeDefined();
+			const toolReply = (await healthTool!.execute({ format: 'text' })) as { report: HealthReport; text: string };
+			expect(toolReply.report.host).toBe('chrome-extension');
+			expect(toolReply.text).toContain('Graft health on chrome-extension 0.2.0');
+
+			// storage.onChanged for 'drift' triggers a redraw that fetches updated health.
+			const callsBeforeDrift = healthCalls;
+			currentHealth = {
+				...currentHealth,
+				driftEvents: [
+					{
+						at: '2026-12-30T12:01:00.000Z',
+						kind: 'slot',
+						symbol: 'side-panel',
+						location: 'https://app.example/tasks',
+						details: ['Anchor moved'],
+					},
+				],
+			};
+			for (const listener of onChangedListeners) {
+				listener({ drift: { newValue: currentHealth.driftEvents } }, 'local');
+			}
+			await vi.waitFor(() => {
+				expect(healthCalls).toBeGreaterThan(callsBeforeDrift);
+				expect(healthEl.textContent).toContain('1 drift event');
+				expect(healthEl.querySelector('pre')?.textContent).toContain('https://app.example/tasks');
+			});
+		} finally {
+			delete (document as unknown as { modelContext?: unknown }).modelContext;
+		}
 	});
 });
