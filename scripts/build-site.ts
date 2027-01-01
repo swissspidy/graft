@@ -25,9 +25,9 @@ function parseOutDir(argv: string[]): string {
 
 function injectDiscoveryLinks(html: string, prefix: './' | '../'): string {
 	const links = [
-		`<link rel="graft-surface" href="${prefix}surface.json" />`,
-		`<link rel="graft-bundle" href="${prefix}bundles/live-task-queue.json" />`,
-		`<link rel="graft-bundle" href="${prefix}bundles/ai-triage-brief.json" />`,
+		`<link rel="graft-web-surface" href="${prefix}surface.json" />`,
+		`<link rel="graft-web-bundle" href="${prefix}bundles/live-task-queue.json" />`,
+		`<link rel="graft-web-bundle" href="${prefix}bundles/ai-triage-brief.json" />`,
 		`<link rel="describedby" type="text/plain" href="${prefix}../llms.txt" />`,
 	].join('\n');
 	return html.replace('</head>', `${links}\n</head>`);

@@ -188,7 +188,10 @@ export function inspectBundle(
 	existing?: InstalledWebCustomization,
 	options?: { upstreamHash?: string },
 ): BundleInspection {
-	const matching = bundle.builds.find((entry) => entry.build?.surface?.hash === surface.hash) ?? bundle.builds[0];
+	const builds = Array.isArray(bundle.builds) ? bundle.builds : [];
+	const matching =
+		builds.find((entry) => entry?.build?.surface?.hash === surface.hash) ??
+		builds.find((entry) => Boolean(entry?.build));
 	if (!matching?.build) {
 		throw new Error('Bundle does not contain any build to inspect.');
 	}
@@ -212,8 +215,12 @@ export function inspectBundle(
 	const upstream = hasUpstreamChanged(bundle, options?.upstreamHash ?? existing?.specHash ?? bundle.spec.hash);
 
 	const parsedSpec = validateSpec(bundle.spec.source, { surface });
+	const safeTitle =
+		typeof bundle.title === 'string' && bundle.title.trim().length > 0
+			? bundle.title
+			: (parsedSpec.spec?.title ?? bundle.spec.manifest.id);
 	const spec: Spec = parsedSpec.spec ?? {
-		title: bundle.title,
+		title: safeTitle,
 		manifest: bundle.spec.manifest,
 		description: '',
 		criteria: [],
@@ -235,7 +242,7 @@ export function inspectBundle(
 
 	return {
 		specId: bundle.spec.manifest.id,
-		title: bundle.title,
+		title: safeTitle,
 		slot: liveRefs.slot,
 		requestedScopes: liveRefs.scopes,
 		requestedCapabilities: liveRefs.capabilities,
@@ -697,6 +704,19 @@ export function decodeShareableBundle(input: string): DecodeShareableBundleResul
 					severity: 'error',
 					code: 'bundle-invalid-json',
 					message: 'Decoded shareable bundle must be a JSON object.',
+				},
+			],
+		};
+	}
+	const record = parsed as Record<string, unknown>;
+	if (typeof record.title !== 'string' || record.title.trim().length === 0) {
+		return {
+			ok: false,
+			diagnostics: [
+				{
+					severity: 'error',
+					code: 'bundle-invalid-title',
+					message: 'Decoded shareable bundle must include a non-empty string title.',
 				},
 			],
 		};

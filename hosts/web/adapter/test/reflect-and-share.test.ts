@@ -9,6 +9,7 @@ import {
 	exportBundle,
 	forkCustomization,
 	importBundle,
+	inspectBundle,
 	MAX_SHAREABLE_BUNDLE_BYTES,
 	registerWebMcpTools,
 	SHAREABLE_BUNDLE_HASH_KEY,
@@ -71,7 +72,7 @@ describe('shareable fork URL encoding and decoding', () => {
 		host.dispose();
 	});
 
-	it('rejects malformed payloads and oversized bundles with stable diagnostic codes', async () => {
+	it('rejects malformed payloads, oversized bundles, and object-valued titles with stable codes', async () => {
 		const invalid = decodeShareableBundle('#graft-bundle=not!valid@base64');
 		expect(invalid.ok).toBe(false);
 		expect(invalid.diagnostics[0]?.code).toBe('bundle-share-invalid-encoding');
@@ -82,8 +83,25 @@ describe('shareable fork URL encoding and decoding', () => {
 		expect(oversized.ok).toBe(false);
 		expect(oversized.diagnostics[0]?.code).toBe('bundle-share-too-large');
 
-		const { host } = await createSeededHost();
+		const { surface, host } = await createSeededHost();
 		const bundle = await exportBundle(host, 'live-task-queue');
+		const objectTitleBundle = {
+			...bundle,
+			title: { malicious: true } as unknown as string,
+		};
+		const encodedObjectTitle = encodeShareableBundle(objectTitleBundle);
+		const decodedObjectTitle = decodeShareableBundle(`#${SHAREABLE_BUNDLE_HASH_KEY}=${encodedObjectTitle}`);
+		expect(decodedObjectTitle.ok).toBe(false);
+		expect(decodedObjectTitle.diagnostics[0]?.code).toBe('bundle-invalid-title');
+
+		// inspectBundle also sanitizes object-valued titles and tolerates null entries in bundle.builds.
+		const inspected = inspectBundle(surface, {
+			...objectTitleBundle,
+			builds: [null as unknown as (typeof bundle.builds)[number], ...bundle.builds],
+		});
+		expect(typeof inspected.title).toBe('string');
+		expect(inspected.title).toBe('Live Task Queue');
+
 		const huge = {
 			...bundle,
 			title: 'x'.repeat(MAX_SHAREABLE_BUNDLE_BYTES + 100),
@@ -122,32 +140,73 @@ describe('createWebReflect and registerWebMcpTools', () => {
 		host.dispose();
 	});
 
-	it('registers and cleans up read-only WebMCP tools when navigator.modelContext is present', async () => {
+	it('registers via document.modelContext with AbortSignal cleanup and falls back to navigator.modelContext', async () => {
 		const { host } = await createSeededHost();
-		const registered = new Map<string, { execute: () => unknown }>();
+		const registered = new Map<string, { execute: () => unknown; signal?: AbortSignal }>();
 		const unregisterTool = vi.fn((name: string) => {
 			registered.delete(name);
 		});
+
+		const origDocument = (globalThis as Record<string, unknown>).document;
+		try {
+			(globalThis as Record<string, unknown>).document = {
+				modelContext: {
+					registerTool(tool: { name: string; execute: () => unknown }, options?: { signal?: AbortSignal }) {
+						registered.set(tool.name, { execute: tool.execute, signal: options?.signal });
+					},
+					unregisterTool,
+				},
+			};
+
+			const dispose = registerWebMcpTools(host);
+			expect([...registered.keys()].sort()).toEqual(['graft_describe_surface', 'graft_read_health']);
+			const healthEntry = registered.get('graft_read_health')!;
+			expect(healthEntry.signal).toBeInstanceOf(AbortSignal);
+			expect(healthEntry.signal?.aborted).toBe(false);
+
+			const healthRes = healthEntry.execute() as { report: { host: string } };
+			expect(healthRes.report.host).toBe('web');
+
+			const surfaceRes = registered.get('graft_describe_surface')!.execute() as { guide: string };
+			expect(surfaceRes.guide).toContain('live-task-queue');
+
+			dispose();
+			expect(healthEntry.signal?.aborted).toBe(true);
+			expect(unregisterTool).toHaveBeenCalledWith('graft_read_health');
+			expect(unregisterTool).toHaveBeenCalledWith('graft_describe_surface');
+			expect(registered.size).toBe(0);
+		} finally {
+			if (origDocument === undefined) {
+				delete (globalThis as Record<string, unknown>).document;
+			} else {
+				(globalThis as Record<string, unknown>).document = origDocument;
+			}
+		}
+
+		host.dispose();
+	});
+
+	it('handles Promise-based registerTool rejections without unhandled rejections and cleans up settled registrations', async () => {
+		const { host } = await createSeededHost();
+		const unregisterTool = vi.fn();
+		const asyncDispose = vi.fn();
 		const dispose = registerWebMcpTools(host, {
 			modelContext: {
 				registerTool(tool) {
-					registered.set(tool.name, tool);
+					if (tool.name === 'graft_read_health') {
+						return Promise.reject(new Error('already registered'));
+					}
+					return Promise.resolve(asyncDispose);
 				},
 				unregisterTool,
 			},
 		});
 
-		expect([...registered.keys()].sort()).toEqual(['graft_describe_surface', 'graft_read_health']);
-		const healthRes = registered.get('graft_read_health')!.execute() as { report: { host: string } };
-		expect(healthRes.report.host).toBe('web');
-
-		const surfaceRes = registered.get('graft_describe_surface')!.execute() as { guide: string };
-		expect(surfaceRes.guide).toContain('live-task-queue');
-
+		await new Promise((r) => setTimeout(r, 10));
 		dispose();
-		expect(unregisterTool).toHaveBeenCalledWith('graft_read_health');
+		expect(asyncDispose).toHaveBeenCalledTimes(1);
+		expect(unregisterTool).toHaveBeenCalledTimes(1);
 		expect(unregisterTool).toHaveBeenCalledWith('graft_describe_surface');
-		expect(registered.size).toBe(0);
 
 		host.dispose();
 	});

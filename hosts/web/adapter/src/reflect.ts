@@ -112,42 +112,120 @@ interface WebMcpToolDefinition {
 	name: string;
 	description: string;
 	inputSchema: Record<string, unknown>;
+	annotations?: { readOnlyHint?: boolean };
 	execute(input?: Record<string, unknown>): Promise<unknown> | unknown;
 }
 
 interface WebMcpModelContext {
-	registerTool(tool: WebMcpToolDefinition): unknown;
+	registerTool(tool: WebMcpToolDefinition, options?: { signal?: AbortSignal }): unknown;
 	unregisterTool?(name: string): void;
+}
+
+interface WebMcpHostTarget {
+	modelContext?: WebMcpModelContext;
+}
+
+function resolveModelContext(explicit?: WebMcpHostTarget | WebMcpModelContext | null): WebMcpModelContext | undefined {
+	if (explicit !== undefined) {
+		if (!explicit) {
+			return undefined;
+		}
+		if ('registerTool' in explicit && typeof explicit.registerTool === 'function') {
+			return explicit;
+		}
+		return (explicit as WebMcpHostTarget).modelContext;
+	}
+	if (typeof document !== 'undefined') {
+		const docCtx = (document as unknown as WebMcpHostTarget).modelContext;
+		if (docCtx) {
+			return docCtx;
+		}
+	}
+	if (typeof navigator !== 'undefined') {
+		return (navigator as unknown as WebMcpHostTarget).modelContext;
+	}
+	return undefined;
+}
+
+function extractDisposer(handle: unknown): (() => void) | undefined {
+	if (typeof handle === 'function') {
+		return handle as () => void;
+	}
+	if (handle && typeof (handle as { unregister?: unknown }).unregister === 'function') {
+		return () => (handle as { unregister(): void }).unregister();
+	}
+	return undefined;
 }
 
 /**
  * Registers read-only WebMCP introspection tools (`graft_read_health`,
- * `graft_describe_surface`) when `navigator.modelContext` is available.
- * Returns a cleanup function that unregisters the tools if supported.
+ * `graft_describe_surface`) when `document.modelContext` (preferred) or
+ * `navigator.modelContext` is available.
+ * Returns a cleanup function that aborts the registration signal and invokes
+ * any returned disposers or `unregisterTool`.
  */
-export function registerWebMcpTools(host: WebHost, nav?: { modelContext?: WebMcpModelContext }): () => void {
-	const targetNav =
-		nav ?? (typeof navigator !== 'undefined' ? (navigator as unknown as { modelContext?: WebMcpModelContext }) : undefined);
-	const modelContext = targetNav?.modelContext;
+export function registerWebMcpTools(
+	host: WebHost,
+	target?: WebMcpHostTarget | WebMcpModelContext | null,
+): () => void {
+	const modelContext = resolveModelContext(target);
 	if (!modelContext || typeof modelContext.registerTool !== 'function') {
 		return () => {};
 	}
 
 	const reflect = createWebReflect(host);
-	const registeredNames: string[] = [];
+	const controller = new AbortController();
+	const registeredNames = new Set<string>();
 	const disposers: Array<() => void> = [];
+	let disposed = false;
+
+	const cleanupSingle = (name: string, handle: unknown) => {
+		const dispose = extractDisposer(handle);
+		if (dispose) {
+			try {
+				dispose();
+			} catch {
+				// Ignore cleanup errors.
+			}
+		}
+		if (typeof modelContext.unregisterTool === 'function') {
+			try {
+				modelContext.unregisterTool(name);
+			} catch {
+				// Ignore cleanup errors.
+			}
+		}
+	};
 
 	const register = (tool: WebMcpToolDefinition) => {
 		try {
-			const handle = modelContext.registerTool(tool);
-			registeredNames.push(tool.name);
-			if (typeof handle === 'function') {
-				disposers.push(handle as () => void);
-			} else if (handle && typeof (handle as { unregister?: unknown }).unregister === 'function') {
-				disposers.push(() => (handle as { unregister(): void }).unregister());
+			const result = modelContext.registerTool(tool, { signal: controller.signal });
+			if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+				Promise.resolve(result).then(
+					(resolved) => {
+						if (disposed) {
+							cleanupSingle(tool.name, resolved);
+							return;
+						}
+						registeredNames.add(tool.name);
+						const dispose = extractDisposer(resolved);
+						if (dispose) {
+							disposers.push(dispose);
+						}
+					},
+					() => {
+						// Ignore rejected async registrations so they never become unhandled rejections.
+					},
+				);
+				return;
+			}
+			registeredNames.add(tool.name);
+			const dispose = extractDisposer(result);
+			if (dispose) {
+				disposers.push(dispose);
 			}
 		} catch {
-			// Ignore duplicate or unsupported WebMCP registrations in host environments.
+			// Ignore duplicate or unsupported synchronous WebMCP registrations in host environments.
 		}
 	};
 
@@ -155,6 +233,7 @@ export function registerWebMcpTools(host: WebHost, nav?: { modelContext?: WebMcp
 		name: 'graft_read_health',
 		description: 'Read the PII-scrubbed Graft HealthReport (JSON and plain-English summary) for this web host.',
 		inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+		annotations: { readOnlyHint: true },
 		execute: () => reflect.health(),
 	});
 
@@ -162,6 +241,7 @@ export function registerWebMcpTools(host: WebHost, nav?: { modelContext?: WebMcp
 		name: 'graft_describe_surface',
 		description: 'Describe the active Graft web surface (slots, capabilities, scopes, active customizations, and plain-English guide).',
 		inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+		annotations: { readOnlyHint: true },
 		execute: () => ({
 			surface: reflect.surface(),
 			customizations: reflect.customizations(),
@@ -170,6 +250,11 @@ export function registerWebMcpTools(host: WebHost, nav?: { modelContext?: WebMcp
 	});
 
 	return () => {
+		if (disposed) {
+			return;
+		}
+		disposed = true;
+		controller.abort();
 		for (const dispose of disposers) {
 			try {
 				dispose();
@@ -186,5 +271,7 @@ export function registerWebMcpTools(host: WebHost, nav?: { modelContext?: WebMcp
 				}
 			}
 		}
+		registeredNames.clear();
+		disposers.length = 0;
 	};
 }

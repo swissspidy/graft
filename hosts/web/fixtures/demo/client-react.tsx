@@ -81,31 +81,45 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 				return;
 			}
 			const pretty = JSON.stringify(decoded.bundle, null, 2);
+			setStagedFork(null);
 			setRemixJson(pretty);
-			const result = await importBundle(host.surface, decoded.bundle);
-			if (editorRevRef.current !== rev) {
-				return;
-			}
-			if (!result.ok || !result.bundle || !result.verification || !result.build) {
+			setRemixStatus('Verifying shared bundle in ContractSandbox...');
+			try {
+				const result = await importBundle(host.surface, decoded.bundle);
+				if (editorRevRef.current !== rev) {
+					return;
+				}
+				if (!result.ok || !result.bundle || !result.verification || !result.build) {
+					setStagedFork(null);
+					const codes = result.diagnostics.map((d) => d.code).join(', ');
+					setRemixStatus(
+						`Shared link failed sandbox verification [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`,
+					);
+					return;
+				}
+				const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
+				setStagedFork({
+					ok: true,
+					bundle: result.bundle,
+					build: result.build,
+					spec: result.spec,
+					verification: result.verification,
+					inspection,
+					diagnostics: result.diagnostics,
+					staged: true,
+				});
+				setRemixStatus(
+					`Loaded shared bundle "${inspection.title}" from URL — verified in ContractSandbox (${result.verification.results.length} check(s) passed). Review permissions below and click Approve & Activate.`,
+				);
+			} catch (error) {
+				if (editorRevRef.current !== rev) {
+					return;
+				}
 				setStagedFork(null);
-				const codes = result.diagnostics.map((d) => d.code).join(', ');
-				setRemixStatus(`Shared link failed sandbox verification [${codes}]: ${result.diagnostics.map((d) => d.message).join('; ')}`);
-				return;
+				setRemixStatus(
+					`Shared link failed inspection: ${error instanceof Error ? error.message : String(error)}`,
+				);
 			}
-			const inspection = inspectBundle(host.surface, result.bundle, host.get(result.bundle.spec.manifest.id));
-			setStagedFork({
-				ok: true,
-				bundle: result.bundle,
-				build: result.build,
-				spec: result.spec,
-				verification: result.verification,
-				inspection,
-				diagnostics: result.diagnostics,
-				staged: true,
-			});
-			setRemixStatus(
-				`Loaded shared bundle "${inspection.title}" from URL — verified in ContractSandbox (${result.verification.results.length} check(s) passed). Review permissions below and click Approve & Activate.`,
-			);
 		};
 		void loadFromHash();
 		const onHashChange = () => {
@@ -250,6 +264,7 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 	};
 
 	const handleCopyForkLink = async () => {
+		const rev = ++editorRevRef.current;
 		try {
 			let bundleToShare = stagedFork?.ok ? stagedFork.bundle : undefined;
 			if (!bundleToShare) {
@@ -260,6 +275,9 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 						id: 'live-task-queue-remix',
 						title: 'Live Task Queue (Remix)',
 					});
+					if (editorRevRef.current !== rev) {
+						return;
+					}
 					if (!forked.ok) {
 						setRemixStatus(`Cannot build share link: ${forked.diagnostics.map((d) => d.message).join('; ')}`);
 						return;
@@ -269,6 +287,9 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 					bundleToShare = forked.bundle;
 				}
 			}
+			if (editorRevRef.current !== rev) {
+				return;
+			}
 			const encoded = encodeShareableBundle(bundleToShare);
 			const url = new URL(window.location.href);
 			url.hash = `${SHAREABLE_BUNDLE_HASH_KEY}=${encoded}`;
@@ -277,14 +298,23 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 			if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
 				try {
 					await navigator.clipboard.writeText(shareUrl);
+					if (editorRevRef.current !== rev) {
+						return;
+					}
 					setRemixStatus(`Copied zero-backend shareable fork link (${encoded.length} chars) to clipboard and updated URL hash.`);
 					return;
 				} catch {
 					// Clipboard permission unavailable; URL hash was still updated.
 				}
 			}
+			if (editorRevRef.current !== rev) {
+				return;
+			}
 			setRemixStatus(`Updated URL hash with shareable fork link (${encoded.length} chars) — copy the address bar URL to share.`);
 		} catch (error) {
+			if (editorRevRef.current !== rev) {
+				return;
+			}
 			setRemixStatus(`Failed to create shareable fork link: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	};
