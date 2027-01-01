@@ -67,13 +67,17 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 		[activity],
 	);
 
-	const handleAddTask = () => {
+	const handleAddTask = async () => {
 		const trimmed = taskTitle.trim();
 		if (!trimmed) {
 			return;
 		}
-		runtime.addTask(trimmed);
-		setTaskTitle('');
+		try {
+			await runtime.addTask(trimmed);
+			setTaskTitle('');
+		} catch (error) {
+			setUndoStatus(`Failed to add task: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	};
 
 	const handleRoleChange = (nextRole: string) => {
@@ -189,19 +193,23 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 		setConcurrencyStatus(await runDemoConcurrencyCheck(host));
 	};
 
-	const handleModifyExternally = () => {
+	const handleModifyExternally = async () => {
 		const targetId =
 			(latestUndoable?.undo?.call.input?.id as string | undefined) ?? tasks[0]?.id;
 		if (!targetId) {
 			setUndoStatus('No task available to modify externally.');
 			return;
 		}
-		const updated = runtime.modifyTaskExternally(targetId, 'in_progress');
-		if (!updated) {
-			setUndoStatus(`Task "${targetId}" not found.`);
-			return;
+		try {
+			const updated = await runtime.modifyTaskExternally(targetId, 'in_progress');
+			if (!updated) {
+				setUndoStatus(`Task "${targetId}" not found.`);
+				return;
+			}
+			setUndoStatus(`Modified task "${targetId}" externally to "in_progress" (bypassing Graft).`);
+		} catch (error) {
+			setUndoStatus(`Failed to modify task: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		setUndoStatus(`Modified task "${targetId}" externally to "in_progress" (bypassing Graft).`);
 	};
 
 	const handleUndoLatest = async () => {

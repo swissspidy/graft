@@ -832,13 +832,22 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 			(s) => s.capability === capability && (targetInputKey === undefined || s.inputKey === targetInputKey),
 		);
 		const capInputKey = targetInputKey !== undefined ? `${capability}\0${targetInputKey}` : undefined;
-		const sampleCurrent =
-			matching[0]?.currentValue ??
-			(capInputKey !== undefined
-				? (pushedOutputByKey.get(capInputKey) ??
-					lastOutputByKey.get(capInputKey) ??
-					broadcastOutputByCapability.get(capability))
-				: (broadcastOutputByCapability.get(capability) ?? lastOutputByCapability.get(capability)));
+		let sampleCurrent: unknown;
+		if (matching[0] && matching[0].currentValue !== undefined) {
+			sampleCurrent = matching[0].currentValue;
+		} else if (capInputKey !== undefined) {
+			if (pushedOutputByKey.has(capInputKey)) {
+				sampleCurrent = pushedOutputByKey.get(capInputKey);
+			} else if (lastOutputByKey.has(capInputKey)) {
+				sampleCurrent = lastOutputByKey.get(capInputKey);
+			} else if (broadcastOutputByCapability.has(capability)) {
+				sampleCurrent = broadcastOutputByCapability.get(capability);
+			}
+		} else if (broadcastOutputByCapability.has(capability)) {
+			sampleCurrent = broadcastOutputByCapability.get(capability);
+		} else if (lastOutputByCapability.has(capability)) {
+			sampleCurrent = lastOutputByCapability.get(capability);
+		}
 		const processed = processSubscriptionEvent(declared, sampleCurrent, event, {
 			allowedModes: options?.allowedModes ?? declared.subscription.modes,
 			maxOutputBytes: declared.guards?.maxOutputBytes,

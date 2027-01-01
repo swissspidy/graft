@@ -991,11 +991,16 @@ export function createWebHost(options: WebHostOptions): WebHost {
 			if (preReverseAi.isAi) {
 				aiCallCount += 1;
 			}
+			let reverseHandlerCompleted = false;
 			try {
 				const rawReverse = await invokeWithCeilings(
 					validatedCall.capability,
 					reverseCap,
-					reverseHandler,
+					async (input, ctx) => {
+						const res = await reverseHandler(input, ctx);
+						reverseHandlerCompleted = true;
+						return res;
+					},
 					validatedCall.input,
 				);
 				const projectedReverse = projectToSchema(reverseCap.output, rawReverse);
@@ -1028,9 +1033,20 @@ export function createWebHost(options: WebHostOptions): WebHost {
 					notify();
 					return { ok: false, code: error.code, message: error.message };
 				}
+				const message = error instanceof Error ? error.message : String(error);
+				if (reverseHandlerCompleted) {
+					// Reverse handler completed before a post-return error (e.g., ceiling serialization failure); do not allow retry.
+					recordRefusalCount(entry.customizationId, 'undo-failed');
+					entry.undo.status = 'applied_drift';
+					entry.undo.code = 'undo-failed';
+					entry.undo.message = message;
+					entry.undo.at = nowIso();
+					notify();
+					return { ok: false, code: 'undo-failed', message };
+				}
 				entry.undo.status = 'failed';
 				entry.undo.code = 'undo-failed';
-				entry.undo.message = error instanceof Error ? error.message : String(error);
+				entry.undo.message = message;
 				entry.undo.at = nowIso();
 				notify();
 				return { ok: false, code: 'undo-failed', message: entry.undo.message };

@@ -95,18 +95,24 @@ async function boot() {
 	});
 	const addTaskBtn = el('button', { type: 'button', 'data-testid': 'add-task-button' }, 'Add Task');
 	const taskMeta = el('p', { class: 'meta' });
-	const handleAddTask = () => {
+	const handleAddTask = async () => {
 		const trimmed = taskInput.value.trim();
 		if (!trimmed) {
 			return;
 		}
-		runtime.addTask(trimmed);
-		taskInput.value = '';
+		try {
+			await runtime.addTask(trimmed);
+			taskInput.value = '';
+		} catch {
+			// Ignore transient write errors in demo controls.
+		}
 	};
-	addTaskBtn.addEventListener('click', handleAddTask);
+	addTaskBtn.addEventListener('click', () => {
+		void handleAddTask();
+	});
 	taskInput.addEventListener('keydown', (e) => {
 		if (e.key === 'Enter') {
-			handleAddTask();
+			void handleAddTask();
 		}
 	});
 	taskForm.append(taskInput, addTaskBtn);
@@ -288,19 +294,23 @@ async function boot() {
 			.getActivity()
 			.find((a) => a.undo !== undefined && a.undo.status !== 'done' && a.undo.status !== 'applied_drift');
 
-	modifyExtBtn.addEventListener('click', () => {
+	modifyExtBtn.addEventListener('click', async () => {
 		const latest = findLatestUndoable();
 		const targetId = (latest?.undo?.call.input?.id as string | undefined) ?? runtime.getTasks()[0]?.id;
 		if (!targetId) {
 			undoStatus.textContent = 'No task available to modify externally.';
 			return;
 		}
-		const updated = runtime.modifyTaskExternally(targetId, 'in_progress');
-		if (!updated) {
-			undoStatus.textContent = `Task "${targetId}" not found.`;
-			return;
+		try {
+			const updated = await runtime.modifyTaskExternally(targetId, 'in_progress');
+			if (!updated) {
+				undoStatus.textContent = `Task "${targetId}" not found.`;
+				return;
+			}
+			undoStatus.textContent = `Modified task "${targetId}" externally to "in_progress" (bypassing Graft).`;
+		} catch (error) {
+			undoStatus.textContent = `Failed to modify task: ${error instanceof Error ? error.message : String(error)}`;
 		}
-		undoStatus.textContent = `Modified task "${targetId}" externally to "in_progress" (bypassing Graft).`;
 	});
 
 	undoBtn.addEventListener('click', async () => {

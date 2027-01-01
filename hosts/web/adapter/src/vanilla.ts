@@ -375,10 +375,24 @@ export function mountSlot(
 
 		type ButtonLocator =
 			| { kind: 'button'; buttonIndex: number }
-			| { kind: 'table'; tableIndex: number; rowIndex: number; actionIndex: number };
+			| { kind: 'table'; tableIndex: number; rowIndex: number; actionIndex: number; recordKey: string };
 
 		let enteredDirty = false;
 		const buttonState = new WeakMap<HTMLButtonElement, { drawn: DrawnButton; locator: ButtonLocator }>();
+
+		const stableRowRecordKey = (
+			row: DrawnTable['rows'][number],
+			act: DrawnButton,
+		): string => {
+			if (act.action?.row !== undefined) {
+				try {
+					return JSON.stringify(act.action.row);
+				} catch {
+					// Fall back to cell text fingerprint.
+				}
+			}
+			return JSON.stringify(Object.entries(row.cells).map(([k, v]) => [k, v?.text ?? '']));
+		};
 
 		const resolveFreshButton = (locator: ButtonLocator): DrawnButton | undefined => {
 			let found: DrawnButton | undefined;
@@ -408,7 +422,7 @@ export function mountSlot(
 						if (locator.kind === 'table' && locator.tableIndex === tIdx) {
 							const row = table.rows[locator.rowIndex];
 							const match = row?.actions[locator.actionIndex];
-							if (match) {
+							if (row && match && stableRowRecordKey(row, match) === locator.recordKey) {
 								found = match;
 							}
 						}
@@ -430,7 +444,7 @@ export function mountSlot(
 				'data-graft-btn-key',
 				locator.kind === 'button'
 					? `b:${locator.buttonIndex}`
-					: `t:${locator.tableIndex}:${locator.rowIndex}:${locator.actionIndex}`,
+					: `t:${locator.tableIndex}:${locator.actionIndex}:${locator.recordKey}`,
 			);
 			btn.disabled = !drawn.available;
 			buttonState.set(btn, { drawn, locator });
@@ -508,8 +522,9 @@ export function mountSlot(
 					for (let actionIndex = 0; actionIndex < row.actions.length; actionIndex += 1) {
 						const act = row.actions[actionIndex]!;
 						if (act.available) {
+							const recordKey = stableRowRecordKey(row, act);
 							rowWrap.append(
-								createButtonEl(act, { kind: 'table', tableIndex, rowIndex, actionIndex }),
+								createButtonEl(act, { kind: 'table', tableIndex, rowIndex, actionIndex, recordKey }),
 							);
 						}
 					}

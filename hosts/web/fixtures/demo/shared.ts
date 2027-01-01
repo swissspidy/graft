@@ -49,8 +49,8 @@ export interface DemoRuntime {
 	host: WebHost;
 	transport: WebBroadcastTransport;
 	getTasks(): DemoTask[];
-	addTask(title: string): DemoTask;
-	modifyTaskExternally(taskId: string, status: DemoTask['status']): DemoTask | undefined;
+	addTask(title: string): Promise<DemoTask>;
+	modifyTaskExternally(taskId: string, status: DemoTask['status']): Promise<DemoTask | undefined>;
 	onTasksChange(listener: () => void): () => void;
 	dispose(): void;
 }
@@ -133,24 +133,39 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		return next;
 	};
 
+	const seenTaskListInputs = new Map<string, { boardId?: string; status?: DemoTask['status'] }>();
+	const recordTaskListInput = (raw: unknown): void => {
+		const filter = (raw && typeof raw === 'object' ? raw : {}) as {
+			boardId?: unknown;
+			status?: unknown;
+		};
+		const normalized: { boardId?: string; status?: DemoTask['status'] } = {};
+		if (typeof filter.boardId === 'string') {
+			normalized.boardId = filter.boardId;
+		}
+		if (filter.status === 'open' || filter.status === 'in_progress' || filter.status === 'done') {
+			normalized.status = filter.status;
+		}
+		const key = `${normalized.boardId ?? ''}\0${normalized.status ?? ''}`;
+		seenTaskListInputs.set(key, normalized);
+	};
+	recordTaskListInput({});
+	recordTaskListInput({ boardId: 'main' });
+	for (const status of ['open', 'in_progress', 'done'] as const) {
+		recordTaskListInput({ status });
+		recordTaskListInput({ boardId: 'main', status });
+	}
+
 	const emitTasksUpdateNow = () => {
 		if (!hostRef) {
 			return;
 		}
 		lastPublishAt = Date.now();
 		const all = tasks.map((t) => ({ ...t }));
-		const statuses: ReadonlyArray<DemoTask['status']> = ['open', 'in_progress', 'done'];
-		// Publish input-scoped snapshots so snapshot-mode remixes (both unfiltered and status-filtered) receive updates.
-		hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: all } }, { boardId: 'main' });
-		hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: all } }, {});
-		for (const status of statuses) {
-			const filtered = all.filter((t) => t.status === status);
-			hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: filtered } }, { status });
-			hostRef.publish(
-				'tasks.list',
-				{ type: 'snapshot', data: { tasks: filtered } },
-				{ boardId: 'main', status },
-			);
+		// Publish input-scoped snapshots for every seen/default (boardId, status) subscription input.
+		for (const input of seenTaskListInputs.values()) {
+			const filtered = input.status ? all.filter((t) => t.status === input.status) : all;
+			hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: filtered } }, { ...input });
 		}
 	};
 
@@ -235,6 +250,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		aiAllowance: { enabled: false, maxCalls: 0 },
 		handlers: {
 			'tasks.list': (input) => {
+				recordTaskListInput(input);
 				tasks = readStoredTasks(tasks);
 				const filter = (input ?? {}) as { status?: string };
 				const filtered = filter.status ? tasks.filter((t) => t.status === filter.status) : tasks;
@@ -318,25 +334,17 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		host,
 		transport,
 		getTasks: () => tasks.map((t) => ({ ...t })),
-		addTask(title: string): DemoTask {
+		addTask(title: string): Promise<DemoTask> {
 			const created: DemoTask = {
 				id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 				title,
 				status: 'open',
 				priority: 'medium',
 			};
-			void runSerializedWrite(() => commitTaskCreate(created));
-			return created;
+			return runSerializedWrite(() => commitTaskCreate(created));
 		},
-		modifyTaskExternally(taskId: string, status: DemoTask['status']): DemoTask | undefined {
-			const current = readStoredTasks(tasks);
-			const existing = current.find((t) => t.id === idOf(taskId));
-			if (!existing) {
-				return undefined;
-			}
-			const updatedTask: DemoTask = { ...existing, status };
-			void runSerializedWrite(() => commitTaskStatus(idOf(taskId), status));
-			return updatedTask;
+		modifyTaskExternally(taskId: string, status: DemoTask['status']): Promise<DemoTask | undefined> {
+			return runSerializedWrite(() => commitTaskStatus(idOf(taskId), status)?.task);
 		},
 		onTasksChange(listener: () => void) {
 			taskListeners.add(listener);
