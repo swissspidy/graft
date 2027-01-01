@@ -191,6 +191,7 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 	const sequenceCursor = new Map<string, number>();
 	const subscribers = new Set<SandboxSubscriber>();
 	const lastOutputByCapability = new Map<string, unknown>();
+	const broadcastOutputByCapability = new Map<string, unknown>();
 	const lastOutputByKey = new Map<string, unknown>();
 	const pushedOutputByKey = new Map<string, unknown>();
 	let nextAutoId = 1;
@@ -342,6 +343,7 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		sequenceCursor.clear();
 		subscribers.clear();
 		lastOutputByCapability.clear();
+		broadcastOutputByCapability.clear();
 		lastOutputByKey.clear();
 		pushedOutputByKey.clear();
 		nextAutoId = 1;
@@ -833,8 +835,10 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 		const sampleCurrent =
 			matching[0]?.currentValue ??
 			(capInputKey !== undefined
-				? (pushedOutputByKey.get(capInputKey) ?? lastOutputByKey.get(capInputKey))
-				: lastOutputByCapability.get(capability));
+				? (pushedOutputByKey.get(capInputKey) ??
+					lastOutputByKey.get(capInputKey) ??
+					broadcastOutputByCapability.get(capability))
+				: (broadcastOutputByCapability.get(capability) ?? lastOutputByCapability.get(capability)));
 		const processed = processSubscriptionEvent(declared, sampleCurrent, event, {
 			allowedModes: options?.allowedModes ?? declared.subscription.modes,
 			maxOutputBytes: declared.guards?.maxOutputBytes,
@@ -853,10 +857,16 @@ export function createWebContractSandbox(initialSurface: Surface): WebContractSa
 				lastOutputByKey.set(capInputKey, cloneJson(nextClone));
 			} else {
 				lastOutputByCapability.set(capability, nextClone);
+				broadcastOutputByCapability.set(capability, cloneJson(nextClone));
 				responses[capability] = cloneJson(nextClone);
 				for (const key of [...pushedOutputByKey.keys()]) {
 					if (key.startsWith(`${capability}\0`)) {
 						pushedOutputByKey.delete(key);
+					}
+				}
+				for (const key of [...lastOutputByKey.keys()]) {
+					if (key.startsWith(`${capability}\0`)) {
+						lastOutputByKey.delete(key);
 					}
 				}
 			}

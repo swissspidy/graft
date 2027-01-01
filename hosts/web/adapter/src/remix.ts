@@ -105,14 +105,14 @@ function rewriteSpecIdAndTitle(source: string, nextId?: string, nextTitle?: stri
 	if (nextId !== undefined) {
 		const fmMatch = updated.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 		if (fmMatch && fmMatch[1] !== undefined) {
-			const rewrittenFm = fmMatch[1].replace(/^(['"]?)id\1\s*:\s*.+$/m, `id: ${nextId}`);
-			updated = updated.replace(fmMatch[0], `---\n${rewrittenFm}\n---`);
+			const rewrittenFm = fmMatch[1].replace(/^(['"]?)id\1\s*:\s*.+$/m, () => `id: ${nextId}`);
+			updated = updated.replace(fmMatch[0], () => `---\n${rewrittenFm}\n---`);
 		} else {
-			updated = updated.replace(/^(['"]?)id\1\s*:\s*.+$/m, `id: ${nextId}`);
+			updated = updated.replace(/^(['"]?)id\1\s*:\s*.+$/m, () => `id: ${nextId}`);
 		}
 	}
 	if (nextTitle !== undefined) {
-		updated = updated.replace(/^#\s+.+$/m, `# ${nextTitle}`);
+		updated = updated.replace(/^#\s+.+$/m, () => `# ${nextTitle}`);
 	}
 	return updated;
 }
@@ -527,11 +527,8 @@ export async function activateStagedFork(
 		grant: approvedScopesSnapshot,
 		status: 'active',
 		provenance: snapshotBundle.provenance,
+		...(aiAllowanceSnapshot ? { aiAllowance: aiAllowanceSnapshot } : {}),
 	});
-
-	if (aiAllowanceSnapshot) {
-		host.setAiAllowance(aiAllowanceSnapshot);
-	}
 
 	return {
 		ok: true,

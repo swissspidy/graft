@@ -3,9 +3,11 @@ import {
 	checkOptimisticConcurrency,
 	compileSchema,
 	createGuardTracker,
+	enforceCeilings,
 	evaluateUndoPrecondition,
 	extractRefs,
 	formatHealthReport,
+	GuardError,
 	hashSpec,
 	projectToSchema,
 	resolveUndoCall,
@@ -136,6 +138,8 @@ export interface InstallCustomizationInput {
 	grant?: string[] | null;
 	status?: 'active' | 'staged' | 'inactive';
 	provenance?: BundleProvenance;
+	/** Optional host-wide AI allowance applied atomically only after install validation succeeds and before mounts are notified. */
+	aiAllowance?: AiAllowance;
 }
 
 export interface WebHostOptions {
@@ -269,6 +273,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 	let aiAllowance: AiAllowance = normalizeAiAllowance(options.aiAllowance);
 	let aiCallCount = 0;
 	let nextActivitySeq = 1;
+	let viewerAccountGen = 0;
 	let disposed = false;
 
 	const customizations = new Map<string, InstalledWebCustomization>();
@@ -285,6 +290,15 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		const next = (lifecycleRevs.get(id) ?? 0) + 1;
 		lifecycleRevs.set(id, next);
 		return next;
+	};
+
+	const disposeGatewaysFor = (customizationId: string): void => {
+		for (const tracked of [...activeGateways]) {
+			if (tracked.customizationId === customizationId) {
+				tracked.gateway.dispose();
+				activeGateways.delete(tracked);
+			}
+		}
 	};
 
 	const nowIso = (): string => new Date(now()).toISOString();
@@ -434,8 +448,14 @@ export function createWebHost(options: WebHostOptions): WebHost {
 			installedAt: existing?.installedAt ?? timestamp,
 			updatedAt: timestamp,
 		};
+		if (existing) {
+			disposeGatewaysFor(id);
+		}
 		customizations.set(id, record);
 		bumpLifecycleRev(id);
+		if (input.aiAllowance !== undefined) {
+			aiAllowance = normalizeAiAllowance(input.aiAllowance);
+		}
 		syncAllGateways();
 		notify();
 		return cloneJson(record);
@@ -502,12 +522,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		const existed = customizations.delete(id);
 		if (existed) {
 			bumpLifecycleRev(id);
-			for (const tracked of [...activeGateways]) {
-				if (tracked.customizationId === id) {
-					tracked.gateway.dispose();
-					activeGateways.delete(tracked);
-				}
-			}
+			disposeGatewaysFor(id);
 			notify();
 		}
 		return existed;
@@ -665,6 +680,7 @@ export function createWebHost(options: WebHostOptions): WebHost {
 			latest.title = validated.spec.title;
 		}
 		if (hasBuild && hasVerification) {
+			disposeGatewaysFor(id);
 			latest.build = cloneJson(updateOptions.build!);
 			latest.verification = cloneJson(updateOptions.verification!);
 			latest.staleBuild = undefined;
@@ -842,6 +858,35 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				return preReverseAi;
 			}
 
+			const startAccountGen = viewerAccountGen;
+			const invokeWithCeilings = async (
+				capability: string,
+				declared: Capability,
+				handler: CapabilityHandler,
+				input: unknown,
+			): Promise<unknown> => {
+				const invoke = (signal?: AbortSignal) =>
+					Promise.resolve(
+						handler(input, {
+							capability,
+							declared,
+							viewerRoles: viewer.roles,
+							...(signal ? { signal } : {}),
+						}),
+					);
+				const hasCeilings =
+					declared.guards?.timeoutMs !== undefined || declared.guards?.maxOutputBytes !== undefined;
+				if (!hasCeilings) {
+					return invoke();
+				}
+				return enforceCeilings((signal) => invoke(signal), {
+					...(declared.guards?.timeoutMs !== undefined ? { timeoutMs: declared.guards.timeoutMs } : {}),
+					...(declared.guards?.maxOutputBytes !== undefined
+						? { maxOutputBytes: declared.guards.maxOutputBytes }
+						: {}),
+				});
+			};
+
 			// Evaluate WS1 conflict-aware precondition BEFORE executing the reverse write!
 			if (validatedCall.precondition) {
 				const pre = validatedCall.precondition;
@@ -870,13 +915,18 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				}
 				let currentOutput: unknown;
 				try {
-					const rawCurrent = await readHandler(pre.input, {
-						capability: pre.capability,
-						declared: readCap,
-						viewerRoles: viewer.roles,
-					});
+					const rawCurrent = await invokeWithCeilings(pre.capability, readCap, readHandler, pre.input);
 					currentOutput = projectToSchema(readCap.output, rawCurrent);
 				} catch (error) {
+					if (error instanceof GuardError) {
+						recordRefusalCount(entry.customizationId, error.code);
+						entry.undo.status = 'failed';
+						entry.undo.code = error.code;
+						entry.undo.message = error.message;
+						entry.undo.at = nowIso();
+						notify();
+						return { ok: false, code: error.code, message: error.message };
+					}
 					entry.undo.status = 'failed';
 					entry.undo.code = 'undo-precondition-failed';
 					entry.undo.message = `Failed to read precondition state: ${error instanceof Error ? error.message : String(error)}`;
@@ -916,6 +966,17 @@ export function createWebHost(options: WebHostOptions): WebHost {
 					};
 				}
 
+				// Cancel pending undo if the viewer switched accounts while the precondition read was in flight
+				if (viewerAccountGen !== startAccountGen) {
+					recordRefusalCount(entry.customizationId, 'undo-viewer-changed');
+					notify();
+					return {
+						ok: false,
+						code: 'undo-viewer-changed',
+						message: 'Viewer account changed while undo precondition was in flight; undo cancelled.',
+					};
+				}
+
 				// Re-check safeMode, viewer roles, grant, and AI allowance AFTER awaiting precondition read
 				const postReadAuth = authorizeUndoCapability(entry.customizationId, validatedCall.capability, reverseCap);
 				if (!postReadAuth.ok) {
@@ -931,11 +992,12 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				aiCallCount += 1;
 			}
 			try {
-				const rawReverse = await reverseHandler(validatedCall.input, {
-					capability: validatedCall.capability,
-					declared: reverseCap,
-					viewerRoles: viewer.roles,
-				});
+				const rawReverse = await invokeWithCeilings(
+					validatedCall.capability,
+					reverseCap,
+					reverseHandler,
+					validatedCall.input,
+				);
 				const projectedReverse = projectToSchema(reverseCap.output, rawReverse);
 				const validateReverseOutput = compileSchema(reverseCap.output as object | boolean);
 				if (!validateReverseOutput(projectedReverse)) {
@@ -956,6 +1018,16 @@ export function createWebHost(options: WebHostOptions): WebHost {
 				notify();
 				return { ok: true, output: projectedReverse };
 			} catch (error) {
+				if (error instanceof GuardError) {
+					// Reverse handler was already dispatched and may still settle; prevent duplicate retries.
+					recordRefusalCount(entry.customizationId, error.code);
+					entry.undo.status = 'applied_drift';
+					entry.undo.code = error.code;
+					entry.undo.message = error.message;
+					entry.undo.at = nowIso();
+					notify();
+					return { ok: false, code: error.code, message: error.message };
+				}
 				entry.undo.status = 'failed';
 				entry.undo.code = 'undo-failed';
 				entry.undo.message = error instanceof Error ? error.message : String(error);
@@ -1149,6 +1221,9 @@ export function createWebHost(options: WebHostOptions): WebHost {
 		handlers,
 		getViewer: () => ({ id: viewer.id, roles: [...viewer.roles] }),
 		setViewer(next: WebViewer) {
+			if (next.id !== viewer.id) {
+				viewerAccountGen += 1;
+			}
 			viewer = { id: next.id, roles: [...next.roles] };
 			syncAllGateways();
 			notify();

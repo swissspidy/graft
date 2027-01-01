@@ -235,9 +235,8 @@ export function mountSlot(
 			}
 		};
 
-		const subscribeLiveSources = async (): Promise<void> => {
+		const retireSubscriptions = (): number => {
 			const token = ++subRefreshToken;
-			// Clear previous subscriptions first
 			for (const unsub of instance.subscriptions) {
 				try {
 					unsub();
@@ -246,6 +245,11 @@ export function mountSlot(
 				}
 			}
 			instance.subscriptions = [];
+			return token;
+		};
+
+		const subscribeLiveSources = async (): Promise<void> => {
+			const token = retireSubscriptions();
 			if (instance.disposed || host.isSafeMode()) {
 				return;
 			}
@@ -369,10 +373,17 @@ export function mountSlot(
 			}
 		};
 
-		let enteredDirty = false;
+		type ButtonLocator =
+			| { kind: 'button'; buttonIndex: number }
+			| { kind: 'table'; tableIndex: number; rowIndex: number; actionIndex: number };
 
-		const resolveFreshButton = (targetId: string, rowIndex?: number): DrawnButton | undefined => {
+		let enteredDirty = false;
+		const buttonState = new WeakMap<HTMLButtonElement, { drawn: DrawnButton; locator: ButtonLocator }>();
+
+		const resolveFreshButton = (locator: ButtonLocator): DrawnButton | undefined => {
 			let found: DrawnButton | undefined;
+			let buttonIdx = 0;
+			let tableIdx = 0;
 			const ctx: EvalContext = {
 				data: instance.data,
 				slot: slotProps,
@@ -386,15 +397,17 @@ export function mountSlot(
 				{
 					text: () => {},
 					button: (candidate) => {
-						if (rowIndex === undefined && candidate.id === targetId) {
+						const idx = buttonIdx++;
+						if (locator.kind === 'button' && locator.buttonIndex === idx) {
 							found = candidate;
 						}
 					},
 					input: () => {},
 					table: (table) => {
-						if (rowIndex !== undefined) {
-							const row = table.rows[rowIndex];
-							const match = row?.actions.find((a) => a.id === targetId);
+						const tIdx = tableIdx++;
+						if (locator.kind === 'table' && locator.tableIndex === tIdx) {
+							const row = table.rows[locator.rowIndex];
+							const match = row?.actions[locator.actionIndex];
 							if (match) {
 								found = match;
 							}
@@ -407,19 +420,30 @@ export function mountSlot(
 			return found;
 		};
 
-		const createButtonEl = (drawn: DrawnButton, rowIndex?: number): HTMLButtonElement => {
+		const createButtonEl = (drawn: DrawnButton, locator: ButtonLocator): HTMLButtonElement => {
 			const btn = doc.createElement('button');
 			btn.type = 'button';
 			btn.className = drawn.variant === 'primary' ? 'graft-button primary' : 'graft-button';
 			btn.textContent = drawn.label;
 			btn.setAttribute('data-graft-action', drawn.id);
+			btn.setAttribute(
+				'data-graft-btn-key',
+				locator.kind === 'button'
+					? `b:${locator.buttonIndex}`
+					: `t:${locator.tableIndex}:${locator.rowIndex}:${locator.actionIndex}`,
+			);
 			btn.disabled = !drawn.available;
+			buttonState.set(btn, { drawn, locator });
 			btn.addEventListener('click', (event: MouseEvent) => {
 				if (instance.disposed) {
 					return;
 				}
-				const activeDrawn = enteredDirty ? (resolveFreshButton(drawn.id, rowIndex) ?? drawn) : drawn;
-				if (!activeDrawn.available) {
+				const current = buttonState.get(btn);
+				if (!current) {
+					return;
+				}
+				const activeDrawn = enteredDirty ? resolveFreshButton(current.locator) : current.drawn;
+				if (!activeDrawn || !activeDrawn.available) {
 					return;
 				}
 				if (activeDrawn.set) {
@@ -435,7 +459,7 @@ export function mountSlot(
 			return btn;
 		};
 
-		const createTableEl = (table: DrawnTable): HTMLElement => {
+		const createTableEl = (table: DrawnTable, tableIndex: number): HTMLElement => {
 			if (table.rows.length === 0) {
 				const empty = doc.createElement('p');
 				empty.className = 'graft-empty';
@@ -481,9 +505,12 @@ export function mountSlot(
 					const td = doc.createElement('td');
 					const rowWrap = doc.createElement('div');
 					rowWrap.className = 'graft-row';
-					for (const act of row.actions) {
+					for (let actionIndex = 0; actionIndex < row.actions.length; actionIndex += 1) {
+						const act = row.actions[actionIndex]!;
 						if (act.available) {
-							rowWrap.append(createButtonEl(act, rowIndex));
+							rowWrap.append(
+								createButtonEl(act, { kind: 'table', tableIndex, rowIndex, actionIndex }),
+							);
 						}
 					}
 					td.append(rowWrap);
@@ -493,6 +520,128 @@ export function mountSlot(
 			}
 			el.append(tbody);
 			return el;
+		};
+
+		const isActiveElement = (el: Element): boolean => {
+			if (doc.activeElement === el) {
+				return true;
+			}
+			if (mountRoot instanceof ShadowRoot && mountRoot.activeElement === el) {
+				return true;
+			}
+			return false;
+		};
+
+		const elementPatchKey = (el: Element): string | null => {
+			const inputKey = el.getAttribute('data-graft-input');
+			if (inputKey) {
+				return `input:${inputKey}`;
+			}
+			const btnKey = el.getAttribute('data-graft-btn-key');
+			if (btnKey) {
+				return `btn:${btnKey}`;
+			}
+			const wrapKey = el.getAttribute('data-graft-field-key');
+			if (wrapKey) {
+				return `field:${wrapKey}`;
+			}
+			return null;
+		};
+
+		const patchElement = (existing: Element, next: Element): void => {
+			if (existing.className !== next.className) {
+				existing.className = next.className;
+			}
+			if (existing.tagName === 'BUTTON' && next.tagName === 'BUTTON') {
+				const existingBtn = existing as HTMLButtonElement;
+				const nextBtn = next as HTMLButtonElement;
+				if (existingBtn.textContent !== nextBtn.textContent) {
+					existingBtn.textContent = nextBtn.textContent;
+				}
+				existingBtn.disabled = nextBtn.disabled;
+				const nextAction = nextBtn.getAttribute('data-graft-action');
+				if (nextAction !== null) {
+					existingBtn.setAttribute('data-graft-action', nextAction);
+				}
+				const nextBtnKey = nextBtn.getAttribute('data-graft-btn-key');
+				if (nextBtnKey !== null) {
+					existingBtn.setAttribute('data-graft-btn-key', nextBtnKey);
+				}
+				const nextState = buttonState.get(nextBtn);
+				if (nextState) {
+					buttonState.set(existingBtn, nextState);
+				}
+				return;
+			}
+			if (existing.tagName === 'INPUT' && next.tagName === 'INPUT') {
+				const existingInput = existing as HTMLInputElement;
+				const nextInput = next as HTMLInputElement;
+				if (existingInput.type === 'checkbox') {
+					existingInput.checked = nextInput.checked;
+				} else if (!isActiveElement(existingInput) && existingInput.value !== nextInput.value) {
+					existingInput.value = nextInput.value;
+				}
+				return;
+			}
+			if (next.children.length === 0 && existing.children.length === 0) {
+				if (existing.textContent !== next.textContent) {
+					existing.textContent = next.textContent;
+				}
+				const nextRole = next.getAttribute('role');
+				if (nextRole !== null) {
+					existing.setAttribute('role', nextRole);
+				} else {
+					existing.removeAttribute('role');
+				}
+				const nextTone = next.getAttribute('data-tone');
+				if (nextTone !== null) {
+					existing.setAttribute('data-tone', nextTone);
+				} else {
+					existing.removeAttribute('data-tone');
+				}
+				return;
+			}
+			patchChildren(existing, next);
+		};
+
+		const patchChildren = (currentParent: Element, nextParent: Element): void => {
+			const keyedExisting = new Map<string, Element>();
+			for (const child of Array.from(currentParent.children)) {
+				const k = elementPatchKey(child);
+				if (k) {
+					keyedExisting.set(k, child);
+				}
+			}
+
+			const nextChildren = Array.from(nextParent.children);
+			let cursor = currentParent.firstElementChild;
+			for (const nextChild of nextChildren) {
+				const k = elementPatchKey(nextChild);
+				let target: Element | null = null;
+				if (k && keyedExisting.has(k)) {
+					target = keyedExisting.get(k)!;
+					keyedExisting.delete(k);
+				} else if (cursor && !elementPatchKey(cursor) && cursor.tagName === nextChild.tagName) {
+					target = cursor;
+				}
+
+				if (target) {
+					patchElement(target, nextChild);
+					if (target !== cursor) {
+						currentParent.insertBefore(target, cursor);
+					} else {
+						cursor = cursor.nextElementSibling;
+					}
+				} else {
+					currentParent.insertBefore(nextChild, cursor);
+				}
+			}
+
+			while (cursor) {
+				const nextSibling = cursor.nextElementSibling;
+				cursor.remove();
+				cursor = nextSibling;
+			}
 		};
 
 		instance.render = () => {
@@ -525,6 +674,9 @@ export function mountSlot(
 				can: host.createCanFor(item.id),
 			};
 
+			let buttonIndex = 0;
+			let tableIndex = 0;
+
 			walkA2UI(
 				item.build as unknown as A2UIBuild,
 				ctx,
@@ -552,15 +704,17 @@ export function mountSlot(
 						currentParent().append(node);
 					},
 					button: (drawn) => {
+						const idx = buttonIndex++;
 						if (!drawn.available) {
 							return;
 						}
-						currentParent().append(createButtonEl(drawn));
+						currentParent().append(createButtonEl(drawn, { kind: 'button', buttonIndex: idx }));
 					},
 					input: ({ id, component, label, value }) => {
 						if (component === 'CheckBox') {
 							const wrap = doc.createElement('label');
 							wrap.className = 'graft-checkbox';
+							wrap.setAttribute('data-graft-field-key', id);
 							const checkbox = doc.createElement('input');
 							checkbox.type = 'checkbox';
 							checkbox.checked = Boolean(value);
@@ -577,6 +731,7 @@ export function mountSlot(
 						}
 						const wrap = doc.createElement('label');
 						wrap.className = 'graft-field';
+						wrap.setAttribute('data-graft-field-key', id);
 						const span = doc.createElement('span');
 						span.textContent = label;
 						const inputEl = doc.createElement('input');
@@ -586,16 +741,19 @@ export function mountSlot(
 						inputEl.addEventListener('input', () => {
 							instance.entered = { ...instance.entered, [id]: inputEl.value };
 							enteredDirty = true;
+							instance.render();
 						});
 						inputEl.addEventListener('change', () => {
 							instance.entered = { ...instance.entered, [id]: inputEl.value };
 							enteredDirty = true;
+							instance.render();
 						});
 						wrap.append(span, inputEl);
 						currentParent().append(wrap);
 					},
 					table: (table) => {
-						currentParent().append(createTableEl(table));
+						const tIdx = tableIndex++;
+						currentParent().append(createTableEl(table, tIdx));
 					},
 					group: (kind, draw) => {
 						const div = doc.createElement('div');
@@ -618,13 +776,20 @@ export function mountSlot(
 				},
 			);
 
-			wrapper.replaceChildren(content);
+			const existingContent = wrapper.firstElementChild;
+			if (existingContent && existingContent.tagName === content.tagName) {
+				patchElement(existingContent, content);
+			} else {
+				wrapper.replaceChildren(content);
+			}
 		};
 
 		instance.refresh = async () => {
 			if (instance.disposed || host.isSafeMode()) {
 				return;
 			}
+			// Retire previous subscriptions BEFORE loading new slot-prop data so stale callbacks cannot advance sourceGen.
+			retireSubscriptions();
 			const sourceNames = Object.keys(item.build.data ?? {});
 			await Promise.all(sourceNames.map((name) => loadSource(name)));
 			await subscribeLiveSources();
@@ -635,14 +800,7 @@ export function mountSlot(
 				return;
 			}
 			instance.disposed = true;
-			for (const unsub of instance.subscriptions) {
-				try {
-					unsub();
-				} catch {
-					// Ignore cleanup errors.
-				}
-			}
-			instance.subscriptions = [];
+			retireSubscriptions();
 			gateway.dispose();
 			wrapper.remove();
 		};

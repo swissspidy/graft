@@ -107,9 +107,74 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		}
 	};
 
+	let hostRef: WebHost | undefined;
+	let lastPublishAt = 0;
+	let trailingPublishTimer: ReturnType<typeof setTimeout> | undefined;
+	let writeChain: Promise<unknown> = Promise.resolve();
+
+	const runSerializedWrite = <T>(fn: () => T): Promise<T> => {
+		const execute = async (): Promise<T> => {
+			const locks =
+				typeof navigator !== 'undefined' &&
+				navigator.locks &&
+				typeof navigator.locks.request === 'function'
+					? navigator.locks
+					: undefined;
+			if (locks) {
+				return locks.request('graft-demo-tasks-v1', async () => fn());
+			}
+			return fn();
+		};
+		const next = writeChain.then(execute, execute);
+		writeChain = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	};
+
+	const emitTasksUpdateNow = () => {
+		if (!hostRef) {
+			return;
+		}
+		lastPublishAt = Date.now();
+		const all = tasks.map((t) => ({ ...t }));
+		const statuses: ReadonlyArray<DemoTask['status']> = ['open', 'in_progress', 'done'];
+		// Publish input-scoped snapshots so snapshot-mode remixes (both unfiltered and status-filtered) receive updates.
+		hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: all } }, { boardId: 'main' });
+		hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: all } }, {});
+		for (const status of statuses) {
+			const filtered = all.filter((t) => t.status === status);
+			hostRef.publish('tasks.list', { type: 'snapshot', data: { tasks: filtered } }, { status });
+			hostRef.publish(
+				'tasks.list',
+				{ type: 'snapshot', data: { tasks: filtered } },
+				{ boardId: 'main', status },
+			);
+		}
+	};
+
+	const scheduleTasksUpdate = (delayForCrossTab = false) => {
+		const elapsed = Date.now() - lastPublishAt;
+		if (!delayForCrossTab && elapsed >= 60) {
+			emitTasksUpdateNow();
+			return;
+		}
+		if (!trailingPublishTimer) {
+			const waitMs = delayForCrossTab ? 60 : Math.max(0, 60 - elapsed);
+			trailingPublishTimer = setTimeout(() => {
+				trailingPublishTimer = undefined;
+				tasks = readStoredTasks(tasks);
+				emitTasksUpdateNow();
+			}, waitMs);
+		}
+	};
+
 	const syncFromStorage = () => {
 		tasks = readStoredTasks(tasks);
 		notifyTaskListeners();
+		// Ensure a receiving tab converges even if two tabs wrote within tasks.list's 50ms minIntervalMs window.
+		scheduleTasksUpdate(true);
 	};
 
 	const onStorageEvent = (event: StorageEvent) => {
@@ -127,36 +192,39 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		}
 	});
 
-	let hostRef: WebHost | undefined;
-	let lastPublishAt = 0;
-	let trailingPublishTimer: ReturnType<typeof setTimeout> | undefined;
-
-	const publishTasksInvalidate = () => {
-		const elapsed = Date.now() - lastPublishAt;
-		if (elapsed >= 60) {
-			lastPublishAt = Date.now();
-			hostRef?.publish('tasks.list', { type: 'invalidate' });
-			return;
-		}
-		if (!trailingPublishTimer) {
-			trailingPublishTimer = setTimeout(() => {
-				trailingPublishTimer = undefined;
-				lastPublishAt = Date.now();
-				hostRef?.publish('tasks.list', { type: 'invalidate' });
-			}, 60 - elapsed);
-		}
-	};
-
 	const broadcastTasks = (updated: DemoTask[]) => {
 		tasks = updated;
 		writeStoredTasks(tasks);
 		notifyTaskListeners();
-		publishTasksInvalidate();
+		scheduleTasksUpdate(false);
 		transport.broadcastHostEvent({
 			type: 'state-changed',
 			source: 'tasks',
 			at: new Date().toISOString(),
 		});
+	};
+
+	const commitTaskCreate = (created: DemoTask): DemoTask => {
+		const latest = readStoredTasks(tasks);
+		const next = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
+		broadcastTasks(next);
+		return { ...created };
+	};
+
+	const commitTaskStatus = (
+		id: string,
+		status: DemoTask['status'],
+	): { id: string; status: DemoTask['status']; previous_status: DemoTask['status']; task: DemoTask } | undefined => {
+		const latest = readStoredTasks(tasks);
+		const idx = latest.findIndex((t) => t.id === id);
+		if (idx === -1) {
+			return undefined;
+		}
+		const previousStatus = latest[idx]!.status;
+		const updatedTask: DemoTask = { ...latest[idx]!, status };
+		const nextTasks = latest.map((t, i) => (i === idx ? updatedTask : t));
+		broadcastTasks(nextTasks);
+		return { id, status, previous_status: previousStatus, task: updatedTask };
 	};
 
 	const host = createWebHost({
@@ -181,8 +249,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 				}
 				return { ...found };
 			},
-			'tasks.create': (input) => {
-				tasks = readStoredTasks(tasks);
+			'tasks.create': async (input) => {
 				const data = input as { title: string; priority?: DemoTask['priority']; assignee?: string };
 				const created: DemoTask = {
 					id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -191,23 +258,18 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 					priority: data.priority ?? 'medium',
 					...(data.assignee ? { assignee: data.assignee } : {}),
 				};
-				broadcastTasks([...tasks, created]);
-				return { ...created };
+				return runSerializedWrite(() => commitTaskCreate(created));
 			},
-			'tasks.update_status': (input) => {
-				tasks = readStoredTasks(tasks);
+			'tasks.update_status': async (input) => {
 				const { id, status } = input as { id: string; status: DemoTask['status'] };
-				const idx = tasks.findIndex((t) => t.id === id);
-				if (idx === -1) {
+				const result = await runSerializedWrite(() => commitTaskStatus(id, status));
+				if (!result) {
 					throw new Error(`Task "${id}" not found.`);
 				}
-				const previousStatus = tasks[idx]!.status;
-				const nextTasks = tasks.map((t, i) => (i === idx ? { ...t, status } : t));
-				broadcastTasks(nextTasks);
 				return {
-					id,
-					status,
-					previous_status: previousStatus,
+					id: result.id,
+					status: result.status,
+					previous_status: result.previous_status,
 				};
 			},
 			'ai.summarize_tasks': () => {
@@ -257,25 +319,23 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		transport,
 		getTasks: () => tasks.map((t) => ({ ...t })),
 		addTask(title: string): DemoTask {
-			tasks = readStoredTasks(tasks);
 			const created: DemoTask = {
 				id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 				title,
 				status: 'open',
 				priority: 'medium',
 			};
-			broadcastTasks([...tasks, created]);
+			void runSerializedWrite(() => commitTaskCreate(created));
 			return created;
 		},
 		modifyTaskExternally(taskId: string, status: DemoTask['status']): DemoTask | undefined {
-			tasks = readStoredTasks(tasks);
-			const idx = tasks.findIndex((t) => t.id === idOf(taskId));
-			if (idx === -1) {
+			const current = readStoredTasks(tasks);
+			const existing = current.find((t) => t.id === idOf(taskId));
+			if (!existing) {
 				return undefined;
 			}
-			const updatedTask: DemoTask = { ...tasks[idx]!, status };
-			const nextTasks = tasks.map((t, i) => (i === idx ? updatedTask : t));
-			broadcastTasks(nextTasks);
+			const updatedTask: DemoTask = { ...existing, status };
+			void runSerializedWrite(() => commitTaskStatus(idOf(taskId), status));
 			return updatedTask;
 		},
 		onTasksChange(listener: () => void) {
