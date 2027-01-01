@@ -146,7 +146,7 @@ export async function createDemoRuntime(): Promise<DemoRuntime> {
 		if (filter.status === 'open' || filter.status === 'in_progress' || filter.status === 'done') {
 			normalized.status = filter.status;
 		}
-		const key = `${normalized.boardId ?? ''}\0${normalized.status ?? ''}`;
+		const key = JSON.stringify(normalized);
 		seenTaskListInputs.set(key, normalized);
 	};
 	recordTaskListInput({});

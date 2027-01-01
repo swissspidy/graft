@@ -74,7 +74,7 @@ function DemoApp({ runtime }: { runtime: DemoRuntime }) {
 		}
 		try {
 			await runtime.addTask(trimmed);
-			setTaskTitle('');
+			setTaskTitle((prev) => (prev.trim() === trimmed ? '' : prev));
 		} catch (error) {
 			setUndoStatus(`Failed to add task: ${error instanceof Error ? error.message : String(error)}`);
 		}

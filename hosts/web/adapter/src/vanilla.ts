@@ -384,9 +384,13 @@ export function mountSlot(
 			row: DrawnTable['rows'][number],
 			act: DrawnButton,
 		): string => {
-			if (act.action?.row !== undefined) {
+			const record =
+				act.action?.row ??
+				(act as { row?: unknown }).row ??
+				(row as { row?: unknown }).row;
+			if (record !== undefined) {
 				try {
-					return JSON.stringify(act.action.row);
+					return JSON.stringify(record);
 				} catch {
 					// Fall back to cell text fingerprint.
 				}

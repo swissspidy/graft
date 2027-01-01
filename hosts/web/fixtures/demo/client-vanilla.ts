@@ -102,7 +102,9 @@ async function boot() {
 		}
 		try {
 			await runtime.addTask(trimmed);
-			taskInput.value = '';
+			if (taskInput.value.trim() === trimmed) {
+				taskInput.value = '';
+			}
 		} catch {
 			// Ignore transient write errors in demo controls.
 		}
