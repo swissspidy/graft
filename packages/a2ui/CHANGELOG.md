@@ -1,5 +1,36 @@
 # @swissspidy/graft-a2ui
 
+## 0.3.0
+
+### Minor Changes
+
+- [#126](https://github.com/swissspidy/graft/pull/126) [`63d9947`](https://github.com/swissspidy/graft/commit/63d9947170bd2bb36a01870c6bc3697a3b8b70da) Thanks [@swissspidy](https://github.com/swissspidy)! - Add optional `Capability.guards` (`CapabilityGuards`, `CapabilityRateLimit`) to the surface schema and validators, forbid `userActivation: true` capabilities on triggers, export zero-I/O `createGuardTracker()` and `enforceCeilings()` from `@swissspidy/graft-core` and `@swissspidy/graft-core/runtime`, and support declarative `store` pointers and bounded multi-step `steps` on A2UI event bindings.
+
+- [#118](https://github.com/swissspidy/graft/pull/118) [`07d7082`](https://github.com/swissspidy/graft/commit/07d70829db8e61e43f16938e4d16100146ca2f6d) Thanks [@swissspidy](https://github.com/swissspidy)! - Simplify UI format wiring, JSON Schema validation, and shared runtime helpers:
+  
+  - Remove the global `registerUiFormat` / `uiFormatOf` / `uiFormatNamed` / `requireUiFormat` registry and `HostGuide.ui`. Pass `format: UiFormat` explicitly to `validateBuild`, `extractRefs`, `verifyBuild`, `compileSpec`, `modelAnswers`, `applyMigrations`, `slotPropsUsed`, `reanchor`, `reanchorCandidates`, `upgradeBuild`, and `runCanary`.
+  - Standardize JSON Schema validation on `@cfworker/json-schema` with compile-time malformed-schema checks (`assertValidSchema`). Drop `ajv`, `ajv-formats`, `ajvEngine`, `createAjv`, `setSchemaEngine`, `SchemaEngine`, and the `@swissspidy/graft-core/cfworker` subpath export.
+  - Export shared `createCan` and `rowKey` helpers from `@swissspidy/graft-core` and `@swissspidy/graft-core/runtime`.
+
+- [#143](https://github.com/swissspidy/graft/pull/143) [`dc6b463`](https://github.com/swissspidy/graft/commit/dc6b463badb5663586ef1ec9b107fd3e7febc908) Thanks [@swissspidy](https://github.com/swissspidy)! - Add host-agnostic health reporting, bundle provenance, optimistic concurrency, conflict-aware undo preconditions, and declarative reactive read subscriptions (ADR 0028):
+  
+  - **`HealthReport` & `formatHealthReport()`** (`@swissspidy/graft-core` and `./runtime`): typed per-customization health summaries (`notServedReason`, gateway `refusalsByCode`, PII-scrubbed `driftEvents`, `triggerFailures`, `checkAudit`) with `scrubHealthLocation()`.
+  - **Bundle provenance** (`CustomizationBundle.provenance`, `forkBundle()`, `validateBundleProvenance()`, `hasUpstreamChanged()`): optional `forkedFrom` lineage on bundles without altering existing bundle shapes when omitted.
+  - **Optimistic concurrency** (`checkOptimisticConcurrency()`): host-agnostic `baseVersion` / `baseHash` conflict detection (`spec-version-conflict`, `spec-base-required`).
+  - **Conflict-aware undo preconditions** (`UndoPrecondition`, `resolveUndoCall()`, `evaluateUndoPrecondition()`): optional precondition checks before running reverse writes (`undo-conflict`, `undo-precondition-failed`).
+  - **Declarative reactive read subscriptions**: optional `Capability.subscription` on read capabilities, `DataSource.live` on builds, static validation (`data-source-not-subscribable`, `data-source-subscription-mode-disallowed`), `refs.subscriptions`, gateway `createSubscriptionGateway()` / `subscribe()` and `processSubscriptionEvent()` with live revocation and output projection, and verifier `{ push }` steps.
+
+### Patch Changes
+
+- [#114](https://github.com/swissspidy/graft/pull/114) [`b866d41`](https://github.com/swissspidy/graft/commit/b866d41a57811f96d743074b43b2e307b48254b9) Thanks [@swissspidy](https://github.com/swissspidy)! - Harden spec, build, and A2UI validation and execution against untrusted inputs:
+  
+  - Remove `openUrl` from the Graft A2UI catalog and forbid it in `formatString` templates so all external navigation stays behind the capability gateway.
+  - Tighten `safePattern` against polynomial/bounded-quantifier ReDoS, enforce code-point and output length caps in `replace` and `join`, bound `formatCurrency` formatter caches and `formatDate` pattern lengths, guard `readPointer` with `Object.hasOwn`, and restrict `set` calls to button and row-action `action.functionCall`.
+  - Guard `validateA2UI`, `a2uiRefs`, and `walkA2UI` against non-object components/`initial`/`computed`, prototype keys, deep recursion/spread stack overflows, and runaway template rendering.
+  - Disable YAML alias resolution (`maxAliasCount: 0`) and catch `toJS()` errors in `parseSpec`, fix O(N²) derived criterion suffix loops, and validate `build.mount` options against `slot.options` in `validateBuild`.
+- Updated dependencies [[`585e731`](https://github.com/swissspidy/graft/commit/585e731cc339efa2abeff4ef734c0b1f6e354bf1), [`e172180`](https://github.com/swissspidy/graft/commit/e1721808a453ba6af09eb436b27b828923e749ad), [`59db3fd`](https://github.com/swissspidy/graft/commit/59db3fd1e5b11f80aabff9e5e96df9fbd14778ae), [`9c9cb5b`](https://github.com/swissspidy/graft/commit/9c9cb5b2843c098d62707e6f669d963533e59afd), [`63d9947`](https://github.com/swissspidy/graft/commit/63d9947170bd2bb36a01870c6bc3697a3b8b70da), [`965bf36`](https://github.com/swissspidy/graft/commit/965bf36c5eac6eeaf9c5156ac37cb0a3d06a9865), [`d173131`](https://github.com/swissspidy/graft/commit/d1731317a23bbfbf478ac0d46d937b815dd7f27a), [`07d7082`](https://github.com/swissspidy/graft/commit/07d70829db8e61e43f16938e4d16100146ca2f6d), [`e5eec82`](https://github.com/swissspidy/graft/commit/e5eec822658a433556684af69acca15744ef0baf), [`b866d41`](https://github.com/swissspidy/graft/commit/b866d41a57811f96d743074b43b2e307b48254b9), [`dc6b463`](https://github.com/swissspidy/graft/commit/dc6b463badb5663586ef1ec9b107fd3e7febc908), [`78734c2`](https://github.com/swissspidy/graft/commit/78734c2171565039bdcdc943749f6965999f42a5), [`477decc`](https://github.com/swissspidy/graft/commit/477decc6922ba3b0fea7046526f9c1deb7d42cb3), [`bec7408`](https://github.com/swissspidy/graft/commit/bec7408f570b4b9834ce8ca3979cf50c5462163a), [`9b5f0c2`](https://github.com/swissspidy/graft/commit/9b5f0c22d9304559ad5682d73b8e9ec32d9a061d), [`12ca17b`](https://github.com/swissspidy/graft/commit/12ca17bce08632c863686dd441d47a6ec15cff97)]:
+  - @swissspidy/graft-core@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes

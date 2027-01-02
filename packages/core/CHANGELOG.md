@@ -1,5 +1,58 @@
 # @swissspidy/graft-core
 
+## 0.3.0
+
+### Minor Changes
+
+- [#121](https://github.com/swissspidy/graft/pull/121) [`585e731`](https://github.com/swissspidy/graft/commit/585e731cc339efa2abeff4ef734c0b1f6e354bf1) Thanks [@swissspidy](https://github.com/swissspidy)! - Add host-agnostic `DiscoveryDocument` types and `formatDiscoveryGuide()` for plain-English and structured JSON agent discovery (ADR 0022).
+
+- [#135](https://github.com/swissspidy/graft/pull/135) [`e172180`](https://github.com/swissspidy/graft/commit/e1721808a453ba6af09eb436b27b828923e749ad) Thanks [@swissspidy](https://github.com/swissspidy)! - Add an optional `Sandbox.arrange(fixtures, scopes)`, which `verifyBuild` prefers over separate `reset`, `seed` and `scopes` calls. Hosts where each sandbox call is a slow round trip can prepare a check in one; sandboxes without it work as before.
+
+- [#140](https://github.com/swissspidy/graft/pull/140) [`59db3fd`](https://github.com/swissspidy/graft/commit/59db3fd1e5b11f80aabff9e5e96df9fbd14778ae) Thanks [@swissspidy](https://github.com/swissspidy)! - Capture bridge method invocation records (`InvokeRecord`) in `CheckResult.invocations` when `verifyBuild` runs with `captureSnapshots: true`, and add `diffInvocations()` so `diffVerifications()` detects bridge return-payload and refusal drift across upgrades.
+
+- [#126](https://github.com/swissspidy/graft/pull/126) [`63d9947`](https://github.com/swissspidy/graft/commit/63d9947170bd2bb36a01870c6bc3697a3b8b70da) Thanks [@swissspidy](https://github.com/swissspidy)! - Add optional `Capability.guards` (`CapabilityGuards`, `CapabilityRateLimit`) to the surface schema and validators, forbid `userActivation: true` capabilities on triggers, export zero-I/O `createGuardTracker()` and `enforceCeilings()` from `@swissspidy/graft-core` and `@swissspidy/graft-core/runtime`, and support declarative `store` pointers and bounded multi-step `steps` on A2UI event bindings.
+
+- [#119](https://github.com/swissspidy/graft/pull/119) [`965bf36`](https://github.com/swissspidy/graft/commit/965bf36c5eac6eeaf9c5156ac37cb0a3d06a9865) Thanks [@swissspidy](https://github.com/swissspidy)! - Add optional `DraftSpecOptions.context` (`DraftContext`) so hosts can pass the screen, target slot, and implied mount options into `draftSpec()` when authoring starts in-place (ADR 0022).
+
+- [#118](https://github.com/swissspidy/graft/pull/118) [`07d7082`](https://github.com/swissspidy/graft/commit/07d70829db8e61e43f16938e4d16100146ca2f6d) Thanks [@swissspidy](https://github.com/swissspidy)! - Simplify UI format wiring, JSON Schema validation, and shared runtime helpers:
+  
+  - Remove the global `registerUiFormat` / `uiFormatOf` / `uiFormatNamed` / `requireUiFormat` registry and `HostGuide.ui`. Pass `format: UiFormat` explicitly to `validateBuild`, `extractRefs`, `verifyBuild`, `compileSpec`, `modelAnswers`, `applyMigrations`, `slotPropsUsed`, `reanchor`, `reanchorCandidates`, `upgradeBuild`, and `runCanary`.
+  - Standardize JSON Schema validation on `@cfworker/json-schema` with compile-time malformed-schema checks (`assertValidSchema`). Drop `ajv`, `ajv-formats`, `ajvEngine`, `createAjv`, `setSchemaEngine`, `SchemaEngine`, and the `@swissspidy/graft-core/cfworker` subpath export.
+  - Export shared `createCan` and `rowKey` helpers from `@swissspidy/graft-core` and `@swissspidy/graft-core/runtime`.
+
+- [#143](https://github.com/swissspidy/graft/pull/143) [`dc6b463`](https://github.com/swissspidy/graft/commit/dc6b463badb5663586ef1ec9b107fd3e7febc908) Thanks [@swissspidy](https://github.com/swissspidy)! - Add host-agnostic health reporting, bundle provenance, optimistic concurrency, conflict-aware undo preconditions, and declarative reactive read subscriptions (ADR 0028):
+  
+  - **`HealthReport` & `formatHealthReport()`** (`@swissspidy/graft-core` and `./runtime`): typed per-customization health summaries (`notServedReason`, gateway `refusalsByCode`, PII-scrubbed `driftEvents`, `triggerFailures`, `checkAudit`) with `scrubHealthLocation()`.
+  - **Bundle provenance** (`CustomizationBundle.provenance`, `forkBundle()`, `validateBundleProvenance()`, `hasUpstreamChanged()`): optional `forkedFrom` lineage on bundles without altering existing bundle shapes when omitted.
+  - **Optimistic concurrency** (`checkOptimisticConcurrency()`): host-agnostic `baseVersion` / `baseHash` conflict detection (`spec-version-conflict`, `spec-base-required`).
+  - **Conflict-aware undo preconditions** (`UndoPrecondition`, `resolveUndoCall()`, `evaluateUndoPrecondition()`): optional precondition checks before running reverse writes (`undo-conflict`, `undo-precondition-failed`).
+  - **Declarative reactive read subscriptions**: optional `Capability.subscription` on read capabilities, `DataSource.live` on builds, static validation (`data-source-not-subscribable`, `data-source-subscription-mode-disallowed`), `refs.subscriptions`, gateway `createSubscriptionGateway()` / `subscribe()` and `processSubscriptionEvent()` with live revocation and output projection, and verifier `{ push }` steps.
+
+- [#128](https://github.com/swissspidy/graft/pull/128) [`477decc`](https://github.com/swissspidy/graft/commit/477decc6922ba3b0fea7046526f9c1deb7d42cb3) Thanks [@swissspidy](https://github.com/swissspidy)! - Add check-strength auditing (`auditChecks`, `isVacuousCheck`), opt-in differential snapshot comparison on upgrades (`captureSnapshots`, `diffSnapshots`, `diffVerifications`, `formatUpgradeDrift`), and legacy code spec extraction (`extractSpec`) per ADR 0025.
+
+- [#129](https://github.com/swissspidy/graft/pull/129) [`bec7408`](https://github.com/swissspidy/graft/commit/bec7408f570b4b9834ce8ca3979cf50c5462163a) Thanks [@swissspidy](https://github.com/swissspidy)! - Add `BuildFormat` (keeping the `UiFormat` alias) with optional `invoke()`, the declarative non-UI `graft-bridge/1.0` format (`bridgeFormat` / `createBridgeFormat`), 12 pure projection/redaction/quantization expression operators (`$input`, `$call`, `$item`, `$pick`, `$omit`, `$filter`, `$map`, `$count`, `$bucket`, `$clamp`, `$truncate`, `$coalesce`) with 500-item array bounds and prototype-key blocking, and verifier `invoke` steps with `returned`, `returnedMatches`, `returnedExcludesKeys`, and `invokeRefused` expectations.
+
+- [#130](https://github.com/swissspidy/graft/pull/130) [`12ca17b`](https://github.com/swissspidy/graft/commit/12ca17bce08632c863686dd441d47a6ec15cff97) Thanks [@swissspidy](https://github.com/swissspidy)! - Add optional `Surface.environment` contract metadata (placement kind, optional Ed25519 public key, isolation profile, and mandatory positive runtime ceilings, hashed automatically by `hashSurface()`), pure Web Crypto Ed25519 identity helpers (`fingerprintPublicKey`, `buildChallengePayload`, `signChallenge`, `verifyChallengeSignature`), `sandbox-probe/1` boundary report validation and admission checks (`validateBoundaryReport`, `checkBoundaryAdmission`), `voicebox-transport/1` transfer bundle validation (`validateVoiceboxBundle`), and `GuardTracker.acquireConcurrency()` across both the main and `./runtime` entry points.
+
+### Patch Changes
+
+- [#133](https://github.com/swissspidy/graft/pull/133) [`9c9cb5b`](https://github.com/swissspidy/graft/commit/9c9cb5b2843c098d62707e6f669d963533e59afd) Thanks [@dependabot](https://github.com/apps/dependabot)! - Dependency update: @cfworker/json-schema 4.1.9.
+
+- [#144](https://github.com/swissspidy/graft/pull/144) [`d173131`](https://github.com/swissspidy/graft/commit/d1731317a23bbfbf478ac0d46d937b815dd7f27a) Thanks [@swissspidy](https://github.com/swissspidy)! - Support object-map `fixtures.users` in compiler check validation (`checkProblems`) alongside the array format so web-host check fixtures validate cleanly.
+
+- [#150](https://github.com/swissspidy/graft/pull/150) [`e5eec82`](https://github.com/swissspidy/graft/commit/e5eec822658a433556684af69acca15744ef0baf) Thanks [@swissspidy](https://github.com/swissspidy)! - Support map-form `fixtures.users` (e.g. `{ alice: 'member' }`) in `auditChecks()` audience role detection so write-capable web-host checks are not falsely flagged with `check-audience-gap`.
+
+- [#114](https://github.com/swissspidy/graft/pull/114) [`b866d41`](https://github.com/swissspidy/graft/commit/b866d41a57811f96d743074b43b2e307b48254b9) Thanks [@swissspidy](https://github.com/swissspidy)! - Harden spec, build, and A2UI validation and execution against untrusted inputs:
+  
+  - Remove `openUrl` from the Graft A2UI catalog and forbid it in `formatString` templates so all external navigation stays behind the capability gateway.
+  - Tighten `safePattern` against polynomial/bounded-quantifier ReDoS, enforce code-point and output length caps in `replace` and `join`, bound `formatCurrency` formatter caches and `formatDate` pattern lengths, guard `readPointer` with `Object.hasOwn`, and restrict `set` calls to button and row-action `action.functionCall`.
+  - Guard `validateA2UI`, `a2uiRefs`, and `walkA2UI` against non-object components/`initial`/`computed`, prototype keys, deep recursion/spread stack overflows, and runaway template rendering.
+  - Disable YAML alias resolution (`maxAliasCount: 0`) and catch `toJS()` errors in `parseSpec`, fix O(N²) derived criterion suffix loops, and validate `build.mount` options against `slot.options` in `validateBuild`.
+
+- [#113](https://github.com/swissspidy/graft/pull/113) [`78734c2`](https://github.com/swissspidy/graft/commit/78734c2171565039bdcdc943749f6965999f42a5) Thanks [@swissspidy](https://github.com/swissspidy)! - Add optional `HostGuide.implicitUsers` so `compileSpec` accepts checks whose `view_as` names a viewer the host sandbox always provides without listing it in `fixtures.users` (such as `"you"` on single-person hosts like `chrome`).
+
+- [#136](https://github.com/swissspidy/graft/pull/136) [`9b5f0c2`](https://github.com/swissspidy/graft/commit/9b5f0c22d9304559ad5682d73b8e9ec32d9a061d) Thanks [@swissspidy](https://github.com/swissspidy)! - Harden build/expression validation depth bounds, bridge `contains` + `unevaluatedItems: false` projection, shared-string amplification caps, cyclic `allOf` and malformed-schema handling, `enforceCeilings`/`checkGuards` fail-closed bounds, bridge method `maxConcurrency` stripping, `validateSurface` Ed25519 `publicKey` and safe-integer checks, and direct-API `bridgeRefs`/`slotPropsUsedBridge`/`migrateBridge` guards.
+
 ## 0.2.0
 
 ### Minor Changes
