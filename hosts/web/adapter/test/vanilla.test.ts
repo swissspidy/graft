@@ -338,4 +338,110 @@ describe('vanilla Shadow DOM mountSlot renderer', () => {
 		container.remove();
 		host.dispose();
 	});
+
+	it('deduplicates .graft-title only when a matching heading is actually visible', async () => {
+		const surface = await defineWebSurface({
+			hostVersion: '1.0.0',
+			audiences: ['member', 'viewer'],
+			slots: { panel: { kind: 'owned', title: 'Panel' } },
+			scopes: {
+				'notes:read': { title: 'Read Notes', host: ['member', 'viewer'] },
+				'notes:write': { title: 'Write Notes', host: ['member'] },
+			},
+			capabilities: {
+				'notes.list': {
+					kind: 'read',
+					scopes: ['notes:read'],
+					input: { type: 'object', properties: {} },
+					output: {
+						type: 'object',
+						properties: { items: { type: 'array', items: { type: 'string' } } },
+						required: ['items'],
+					},
+				},
+			},
+		});
+
+		const specSource = `---\ngraft: 1\nid: gated-heading\nhost: web\nmount:\n  slot: panel\naudience:\n  - member\n  - viewer\npermissions:\n  - notes:read\n  - notes:write\n---\n\n# Gated Heading\n\nShows a gated heading.\n\n## Acceptance Criteria\n\n- Shows body text for viewers and heading for members. {#shows-body}\n`;
+		const validated = validateSpec(specSource, { surface });
+		const specHash = await hashSpec(specSource);
+		const build: Build = {
+			graft: 1,
+			spec: { id: 'gated-heading', hash: specHash },
+			surface: { host: 'web', hostVersion: surface.hostVersion, hash: surface.hash! },
+			mount: { slot: 'panel' },
+			data: { notes: { call: 'notes.list', input: {} } },
+			events: {},
+			ui: {
+				protocol: PROTOCOL,
+				catalogId: 'graft:web',
+				components: [
+					{ id: 'root', component: 'Column', children: ['heading', 'body'] },
+					{
+						id: 'heading',
+						component: 'Text',
+						text: '### Gated Heading',
+						visible: { '@call': 'can', args: { scope: 'notes:write' } },
+					},
+					{ id: 'body', component: 'Text', text: 'Panel body' },
+				],
+			},
+			checks: [
+				{
+					criterion: 'shows-body',
+					view_as: 'alice',
+					fixtures: {
+						users: { alice: 'member', bob: 'viewer' },
+						responses: { 'notes.list': { items: [] } },
+					},
+					expect: [{ text: 'Panel body' }],
+				},
+			],
+			refs: { slot: 'panel', catalog: {}, capabilities: ['notes.list'], scopes: ['notes:read', 'notes:write'] },
+			provenance: { compiler: 'test', model: 'test' },
+		};
+		build.refs = extractRefs(build, surface, webA2UIFormat);
+		const [verification] = await verifyInWebSandbox([{ build, spec: validated.spec!, surface }]);
+		expect(verification?.results.flatMap((r) => r.failures)).toEqual([]);
+		expect(verification?.passed).toBe(true);
+
+		const host = createWebHost({
+			surface,
+			viewer: { id: 'alice', roles: ['member'] },
+			handlers: { 'notes.list': () => ({ items: [] }) },
+		});
+		await host.install({
+			id: 'gated-heading',
+			title: 'Gated Heading',
+			source: specSource,
+			manifest: validated.spec!.manifest,
+			specHash,
+			build,
+			verification: verification!,
+			grant: ['notes:read', 'notes:write'],
+			status: 'active',
+		});
+
+		const container = document.createElement('div');
+		document.body.append(container);
+		const handle = mountSlot(container, host, 'panel', { shadow: true });
+		await flush();
+
+		const shadow = container.firstElementChild?.shadowRoot!;
+		// Member sees the visible matching <h3>, so the fallback .graft-title is omitted
+		expect(shadow.querySelector('h3.graft-heading')?.textContent).toBe('Gated Heading');
+		expect(shadow.querySelector('.graft-title')).toBeNull();
+
+		// Viewer hides the matching <h3>, so the fallback .graft-title is rendered
+		host.setViewer({ id: 'bob', roles: ['viewer'] });
+		await flush();
+
+		expect(shadow.querySelector('h3.graft-heading')).toBeNull();
+		expect(shadow.querySelector('.graft-title')?.textContent).toBe('Gated Heading');
+
+		handle.unmount();
+		container.remove();
+		host.dispose();
+	});
 });
+

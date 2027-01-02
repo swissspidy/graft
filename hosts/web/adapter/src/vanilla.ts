@@ -698,10 +698,8 @@ export function mountSlot(
 			const content = doc.createElement('div');
 			content.className = 'graft-column';
 
-			const header = doc.createElement('p');
-			header.className = 'graft-title';
-			header.textContent = item.title;
-			content.append(header);
+			const normalizedTitle = item.title.trim().toLowerCase();
+			let renderedMatchingHeading = false;
 
 			if (instance.notice) {
 				const noticeEl = doc.createElement('p');
@@ -737,6 +735,17 @@ export function mountSlot(
 						}
 						if (!text) {
 							return;
+						}
+						if (
+							(variant === 'h1' ||
+								variant === 'h2' ||
+								variant === 'h3' ||
+								variant === 'h4' ||
+								variant === 'h5' ||
+								variant === 'h6') &&
+							text.trim().toLowerCase() === normalizedTitle
+						) {
+							renderedMatchingHeading = true;
 						}
 						const tag =
 							variant === 'h1' || variant === 'h2' || variant === 'h3' || variant === 'h4' || variant === 'h5' || variant === 'h6'
@@ -820,6 +829,13 @@ export function mountSlot(
 					},
 				},
 			);
+
+			if (!renderedMatchingHeading && item.title) {
+				const header = doc.createElement('p');
+				header.className = 'graft-title';
+				header.textContent = item.title;
+				content.prepend(header);
+			}
 
 			const existingContent = wrapper.firstElementChild;
 			if (existingContent && existingContent.tagName === content.tagName) {

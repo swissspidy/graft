@@ -110,6 +110,37 @@ describe('auditChecks', () => {
 		expect(codes).toContain('check-write-state-unverified');
 	});
 
+	it('recognizes viewed roles from map-form fixtures.users (string, array, and object entries independently)', () => {
+		const buildMapSuite = (
+			managerEntry: unknown,
+			clerkEntry: unknown,
+		): Check[] => [
+			{
+				criterion: 'open-only',
+				fixtures: { users: { m: managerEntry } },
+				view_as: 'm',
+				expect: [{ rows: ['Open A'] }],
+			},
+			{
+				criterion: 'close',
+				fixtures: { users: { m: managerEntry } },
+				view_as: 'm',
+				steps: [{ action: 'close' }],
+				expect: [{ item: { title: 'Open A', status: 'done' } }],
+			},
+			{
+				criterion: 'clerks',
+				fixtures: { users: { c: clerkEntry } },
+				view_as: 'c',
+				expect: [{ rows: ['Open A'] }, { action: 'close', available: false }],
+			},
+		];
+
+		expect(auditChecks(spec, buildMapSuite('manager', 'clerk'), { surface })).toEqual([]);
+		expect(auditChecks(spec, buildMapSuite(['manager'], ['clerk']), { surface })).toEqual([]);
+		expect(auditChecks(spec, buildMapSuite({ role: 'manager' }, { roles: ['clerk'] }), { surface })).toEqual([]);
+	});
+
 	it('does not warn on audience gap or host-state for read-only specs', () => {
 		const readOnlySpec = {
 			...spec,

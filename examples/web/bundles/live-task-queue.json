@@ -3,7 +3,7 @@
 	"kind": "customization",
 	"title": "Live Task Queue",
 	"spec": {
-		"source": "---\ngraft: 1\nid: live-task-queue\nhost: web\nmount:\n  slot: board.sidebar\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - tasks:write\n---\n\n# Live Task Queue\n\nDisplay board tasks reactively in the board sidebar and let members mark open tasks done.\n\n## Acceptance Criteria\n\n- Lists tasks from the board with their title, status, and priority.\n- Members can mark an open task done using the Mark Done row action.\n- Viewers see the tasks but do not see the Mark Done action.\n",
+		"source": "---\ngraft: 1\nid: live-task-queue\nhost: web\nmount:\n  slot: board.sidebar\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - tasks:write\n---\n\n# Live Task Queue\n\nDisplay board tasks reactively in the board sidebar and let members mark open tasks done.\n\n## Acceptance Criteria\n\n- Lists tasks from the board with their title, status, and priority. {#lists-tasks}\n- Members can mark an open task done using the Mark Done row action. {#mark-done}\n- Viewers see the tasks but do not see the Mark Done action. {#viewer-read-only}\n",
 		"manifest": {
 			"graft": 1,
 			"id": "live-task-queue",
@@ -21,7 +21,7 @@
 				"tasks:write"
 			]
 		},
-		"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+		"hash": "sha256:a4738dc611316a65e3bb0e2147d6ddab45ad23488b15219e2b80c83399f65364"
 	},
 	"builds": [
 		{
@@ -29,7 +29,7 @@
 				"graft": 1,
 				"spec": {
 					"id": "live-task-queue",
-					"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+					"hash": "sha256:a4738dc611316a65e3bb0e2147d6ddab45ad23488b15219e2b80c83399f65364"
 				},
 				"surface": {
 					"host": "web",
@@ -173,7 +173,7 @@
 				},
 				"checks": [
 					{
-						"criterion": "lists-tasks-from-the-board-with-their-title",
+						"criterion": "lists-tasks",
 						"fixtures": {
 							"users": {
 								"alice": "member"
@@ -222,7 +222,7 @@
 						]
 					},
 					{
-						"criterion": "members-can-mark-an-open-task-done-using-the",
+						"criterion": "mark-done",
 						"fixtures": {
 							"users": {
 								"alice": "member"
@@ -275,7 +275,7 @@
 						]
 					},
 					{
-						"criterion": "viewers-see-the-tasks-but-do-not-see-the-mark",
+						"criterion": "viewer-read-only",
 						"fixtures": {
 							"users": {
 								"bob": "viewer"
@@ -347,10 +347,10 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:5ef6ca901e7d884e75bc0ca6ba58711dbe609f12a6f38bfb8c6036beead2acc8",
+				"build": "sha256:0b52d38f492cbe1c05f0a443afd5d4439ea5704a8edfcbc24647ea276d6091d7",
 				"spec": {
 					"id": "live-task-queue",
-					"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+					"hash": "sha256:a4738dc611316a65e3bb0e2147d6ddab45ad23488b15219e2b80c83399f65364"
 				},
 				"surface": {
 					"host": "web",
@@ -359,26 +359,26 @@
 				},
 				"results": [
 					{
-						"criterion": "lists-tasks-from-the-board-with-their-title",
+						"criterion": "lists-tasks",
 						"check": 0,
 						"passed": true,
 						"failures": []
 					},
 					{
-						"criterion": "members-can-mark-an-open-task-done-using-the",
+						"criterion": "mark-done",
 						"check": 1,
 						"passed": true,
 						"failures": []
 					},
 					{
-						"criterion": "viewers-see-the-tasks-but-do-not-see-the-mark",
+						"criterion": "viewer-read-only",
 						"check": 2,
 						"passed": true,
 						"failures": []
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2027-01-01T00:25:14.738Z"
+				"verifiedAt": "2027-01-02T08:17:19.577Z"
 			}
 		}
 	]
