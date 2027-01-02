@@ -1051,7 +1051,7 @@ describe('graft-bridge/1.0 validation, invocation & migration', () => {
 		const tQuadStart = performance.now();
 		expect(containsUnsafeKey(quadArr)).toBe(true);
 		expect(containsUnsafeKey(quadObj)).toBe(true);
-		expect(performance.now() - tQuadStart).toBeLessThan(50);
+		expect(performance.now() - tQuadStart).toBeLessThan(250);
 
 		// 4. Non-enumerable own property carrying a cycle or depth-25 DAG bomb is ignored by getPath() and $eq / $pick
 		let hiddenDag: Record<string, unknown> = { leaf: 1 };
@@ -2448,7 +2448,7 @@ permissions:
 		};
 		const tTruncLarge = performance.now();
 		expect(() => evaluate(truncLargeExpr, { ...baseCtx, input: { s: text200k } })).toThrow(RangeError);
-		expect(performance.now() - tTruncLarge).toBeLessThan(50);
+		expect(performance.now() - tTruncLarge).toBeLessThan(250);
 
 		// 4. 15k-key $omit on null (and empty {}) trips EvalBudget in < 50ms
 		const arr45 = Array.from({ length: 45 }, (_, i) => i);

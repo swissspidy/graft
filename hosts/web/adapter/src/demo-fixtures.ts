@@ -34,9 +34,9 @@ Display board tasks reactively in the board sidebar and let members mark open ta
 
 ## Acceptance Criteria
 
-- Lists tasks from the board with their title, status, and priority.
-- Members can mark an open task done using the Mark Done row action.
-- Viewers see the tasks but do not see the Mark Done action.
+- Lists tasks from the board with their title, status, and priority. {#lists-tasks}
+- Members can mark an open task done using the Mark Done row action. {#mark-done}
+- Viewers see the tasks but do not see the Mark Done action. {#viewer-read-only}
 `;
 
 export const AI_TRIAGE_BRIEF_SPEC = `---
@@ -60,9 +60,9 @@ Show a workspace panel summarizing open board tasks on explicit user request.
 
 ## Acceptance Criteria
 
-- Displays the workspace triage heading and a Summarize Tasks button for members.
-- Clicking Summarize Tasks runs the AI summary capability and displays the returned summary.
-- Viewers without AI triage scope do not see the Summarize Tasks button.
+- Displays the workspace triage heading and a Summarize Tasks button for members. {#triage-heading}
+- Clicking Summarize Tasks runs the AI summary capability and displays the returned summary. {#summarize-tasks}
+- Viewers without AI triage scope do not see the Summarize Tasks button. {#viewer-no-ai}
 `;
 
 export interface DemoCustomizationArtifact {

@@ -701,9 +701,24 @@ function MountedReactCustomization({
 		);
 	}, []);
 
+	const buildHasHeading = useMemo(() => {
+		const normalizedTitle = item.title.trim().toLowerCase();
+		const comps = (stableBuild.ui as { components?: Array<{ component?: string; text?: unknown }> } | undefined)?.components;
+		if (!Array.isArray(comps)) {
+			return false;
+		}
+		return comps.some((c) => {
+			if (c?.component !== 'Text' || typeof c.text !== 'string') {
+				return false;
+			}
+			const headingMatch = c.text.trim().match(/^#{1,6}\s+(.+)$/);
+			return headingMatch?.[1]?.trim().toLowerCase() === normalizedTitle;
+		});
+	}, [item.title, stableBuild.ui]);
+
 	return (
 		<section className="graft-card" data-graft-customization={item.id} aria-label={item.title}>
-			<p className="graft-title">{item.title}</p>
+			{!buildHasHeading ? <p className="graft-title">{item.title}</p> : null}
 			{notice ? (
 				<p className={`graft-notice ${notice.status}`} role={notice.status === 'error' ? 'alert' : 'status'}>
 					{notice.message}

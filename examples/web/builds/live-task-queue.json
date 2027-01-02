@@ -2,7 +2,7 @@
 	"graft": 1,
 	"spec": {
 		"id": "live-task-queue",
-		"hash": "sha256:1b197ca50d2e0050c97f7e7dbd5c24e057ebf95fa475f5b7d91a3c73aafd65ea"
+		"hash": "sha256:a4738dc611316a65e3bb0e2147d6ddab45ad23488b15219e2b80c83399f65364"
 	},
 	"surface": {
 		"host": "web",
@@ -146,7 +146,7 @@
 	},
 	"checks": [
 		{
-			"criterion": "lists-tasks-from-the-board-with-their-title",
+			"criterion": "lists-tasks",
 			"fixtures": {
 				"users": {
 					"alice": "member"
@@ -195,7 +195,7 @@
 			]
 		},
 		{
-			"criterion": "members-can-mark-an-open-task-done-using-the",
+			"criterion": "mark-done",
 			"fixtures": {
 				"users": {
 					"alice": "member"
@@ -248,7 +248,7 @@
 			]
 		},
 		{
-			"criterion": "viewers-see-the-tasks-but-do-not-see-the-mark",
+			"criterion": "viewer-read-only",
 			"fixtures": {
 				"users": {
 					"bob": "viewer"

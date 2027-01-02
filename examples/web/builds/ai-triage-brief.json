@@ -2,7 +2,7 @@
 	"graft": 1,
 	"spec": {
 		"id": "ai-triage-brief",
-		"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+		"hash": "sha256:4917e5ce1091a6616f20a6afd6177c69ec7a409079572c4134eefd2cc697d08d"
 	},
 	"surface": {
 		"host": "web",
@@ -87,7 +87,7 @@
 	},
 	"checks": [
 		{
-			"criterion": "displays-the-workspace-triage-heading-and-a",
+			"criterion": "triage-heading",
 			"fixtures": {
 				"users": {
 					"alice": "member"
@@ -112,7 +112,7 @@
 			]
 		},
 		{
-			"criterion": "clicking-summarize-tasks-runs-the-ai-summary",
+			"criterion": "summarize-tasks",
 			"fixtures": {
 				"users": {
 					"alice": "member"
@@ -150,7 +150,7 @@
 			]
 		},
 		{
-			"criterion": "viewers-without-ai-triage-scope-do-not-see-the",
+			"criterion": "viewer-no-ai",
 			"fixtures": {
 				"users": {
 					"bob": "viewer"

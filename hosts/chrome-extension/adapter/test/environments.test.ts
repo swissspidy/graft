@@ -1654,6 +1654,10 @@ Minimal verified page bridge for environment regression tests.
 
 			// 2. Abort while beforeDispatch is pending rejects immediately, releases slot, and suppresses late rejection.
 			let rejectLateAbort!: (err: Error) => void;
+			let enteredBeforeDispatch!: () => void;
+			const beforeDispatchEntered = new Promise<void>((resolve) => {
+				enteredBeforeDispatch = resolve;
+			});
 			const controller = new AbortController();
 			const abortPromise = callHttpEnvironment(
 				paired,
@@ -1665,10 +1669,12 @@ Minimal verified page bridge for environment regression tests.
 					beforeDispatch: () =>
 						new Promise<boolean>((_, reject) => {
 							rejectLateAbort = reject;
+							enteredBeforeDispatch();
 						}),
 				},
 			);
-			setTimeout(() => controller.abort(new DOMException('revoked', 'NotAllowedError')), 15);
+			await beforeDispatchEntered;
+			controller.abort(new DOMException('revoked', 'NotAllowedError'));
 			const abortErr = await abortPromise.catch((e: unknown) => e);
 			expect(abortErr).toBeInstanceOf(DOMException);
 			expect((abortErr as DOMException).name).toBe('NotAllowedError');

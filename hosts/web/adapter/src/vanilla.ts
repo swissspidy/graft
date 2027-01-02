@@ -698,10 +698,25 @@ export function mountSlot(
 			const content = doc.createElement('div');
 			content.className = 'graft-column';
 
-			const header = doc.createElement('p');
-			header.className = 'graft-title';
-			header.textContent = item.title;
-			content.append(header);
+			const normalizedTitle = item.title.trim().toLowerCase();
+			const buildComps = (item.build.ui as { components?: Array<{ component?: string; text?: unknown }> } | undefined)
+				?.components;
+			const buildHasHeading =
+				Array.isArray(buildComps) &&
+				buildComps.some((c) => {
+					if (c?.component !== 'Text' || typeof c.text !== 'string') {
+						return false;
+					}
+					const headingMatch = c.text.trim().match(/^#{1,6}\s+(.+)$/);
+					return headingMatch?.[1]?.trim().toLowerCase() === normalizedTitle;
+				});
+
+			if (!buildHasHeading) {
+				const header = doc.createElement('p');
+				header.className = 'graft-title';
+				header.textContent = item.title;
+				content.append(header);
+			}
 
 			if (instance.notice) {
 				const noticeEl = doc.createElement('p');

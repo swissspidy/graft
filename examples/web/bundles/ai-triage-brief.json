@@ -3,7 +3,7 @@
 	"kind": "customization",
 	"title": "AI Triage Brief",
 	"spec": {
-		"source": "---\ngraft: 1\nid: ai-triage-brief\nhost: web\nmount:\n  slot: workspace.panel\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - ai.triage:read\n---\n\n# AI Triage Brief\n\nShow a workspace panel summarizing open board tasks on explicit user request.\n\n## Acceptance Criteria\n\n- Displays the workspace triage heading and a Summarize Tasks button for members.\n- Clicking Summarize Tasks runs the AI summary capability and displays the returned summary.\n- Viewers without AI triage scope do not see the Summarize Tasks button.\n",
+		"source": "---\ngraft: 1\nid: ai-triage-brief\nhost: web\nmount:\n  slot: workspace.panel\naudience:\n  - viewer\n  - member\n  - admin\npermissions:\n  - tasks:read\n  - ai.triage:read\n---\n\n# AI Triage Brief\n\nShow a workspace panel summarizing open board tasks on explicit user request.\n\n## Acceptance Criteria\n\n- Displays the workspace triage heading and a Summarize Tasks button for members. {#triage-heading}\n- Clicking Summarize Tasks runs the AI summary capability and displays the returned summary. {#summarize-tasks}\n- Viewers without AI triage scope do not see the Summarize Tasks button. {#viewer-no-ai}\n",
 		"manifest": {
 			"graft": 1,
 			"id": "ai-triage-brief",
@@ -21,7 +21,7 @@
 				"ai.triage:read"
 			]
 		},
-		"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+		"hash": "sha256:4917e5ce1091a6616f20a6afd6177c69ec7a409079572c4134eefd2cc697d08d"
 	},
 	"builds": [
 		{
@@ -29,7 +29,7 @@
 				"graft": 1,
 				"spec": {
 					"id": "ai-triage-brief",
-					"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+					"hash": "sha256:4917e5ce1091a6616f20a6afd6177c69ec7a409079572c4134eefd2cc697d08d"
 				},
 				"surface": {
 					"host": "web",
@@ -114,7 +114,7 @@
 				},
 				"checks": [
 					{
-						"criterion": "displays-the-workspace-triage-heading-and-a",
+						"criterion": "triage-heading",
 						"fixtures": {
 							"users": {
 								"alice": "member"
@@ -139,7 +139,7 @@
 						]
 					},
 					{
-						"criterion": "clicking-summarize-tasks-runs-the-ai-summary",
+						"criterion": "summarize-tasks",
 						"fixtures": {
 							"users": {
 								"alice": "member"
@@ -177,7 +177,7 @@
 						]
 					},
 					{
-						"criterion": "viewers-without-ai-triage-scope-do-not-see-the",
+						"criterion": "viewer-no-ai",
 						"fixtures": {
 							"users": {
 								"bob": "viewer"
@@ -239,10 +239,10 @@
 			},
 			"verification": {
 				"passed": true,
-				"build": "sha256:1b81d1c53da65d9973b6b607eaf1628d4dfe0496a02e36804e73d09ce06a9824",
+				"build": "sha256:d94c25ba977e7520589132816648df017b6255d6792930af0b57e2e0800858ae",
 				"spec": {
 					"id": "ai-triage-brief",
-					"hash": "sha256:4f62fbcbcfb7cb8e6530deb4f5f2f0080828ee7bc1d692d48ac79140cbe9a901"
+					"hash": "sha256:4917e5ce1091a6616f20a6afd6177c69ec7a409079572c4134eefd2cc697d08d"
 				},
 				"surface": {
 					"host": "web",
@@ -251,26 +251,26 @@
 				},
 				"results": [
 					{
-						"criterion": "displays-the-workspace-triage-heading-and-a",
+						"criterion": "triage-heading",
 						"check": 0,
 						"passed": true,
 						"failures": []
 					},
 					{
-						"criterion": "clicking-summarize-tasks-runs-the-ai-summary",
+						"criterion": "summarize-tasks",
 						"check": 1,
 						"passed": true,
 						"failures": []
 					},
 					{
-						"criterion": "viewers-without-ai-triage-scope-do-not-see-the",
+						"criterion": "viewer-no-ai",
 						"check": 2,
 						"passed": true,
 						"failures": []
 					}
 				],
 				"unchecked": [],
-				"verifiedAt": "2027-01-01T00:25:16.070Z"
+				"verifiedAt": "2027-01-02T08:17:20.989Z"
 			}
 		}
 	]

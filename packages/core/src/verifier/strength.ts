@@ -111,26 +111,51 @@ function hasWritePermissions(spec: Spec, options?: AuditChecksOptions): boolean 
 	return scopes.some((scope) => isWriteScope(scope, surface));
 }
 
+function extractRolesFromEntry(entry: unknown): string[] {
+	if (typeof entry === 'string') {
+		return entry.trim() ? [entry.trim()] : [];
+	}
+	if (Array.isArray(entry)) {
+		return entry.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).map((r) => r.trim());
+	}
+	if (typeof entry === 'object' && entry !== null) {
+		const user = entry as { role?: unknown; roles?: unknown };
+		if (typeof user.role === 'string' && user.role.trim()) {
+			return [user.role.trim()];
+		}
+		if (Array.isArray(user.roles)) {
+			return user.roles.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).map((r) => r.trim());
+		}
+	}
+	return [];
+}
+
 function extractViewedRoles(check: Check): string[] {
 	const users = (check.fixtures as { users?: unknown } | undefined)?.users;
-	if (!Array.isArray(users) || users.length === 0) {
-		return [];
+	if (Array.isArray(users)) {
+		if (users.length === 0) {
+			return [];
+		}
+		const targetAlias = check.view_as ?? (users[0] as { as?: unknown } | null)?.as;
+		if (typeof targetAlias !== 'string') {
+			return [];
+		}
+		const user = users.find(
+			(entry) => typeof entry === 'object' && entry !== null && (entry as { as?: unknown }).as === targetAlias,
+		);
+		return extractRolesFromEntry(user);
 	}
-	const targetAlias = check.view_as ?? (users[0] as { as?: unknown } | null)?.as;
-	if (typeof targetAlias !== 'string') {
-		return [];
-	}
-	const user = users.find((entry) => typeof entry === 'object' && entry !== null && (entry as { as?: unknown }).as === targetAlias) as
-		| { role?: unknown; roles?: unknown }
-		| undefined;
-	if (!user) {
-		return [];
-	}
-	if (typeof user.role === 'string' && user.role.trim()) {
-		return [user.role.trim()];
-	}
-	if (Array.isArray(user.roles)) {
-		return user.roles.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).map((r) => r.trim());
+	if (typeof users === 'object' && users !== null) {
+		const map = users as Record<string, unknown>;
+		const aliases = Object.keys(map);
+		if (aliases.length === 0) {
+			return [];
+		}
+		const targetAlias = check.view_as ?? aliases[0];
+		if (typeof targetAlias !== 'string' || !Object.hasOwn(map, targetAlias)) {
+			return [];
+		}
+		return extractRolesFromEntry(map[targetAlias]);
 	}
 	return [];
 }
