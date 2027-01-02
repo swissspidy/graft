@@ -1673,7 +1673,17 @@ Minimal verified page bridge for environment regression tests.
 						}),
 				},
 			);
-			await beforeDispatchEntered;
+			await Promise.race([
+				beforeDispatchEntered,
+				abortPromise.then(
+					() => {
+						throw new Error('callHttpEnvironment resolved before beforeDispatch was entered');
+					},
+					(err) => {
+						throw err;
+					},
+				),
+			]);
 			controller.abort(new DOMException('revoked', 'NotAllowedError'));
 			const abortErr = await abortPromise.catch((e: unknown) => e);
 			expect(abortErr).toBeInstanceOf(DOMException);

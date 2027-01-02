@@ -699,24 +699,7 @@ export function mountSlot(
 			content.className = 'graft-column';
 
 			const normalizedTitle = item.title.trim().toLowerCase();
-			const buildComps = (item.build.ui as { components?: Array<{ component?: string; text?: unknown }> } | undefined)
-				?.components;
-			const buildHasHeading =
-				Array.isArray(buildComps) &&
-				buildComps.some((c) => {
-					if (c?.component !== 'Text' || typeof c.text !== 'string') {
-						return false;
-					}
-					const headingMatch = c.text.trim().match(/^#{1,6}\s+(.+)$/);
-					return headingMatch?.[1]?.trim().toLowerCase() === normalizedTitle;
-				});
-
-			if (!buildHasHeading) {
-				const header = doc.createElement('p');
-				header.className = 'graft-title';
-				header.textContent = item.title;
-				content.append(header);
-			}
+			let renderedMatchingHeading = false;
 
 			if (instance.notice) {
 				const noticeEl = doc.createElement('p');
@@ -752,6 +735,17 @@ export function mountSlot(
 						}
 						if (!text) {
 							return;
+						}
+						if (
+							(variant === 'h1' ||
+								variant === 'h2' ||
+								variant === 'h3' ||
+								variant === 'h4' ||
+								variant === 'h5' ||
+								variant === 'h6') &&
+							text.trim().toLowerCase() === normalizedTitle
+						) {
+							renderedMatchingHeading = true;
 						}
 						const tag =
 							variant === 'h1' || variant === 'h2' || variant === 'h3' || variant === 'h4' || variant === 'h5' || variant === 'h6'
@@ -835,6 +829,13 @@ export function mountSlot(
 					},
 				},
 			);
+
+			if (!renderedMatchingHeading && item.title) {
+				const header = doc.createElement('p');
+				header.className = 'graft-title';
+				header.textContent = item.title;
+				content.prepend(header);
+			}
 
 			const existingContent = wrapper.firstElementChild;
 			if (existingContent && existingContent.tagName === content.tagName) {

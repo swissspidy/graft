@@ -97,6 +97,8 @@ export interface WebA2UIRootProps extends UiRootProps {
 	components?: Partial<WebComponentMap>;
 	/** Captures real browser `event.nativeEvent.isTrusted` right before action invocation. */
 	onUserActivation?(activated: boolean): void;
+	/** Optional fallback card title rendered only when the rendered A2UI tree has no visible matching heading. */
+	fallbackTitle?: string;
 }
 
 /**
@@ -104,7 +106,16 @@ export interface WebA2UIRootProps extends UiRootProps {
  * `@graft/renderer-react`'s `GraftRoot`. Zero WordPress dependencies, zero
  * `dangerouslySetInnerHTML`, with optional host component overrides.
  */
-export function WebA2UIRoot({ build, data, slot, can, invoke, components, onUserActivation }: WebA2UIRootProps) {
+export function WebA2UIRoot({
+	build,
+	data,
+	slot,
+	can,
+	invoke,
+	components,
+	onUserActivation,
+	fallbackTitle,
+}: WebA2UIRootProps) {
 	const [entered, setEntered] = useState<Record<string, unknown>>({});
 
 	const loaded = useMemo(
@@ -175,6 +186,9 @@ export function WebA2UIRoot({ build, data, slot, can, invoke, components, onUser
 		);
 	};
 
+	const normalizedFallbackTitle = fallbackTitle?.trim().toLowerCase();
+	let renderedMatchingHeading = false;
+
 	const ctx: EvalContext = { data, slot, can };
 	walkA2UI(build as unknown as A2UIBuild, ctx, { [INPUT_GROUP]: entered }, webA2UI, {
 		text: (text, variant) => {
@@ -185,6 +199,18 @@ export function WebA2UIRoot({ build, data, slot, can, invoke, components, onUser
 			}
 			if (!text) {
 				return;
+			}
+			if (
+				normalizedFallbackTitle &&
+				(variant === 'h1' ||
+					variant === 'h2' ||
+					variant === 'h3' ||
+					variant === 'h4' ||
+					variant === 'h5' ||
+					variant === 'h6') &&
+				text.trim().toLowerCase() === normalizedFallbackTitle
+			) {
+				renderedMatchingHeading = true;
 			}
 			if (CustomText) {
 				currentList().push(<CustomText key={k} text={text} variant={variant} />);
@@ -342,7 +368,12 @@ export function WebA2UIRoot({ build, data, slot, can, invoke, components, onUser
 		},
 	});
 
-	return <div className="graft-column">{nodes}</div>;
+	return (
+		<div className="graft-column">
+			{fallbackTitle && !renderedMatchingHeading ? <p className="graft-title">{fallbackTitle}</p> : null}
+			{nodes}
+		</div>
+	);
 }
 
 const LiveOverridesContext = createContext<Record<string, unknown> | null>(null);
@@ -566,6 +597,8 @@ function MountedReactCustomization({
 	const can = host.createCanFor(item.id);
 	const componentsRef = useRef(components);
 	componentsRef.current = components;
+	const titleRef = useRef(item.title);
+	titleRef.current = item.title;
 
 	// Stable component identity so WebA2UIRoot never remounts when liveOverrides or components update.
 	const Ui = useCallback((uiProps: UiRootProps) => {
@@ -694,6 +727,7 @@ function MountedReactCustomization({
 				invoke={wrappedInvoke}
 				data={mergedData}
 				components={componentsRef.current}
+				fallbackTitle={titleRef.current}
 				onUserActivation={(trusted) => {
 					pendingActivationRef.current = trusted;
 				}}
@@ -701,24 +735,9 @@ function MountedReactCustomization({
 		);
 	}, []);
 
-	const buildHasHeading = useMemo(() => {
-		const normalizedTitle = item.title.trim().toLowerCase();
-		const comps = (stableBuild.ui as { components?: Array<{ component?: string; text?: unknown }> } | undefined)?.components;
-		if (!Array.isArray(comps)) {
-			return false;
-		}
-		return comps.some((c) => {
-			if (c?.component !== 'Text' || typeof c.text !== 'string') {
-				return false;
-			}
-			const headingMatch = c.text.trim().match(/^#{1,6}\s+(.+)$/);
-			return headingMatch?.[1]?.trim().toLowerCase() === normalizedTitle;
-		});
-	}, [item.title, stableBuild.ui]);
-
 	return (
 		<section className="graft-card" data-graft-customization={item.id} aria-label={item.title}>
-			{!buildHasHeading ? <p className="graft-title">{item.title}</p> : null}
+			{!activeGateway ? <p className="graft-title">{item.title}</p> : null}
 			{notice ? (
 				<p className={`graft-notice ${notice.status}`} role={notice.status === 'error' ? 'alert' : 'status'}>
 					{notice.message}
